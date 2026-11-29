@@ -14,3 +14,15 @@ build = "build.rs"
 [[bin]]
 name = "hcc"
 path = "src/main.rs"
+
+# The binaries in the release archives (.github/workflows/release.yml builds
+# them with `cargo build --profile dist`). Whole-program optimisation makes
+# the frontend a few per cent faster and the binary 15% smaller, but a clean
+# build takes about four times as long, so `make`, `cargo build --release`
+# and CI keep the default release profile. Panics still unwind, as in every
+# other build: a panic exits with status 101, which docs/DEBUGGING.md and
+# the harness scripts treat as a crash.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

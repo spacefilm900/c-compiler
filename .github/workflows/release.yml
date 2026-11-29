@@ -97,7 +97,8 @@ jobs:
             # Clang 18 or newer for the smoke test.
             scripts/ci-apt-install.sh clang musl-tools
           fi
-          cargo build --release --locked --target "${{ matrix.rust_target }}"
+          # The dist profile (Cargo.toml): release plus fat LTO and one codegen unit.
+          cargo build --profile dist --locked --target "${{ matrix.rust_target }}"
 
       - name: Package
         id: package
@@ -106,7 +107,7 @@ jobs:
           name="hcc-${{ steps.version.outputs.version }}-${{ matrix.name }}"
           stage="dist/${name}"
           mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/docs"
-          cp "target/${{ matrix.rust_target }}/release/${{ matrix.exe }}" "${stage}/bin/"
+          cp "target/${{ matrix.rust_target }}/dist/${{ matrix.exe }}" "${stage}/bin/"
           cp -R include "${stage}/include"
           cp lib/threads.c "${stage}/lib/"
           cp LICENSE README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md "${stage}/"
