@@ -1,0 +1,236 @@
+//! Check the SSA rules BIR relies on (docs/BACKEND_DESIGN.md, section 4).
+//!
+//! In every reachable block each register use must be dominated by its
+//! definition, phis come first and name exactly the block's
+//! predecessors, and the entry block has no predecessors. Dominators are
+//! computed with the iterative algorithm of Cooper, Harvey and Kennedy,
+//! "A Simple, Fast Dominance Algorithm" (2001).
+
+use std::collections::BTreeSet;
+
+use super::bir::*;
+
+pub fn verify_module(module: &Module) -> Result<(), String> {
+    for func in &module.funcs {
+        if !func.is_declaration() {
+            verify_function(func).map_err(|e| format!("@{}: {e}", func.name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Every register an operation reads.
+pub fn op_uses(op: &Op) -> Vec<&Val> {
+    match op {
+        Op::Bin { a, b, .. } | Op::ICmp { a, b, .. } | Op::FCmp { a, b, .. } => vec![a, b],
+        Op::FNeg { a, .. } | Op::Cast { a, .. } => vec![a],
+        Op::Load { ptr, .. } | Op::MemZero { ptr, .. } => vec![ptr],
+        Op::Store { val, ptr, .. } => vec![val, ptr],
+        Op::Alloca { count, .. } => count.iter().map(|(_, v)| v).collect(),
+        Op::PtrOff { base, .. } => vec![base],
+        Op::PtrIndex { base, index, .. } => vec![base, index],
+        Op::Phi { incoming, .. } => incoming.iter().map(|(v, _)| v).collect(),
+        Op::Select { cond, a, b, .. } => vec![cond, a, b],
+        Op::Call { callee, args, .. } => {
+            let mut out: Vec<&Val> = args.iter().map(|(_, _, v)| v).collect();
+            if let Callee::Indirect(v) = callee {
+                out.push(v);
+            }
+            out
+        }
+        Op::ExtractValue { agg, .. } => vec![agg],
+        Op::InsertValue { agg, val, .. } => vec![agg, val],
+        Op::AtomicRmw { ptr, val, .. } => vec![ptr, val],
+        Op::CmpXchg {
+            ptr, expected, new, ..
+        } => vec![ptr, expected, new],
+        Op::Fence { .. } => Vec::new(),
+    }
+}
+
+pub fn term_uses(term: &Term) -> Vec<&Val> {
+    match term {
+        Term::Ret(Some((_, v))) | Term::CondBr(v, ..) => vec![v],
+        Term::Switch { val, .. } => vec![val],
+        Term::IndirectBr { addr, .. } => vec![addr],
+        Term::Ret(None) | Term::Br(_) | Term::Unreachable => Vec::new(),
+    }
+}
+
+/// Predecessor lists, in block order.
+pub fn predecessors(func: &Function) -> Vec<Vec<BlockId>> {
+    let mut preds = vec![Vec::new(); func.blocks.len()];
+    for (index, block) in func.blocks.iter().enumerate() {
+        for succ in block.term.successors() {
+            let list: &mut Vec<BlockId> = &mut preds[succ.0 as usize];
+            if !list.contains(&BlockId(index as u32)) {
+                list.push(BlockId(index as u32));
+            }
+        }
+    }
+    preds
+}
+
+/// Reverse postorder of the blocks reachable from the entry.
+pub fn reverse_postorder(func: &Function) -> Vec<BlockId> {
+    let n = func.blocks.len();
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut stack: Vec<(BlockId, usize)> = vec![(BlockId(0), 0)];
+    seen[0] = true;
+    while let Some((block, next)) = stack.pop() {
+        let succs = func.blocks[block.0 as usize].term.successors();
+        if next < succs.len() {
+            stack.push((block, next + 1));
+            let succ = succs[next];
+            if !seen[succ.0 as usize] {
+                seen[succ.0 as usize] = true;
+                stack.push((succ, 0));
+            }
+        } else {
+            order.push(block);
+        }
+    }
+    order.reverse();
+    order
+}
+
+/// Immediate dominators: `idom[b]` for every reachable block (the entry
+/// is its own), `None` for unreachable ones.
+pub fn dominators(func: &Function, preds: &[Vec<BlockId>]) -> Vec<Option<BlockId>> {
+    let rpo = reverse_postorder(func);
+    let mut number = vec![usize::MAX; func.blocks.len()];
+    for (i, b) in rpo.iter().enumerate() {
+        number[b.0 as usize] = i;
+    }
+    let mut idom: Vec<Option<BlockId>> = vec![None; func.blocks.len()];
+    idom[0] = Some(BlockId(0));
+    let intersect = |idom: &[Option<BlockId>], mut a: BlockId, mut b: BlockId| {
+        while a != b {
+            while number[a.0 as usize] > number[b.0 as usize] {
+                a = idom[a.0 as usize].expect("processed");
+            }
+            while number[b.0 as usize] > number[a.0 as usize] {
+                b = idom[b.0 as usize].expect("processed");
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new: Option<BlockId> = None;
+            for &p in &preds[b.0 as usize] {
+                if idom[p.0 as usize].is_none() {
+                    continue;
+                }
+                new = Some(match new {
+                    None => p,
+                    Some(cur) => intersect(&idom, p, cur),
+                });
+            }
+            if new != idom[b.0 as usize] {
+                idom[b.0 as usize] = new;
+                changed = true;
+            }
+        }
+    }
+    idom
+}
+
+fn dominates(idom: &[Option<BlockId>], a: BlockId, mut b: BlockId) -> bool {
+    loop {
+        if a == b {
+            return true;
+        }
+        match idom[b.0 as usize] {
+            Some(up) if up != b => b = up,
+            _ => return false,
+        }
+    }
+}
+
+pub fn verify_function(func: &Function) -> Result<(), String> {
+    let n = func.blocks.len();
+    let preds = predecessors(func);
+    if !preds[0].is_empty() {
+        return Err("the entry block has predecessors".into());
+    }
+    let idom = dominators(func, &preds);
+    // Where each register is defined: (block, position); parameters are
+    // at position 0 of the entry with `None`.
+    let mut def_at: Vec<Option<(BlockId, Option<usize>)>> = vec![None; func.vreg_types.len()];
+    for param in &func.params {
+        def_at[param.reg.0 as usize] = Some((BlockId(0), None));
+    }
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if let Some(reg) = inst.def {
+                if def_at[reg.0 as usize].is_some() {
+                    return Err(format!("{reg} defined twice"));
+                }
+                if func.vreg_types[reg.0 as usize] == Ty::Void {
+                    return Err(format!("{reg} has no type"));
+                }
+                def_at[reg.0 as usize] = Some((BlockId(bi as u32), Some(ii)));
+            }
+        }
+    }
+    let check = |val: &Val, block: BlockId, pos: usize| -> Result<(), String> {
+        let Val::Reg(reg) = val else { return Ok(()) };
+        let Some((def_block, def_pos)) = def_at.get(reg.0 as usize).copied().flatten() else {
+            return Err(format!("{reg} is used but never defined"));
+        };
+        let ok = if def_block == block {
+            def_pos.is_none_or(|d| d < pos)
+        } else {
+            dominates(&idom, def_block, block)
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "{reg} used in block '{}' is not dominated by its definition",
+                func.blocks[block.0 as usize].name
+            ))
+        }
+    };
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let id = BlockId(bi as u32);
+        if idom[bi].is_none() {
+            continue;
+        }
+        let mut phis_done = false;
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if let Op::Phi { incoming, .. } = &inst.op {
+                if phis_done {
+                    return Err(format!("phi after other instructions in '{}'", block.name));
+                }
+                let from: BTreeSet<BlockId> = incoming.iter().map(|(_, b)| *b).collect();
+                let want: BTreeSet<BlockId> = preds[bi].iter().copied().collect();
+                if from != want {
+                    return Err(format!(
+                        "phi in '{}' does not list exactly its predecessors",
+                        block.name
+                    ));
+                }
+                for (val, pred) in incoming {
+                    if (pred.0 as usize) < n && idom[pred.0 as usize].is_some() {
+                        let end = func.blocks[pred.0 as usize].insts.len();
+                        check(val, *pred, end)?;
+                    }
+                }
+            } else {
+                phis_done = true;
+                for val in op_uses(&inst.op) {
+                    check(val, id, ii)?;
+                }
+            }
+        }
+        for val in term_uses(&block.term) {
+            check(val, id, block.insts.len())?;
+        }
+    }
+    Ok(())
+}

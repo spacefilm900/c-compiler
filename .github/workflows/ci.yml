@@ -349,6 +349,53 @@ jobs:
       - name: gcc.c-torture/execute for Intel macOS through the Linux stand-in
         run: python3 harness/run_cross.py --target x86_64-apple-macos --torture
 
+  own-backend:
+    # Step 18 (docs/BACKEND_DESIGN.md): only for pull requests into the
+    # own-backend branch, and allowed to fail until milestone M6.
+    name: own back end (step 18)
+    if: github.base_ref == 'own-backend'
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Install Clang, LLVM, make, and Python
+        run: |
+          set -euo pipefail
+          scripts/ci-apt-install.sh clang llvm make python3
+          major="$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          if [ -z "${major}" ] || [ "${major}" -lt 18 ]; then
+            echo "Clang/LLVM >= 18 is required. Got: $(clang --version | head -n 1)" >&2
+            exit 1
+          fi
+
+      - name: Cache the pinned execute tests
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/external/gcc-torture
+          key: gcc-torture-5115c7e447fc07457443df874bf57840e8316d5f-${{ runner.os }}
+
+      - name: Back-end unit tests
+        run: cargo test --release --lib backend
+
+      - name: Reader round trip (M0) over the harness and gcc torture
+        run: |
+          set -euo pipefail
+          scripts/fetch_gcc_torture.sh
+          make
+          export CC_UNDER_TEST="$PWD/tools/hcc_roundtrip.sh"
+          python3 harness/run_tests.py
+          python3 harness/run_gcc_torture.py
+
   perf:
     name: performance numbers
     runs-on: ubuntu-24.04

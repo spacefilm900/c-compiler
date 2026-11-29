@@ -84,6 +84,14 @@ Diagnostics:
   -fno-caret-diagnostics
                   do not print the source line and a caret under messages
 
+Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
+  --backend=llvm  write LLVM IR (the default)
+  --backend=own   generate x86-64 Linux code without LLVM (not available
+                  yet: code generation starts at milestone M1)
+  --roundtrip-ir  pass the IR through the own back end's reader and
+                  printer before writing or linking it (x86_64-linux-gnu
+                  only; a test of the reader)
+
 Other:
   --time-phases   print frontend phase times as JSON on stderr (not with
                   --link)
@@ -139,6 +147,9 @@ pub(crate) struct Options {
     pub(crate) sysroot: Option<PathBuf>,
     /// Print the source line and a caret under each diagnostic.
     caret: bool,
+    /// `--roundtrip-ir`: read the IR into the own back end's form and
+    /// print it back before it is written or linked.
+    roundtrip_ir: bool,
 }
 
 /// One item of the `--link` command line.
@@ -239,10 +250,19 @@ pub(crate) fn compile_source(
     source: &str,
 ) -> Result<crate::Output, i32> {
     match compile_and_exit(source, path, &options.pp, options.dialect) {
-        Ok(compiled) => {
+        Ok(mut compiled) => {
             let mut snippets = Snippets::new(path, source);
             for warning in &compiled.warnings {
                 report(options, &mut snippets, &warning.to_string(), &warning.0);
+            }
+            if options.roundtrip_ir {
+                match crate::backend::roundtrip(&compiled.ir) {
+                    Ok(ir) => compiled.ir = ir,
+                    Err(message) => {
+                        let _ = writeln!(io::stderr(), "{path}: error: own back end: IR {message}");
+                        return Err(1);
+                    }
+                }
             }
             Ok(compiled)
         }
@@ -499,6 +519,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut link_args = Vec::new();
     let mut link_line = Vec::new();
     let mut caret = true;
+    let mut own_backend = false;
+    let mut roundtrip_ir = false;
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
@@ -512,6 +534,15 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 crate::timing::enable();
             }
             "--link" => link = true,
+            "--backend=llvm" => own_backend = false,
+            "--backend=own" => own_backend = true,
+            "--roundtrip-ir" => roundtrip_ir = true,
+            _ if arg.starts_with("--backend=") => {
+                return Err(format!(
+                    "unknown back end '{}'; use --backend=llvm or --backend=own",
+                    &arg["--backend=".len()..]
+                ));
+            }
             "-fcaret-diagnostics" => caret = true,
             "-fno-caret-diagnostics" => caret = false,
             "-fgnu89-inline" | "-fno-gnu89-inline" => pp.gnu89_inline = arg == "-fgnu89-inline",
@@ -573,6 +604,15 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
         index += 1;
     }
+    if own_backend {
+        return Err(
+            "--backend=own cannot generate code yet (milestone M1); --roundtrip-ir tests its reader"
+                .to_string(),
+        );
+    }
+    if roundtrip_ir && target != crate::target::Target::X86_64Linux {
+        return Err("--roundtrip-ir supports only the x86_64-linux-gnu target".to_string());
+    }
     if inputs.is_empty() {
         return Err("no input file".to_string());
     }
@@ -626,6 +666,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         link_line,
         sysroot,
         caret,
+        roundtrip_ir,
     })
 }
 
