@@ -29,7 +29,7 @@ gates. When a kind of review finding recurs, it should be added there.
 
 ## Further performance tuning (step 17)
 
-Step 17 started with a measurement-only round (no code changed) on `44073c7`, then a first pull request of three small changes (pull request 82) and a second that shares token spellings (below). The IR, the `-E` output and every diagnostic are unchanged: the IR is byte-identical to `44073c7`'s on all 297 files compared (`sqlite3.c`, `shell.c`, the 34 Lua and 82 DOOM files, the five torture files, and the 174 `tests/*.c`).
+Step 17 started with a measurement-only round (no code changed) on `44073c7`, then three pull requests: three small changes (pull request 82), shared token spellings (pull request 83), and caret snippets with a release-build profile (the third, below). It is closed; the cumulative numbers are at the end of this section. The IR, the `-E` output and every diagnostic are unchanged: the IR is byte-identical to `44073c7`'s on all 297 files compared (`sqlite3.c`, `shell.c`, the 34 Lua and 82 DOOM files, the five torture files, and the 174 `tests/*.c`).
 
 **What the measurement found** (`perf` sampling and `callgrind` instruction counts, `sqlite3.c`, Lua and DOOM, on an 8-vCPU virtual Xeon with Clang 19.1.7):
 
@@ -86,7 +86,40 @@ Nothing that is printed changes: the IR and diagnostics are byte-identical to `5
 
 `shell.c` at `-O2` and the five torture files are within the noise (Clang's own times moved by 6-14% between rounds).
 
-**Next targets**, from the measurement: a line index for the source line printed under a warning (`sqlite3.c` prints 24 warnings and each scans the whole file, about 0.17 s); the remaining sema step above; the system headers that are lexed and preprocessed again for every file; the remaining allocation in macro expansion (argument maps keyed by `String` with SipHash, and growing token vectors). A bump allocator was tried and rejected: slower on Lua and 4 to 7 times the memory on DOOM and SQLite.
+**Third pull request: caret snippets and the release build** (branch `perf-snippets-profile`, on `a2c9f4f`).
+
+1. Caret snippets. The source line under a diagnostic was found with `text.split('\n').nth(line - 1)`, which scans the file again for every diagnostic, and a header was read from disk again for each one. `report` now gets a `Snippets` cache for the compilation. It builds a line-start index for a file only when the first snippet in that file is printed, and reads each header once. On `sqlite3.c`, which prints 24 warnings, this removes 9% of the instructions (callgrind: 7.01 G to 6.38 G). The caret output costs about 0.01-0.04 s, where it was 0.08-0.13 s (best of 5, with and without `-fno-caret-diagnostics`). Diagnostics are byte-identical to `a2c9f4f`'s on all 628 `tests/`, `conformance/` and adversarial C files, in both language modes (144 of those runs print carets). They are also byte-identical on the 298 benchmark files, the 1,890 torture files, and a set of cases with CRLF line ends, no final new-line, `#line` (with and without a file name), a warning in an included header, and wide characters. The IR and `-E` output are unchanged. Unit tests check the index against `split('\n')` and the header cache.
+2. Release profile. A clean build of the default release profile takes 12.9 s on this machine. LTO and one codegen unit take it to 39-54 s:
+
+   | Profile | Clean build | Binary | Instructions (Lua `lvm.c`) |
+   |---|---|---|---|
+   | release (default) | 12.9 s | 3.52 MB | 764 M |
+   | `codegen-units = 1` | 39.7 s | 3.10 MB | 758 M |
+   | `lto = "fat"` | 39.3 s | 3.09 MB | 730 M |
+   | fat LTO + one codegen unit | 53.9 s | 2.99 MB | 720 M (-6%) |
+   | the same + `panic = "abort"` | 46.6 s | 2.60 MB | 708 M (-7%) |
+
+   Frontend wall times moved by 0-7%, which is no more than the noise on this machine. So `make`, `cargo build --release` and every CI job keep the default release profile, and a new `dist` profile (release with fat LTO and one codegen unit) builds the release archives (`.github/workflows/release.yml`). On `sqlite3.c` the dist binary runs 6.02 G instructions against 6.38 G. Its IR and diagnostics are byte-identical to the release build's on the 298 files and the torture files. Changing `release.yml` runs the release workflow as a dry run in the pull request, so the profile is built and smoke-tested on all four platforms.
+3. `panic = "abort"` was not adopted. Nothing in the compiler catches a panic: an internal compiler error is a diagnostic with a phase (exit status 3) and does not depend on unwinding. But a panic's exit status 101 is what `docs/DEBUGGING.md`, the reducer and the adversarial runner document. Under abort, a panic would die by `SIGABRT` (and could leave a core file), or with `0xC0000409` on Windows. The harness scripts accept a signal too, so nothing would break. But the gain is about 1.7% of the instructions and not measurable in wall time. Using abort only for `dist` would also make the shipped binary behave differently from the one CI tests.
+
+**Step 17 is closed.** Over the three pull requests (82, 83 and the third), measured in one session against `44073c7` with `tools/bench_compile.py --runs 3`. This session had about 50-minute pauses and heavy noise, so it kept the best of two rounds per group (one for `dist`). Groups moved by 5-10% between rounds, and in places the `a2c9f4f` round beat this branch's on phases the third pull request does not touch. The instruction counts are exact.
+
+| | `44073c7` | This branch (release) | `dist` build |
+|---|---|---|---|
+| `sqlite3.c` frontend | 1.95 s | 1.37 s (-30%) | (one noisy round) |
+| `shell.c` frontend | 0.45 s | 0.33 s (-27%) | 0.34 s |
+| Lua (34 files) frontend | 1.70 s | 1.05 s (-38%) | 1.05 s |
+| DOOM (82 files) frontend | 3.05 s | 2.00 s (-35%) | 1.88 s |
+| `sqlite3.c` sema phase | 0.52 s | 0.31 s | |
+| Whole compile at `-O0`: SQLite / shell / Lua / DOOM | 2.97 / 0.73 / 2.70 / 5.14 s | 2.46 / 0.59 / 2.01 / 3.85 s | |
+| Against Clang at `-O0`: SQLite / shell / Lua / DOOM | 2.22x / 2.07x / 1.97x / 1.74x | 1.73x / 1.64x / 1.49x / 1.46x | |
+| Against Clang at `-O2`: SQLite / shell / Lua / DOOM | 1.01x / 1.08x / 1.35x / 1.28x | 1.07x / 1.08x / 1.19x / 1.18x | |
+| Frontend peak memory: SQLite / shell / Lua / DOOM | 323 / 102 / 36 / 26 MiB | 289 / 72 / 24 / 19 MiB | |
+| Instructions (callgrind), `sqlite3.c` | 12.93 G | 6.38 G (-51%) | 6.02 G (-53%) |
+
+At `-O2`, LLVM is 70-90% of the time, so the totals there are within the noise. The SQLite `-O2` ratio rose because Clang's time moved as much as ours did between rounds. IR is byte-identical to `44073c7`'s throughout. The CI guard (`tools/perf_guard.py`) now catches a phase regression like the sema one this step found.
+
+**Left for later** (not part of step 17): the remaining sema step from pull request 46 (about 0.1 s on `sqlite3.c`); system headers that are lexed and preprocessed again for every file; the remaining allocation in macro expansion (argument maps keyed by `String` with SipHash, and growing token vectors). A bump allocator was tried and rejected: slower on Lua, and 4 to 7 times the memory on DOOM and SQLite.
 
 ## Release 1.0
 
@@ -103,7 +136,7 @@ The last pull request before the tag answers an outside review of the 1.0 candid
 - `docs/C11_CONFORMANCE.md` audits N1570 clauses 5 to 7. It has 288 probes (54 programs and 234 constraint or syntax violations); 286 pass and 2 are a known gap. A further 20 cases that the standard leaves undefined or implementation-defined are counted apart; hcc diagnoses all of them. The audit found and fixed two wrong behaviours: macro rescanning past the end of a replacement list, and the 6.9.2p2 tentative definition `int a[];`. It also found 12 accepted constraint violations: 10 now give diagnostics, and the 2 inline-definition cases of 6.7.4p3 remain a known gap. CI runs the probes.
 - `reports/release-1.0/README.md` records the rerun of every suite on the release-candidate commit `2e80ec0`. Everything passed: 286/288 conformance probes (the 2 are the 6.7.4p3 gap), the harness, WACC, GCC torture, the six big programs, all 969 adversarial cases at `-O0` and `-O2`, and Csmith (2,775 and 2,774 compared) and YARPGen (1,651 compared), with 0 mismatches.
 
-Unit tests: 380. Harness: 231/231.
+Unit tests: 382. Harness: 231/231.
 
 ## Current milestone
 
