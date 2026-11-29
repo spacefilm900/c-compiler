@@ -21,6 +21,14 @@ for each target.
   uses 9% to 28% less peak memory, with identical output: tokens share
   their spellings instead of copying a string each time a macro is
   expanded.
+- Printing the source line and caret under a diagnostic no longer reads
+  the whole file again for each diagnostic (and a header is read once),
+  so files with many warnings compile faster (`sqlite3.c`: 9% fewer
+  instructions). The output is unchanged.
+- The release archives are built with a new `dist` Cargo profile (the
+  release profile plus whole-program LTO and one codegen unit): a
+  smaller binary that runs about 5% fewer instructions. `make` and
+  `cargo build --release` are unchanged.
 
 ### Added
 

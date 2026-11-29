@@ -240,49 +240,119 @@ pub(crate) fn compile_source(
 ) -> Result<crate::Output, i32> {
     match compile_and_exit(source, path, &options.pp, options.dialect) {
         Ok(compiled) => {
+            let mut snippets = Snippets::new(path, source);
             for warning in &compiled.warnings {
-                report(options, source, path, &warning.to_string(), &warning.0);
+                report(options, &mut snippets, &warning.to_string(), &warning.0);
             }
             Ok(compiled)
         }
         Err(diag) => {
-            report(options, source, path, &diag.to_string(), &diag);
+            let mut snippets = Snippets::new(path, source);
+            report(options, &mut snippets, &diag.to_string(), &diag);
             Err(error_status(&diag))
         }
     }
 }
 
+/// The files that diagnostics point into, each read and indexed by line at
+/// most once, and only when a snippet is printed: a file with many warnings
+/// is not scanned again for each one.
+pub(crate) struct Snippets<'a> {
+    path: &'a str,
+    source: &'a str,
+    source_lines: Option<LineIndex>,
+    /// Other files (headers), keyed by the name in the diagnostic. `None`
+    /// when the file could not be read as UTF-8.
+    others: std::collections::HashMap<String, Option<(String, LineIndex)>>,
+}
+
+impl<'a> Snippets<'a> {
+    pub(crate) fn new(path: &'a str, source: &'a str) -> Self {
+        Self {
+            path,
+            source,
+            source_lines: None,
+            others: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The source line `diag` points at and a caret under it (see
+    /// [`caret_at`]).
+    fn snippet(&mut self, diag: &crate::Diagnostic) -> Option<String> {
+        if diag.filename == self.path {
+            let source = self.source;
+            let lines = self
+                .source_lines
+                .get_or_insert_with(|| LineIndex::new(source));
+            return caret_at(lines.line(source, diag.line)?, diag.column);
+        }
+        let entry = self.others.entry(diag.filename.clone()).or_insert_with(|| {
+            let text = fs::read_to_string(&diag.filename).ok()?;
+            let lines = LineIndex::new(&text);
+            Some((text, lines))
+        });
+        let (text, lines) = entry.as_ref()?;
+        caret_at(lines.line(text, diag.line)?, diag.column)
+    }
+}
+
 /// Print a diagnostic, then, unless `-fno-caret-diagnostics`, the source
 /// line it points at and a caret under its column.
-fn report(options: &Options, source: &str, path: &str, text: &str, diag: &crate::Diagnostic) {
+fn report(options: &Options, snippets: &mut Snippets, text: &str, diag: &crate::Diagnostic) {
     let mut stderr = io::stderr().lock();
     let _ = writeln!(stderr, "{text}");
     if !options.caret {
         return;
     }
-    let file_text;
-    let text_of_file = if diag.filename == path {
-        Some(source)
-    } else {
-        file_text = fs::read_to_string(&diag.filename).ok();
-        file_text.as_deref()
-    };
-    if let Some(snippet) = text_of_file.and_then(|text| caret_snippet(text, diag.line, diag.column))
-    {
+    if let Some(snippet) = snippets.snippet(diag) {
         let _ = writeln!(stderr, "{snippet}");
     }
 }
 
-/// The source line `line` (1-based) of `text` and, under it, a caret at
-/// byte column `column` (1-based). A tab before the column stays a tab so
-/// the caret lines up, and each other character is as many spaces as the
-/// cells it takes on a terminal (two for East Asian wide characters, none
-/// for combining marks). `None` when the position is not in the text.
+/// Where each line of a text starts, so line `n` is found without scanning
+/// the text again. Lines end at `\n`, as `str::split('\n')` splits them.
+pub(crate) struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub(crate) fn new(text: &str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(
+            text.bytes()
+                .enumerate()
+                .filter(|&(_, byte)| byte == b'\n')
+                .map(|(at, _)| at + 1),
+        );
+        Self { starts }
+    }
+
+    /// Line `line` (1-based) of `text`, the text this index was built
+    /// from, without its `\n`. `None` past the last line or for line 0.
+    pub(crate) fn line<'t>(&self, text: &'t str, line: usize) -> Option<&'t str> {
+        let start = *self.starts.get(line.checked_sub(1)?)?;
+        let end = self.starts.get(line).map_or(text.len(), |next| next - 1);
+        text.get(start..end)
+    }
+}
+
+/// The source line `line` (1-based) of `text` and the caret line under it,
+/// as a diagnostic prints them (see [`caret_at`]).
+#[cfg(test)]
 pub(crate) fn caret_snippet(text: &str, line: usize, column: usize) -> Option<String> {
-    if line == 0 || column == 0 {
+    caret_at(LineIndex::new(text).line(text, line)?, column)
+}
+
+/// `source_line` (any trailing `\r` removed) and, under it, a caret at byte
+/// column `column` (1-based). A tab before the column stays a tab so the
+/// caret lines up, and each other character is as many spaces as the cells
+/// it takes on a terminal (two for East Asian wide characters, none for
+/// combining marks). `None` when the column is not in the line.
+fn caret_at(source_line: &str, column: usize) -> Option<String> {
+    if column == 0 {
         return None;
     }
-    let source_line = text.split('\n').nth(line - 1)?.trim_end_matches('\r');
+    let source_line = source_line.trim_end_matches('\r');
     let before = source_line.get(..column - 1)?;
     let mut pad = String::new();
     for ch in before.chars() {
@@ -334,7 +404,8 @@ fn emit_preprocessed(options: &Options, source: &str) -> i32 {
     match preprocess(source, options.input(), &options.pp) {
         Ok(text) => write_text(options, &text),
         Err(diag) => {
-            report(options, source, options.input(), &diag.to_string(), &diag);
+            let mut snippets = Snippets::new(options.input(), source);
+            report(options, &mut snippets, &diag.to_string(), &diag);
             1
         }
     }
@@ -345,19 +416,15 @@ fn emit_preprocessed(options: &Options, source: &str) -> i32 {
 fn emit_dump(options: &Options, source: &str, stage: crate::Stage) -> i32 {
     match crate::dump_stage(source, options.input(), &options.pp, options.dialect, stage) {
         Ok(dumped) => {
+            let mut snippets = Snippets::new(options.input(), source);
             for warning in &dumped.warnings {
-                report(
-                    options,
-                    source,
-                    options.input(),
-                    &warning.to_string(),
-                    &warning.0,
-                );
+                report(options, &mut snippets, &warning.to_string(), &warning.0);
             }
             write_text(options, &dumped.ir)
         }
         Err(diag) => {
-            report(options, source, options.input(), &diag.to_string(), &diag);
+            let mut snippets = Snippets::new(options.input(), source);
+            report(options, &mut snippets, &diag.to_string(), &diag);
             error_status(&diag)
         }
     }
@@ -1135,6 +1202,64 @@ mod tests {
         assert!(caret_snippet(text, 0, 1).is_none());
         assert!(caret_snippet(text, 9, 1).is_none());
         assert!(caret_snippet(text, 1, 40).is_none());
+    }
+
+    #[test]
+    fn line_index_finds_the_lines_split_finds() {
+        let texts = [
+            "",
+            "\n",
+            "\n\n",
+            "one",
+            "one\n",
+            "one\ntwo",
+            "one\r\ntwo\r\n",
+            "a\n\nb\n\n",
+            "é\n界\n\te\u{301}",
+        ];
+        for text in texts {
+            let index = LineIndex::new(text);
+            for line in 0usize..8 {
+                let expected = line.checked_sub(1).and_then(|n| text.split('\n').nth(n));
+                assert_eq!(index.line(text, line), expected, "{text:?} line {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn snippets_index_each_file_once_and_read_headers() {
+        let dir = std::env::temp_dir().join(format!("hcc-snippets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let header = dir.join("h.h");
+        fs::write(&header, "int h;\r\n  int bad = x;").unwrap();
+        let header = header.to_string_lossy().into_owned();
+        let source = "int a;\nint b = y;";
+        let mut snippets = Snippets::new("t.c", source);
+        let at = |file: &str, line, column| crate::Diagnostic::new(file, line, column, "m");
+        assert_eq!(
+            snippets.snippet(&at("t.c", 2, 9)).as_deref(),
+            Some("int b = y;\n        ^")
+        );
+        assert_eq!(
+            snippets.snippet(&at("t.c", 1, 1)).as_deref(),
+            Some("int a;\n^")
+        );
+        assert!(snippets.snippet(&at("t.c", 3, 1)).is_none());
+        // A header is read once; a later change on disk is not seen.
+        assert_eq!(
+            snippets.snippet(&at(&header, 2, 13)).as_deref(),
+            Some("  int bad = x;\n            ^")
+        );
+        fs::write(&header, "changed\n").unwrap();
+        assert_eq!(
+            snippets.snippet(&at(&header, 1, 1)).as_deref(),
+            Some("int h;\n^")
+        );
+        assert_eq!(snippets.others.len(), 1);
+        // A file that cannot be read has no snippet.
+        assert!(snippets.snippet(&at("missing.h", 1, 1)).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Whether `clang` can be the backend: it compiles a known-good module
