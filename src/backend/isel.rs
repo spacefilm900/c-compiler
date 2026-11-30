@@ -402,10 +402,15 @@ impl Gen<'_> {
     /// The offset and type of element `index` of an aggregate type.
     fn element(&self, agg_ty: &Ty, index: u32) -> Result<(u64, Ty), String> {
         match agg_ty {
-            Ty::Array(_, elem) => Ok((
-                u64::from(index) * self.layout.alloc_size(elem)?,
-                (**elem).clone(),
-            )),
+            Ty::Array(len, elem) => {
+                if u64::from(index) >= *len {
+                    return Err(format!("array index {index} out of range"));
+                }
+                Ok((
+                    u64::from(index) * self.layout.alloc_size(elem)?,
+                    (**elem).clone(),
+                ))
+            }
             _ => {
                 let literal = self.layout.literal(agg_ty)?;
                 let (offset, field) = self.layout.field(&literal, u64::from(index))?;
@@ -610,9 +615,12 @@ impl Gen<'_> {
                 index,
             } => {
                 let def = def.ok_or("an insertvalue without a name")?;
-                let (offset, _) = self.element(agg_ty, *index)?;
-                if is_aggregate(val_ty) {
+                let (offset, field) = self.element(agg_ty, *index)?;
+                if is_aggregate(val_ty) || is_aggregate(&field) {
                     return Err("insertvalue of a nested aggregate is not supported".into());
+                }
+                if *val_ty != field {
+                    return Err("insertvalue: the value's type does not match the element".into());
                 }
                 let dst = self.slot(def)?;
                 let size = align_up(self.layout.alloc_size(agg_ty)?.max(1), 8) as i64;
@@ -715,7 +723,8 @@ impl Gen<'_> {
         let (tb, to_bool) = width(to)?;
         self.load(from, a, Reg::Ax)?;
         match op {
-            CastOp::ZExt => self.normalize(Reg::Ax, from, false),
+            // An odd-width integer's container may hold stray high bits.
+            CastOp::ZExt | CastOp::IntToPtr => self.normalize(Reg::Ax, from, false),
             CastOp::SExt => self.normalize(Reg::Ax, from, true),
             _ => {}
         }

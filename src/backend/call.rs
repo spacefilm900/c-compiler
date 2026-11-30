@@ -35,6 +35,12 @@ enum Place {
 
 /// The places of the arguments, the size of the stack argument area and
 /// the number of registers used.
+/// The largest argument area: its size, rounded up to 16 and offset by
+/// `INCOMING`, must still fit a signed 32-bit immediate or displacement
+/// (`subq`/`addq` around a call, `leaq` in `va_start` and for incoming
+/// arguments).
+const MAX_ARGS: u64 = ((i32::MAX as u64) & !15) - 32;
+
 fn assign<'t>(
     args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>,
 ) -> Result<(Vec<Place>, u64, usize), String> {
@@ -49,6 +55,9 @@ fn assign<'t>(
                     "a byval argument aligned to {align} bytes is not supported"
                 ));
             }
+            if size > MAX_ARGS {
+                return Err("the stack arguments of this call are too large".into());
+            }
             stack = align_up(stack, align);
             places.push(Place::Memory(stack, size));
             // A zero-sized object (a GNU C empty struct, which hcc passes
@@ -57,6 +66,9 @@ fn assign<'t>(
             // nothing for it; that difference is in hcc's classification,
             // not here (see STATUS.md, M3).
             stack += align_up(size.max(1), 8);
+            if stack > MAX_ARGS {
+                return Err("the stack arguments of this call are too large".into());
+            }
             continue;
         }
         if is_aggregate(ty) {
@@ -69,6 +81,9 @@ fn assign<'t>(
         } else {
             places.push(Place::Stack(stack));
             stack += 8;
+            if stack > MAX_ARGS {
+                return Err("the stack arguments of this call are too large".into());
+            }
         }
     }
     Ok((places, stack, regs))

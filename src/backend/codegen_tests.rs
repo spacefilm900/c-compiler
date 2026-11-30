@@ -288,6 +288,45 @@ fn two_register_aggregates_and_odd_widths() {
     }
 }
 
+#[test]
+fn review_fixes_for_m3_limits() {
+    let cases = [
+        (
+            "define void @f(ptr %p) {\nentry:\n  call void @g(ptr byval([2147483648 x i8]) align 8 %p)\n  ret void\n}\ndeclare void @g(ptr)\n",
+            "the stack arguments of this call are too large",
+        ),
+        (
+            "define void @f(ptr byval([2147483632 x i8]) align 8 %p, ...) {\nentry:\n  ret void\n}\n",
+            "the stack arguments of this call are too large",
+        ),
+        (
+            "define [18446744073709551615 x i8] @f() {\nentry:\n  %x = insertvalue [18446744073709551615 x i8] zeroinitializer, i8 1, 0\n  ret [18446744073709551615 x i8] %x\n}\n",
+            "is not supported (at most 64)",
+        ),
+        (
+            "define [8388608 x i64] @f() {\nentry:\n  %x = insertvalue [8388608 x i64] zeroinitializer, i64 1, 0\n  ret [8388608 x i64] %x\n}\n",
+            "an aggregate value of 67108864 bytes is not supported",
+        ),
+        (
+            "define [1 x i64] @f() {\nentry:\n  %x = insertvalue [1 x i64] zeroinitializer, i64 7, 1\n  ret [1 x i64] %x\n}\n",
+            "array index 1 out of range",
+        ),
+        (
+            "define { i8, i8 } @f() {\nentry:\n  %x = insertvalue { i8, i8 } zeroinitializer, i64 7, 1\n  ret { i8, i8 } %x\n}\n",
+            "the value's type does not match the element",
+        ),
+    ];
+    for (body, want) in cases {
+        let e = error(body);
+        assert!(e.contains(want), "{want:?} not in {e:?}");
+    }
+    asm("define void @f() {\nentry:\n  %x = insertvalue [1 x i64] zeroinitializer, i64 7, 0\n  ret void\n}\n");
+    asm("define void @f() {\nentry:\n  %x = insertvalue { i8, i8 } zeroinitializer, i8 7, 1\n  ret void\n}\n");
+    // inttoptr from an odd width drops the container's stray high bits.
+    let text = asm("define ptr @f(i24 %a) {\nentry:\n  %s = add i24 %a, 1\n  %p = inttoptr i24 %s to ptr\n  ret ptr %p\n}\n");
+    assert!(text.contains("shll $8, %eax\n\tshrl $8, %eax"), "{text}");
+}
+
 mod driver {
     use crate::driver::parse_args;
 

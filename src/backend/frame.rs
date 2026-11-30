@@ -43,6 +43,10 @@ pub const MAX_ALIGN: u64 = 16;
 
 /// The largest frame: its size and offsets must fit a signed 32-bit
 /// immediate, rounded down to a multiple of 16.
+/// The largest aggregate SSA value (`insertvalue` result, aggregate call
+/// result) a frame holds.
+pub const MAX_AGGREGATE: u64 = 64;
+
 const MAX_FRAME: u64 = (i32::MAX as u64) & !15;
 
 fn too_big() -> String {
@@ -72,7 +76,16 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
             let Some(def) = inst.def else { continue };
             let ty = &func.vreg_types[def.0 as usize];
             let size = if is_aggregate(ty) {
-                align_up(layout.alloc_size(ty)?.max(1), 8)
+                // Aggregate values are what hcc returns in registers or
+                // builds for a return: at most two eight-byte pieces. A
+                // small cap keeps the word-by-word copies in isel short.
+                let size = layout.alloc_size(ty)?;
+                if size > MAX_AGGREGATE {
+                    return Err(format!(
+                        "an aggregate value of {size} bytes is not supported (at most {MAX_AGGREGATE})"
+                    ));
+                }
+                align_up(size.max(1), 8)
             } else {
                 8
             };
