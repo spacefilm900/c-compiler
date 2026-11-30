@@ -61,18 +61,30 @@ fn run(program: &Path) -> Output {
 }
 
 fn check_program(name: &str) {
+    check_units(&[name]);
+}
+
+/// Build the program made of `files` (in `tests/backend/`) both ways and
+/// compare the two.
+fn check_units(files: &[&str]) {
     if !supported() {
         return;
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/backend")
-        .join(name);
+    let name = files[0];
+    let srcs: Vec<PathBuf> = files
+        .iter()
+        .map(|f| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/backend")
+                .join(f)
+        })
+        .collect();
     let dir = Scratch::new(name);
     let ours = dir.join("ours");
     let reference = dir.join("ref");
     let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
         .args(["--backend=own", "--link"])
-        .arg(&src)
+        .args(&srcs)
         .arg("-o")
         .arg(&ours)
         .output()
@@ -84,7 +96,7 @@ fn check_program(name: &str) {
     );
     let oracle = Command::new(cc())
         .args(["-w", "-std=c11"])
-        .arg(&src)
+        .args(&srcs)
         .arg("-o")
         .arg(&reference)
         .status()
@@ -103,6 +115,18 @@ fn check_program(name: &str) {
         "{name}: output"
     );
     assert!(!got.stdout.is_empty(), "{name}: printed nothing");
+}
+
+#[test]
+fn m2_globals() {
+    check_program("m2_globals.c");
+}
+
+/// Two units: external data and functions reached through the GOT and the
+/// PLT, a weak definition and an undefined weak reference.
+#[test]
+fn m2_units() {
+    check_units(&["m2_units_main.c", "m2_units_lib.c"]);
 }
 
 #[test]

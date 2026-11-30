@@ -72,7 +72,7 @@ fn width(ty: &Ty) -> Result<(u32, bool), String> {
         Ty::Int(32) => Ok((4, false)),
         Ty::Int(64) | Ty::Ptr => Ok((8, false)),
         Ty::Int(bits) => Err(format!(
-            "{bits}-bit integers are not supported yet (milestones M3 and M4)"
+            "{bits}-bit integers are not supported yet (milestone M4)"
         )),
         Ty::F32 | Ty::F64 | Ty::F80 | Ty::Vector(..) => {
             Err("floating point is not supported yet (milestone M4)".into())
@@ -105,21 +105,27 @@ pub struct ModuleInfo {
     pub local: HashSet<String>,
 }
 
-/// Assembly-safe spelling of a symbol, or an error.
+/// Assembly-safe spelling of a symbol, or an error. A name with other
+/// characters (a UCN identifier such as `compte_\u{e9}tranger`, written in
+/// UTF-8) is put in double quotes, which the GNU assembler accepts
+/// wherever a symbol may appear.
 pub fn symbol(name: &str) -> Result<String, String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$';
     // `.L` names are the assembler's local labels, which this back end
     // uses for blocks (`.LBB0_1`).
-    let ok = !name.is_empty()
-        && !name.as_bytes()[0].is_ascii_digit()
-        && !name.starts_with(".L")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$');
-    if ok {
-        Ok(name.to_string())
-    } else {
-        Err(format!("the symbol name '{name}' is not supported yet"))
+    if name.is_empty() || name.starts_with(".L") {
+        return Err(format!("the symbol name '{name}' is not supported yet"));
     }
+    if !name.as_bytes()[0].is_ascii_digit() && name.bytes().all(plain) {
+        return Ok(name.to_string());
+    }
+    if name
+        .bytes()
+        .all(|b| b >= 0x80 || (b.is_ascii_graphic() && b != b'"' && b != b'\\'))
+    {
+        return Ok(format!("\"{name}\""));
+    }
+    Err(format!("the symbol name '{name}' is not supported yet"))
 }
 
 struct Gen<'a> {

@@ -98,7 +98,9 @@ fn wide_constants_use_movabs() {
 #[test]
 fn unsupported_constructs_name_their_milestone() {
     for (body, want) in [
-        ("@g = global i32 1, align 4\n", "global variables and string constants (@g) are not supported yet (milestone M2)"),
+        ("@g = thread_local global i32 1, align 4\n", "thread-local variables (@g) are not supported yet (milestone M5)"),
+        ("@g = global i32 1, section \"s\", align 4\n", "globals in a named section (@g) are not supported yet (milestone M5)"),
+        ("@g = global i32 ptrtoint (ptr @g to i32), align 4\n", "an address stored in 4 bytes is not supported yet (milestone M5)"),
         ("define double @f(double %x) {\nentry:\n  ret double %x\n}\n", "floating point is not supported yet (milestone M4)"),
         ("define i128 @f(i128 %x) {\nentry:\n  ret i128 %x\n}\n", "128-bit integers are not supported yet"),
         ("define i32 @f(i32 %a, ...) {\nentry:\n  ret i32 %a\n}\n", "variadic function definitions"),
@@ -164,6 +166,57 @@ fn review_fixes_for_i1_intrinsics_and_symbols() {
         let err = error(body);
         assert!(err.contains(want), "{err}");
     }
+}
+
+#[test]
+fn globals_go_to_their_sections_with_relocations() {
+    let text = asm(
+        "@.str = private unnamed_addr constant [3 x i8] c\"hi\\00\", align 1\n\
+         @rodata = constant [2 x i32] [i32 1, i32 2], align 4\n\
+         @relro = constant ptr getelementptr (i8, ptr @.str, i64 1), align 8\n\
+         @data = global [2 x ptr] [ptr @ext, ptr getelementptr (i8, ptr @rodata, i64 -4)], align 16\n\
+         @zero = internal global [100 x i64] zeroinitializer, align 16\n\
+         @mostly = weak global [40 x i8] c\"\\01\\02\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\03\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\", align 1\n\
+         @ext = external global i32\n\
+         @wk = extern_weak global i32\n\
+         define ptr @f() {\nentry:\n  %a = load i64, ptr @zero, align 8\n  ret ptr @.str\n}\n",
+    );
+    for want in [
+        "\t.section\t.rodata\n\t.type\t.str, @object\n\t.size\t.str, 3\n.str:\n\t.byte\t104,105,0\n",
+        "\t.section\t.rodata\n\t.globl\trodata\n\t.p2align\t2\n",
+        "\t.section\t.data.rel.ro,\"aw\",@progbits\n\t.globl\trelro\n\t.p2align\t3\n\t.type\trelro, @object\n\t.size\trelro, 8\nrelro:\n\t.quad\t.str+1\n",
+        "\t.data\n\t.globl\tdata\n\t.p2align\t4\n\t.type\tdata, @object\n\t.size\tdata, 16\ndata:\n\t.quad\text\n\t.quad\trodata-4\n",
+        "\t.bss\n\t.p2align\t4\n\t.type\tzero, @object\n\t.size\tzero, 800\nzero:\n\t.zero\t800\n",
+        "\t.weak\tmostly\n",
+        "mostly:\n\t.byte\t1,2\n\t.zero\t18\n\t.byte\t3\n\t.zero\t19\n",
+        "\t.weak\twk\n",
+        // Internal and private data is addressed directly; external data
+        // through the GOT.
+        "leaq zero(%rip), %rcx",
+        "leaq .str(%rip), %rax",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert!(!text.contains(".globl\tzero"), "{text}");
+    assert!(!text.contains(".globl\t.str"), "{text}");
+    let text = asm("@ext = external global i32\ndefine ptr @f() {\nentry:\n  ret ptr @ext\n}\n");
+    assert!(text.contains("movq ext@GOTPCREL(%rip), %rax"), "{text}");
+}
+
+#[test]
+fn unusual_symbol_names_are_quoted() {
+    let text = asm("@\"compte_\\C3\\A9tranger\" = global i32 1, align 4\n\
+         define ptr @f() {\nentry:\n  ret ptr @\"compte_\\C3\\A9tranger\"\n}\n");
+    assert!(
+        text.contains("\t.globl\t\"compte_\u{e9}tranger\"\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("movq \"compte_\u{e9}tranger\"@GOTPCREL(%rip), %rax"),
+        "{text}"
+    );
+    let err = error("@\"a\\22b\" = global i32 1, align 4\n");
+    assert!(err.contains("is not supported yet"), "{err}");
 }
 
 mod driver {
