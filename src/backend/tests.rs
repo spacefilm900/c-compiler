@@ -200,6 +200,12 @@ fn initializers_must_match_their_types() {
     assert!(err.contains("for type Int(32)"), "{err}");
     let err = error("@x = global ptr 1.0\n");
     assert!(err.contains("for type Ptr"), "{err}");
+    let err = error("%A = type { i32 }\n%B = type { i32 }\n@x = global [1 x %A] [%B { i32 1 }]\n");
+    assert!(err.contains("where"), "{err}");
+    module(
+        "%A = type { i32 }\n%S = type { %A, [1 x %A] }\n\
+         @x = global %S { %A { i32 1 }, [1 x %A] [%A { i32 2 }] }\n",
+    );
     module("@x = global <2 x float> <float 1.0, float 2.0>\n@y = global i32 ptrtoint (ptr @x to i32)\n");
 }
 

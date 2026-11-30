@@ -768,8 +768,8 @@ impl Reader {
                     return self.expect_punct('>');
                 }
                 let (offsets, _) = self.layout().struct_layout(ty).or_else(|e| self.err(e))?;
-                let fields = match self.layout().literal(ty).or_else(|e| self.err(e))? {
-                    Ty::Struct(fields, is_packed) if is_packed == packed => fields,
+                let fields = match self.struct_fields(ty) {
+                    Some((fields, is_packed)) if is_packed == packed => fields,
                     _ => return self.err(format!("struct constant for type {ty:?}")),
                 };
                 let mut index = 0usize;
@@ -832,17 +832,26 @@ impl Reader {
         }
     }
 
-    /// An initializer element must have the type its aggregate declares.
+    /// An initializer element must have exactly the type its aggregate
+    /// declares. Identified (named) struct types are distinct even when
+    /// their bodies match, as in LLVM, so types are compared as written.
     fn same_type(&self, found: &Ty, want: &Ty) -> Res<()> {
-        let layout = self.layout();
-        let found_lit = layout.literal(found).or_else(|e| self.err(e))?;
-        let want_lit = layout.literal(want).or_else(|e| self.err(e))?;
-        if found_lit == want_lit {
+        if found == want {
             Ok(())
         } else {
             self.err(format!(
                 "constant of type {found:?} where {want:?} is declared"
             ))
+        }
+    }
+
+    /// The fields and packing of a struct type as declared, keeping named
+    /// field types named.
+    fn struct_fields(&self, ty: &Ty) -> Option<(Vec<Ty>, bool)> {
+        match ty {
+            Ty::Struct(fields, packed) => Some((fields.clone(), *packed)),
+            Ty::Named(id) => self.module.types[id.0 as usize].body.clone(),
+            _ => None,
         }
     }
 
