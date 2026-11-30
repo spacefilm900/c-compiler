@@ -173,6 +173,23 @@ fn zero_filled_globals_stay_compact() {
 }
 
 #[test]
+fn initializers_must_match_their_types() {
+    let err = error("@x = global [1 x i8] c\"AB\"\n");
+    assert!(
+        err.starts_with("line 3:") && err.contains("2 bytes"),
+        "{err}"
+    );
+    let err = error("@x = global [2 x i32] [i32 1, i32 2, i32 3]\n");
+    assert!(err.contains("more than 2 elements"), "{err}");
+    let err = error("@x = global [3 x i32] [i32 1, i32 2]\n");
+    assert!(err.contains("2 elements in a constant of 3"), "{err}");
+    let err = error("@x = global { i32, i8 } { i32 1 }\n");
+    assert!(err.contains("1 fields in a constant of 2"), "{err}");
+    let err = error("@x = global { i32, i8 } { i64 1, i8 2 }\n");
+    assert!(err.contains("where"), "{err}");
+}
+
+#[test]
 fn constants_print_in_llvm_form() {
     let text = roundtrip(&format!(
         "{HEAD}define void @f(ptr %p) {{\nentry:\n  store float 1.5, ptr %p, align 4\n  \

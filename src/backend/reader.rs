@@ -654,6 +654,12 @@ impl Reader {
                 Ok(())
             }
             Tok::CStr(bytes) => {
+                if *ty != Ty::Array(bytes.len() as u64, Box::new(Ty::Int(8))) {
+                    return self.err(format!(
+                        "a string constant of {} bytes for type {ty:?}",
+                        bytes.len()
+                    ));
+                }
                 self.next();
                 put(data, at, &bytes);
                 Ok(())
@@ -701,8 +707,8 @@ impl Reader {
             }
             Tok::Punct('[') => {
                 self.next();
-                let elem = match ty {
-                    Ty::Array(_, elem) => (**elem).clone(),
+                let (len, elem) = match ty {
+                    Ty::Array(len, elem) => (*len, (**elem).clone()),
                     _ => return self.err("array constant for a non-array type"),
                 };
                 let step = self.layout().alloc_size(&elem).or_else(|e| self.err(e))?;
@@ -710,12 +716,20 @@ impl Reader {
                 if !self.is_punct(']') {
                     loop {
                         let elem_ty = self.parse_type()?;
+                        self.same_type(&elem_ty, &elem)?;
+                        if index >= len {
+                            return self
+                                .err(format!("more than {len} elements in an array constant"));
+                        }
                         self.init_into(&elem_ty, data, at + index * step)?;
                         index += 1;
                         if !self.eat_punct(',') {
                             break;
                         }
                     }
+                }
+                if index != len {
+                    return self.err(format!("{index} elements in a constant of {len}"));
                 }
                 self.expect_punct(']')
             }
@@ -734,6 +748,10 @@ impl Reader {
                     return self.expect_punct('>');
                 }
                 let (offsets, _) = self.layout().struct_layout(ty).or_else(|e| self.err(e))?;
+                let fields = match self.layout().literal(ty).or_else(|e| self.err(e))? {
+                    Ty::Struct(fields, is_packed) if is_packed == packed => fields,
+                    _ => return self.err(format!("struct constant for type {ty:?}")),
+                };
                 let mut index = 0usize;
                 if !self.is_punct('}') {
                     loop {
@@ -741,12 +759,16 @@ impl Reader {
                         let offset = *offsets
                             .get(index)
                             .map_or_else(|| self.err("too many fields"), Ok)?;
+                        self.same_type(&field_ty, &fields[index])?;
                         self.init_into(&field_ty, data, at + offset)?;
                         index += 1;
                         if !self.eat_punct(',') {
                             break;
                         }
                     }
+                }
+                if index != fields.len() {
+                    return self.err(format!("{index} fields in a constant of {}", fields.len()));
                 }
                 self.expect_punct('}')?;
                 if packed {
@@ -758,6 +780,20 @@ impl Reader {
                 "constant {} is not supported by the own back end",
                 describe(&other)
             )),
+        }
+    }
+
+    /// An initializer element must have the type its aggregate declares.
+    fn same_type(&self, found: &Ty, want: &Ty) -> Res<()> {
+        let layout = self.layout();
+        let found_lit = layout.literal(found).or_else(|e| self.err(e))?;
+        let want_lit = layout.literal(want).or_else(|e| self.err(e))?;
+        if found_lit == want_lit {
+            Ok(())
+        } else {
+            self.err(format!(
+                "constant of type {found:?} where {want:?} is declared"
+            ))
         }
     }
 
