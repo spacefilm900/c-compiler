@@ -54,6 +54,13 @@ Identifiers with universal character names or UTF-8 characters that C11
 forbids (6.4.3p2, Annex D) must be rejected by both this compiler and
 Clang, with an ordinary diagnostic (label lex/ucn_constraints).
 
+With --backend own (PLAN.md step 18, docs/BACKEND_DESIGN.md section 13),
+this compiler's programs are built with `hcc --backend=own --link` (and
+its side of each tests/xabi pair with `--backend=own -c`) instead of IR
+plus Clang, and are compared with the Clang oracle as above. The known
+failures default to harness/own_backend_known_failures.txt: what the own
+back end does not handle yet at its current milestone.
+
 Env: CC_UNDER_TEST, CLANG (default "clang"), TIMEOUT (seconds, default 10),
 KNOWN_FAILURES (optional file of test labels, one per line, '#' comments:
 those tests may fail without failing the run; the macOS job uses
@@ -67,6 +74,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
 from target_arch import arch_of, clang_triple  # noqa: E402
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
+OWN_BACKEND = False
+OWN_KNOWN_FAILURES = ROOT / "harness" / "own_backend_known_failures.txt"
 CLANG = os.environ.get("CLANG", "clang")
 TIMEOUT = float(os.environ.get("TIMEOUT", "10"))
 MIN_CLANG_MAJOR = 18
@@ -90,8 +99,23 @@ def clang_major():
     m = re.search(r"version (\d+)", out)
     return (int(m.group(1)) if m else None), "Apple clang" in out
 
-def known_failures():
+def known_failures_path():
     path = os.environ.get("KNOWN_FAILURES")
+    if not path and OWN_BACKEND:
+        path = str(OWN_KNOWN_FAILURES)
+    return path
+
+def own_rejection(result):
+    """Whether a failure is acceptable for a listed test.
+
+    With --backend own, only the back end's clean rejection of a construct
+    a later milestone covers is; a crash, a wrong result or any other
+    failure of a listed test is still a failure.
+    """
+    return not OWN_BACKEND or "not supported yet (milestone M" in result
+
+def known_failures():
+    path = known_failures_path()
     if not path:
         return set()
     names = set()
@@ -146,19 +170,28 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
     oracle_flags = list(oracle_flags or [])
     ours = [str(COMPILER)] + ([f"-std={std}"] if std != "c11" else [])
     extra_lls = []
-    for i, es in enumerate(extra_srcs):
+    for i, es in enumerate(extra_srcs if not OWN_BACKEND else []):
         ell = tmp / f"{name}.extra{i}.ll"
         rc, _, err = run(ours + [str(es), "-o", str(ell)])
         if rc != 0:
             return (f"compiler failed on {es.name} ({rc}): "
                     + err.decode(errors="replace").strip()[:300])
         extra_lls.append(str(ell))
-    rc, _, err = run(ours + [str(src), "-o", str(ll)])
-    if rc != 0:
-        return f"compiler failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
-    rc, _, err = run([CLANG, "-w", str(ll), *extra_lls, "-o", str(a)] + extras)
-    if rc != 0:
-        return f"clang rejected IR ({rc}): {err.decode(errors='replace').strip()[:300]}"
+    if OWN_BACKEND:
+        rc, _, err = run(ours + ["--backend=own", "--link", str(src),
+                                 *map(str, extra_srcs), "-o", str(a)] + extras)
+        if rc != 0:
+            # Show the error, not the warnings (and caret lines) before it.
+            text = err.decode(errors="replace").strip()
+            errors = [line for line in text.splitlines() if "error:" in line]
+            return f"own back end failed ({rc}): {(errors[-1] if errors else text)[:300]}"
+    else:
+        rc, _, err = run(ours + [str(src), "-o", str(ll)])
+        if rc != 0:
+            return f"compiler failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
+        rc, _, err = run([CLANG, "-w", str(ll), *extra_lls, "-o", str(a)] + extras)
+        if rc != 0:
+            return f"clang rejected IR ({rc}): {err.decode(errors='replace').strip()[:300]}"
     oracle_extra_objs = []
     for i, es in enumerate(extra_srcs):
         # Do not pass oracle_flags here: -I include/ would shadow the host
@@ -215,6 +248,9 @@ def test_cross(def_src, use_src, tmp):
     ref = tmp / f"{name}.ref"
 
     def compile_ours(src, ll):
+        if OWN_BACKEND:
+            # An object file; Clang links it like the .ll below.
+            return run([str(COMPILER), "--backend=own", "-c", str(src), "-o", str(ll)])
         return run([str(COMPILER), str(src), "-o", str(ll)])
 
     def clang_obj(src, obj):
@@ -229,7 +265,8 @@ def test_cross(def_src, use_src, tmp):
         return f"{ORACLE_INCOMPLETE} ({reason})"
 
     def mixed(our_src, clang_src, label):
-        ll = tmp / f"{name}.{label}.ll"
+        # Ours is an object file with the own back end (not the Clang .o).
+        ll = tmp / (f"{name}.{label}.own.o" if OWN_BACKEND else f"{name}.{label}.ll")
         obj = tmp / f"{name}.{label}.o"
         binary = tmp / f"{name}.{label}"
         rc, _, err = compile_ours(our_src, ll)
@@ -323,6 +360,13 @@ def test_ucn_constraints(tmp):
 
 
 def main():
+    global OWN_BACKEND
+    args = sys.argv[1:]
+    if args in (["--backend", "own"], ["--backend=own"]):
+        OWN_BACKEND = True
+    elif args not in ([], ["--backend", "llvm"], ["--backend=llvm"]):
+        print(f"usage: {sys.argv[0]} [--backend llvm|own]", file=sys.stderr)
+        return 2
     tests = sorted((ROOT / "tests").glob("*.c"))
     hosted = sorted((ROOT / "tests" / "hosted").glob("*.c"))
     posix_root = ROOT / "tests" / "posix"
@@ -389,7 +433,7 @@ def main():
             if label in known:
                 now_passing.append(label)
             print(f"PASS {label}")
-        elif label in known and not r.startswith(ORACLE_INCOMPLETE):
+        elif label in known and not r.startswith(ORACLE_INCOMPLETE) and own_rejection(r):
             expected_failures.append(label)
             print(f"KNOWN {label}: {r}")
         else:
@@ -425,7 +469,7 @@ def main():
         print(f"\n{passed}/{total} passed, {len(expected_failures)} known failures, "
               f"{unexpected} unexpected failures")
         for label in now_passing:
-            print(f"now passing (remove from {os.environ['KNOWN_FAILURES']}): {label}")
+            print(f"now passing (remove from {known_failures_path()}): {label}")
     else:
         print(f"\n{passed}/{total} passed")
     return 0 if unexpected == 0 else 1

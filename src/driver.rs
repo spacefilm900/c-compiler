@@ -86,8 +86,14 @@ Diagnostics:
 
 Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
   --backend=llvm  write LLVM IR (the default)
-  --backend=own   generate x86-64 Linux code without LLVM (not available
-                  yet: code generation starts at milestone M1)
+  --backend=own   generate x86-64 Linux code without LLVM; needs one of:
+  -S              write assembly (AT&T syntax for the GNU assembler)
+  -c              write an object file (assembled by $HCC_CC, else cc)
+  --link          build a program; .c inputs go through the own back end,
+                  .s, .o and .a inputs and the link options go to $HCC_CC
+                  (else cc). Experimental: milestone M1 handles integer
+                  and pointer code in functions; anything else is an
+                  error naming what is missing
   --roundtrip-ir  pass the IR through the own back end's reader and
                   printer before writing or linking it (x86_64-linux-gnu
                   only; a test of the reader)
@@ -150,6 +156,18 @@ pub(crate) struct Options {
     /// `--roundtrip-ir`: read the IR into the own back end's form and
     /// print it back before it is written or linked.
     roundtrip_ir: bool,
+    /// `--backend=own`: generate x86-64 assembly without LLVM.
+    pub(crate) own_backend: bool,
+    /// With `--backend=own`: `-S` (assembly) or `-c` (an object file).
+    own_output: OwnOutput,
+}
+
+/// What `--backend=own` writes without `--link`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OwnOutput {
+    None,
+    Assembly,
+    Object,
 }
 
 /// One item of the `--link` command line.
@@ -213,7 +231,11 @@ pub fn run(args: &[String]) -> i32 {
         Ok(compiled) => {
             let mut compiled = compiled;
             let start = std::time::Instant::now();
-            let status = write_to(Some(output), &compiled.ir);
+            let status = if options.own_backend {
+                write_own(&options, &compiled.ir, output)
+            } else {
+                write_to(Some(output), &compiled.ir)
+            };
             compiled.times.write = start.elapsed();
             if options.time_phases {
                 let _ = writeln!(io::stderr(), "time-phases: {}", compiled.times.to_json());
@@ -222,6 +244,28 @@ pub fn run(args: &[String]) -> i32 {
         }
         Err(status) => status,
     }
+}
+
+/// `--backend=own -S` or `-c`: generate assembly from the IR and write it,
+/// or assemble it into an object with the system C compiler driver.
+fn write_own(options: &Options, ir: &str, output: &str) -> i32 {
+    let asm = match own_assembly(options.input(), ir) {
+        Ok(asm) => asm,
+        Err(status) => return status,
+    };
+    match options.own_output {
+        OwnOutput::Object => crate::link_own::assemble(&asm, options.input(), output),
+        _ => write_to(Some(output), &asm),
+    }
+}
+
+/// The own back end's assembly for one translation unit's IR, or the
+/// error printed and exit status 1.
+pub(crate) fn own_assembly(path: &str, ir: &str) -> Result<String, i32> {
+    crate::backend::compile(ir).map_err(|message| {
+        let _ = writeln!(io::stderr(), "{path}: error: own back end: {message}");
+        1
+    })
 }
 
 /// Read a source file as UTF-8. On failure the message is printed and the
@@ -521,6 +565,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut caret = true;
     let mut own_backend = false;
     let mut roundtrip_ir = false;
+    let mut own_output = OwnOutput::None;
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
@@ -537,6 +582,17 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--backend=llvm" => own_backend = false,
             "--backend=own" => own_backend = true,
             "--roundtrip-ir" => roundtrip_ir = true,
+            "-S" | "-c" => {
+                let kind = if arg == "-S" {
+                    OwnOutput::Assembly
+                } else {
+                    OwnOutput::Object
+                };
+                if own_output != OwnOutput::None && own_output != kind {
+                    return Err("-S and -c cannot be combined".to_string());
+                }
+                own_output = kind;
+            }
             _ if arg.starts_with("--backend=") => {
                 return Err(format!(
                     "unknown back end '{}'; use --backend=llvm or --backend=own",
@@ -604,11 +660,37 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
         index += 1;
     }
-    if own_backend {
+    if own_output != OwnOutput::None && !own_backend {
         return Err(
-            "--backend=own cannot generate code yet (milestone M1); --roundtrip-ir tests its reader"
-                .to_string(),
+            "-S and -c need --backend=own; the LLVM path writes IR with -o FILE.ll".to_string(),
         );
+    }
+    if own_backend {
+        if target != crate::target::Target::X86_64Linux {
+            return Err(format!(
+                "--backend=own supports only the x86_64-linux-gnu target, not {}",
+                target.name()
+            ));
+        }
+        if roundtrip_ir {
+            return Err("--roundtrip-ir cannot be combined with --backend=own".to_string());
+        }
+        let stops_early = preprocess_only || dump.is_some();
+        if stops_early && own_output != OwnOutput::None {
+            return Err("-S and -c cannot be combined with -E or a --dump option".to_string());
+        }
+        if link && own_output != OwnOutput::None {
+            return Err("--link cannot be combined with -S or -c".to_string());
+        }
+        if !link && !stops_early && own_output == OwnOutput::None {
+            return Err(
+                "--backend=own needs -S (assembly), -c (an object file) or --link (a program)"
+                    .to_string(),
+            );
+        }
+        if own_output == OwnOutput::Object && output.as_deref() == Some("-") {
+            return Err("-c cannot write an object file to standard output".to_string());
+        }
     }
     if roundtrip_ir && target != crate::target::Target::X86_64Linux {
         return Err("--roundtrip-ir supports only the x86_64-linux-gnu target".to_string());
@@ -667,6 +749,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         sysroot,
         caret,
         roundtrip_ir,
+        own_backend,
+        own_output,
     })
 }
 

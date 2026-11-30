@@ -1,0 +1,208 @@
+//! The own back end's program tests (docs/BACKEND_DESIGN.md, sections 13
+//! and 14): each `tests/backend/*.c` built with `hcc --backend=own --link`
+//! must behave exactly like the same program built by the system C
+//! compiler (`$HCC_CC`, else `cc`), a black-box oracle. A few programs
+//! written directly in LLVM IR check what C code does not reach easily.
+//!
+//! The tests need an x86-64 Linux host with a C compiler; elsewhere they
+//! report that and pass, as the back end only targets x86-64 Linux.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn cc() -> String {
+    std::env::var("HCC_CC").unwrap_or_else(|_| "cc".to_string())
+}
+
+/// Whether this host can build and run the own back end's programs.
+fn supported() -> bool {
+    let native = cfg!(all(target_arch = "x86_64", target_os = "linux"));
+    let has_cc = Command::new(cc())
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !(native && has_cc) {
+        eprintln!("skipped: the own back end needs an x86-64 Linux host with a C compiler");
+    }
+    native && has_cc
+}
+
+/// A fresh directory of this test's own, removed when it goes out of
+/// scope, even when an assertion fails.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        for n in 0.. {
+            let dir =
+                std::env::temp_dir().join(format!("hcc-backend-{}-{name}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Scratch(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("scratch directory {}: {e}", dir.display()),
+            }
+        }
+        unreachable!()
+    }
+
+    fn join(&self, file: &str) -> PathBuf {
+        self.0.join(file)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(program: &Path) -> Output {
+    Command::new(program).output().expect("run program")
+}
+
+fn check_program(name: &str) {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/backend")
+        .join(name);
+    let dir = Scratch::new(name);
+    let ours = dir.join("ours");
+    let reference = dir.join("ref");
+    let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["--backend=own", "--link"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&ours)
+        .output()
+        .expect("run hcc");
+    assert!(
+        build.status.success(),
+        "{name}: hcc --backend=own failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let oracle = Command::new(cc())
+        .args(["-w", "-std=c11"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&reference)
+        .status()
+        .expect("run cc");
+    assert!(oracle.success(), "{name}: the oracle failed to build it");
+    let (got, want) = (run(&ours), run(&reference));
+    assert!(
+        got.status.code().is_some(),
+        "{name}: the program was killed: {}",
+        got.status
+    );
+    assert_eq!(got.status.code(), want.status.code(), "{name}: exit status");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&want.stdout),
+        "{name}: output"
+    );
+    assert!(!got.stdout.is_empty(), "{name}: printed nothing");
+}
+
+#[test]
+fn m1_arith() {
+    check_program("m1_arith.c");
+}
+
+#[test]
+fn m1_control() {
+    check_program("m1_control.c");
+}
+
+#[test]
+fn m1_pointers() {
+    check_program("m1_pointers.c");
+}
+
+#[test]
+fn m1_convert() {
+    check_program("m1_convert.c");
+}
+
+/// Assemble and link `ir` (a module with `main`) and return its exit
+/// status.
+fn run_ir(name: &str, ir: &str) -> Option<i32> {
+    if !supported() {
+        return None;
+    }
+    let asm = hcc::backend::compile(ir).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let dir = Scratch::new(name);
+    let s = dir.join("prog.s");
+    std::fs::write(&s, asm).expect("write assembly");
+    let program = dir.join("prog");
+    let status = Command::new(cc())
+        .arg(&s)
+        .arg("-o")
+        .arg(&program)
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "{name}: cc rejected the assembly");
+    // A signal (SIGSEGV, SIGILL) has no exit code: that is a failure, not
+    // an unsupported host.
+    let status = run(&program).status;
+    Some(
+        status
+            .code()
+            .unwrap_or_else(|| panic!("{name}: the program was killed: {status}")),
+    )
+}
+
+const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
+
+/// Two phis that swap each other's values on the back edge: the copies on
+/// an edge must all read the old values (the "swap problem").
+#[test]
+fn phis_swap_on_a_back_edge() {
+    let ir = format!(
+        "{HEAD}define i32 @main() {{\nentry:\n  br label %L1\n\
+         L1:\n  %a = phi i32 [ 1, %entry ], [ %b, %L1 ]\n  %b = phi i32 [ 2, %entry ], [ %a, %L1 ]\n  \
+         %i = phi i32 [ 0, %entry ], [ %n, %L1 ]\n  %n = add i32 %i, 1\n  %c = icmp slt i32 %n, 5\n  \
+         br i1 %c, label %L1, label %L2\n\
+         L2:\n  %r = mul i32 %a, 10\n  %s = add i32 %r, %b\n  ret i32 %s\n}}\n"
+    );
+    // Four back edges (i = 0..3) swap the pair four times: a = 1, b = 2.
+    // Sequential copies would give a = b = 2 (22).
+    if let Some(code) = run_ir("phi_swap", &ir) {
+        assert_eq!(code, 12);
+    }
+}
+
+/// `select`, `switch` with a 64-bit case, `zeroext`/`signext` results, and
+/// a call through a pointer.
+#[test]
+fn select_switch_and_extension() {
+    let ir = format!(
+        "{HEAD}define internal signext i8 @neg(i8 signext %x) {{\nentry:\n  %r = sub i8 0, %x\n  ret i8 %r\n}}\n\
+         define internal zeroext i1 @odd(i64 %x) {{\nentry:\n  %t = trunc i64 %x to i1\n  ret i1 %t\n}}\n\
+         define i32 @main() {{\nentry:\n  %n = call signext i8 @neg(i8 signext -100)\n  \
+         %w = sext i8 %n to i32\n  %o = call zeroext i1 @odd(i64 7)\n  %s = select i1 %o, i32 %w, i32 0\n  \
+         %p = select i1 %o, ptr @odd, ptr null\n  %f = call zeroext i1 %p(i64 4)\n  br i1 %f, label %bad, label %sw\n\
+         sw:\n  switch i64 81985529216486895, label %bad [ i64 1, label %bad i64 81985529216486895, label %ok ]\n\
+         ok:\n  %t = sub i32 %s, 90\n  ret i32 %t\n\
+         bad:\n  ret i32 1\n}}\n"
+    );
+    if let Some(code) = run_ir("select_switch", &ir) {
+        assert_eq!(code, 10);
+    }
+}
+
+/// A sign-extended `i1` argument is still true, and a signed `i1`
+/// comparison treats true as -1.
+#[test]
+fn i1_values_at_the_edges() {
+    let ir = format!(
+        "{HEAD}define internal i32 @f(i1 %x) {{\nentry:\n  %t = icmp eq i1 %x, true\n  \
+         %s = icmp slt i1 %x, false\n  %a = zext i1 %t to i32\n  %b = zext i1 %s to i32\n  \
+         %c = shl i32 %b, 1\n  %r = or i32 %a, %c\n  ret i32 %r\n}}\n\
+         define i32 @main() {{\nentry:\n  %r = call i32 @f(i1 signext true)\n  ret i32 %r\n}}\n"
+    );
+    if let Some(code) = run_ir("i1_edges", &ir) {
+        assert_eq!(code, 3);
+    }
+}
