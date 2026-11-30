@@ -91,6 +91,11 @@ fn check_program(name: &str) {
         .expect("run cc");
     assert!(oracle.success(), "{name}: the oracle failed to build it");
     let (got, want) = (run(&ours), run(&reference));
+    assert!(
+        got.status.code().is_some(),
+        "{name}: the program was killed: {}",
+        got.status
+    );
     assert_eq!(got.status.code(), want.status.code(), "{name}: exit status");
     assert_eq!(
         String::from_utf8_lossy(&got.stdout),
@@ -138,7 +143,14 @@ fn run_ir(name: &str, ir: &str) -> Option<i32> {
         .status()
         .expect("run cc");
     assert!(status.success(), "{name}: cc rejected the assembly");
-    run(&program).status.code()
+    // A signal (SIGSEGV, SIGILL) has no exit code: that is a failure, not
+    // an unsupported host.
+    let status = run(&program).status;
+    Some(
+        status
+            .code()
+            .unwrap_or_else(|| panic!("{name}: the program was killed: {status}")),
+    )
 }
 
 const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
