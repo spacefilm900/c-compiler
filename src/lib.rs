@@ -7,6 +7,7 @@
 pub mod aapcs64;
 pub mod abi;
 pub mod ast;
+pub mod backend;
 mod bigint;
 pub mod builtins;
 pub mod diag;
