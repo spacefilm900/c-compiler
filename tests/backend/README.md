@@ -4,7 +4,11 @@ Hand-written C programs for the own back end's milestone gates
 (docs/BACKEND_DESIGN.md, section 14). `tests/backend_programs.rs` builds
 each one with `hcc --backend=own --link` and with the system C compiler
 (`$HCC_CC`, else `cc`, as a black-box oracle), runs both, and requires the
-same exit status and output. Each prints through `putchar` with its own copy of the same small number printers (the tests take no headers), so they need no
-string constants or global variables (milestone M2).
+same exit status and output. The M1 programs print through `putchar`,
+each with its own copy of the same small number printers (the tests take
+no headers), so they need no string constants or global variables.
 
 - `m1_*.c`: milestone M1 (integer and pointer code in functions).
+- `m2_*.c`: milestone M2 (global variables, string constants and static
+  initializers; these may call `printf`). `m2_units_main.c` and
+  `m2_units_lib.c` are one program of two translation units.

@@ -4,23 +4,19 @@
 //! Each function is introduced by `.text`, `.globl` (unless it is
 //! internal), `.p2align 4` and `.type f, @function`, and closed by
 //! `.size f, .-f`. The file ends with an empty `.note.GNU-stack` section so
-//! the program's stack is not made executable. Global variables, string
-//! constants, aliases and constructor tables are milestone M2 and later;
-//! a module that has them is rejected with a message naming them.
+//! the program's stack is not made executable. Global variables and
+//! string constants follow the functions ([`super::data`]); aliases and
+//! constructor tables are milestone M5 and are rejected with a message
+//! naming them.
 
 use std::collections::HashSet;
 use std::fmt::Write;
 
 use super::bir::*;
+use super::data;
 use super::isel::{self, symbol, ModuleInfo};
 
 pub fn module(module: &Module) -> Result<String, String> {
-    if let Some(global) = module.globals.first() {
-        return Err(format!(
-            "global variables and string constants (@{}) are not supported yet (milestone M2)",
-            global.name
-        ));
-    }
     if !module.aliases.is_empty() || !module.ctors.is_empty() || !module.dtors.is_empty() {
         return Err(
             "aliases and constructor or destructor tables are not supported yet (milestone M5)"
@@ -40,6 +36,15 @@ pub fn module(module: &Module) -> Result<String, String> {
             !f.is_declaration() && matches!(f.linkage, Linkage::Internal | Linkage::Private)
         })
         .map(|f| f.name.clone())
+        .chain(
+            module
+                .globals
+                .iter()
+                .filter(|g| {
+                    g.init.is_some() && matches!(g.linkage, Linkage::Internal | Linkage::Private)
+                })
+                .map(|g| g.name.clone()),
+        )
         .collect();
     let info = ModuleInfo { local };
     let mut out = String::new();
@@ -81,6 +86,9 @@ pub fn module(module: &Module) -> Result<String, String> {
         let _ = writeln!(out, "{sym}:");
         out.push_str(&body);
         let _ = writeln!(out, "\t.size\t{sym}, .-{sym}");
+    }
+    for global in &module.globals {
+        data::global(&mut out, global)?;
     }
     let _ = writeln!(out, "\n\t.section\t.note.GNU-stack,\"\",@progbits");
     Ok(out)

@@ -36,6 +36,12 @@ gives its reason. On macOS (an `-apple-` triple),
 harness/gcc_torture_known_failures_macos_<arch>.txt then adjusts the
 result the same way, for what the macOS SDK and C library change.
 
+`--backend own` builds each test with the experimental own back end
+(`--backend=own --link`, PLAN.md step 18) instead of IR plus Clang. A
+test the back end rejects with its "not supported yet (milestone Mx)"
+error is counted as deferred, not failed; every other result is judged
+against the same list.
+
 Env: CC_UNDER_TEST, CLANG, TORTURE_ROOT, TORTURE_JOBS, TORTURE_RUN_TIMEOUT.
 """
 
@@ -226,14 +232,32 @@ def dg_flags(path: Path) -> list[str]:
     return ["-fgnu89-inline"] if "-fgnu89-inline" in words else []
 
 
-def one_test(src: str) -> tuple[str, str, str]:
-    """Return (rel, status, detail). status is pass, fail, or panic."""
+MILESTONE = re.compile(r"own back end: .*not supported yet \(milestone (M\d)\)")
+
+
+def one_test(src: str, own: bool = False) -> tuple[str, str, str]:
+    """Return (rel, status, detail). status is pass, fail, panic, or (with
+    the own back end) deferred."""
     path = Path(src)
     rel = path.relative_to(EXECUTE).as_posix()
     with tempfile.TemporaryDirectory(prefix="torture-") as tmp:
         work = Path(tmp)
         ll = work / "t.ll"
         exe = work / "t"
+        if own:
+            rc, _, err = run(
+                [str(COMPILER), "-std=gnu11", *dg_flags(path), "--backend=own", "--link",
+                 str(path), "-o", str(exe), "-lm"],
+                COMPILE_TIMEOUT,
+            )
+            err_text = err.decode(errors="replace")
+            if "panicked at" in err_text.lower():
+                return rel, "panic", clip(err)
+            if rc == 1 and MILESTONE.search(err_text):
+                return rel, "deferred", MILESTONE.search(err_text).group(1)
+            if rc != 0:
+                return rel, "fail", f"compiler failed ({rc}): {clip(err)}"
+            return run_exe(rel, exe, work)
         rc, _, err = run(
             [str(COMPILER), "-std=gnu11", *dg_flags(path), str(path), "-o", str(ll)],
             COMPILE_TIMEOUT,
@@ -252,19 +276,26 @@ def one_test(src: str) -> tuple[str, str, str]:
             if "undefined reference" in text or "undefined symbol" in text:
                 return rel, "fail", f"link failed ({rc}): {text}"
             return rel, "fail", f"clang rejected IR ({rc}): {text}"
-        rc, _, err = run([str(exe)], WALL_TIMEOUT, limit=True, cwd=work)
-        if rc == "timeout":
-            return rel, "fail", "timeout"
-        if rc != 0:
-            return rel, "fail", f"exit {rc}"
-        return rel, "pass", ""
+        return run_exe(rel, exe, work)
+
+
+def run_exe(rel: str, exe: Path, work: Path) -> tuple[str, str, str]:
+    rc, _, _ = run([str(exe)], WALL_TIMEOUT, limit=True, cwd=work)
+    if rc == "timeout":
+        return rel, "fail", "timeout"
+    if rc != 0:
+        return rel, "fail", f"exit {rc}"
+    return rel, "pass", ""
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run gcc.c-torture/execute.")
     parser.add_argument("--record", type=Path, help="write the known-failure list from this run")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("TORTURE_JOBS", "8")))
+    parser.add_argument("--backend", choices=["llvm", "own"], default="llvm",
+                        help="own: build with the experimental own back end")
     args = parser.parse_args()
+    own = args.backend == "own"
     if not COMPILER.is_file():
         sys.exit(f"compiler not found: {COMPILER}")
     if not EXECUTE.is_dir():
@@ -288,13 +319,14 @@ def main() -> int:
     results: list[tuple[str, str, str]] = []
     jobs = max(1, args.jobs)
     with ProcessPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(one_test, str(src)) for src in sources]
+        futures = [pool.submit(one_test, str(src), own) for src in sources]
         for fut in as_completed(futures):
             results.append(fut.result())
     results.sort()
 
     passed = 0
     known_fail = 0
+    deferred: dict[str, int] = {}
     skipped_builtins = (
         sum(1 for _ in (EXECUTE / "builtins").rglob("*.c"))
         if (EXECUTE / "builtins").is_dir()
@@ -309,6 +341,8 @@ def main() -> int:
             print(f"NOW_PASS {rel}")
         elif status == "pass":
             passed += 1
+        elif status == "deferred":
+            deferred[detail] = deferred.get(detail, 0) + 1
         elif status == "panic":
             problems.append(f"panic {rel}: {detail}")
             print(f"PANIC {rel}: {detail}")
@@ -345,6 +379,9 @@ def main() -> int:
         f"{len(problems)} unexpected, {len(sources)} executed, "
         f"{skipped_builtins} builtins files skipped"
     )
+    if own:
+        counts = ", ".join(f"{m} {n}" for m, n in sorted(deferred.items()))
+        print(f"{sum(deferred.values())} deferred to a later milestone ({counts or 'none'})")
     if problems and not args.record:
         return 1
     if any(status == "panic" for _, status, _ in results):
