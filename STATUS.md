@@ -19,6 +19,10 @@ agentic software engineering, is not intended to replace GCC or Clang,
 and is provided "as is" under the MIT licence. The next step in `PLAN.md`
 is step 16, an improved specification for a fresh rebuild.
 
+## Experimental own back end (step 18)
+
+Step 18 has started. Its design, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md), was approved by the owner on 2026-11-29 with all seven of its decisions (section 15 of the note). The back end reads the LLVM IR text that hcc already writes, converts it into a form of its own (BIR), and writes x86-64 assembly for Linux (System V ABI), which the system `cc` assembles and links. LLVM stays the default and its path is not changed. The work is on the long-lived `own-backend` branch, one pull request per milestone (M0 to M9); `.coderabbit.yaml` adds that branch to CodeRabbit's automatic reviews. Nothing of the back end is on `main`. Each milestone's gate results will be recorded here.
+
 ## Coding standards
 
 [CODING_STANDARDS.md](CODING_STANDARDS.md) records the rules already
