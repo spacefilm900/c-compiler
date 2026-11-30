@@ -187,6 +187,20 @@ fn initializers_must_match_their_types() {
     assert!(err.contains("1 fields in a constant of 2"), "{err}");
     let err = error("@x = global { i32, i8 } { i64 1, i8 2 }\n");
     assert!(err.contains("where"), "{err}");
+    let err = error("@x = global i8 inttoptr (i64 16961 to ptr)\n");
+    assert!(
+        err.starts_with("line 3:") && err.contains("for type Int(8)"),
+        "{err}"
+    );
+    let err = error("@x = global i64 <float 1.0, float 2.0>\n");
+    assert!(err.contains("for type Int(64)"), "{err}");
+    let err = error("@x = global i8 ptrtoint (ptr @x to i64)\n");
+    assert!(err.contains("ptrtoint to Int(64)"), "{err}");
+    let err = error("@x = global i32 @x\n");
+    assert!(err.contains("for type Int(32)"), "{err}");
+    let err = error("@x = global ptr 1.0\n");
+    assert!(err.contains("for type Ptr"), "{err}");
+    module("@x = global <2 x float> <float 1.0, float 2.0>\n@y = global i32 ptrtoint (ptr @x to i32)\n");
 }
 
 #[test]

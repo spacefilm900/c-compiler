@@ -47,6 +47,12 @@ impl Reader {
         &self.toks[self.pos].tok
     }
 
+    /// The token after the next one.
+    fn peek_next(&self) -> &Tok {
+        let at = (self.pos + 1).min(self.toks.len() - 1);
+        &self.toks[at].tok
+    }
+
     pub(super) fn line(&self) -> usize {
         self.toks[self.pos].line
     }
@@ -365,6 +371,16 @@ impl Reader {
                 relocs: Vec::new(),
             };
             self.init_into(&ty, &mut data, 0)?;
+            let over = data.bytes.len() as u64 > size
+                || data
+                    .relocs
+                    .iter()
+                    .any(|r| r.offset + u64::from(r.width) > size);
+            if over {
+                return self.err(format!(
+                    "the initializer of @{name} is larger than its type"
+                ));
+            }
             Some(data)
         };
         let mut align = self.layout().align(&ty).or_else(|e| self.err(e))?;
@@ -622,6 +638,7 @@ impl Reader {
     /// Write the constant of type `ty` that follows into `data` at `at`.
     fn init_into(&mut self, ty: &Ty, data: &mut Data, at: u64) -> Res<()> {
         let layout_size = |reader: &Reader, ty: &Ty| reader.layout().store_size(ty);
+        self.check_constant_type(ty)?;
         match self.peek().clone() {
             Tok::Word(w) if w == "zeroinitializer" || w == "undef" || w == "poison" => {
                 self.next();
@@ -681,6 +698,9 @@ impl Reader {
                 let (target, addend) = self.const_address()?;
                 self.expect_word("to")?;
                 let to = self.parse_type()?;
+                if to != *ty {
+                    return self.err(format!("ptrtoint to {to:?} for type {ty:?}"));
+                }
                 self.expect_punct(')')?;
                 let width = layout_size(self, &to).or_else(|e| self.err(e))? as u8;
                 self.add_reloc(data, at, width, target, addend);
@@ -780,6 +800,35 @@ impl Reader {
                 "constant {} is not supported by the own back end",
                 describe(&other)
             )),
+        }
+    }
+
+    /// The constant at the cursor must suit the declared type `ty`, so an
+    /// initializer never writes more bytes than its type holds.
+    fn check_constant_type(&self, ty: &Ty) -> Res<()> {
+        let ok = match self.peek() {
+            Tok::Word(w) => match w.as_str() {
+                "zeroinitializer" | "undef" | "poison" => true,
+                "true" | "false" => *ty == Ty::Int(1),
+                "null" | "getelementptr" | "blockaddress" | "inttoptr" => *ty == Ty::Ptr,
+                "ptrtoint" => ty.is_int(),
+                _ => true,
+            },
+            Tok::Global(_) => *ty == Ty::Ptr,
+            Tok::Int(_) => ty.is_int(),
+            Tok::Float(_) => ty.is_float(),
+            Tok::Punct('<') if !matches!(self.peek_next(), Tok::Punct('{')) => {
+                *ty == Ty::Vector(2, Box::new(Ty::F32))
+            }
+            _ => true,
+        };
+        if ok {
+            Ok(())
+        } else {
+            self.err(format!(
+                "constant {} for type {ty:?}",
+                describe(self.peek())
+            ))
         }
     }
 
