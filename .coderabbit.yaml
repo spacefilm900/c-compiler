@@ -15,6 +15,11 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+    # PLAN.md step 18: milestone pull requests target the long-lived
+    # own-backend branch (docs/BACKEND_DESIGN.md, section 15). These
+    # entries are added to the default branch, not instead of it.
+    base_branches:
+      - "^own-backend$"
   # The adversarial challenge kits are third-party test material, kept
   # byte-for-byte as received (their SHA256SUMS.txt checks that).
   path_filters:
@@ -25,6 +30,11 @@ reviews:
         The frontend is original. Do not recommend reading, copying, translating, or closely adapting Clang, GCC, or another C compiler's source.
         Flag incorrect C semantics, silently accepted unsupported syntax, and LLVM IR that would not assemble.
         Do not ask for language features outside the subset documented in README.md and STATUS.md.
+    - path: "src/backend/**/*.rs"
+      instructions: |
+        The experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md) is original. It is written only from the System V AMD64 psABI, the Intel and AMD architecture manuals, the ELF and TLS specifications, the GNU assembler manual, the LLVM Language Reference, C11, and the published algorithm papers listed in docs/BACKEND_DESIGN.md section 18.
+        Do not recommend reading, copying, translating, or closely adapting the source of LLVM (including its code generators), Clang, GCC, or any other compiler, assembler, or C library.
+        Flag System V ABI mistakes, assembly the GNU assembler would reject, and code that would silently miscompile instead of reporting an unsupported construct.
     - path: "tests/**/*.c"
       instructions: |
         These are differential smoke programs for this compiler, compared with Clang only as a black-box oracle.
