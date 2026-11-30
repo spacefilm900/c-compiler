@@ -19,13 +19,19 @@ compiler for one file and Clang for the other (both ways), and this
 compiler for both. All four must print the same text.
 
 Usage: tools/abi_fuzz.py [--seed-start N] [--count N] [--out DIR]
-                         [--int128] [--target x86_64-apple-macos|
+                         [--int128] [--int-only] [--backend llvm|own]
+                         [--target x86_64-apple-macos|
                                      x86_64-w64-windows-gnu|x86_64-pc-windows-msvc]
 (--out DIR keeps each failing pair in DIR/seedN.)
 --int128 adds `__int128` and `unsigned __int128` to the scalar types (in a
 variadic function only as the last argument, see only_last_int128; an
 x86-64 or AArch64 target; the programs for a seed differ from those
-without it). --target x86_64-apple-macos builds both compilers' code for
+without it). --int-only leaves out every floating type (scalars and HFAs), for the own
+back end before its floating-point milestone (PLAN.md step 18, M3); the
+programs for a seed differ from those without it. --backend own builds
+this compiler's files with `--backend=own -c` (x86-64 Linux only), so
+its objects are linked with Clang's.
+--target x86_64-apple-macos builds both compilers' code for
 Intel macOS and runs it through the Linux stand-in in
 harness/intel_mac_proxy.py. --target x86_64-w64-windows-gnu or
 x86_64-pc-windows-msvc builds COFF objects for 64-bit Windows, links them
@@ -86,7 +92,11 @@ INT128 = [
 I128_MACRO = ("#define I128(x) (unsigned long long)((unsigned __int128)(x) >> 64), "
               "(unsigned long long)(x)")
 # Set by --int128.
-OPTIONS = {"int128": False}
+OPTIONS = {"int128": False, "int_only": False, "own": False}
+
+
+def float_pool():
+    return [] if OPTIONS["int_only"] else FLOATS
 
 
 def int_pool():
@@ -100,7 +110,7 @@ class Gen:
         self.n = 0
 
     def scalar(self, allow_float=True):
-        pool = int_pool() + (FLOATS if allow_float else [])
+        pool = int_pool() + (float_pool() if allow_float else [])
         return ("scalar",) + self.rng.choice(pool)
 
     def hfa(self):
@@ -144,7 +154,8 @@ class Gen:
                 parts.append(f"{t[1]} a{i}[{k}];")
                 fields += [(f"a{i}[{j}]", t) for j in range(k)]
             elif r < 0.4 and depth == 0:
-                inner = self.rng.choice([self.hfa, lambda: self.mixed(1)])()
+                inner = (self.mixed(1) if OPTIONS["int_only"]
+                         else self.rng.choice([self.hfa, lambda: self.mixed(1)])())
                 parts.append(f"{inner[1]} s{i};")
                 fields += [(f"s{i}.{f}", t) for f, t in inner[2]]
             else:
@@ -167,7 +178,7 @@ class Gen:
         r = self.rng.random()
         if r < 0.35:
             return self.scalar()
-        if r < 0.65:
+        if r < 0.65 and not OPTIONS["int_only"]:
             return self.hfa()
         return self.mixed()
 
@@ -256,7 +267,7 @@ def make_pair(seed: int) -> tuple[str, str]:
                 t = g.any_type()
                 if t[0] == "scalar" and t[1] not in PROMOTED:
                     t = ("scalar",) + rng.choice(
-                        [x for x in int_pool() + FLOATS if x[0] in PROMOTED])
+                        [x for x in int_pool() + float_pool() if x[0] in PROMOTED])
                 variadic.append(t)
         if variadic and params[-1][0] == "scalar" and params[-1][1] not in PROMOTED:
             # va_start's parameter must not change under the default
@@ -436,6 +447,12 @@ def build_and_run(work: Path, d: Path, u: Path, ours: set[str], tag: str):
             if rc != 0:
                 return f"{who} failed on {src.name} ({rc}): {err.decode(errors='replace')[:300]}"
             objs.append(str(obj))
+        elif src.name in ours and OPTIONS["own"]:
+            obj = work / f"{src.stem}.{tag}.own.o"
+            rc, _, err = run([COMPILER, "--backend=own", "-c", str(src), "-o", str(obj)])
+            if rc != 0:
+                return f"compiler failed on {src.name} ({rc}): {err.decode(errors='replace')[:300]}"
+            objs.append(str(obj))
         elif src.name in ours:
             ll = work / f"{src.stem}.{tag}.ll"
             rc, _, err = run([COMPILER, str(src), "-o", str(ll)])
@@ -483,8 +500,16 @@ def main() -> int:
     ap.add_argument("--target", choices=[intel.TARGET, *win.TARGETS],
                     help="build for Intel macOS through the Linux stand-in, or for "
                          "64-bit Windows under Wine")
+    ap.add_argument("--int-only", action="store_true",
+                    help="no floating types (for the own back end before M4)")
+    ap.add_argument("--backend", choices=["llvm", "own"], default="llvm",
+                    help="own: build this compiler's files with --backend=own -c")
     args = ap.parse_args()
     OPTIONS["int128"] = args.int128
+    OPTIONS["int_only"] = args.int_only
+    OPTIONS["own"] = args.backend == "own"
+    if OPTIONS["own"] and args.target:
+        sys.exit("--backend own builds x86-64 Linux objects only; drop --target")
     cross_tmp = None
     if args.target == intel.TARGET:
         cross_tmp = tempfile.TemporaryDirectory(prefix="abi-sysroot-")

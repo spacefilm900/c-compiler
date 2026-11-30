@@ -12,3 +12,6 @@ no headers), so they need no string constants or global variables.
 - `m2_*.c`: milestone M2 (global variables, string constants and static
   initializers; these may call `printf`). `m2_units_main.c` and
   `m2_units_lib.c` are one program of two translation units.
+- `m3_abi_def.c` and `m3_abi_use.c`: milestone M3 (the calling
+  convention). Each half is built by the own back end and by `cc`, and
+  all four combinations must print the same.
