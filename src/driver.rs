@@ -676,6 +676,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             return Err("--roundtrip-ir cannot be combined with --backend=own".to_string());
         }
         let stops_early = preprocess_only || dump.is_some();
+        if stops_early && own_output != OwnOutput::None {
+            return Err("-S and -c cannot be combined with -E or a --dump option".to_string());
+        }
         if link && own_output != OwnOutput::None {
             return Err("--link cannot be combined with -S or -c".to_string());
         }

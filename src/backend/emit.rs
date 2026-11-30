@@ -33,12 +33,11 @@ pub fn module(module: &Module) -> Result<String, String> {
     let local: HashSet<String> = module
         .funcs
         .iter()
+        // Only an internal definition is known to bind here: an external
+        // one without `dso_local` (hcc writes none) may be preempted by a
+        // shared library, so it is reached through the PLT or the GOT.
         .filter(|f| {
-            !f.is_declaration()
-                && matches!(
-                    f.linkage,
-                    Linkage::External | Linkage::Internal | Linkage::Private
-                )
+            !f.is_declaration() && matches!(f.linkage, Linkage::Internal | Linkage::Private)
         })
         .map(|f| f.name.clone())
         .collect();

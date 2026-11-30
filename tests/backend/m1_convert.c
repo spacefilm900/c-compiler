@@ -1,5 +1,31 @@
 /* Comparisons and conversions at every width, at their boundaries. */
-#include "m1_print.h"
+/* Printing without string constants: digits through putchar. */
+int putchar(int c);
+
+static void put_u(unsigned long long v) {
+    char buf[24];
+    int n = 0;
+    do {
+        buf[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    while (n > 0)
+        putchar(buf[--n]);
+}
+
+static void put_i(long long v) {
+    if (v < 0) {
+        putchar('-');
+        put_u(0ull - (unsigned long long)v);
+    } else {
+        put_u((unsigned long long)v);
+    }
+}
+
+static void put_line(long long v) {
+    put_i(v);
+    putchar('\n');
+}
 
 static int cmp_s(long long a, long long b) {
     return (a < b) | (a <= b) << 1 | (a > b) << 2 | (a >= b) << 3 | (a == b) << 4 | (a != b) << 5;

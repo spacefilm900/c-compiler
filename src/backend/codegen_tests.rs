@@ -114,6 +114,58 @@ fn unsupported_constructs_name_their_milestone() {
     assert!(err.starts_with("@f: "), "{err}");
 }
 
+#[test]
+fn review_fixes_for_i1_intrinsics_and_symbols() {
+    // An i1 parameter is masked before it is stored; a signed i1
+    // comparison sees 0 and -1.
+    let text =
+        asm("define i1 @f(i1 %a, i1 %b) {\nentry:\n  %c = icmp slt i1 %a, %b\n  ret i1 %c\n}\n");
+    assert!(text.contains("andb $1, %dil\n\tmovb %dil,"), "{text}");
+    assert!(
+        text.contains("negb %al\n\tnegb %cl\n\tcmpb %cl, %al\n\tsetl %al"),
+        "{text}"
+    );
+    // An i32 length is zero-extended to size_t.
+    let text = asm("declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1)\n\
+         define void @f(ptr %d, ptr %s, i32 %n) {\nentry:\n  \
+         call void @llvm.memcpy.p0.p0.i32(ptr %d, ptr %s, i32 %n, i1 false)\n  ret void\n}\n");
+    assert!(
+        text.contains("movl %edx, %edx\n\tcall memcpy@PLT"),
+        "{text}"
+    );
+    // An external definition may be preempted: called through the PLT.
+    let text = asm("define i32 @g() {\nentry:\n  ret i32 1\n}\n\
+         define i32 @h() {\nentry:\n  %r = call i32 @g()\n  ret i32 %r\n}\n");
+    assert!(text.contains("call g@PLT"), "{text}");
+    for (body, want) in [
+        (
+            "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n\
+             define void @f(ptr %p) {\nentry:\n  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 4, i1 true)\n  ret void\n}\n",
+            "a volatile llvm.memset.p0.i64",
+        ),
+        (
+            "declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64, i1)\n\
+             define void @f(ptr %p) {\nentry:\n  call void @llvm.memcpy.inline.p0.p0.i64(ptr %p, ptr %p, i64 4, i1 false)\n  ret void\n}\n",
+            "the intrinsic llvm.memcpy.inline.p0.p0.i64 is not supported yet",
+        ),
+        (
+            "define void @f() {\nentry:\n  br label %l\nl:\n  %p = alloca i8, align 1\n  br label %l\n}\n",
+            "an alloca outside the entry block",
+        ),
+        (
+            "define void @f() {\nentry:\n  %p = alloca [2147483632 x i8], align 1\n  ret void\n}\n",
+            "a stack frame of 2 GiB or more",
+        ),
+        (
+            "define void @.LBB0_0() {\nentry:\n  ret void\n}\n",
+            "the symbol name '.LBB0_0' is not supported yet",
+        ),
+    ] {
+        let err = error(body);
+        assert!(err.contains(want), "{err}");
+    }
+}
+
 mod driver {
     use crate::driver::parse_args;
 
@@ -168,6 +220,11 @@ mod driver {
             "a"
         ])
         .contains("only the x86_64-linux-gnu target"));
+        assert!(
+            err(&["--backend=own", "-c", "--dump-ir", "a.c", "-o", "a.o"])
+                .contains("-E or a --dump")
+        );
+        assert!(err(&["--backend=own", "-S", "-E", "a.c"]).contains("-E or a --dump"));
         assert!(err(&["--backend=fast", "a.c"]).contains("unknown back end"));
     }
 }

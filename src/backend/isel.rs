@@ -107,8 +107,11 @@ pub struct ModuleInfo {
 
 /// Assembly-safe spelling of a symbol, or an error.
 pub fn symbol(name: &str) -> Result<String, String> {
+    // `.L` names are the assembler's local labels, which this back end
+    // uses for blocks (`.LBB0_1`).
     let ok = !name.is_empty()
         && !name.as_bytes()[0].is_ascii_digit()
+        && !name.starts_with(".L")
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$');
@@ -196,7 +199,11 @@ impl Gen<'_> {
                     "byval and sret parameters are not supported yet (milestone M3)".into(),
                 );
             }
-            let (bytes, _) = width(&param.ty)?;
+            let (bytes, is_bool) = width(&param.ty)?;
+            if is_bool {
+                // A caller may pass a sign-extended true (0xff).
+                self.ins(&format!("andb $1, {}", reg.name(1)));
+            }
             let slot = self.slot(param.reg)?;
             self.ins(&format!(
                 "mov{} {}, {slot}(%rbp)",
@@ -306,16 +313,22 @@ impl Gen<'_> {
                 }
             }
             Op::ICmp { pred, ty, a, b } => {
-                let (bytes, _) = width(ty)?;
+                let (bytes, is_bool) = width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
                 self.load(ty, b, Reg::Cx)?;
+                let cc = condition(pred)?;
+                if is_bool && matches!(cc, "l" | "le" | "g" | "ge") {
+                    // A signed i1 is 0 or -1.
+                    self.ins("negb %al");
+                    self.ins("negb %cl");
+                }
                 let s = suffix(bytes);
                 self.ins(&format!(
                     "cmp{s} {}, {}",
                     Reg::Cx.name(bytes),
                     Reg::Ax.name(bytes)
                 ));
-                self.ins(&format!("set{} %al", condition(pred)?));
+                self.ins(&format!("set{cc} %al"));
                 if let Some(def) = def {
                     self.store_def(def, Reg::Ax, 1);
                 }
@@ -627,14 +640,28 @@ impl Gen<'_> {
         def: Option<VReg>,
         args: &[(Ty, ArgAttrs, Val)],
     ) -> Result<(), String> {
-        let base = name.split('.').next().unwrap_or(name);
+        let base = match name {
+            "memcpy.p0.p0.i64" | "memcpy.p0.p0.i32" => "memcpy",
+            "memmove.p0.p0.i64" | "memmove.p0.p0.i32" => "memmove",
+            "memset.p0.i64" | "memset.p0.i32" => "memset",
+            _ => "",
+        };
         match base {
             "memcpy" | "memmove" | "memset" if args.len() == 4 && def.is_none() => {
+                if args[3].2 != Val::Int(0) {
+                    return Err(format!(
+                        "a volatile llvm.{name} is not supported yet (milestone M5)"
+                    ));
+                }
                 for ((ty, _, val), reg) in args[..3].iter().zip(ARG_REGS) {
                     let (bytes, _) = width(ty)?;
                     self.load(ty, val, reg)?;
-                    if bytes == 1 {
-                        self.extend32(reg, 1, false, false);
+                    match bytes {
+                        // memset's fill byte, as an int.
+                        1 => self.extend32(reg, 1, false, false),
+                        // An i32 length, zero-extended to size_t.
+                        4 => self.ins(&format!("movl {0}, {0}", reg.name(4))),
+                        _ => {}
                     }
                 }
                 self.ins(&format!("call {base}@PLT"));

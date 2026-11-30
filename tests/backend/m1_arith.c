@@ -1,5 +1,31 @@
 /* Integer arithmetic at every width, signed and unsigned. */
-#include "m1_print.h"
+/* Printing without string constants: digits through putchar. */
+int putchar(int c);
+
+static void put_u(unsigned long long v) {
+    char buf[24];
+    int n = 0;
+    do {
+        buf[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    while (n > 0)
+        putchar(buf[--n]);
+}
+
+static void put_i(long long v) {
+    if (v < 0) {
+        putchar('-');
+        put_u(0ull - (unsigned long long)v);
+    } else {
+        put_u((unsigned long long)v);
+    }
+}
+
+static void put_line(long long v) {
+    put_i(v);
+    putchar('\n');
+}
 
 static signed char sc(signed char a, signed char b) { return (signed char)(a * b + a / b - a % b); }
 static unsigned char uc(unsigned char a, unsigned char b) { return (unsigned char)(a * b + a / b - a % b); }
@@ -15,9 +41,9 @@ int main(void) {
     put_line(uc(200, 7));
     put_line(ss(-30000, 77));
     put_line(us(60000, 77));
-    put_line(si(-2000000000, 77));
+    put_line(si(-20000000, 77));
     put_line(ui(4000000000u, 77));
-    put_line(sl(-9000000000000000000ll, 77));
+    put_line(sl(-90000000000000000ll, 77));
     put_line((long long)(ul(18000000000000000000ull, 77) % 1000000007));
     put_line(-7 / 2);
     put_line(-7 % 2);

@@ -105,6 +105,15 @@ def known_failures_path():
         path = str(OWN_KNOWN_FAILURES)
     return path
 
+def own_rejection(result):
+    """Whether a failure is acceptable for a listed test.
+
+    With --backend own, only the back end's clean rejection of a construct
+    a later milestone covers is; a crash, a wrong result or any other
+    failure of a listed test is still a failure.
+    """
+    return not OWN_BACKEND or "not supported yet (milestone M" in result
+
 def known_failures():
     path = known_failures_path()
     if not path:
@@ -172,7 +181,10 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
         rc, _, err = run(ours + ["--backend=own", "--link", str(src),
                                  *map(str, extra_srcs), "-o", str(a)] + extras)
         if rc != 0:
-            return f"own back end failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
+            # Show the error, not the warnings (and caret lines) before it.
+            text = err.decode(errors="replace").strip()
+            errors = [line for line in text.splitlines() if "error:" in line]
+            return f"own back end failed ({rc}): {(errors[-1] if errors else text)[:300]}"
     else:
         rc, _, err = run(ours + [str(src), "-o", str(ll)])
         if rc != 0:
@@ -253,7 +265,8 @@ def test_cross(def_src, use_src, tmp):
         return f"{ORACLE_INCOMPLETE} ({reason})"
 
     def mixed(our_src, clang_src, label):
-        ll = tmp / f"{name}.{label}.ll"
+        # Ours is an object file with the own back end (not the Clang .o).
+        ll = tmp / (f"{name}.{label}.own.o" if OWN_BACKEND else f"{name}.{label}.ll")
         obj = tmp / f"{name}.{label}.o"
         binary = tmp / f"{name}.{label}"
         rc, _, err = compile_ours(our_src, ll)
@@ -420,7 +433,7 @@ def main():
             if label in known:
                 now_passing.append(label)
             print(f"PASS {label}")
-        elif label in known and not r.startswith(ORACLE_INCOMPLETE):
+        elif label in known and not r.startswith(ORACLE_INCOMPLETE) and own_rejection(r):
             expected_failures.append(label)
             print(f"KNOWN {label}: {r}")
         else:

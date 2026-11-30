@@ -27,10 +27,33 @@ fn supported() -> bool {
     native && has_cc
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hcc-backend-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch directory");
-    dir
+/// A fresh directory of this test's own, removed when it goes out of
+/// scope, even when an assertion fails.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        for n in 0.. {
+            let dir =
+                std::env::temp_dir().join(format!("hcc-backend-{}-{name}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Scratch(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("scratch directory {}: {e}", dir.display()),
+            }
+        }
+        unreachable!()
+    }
+
+    fn join(&self, file: &str) -> PathBuf {
+        self.0.join(file)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn run(program: &Path) -> Output {
@@ -44,7 +67,7 @@ fn check_program(name: &str) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/backend")
         .join(name);
-    let dir = scratch(name);
+    let dir = Scratch::new(name);
     let ours = dir.join("ours");
     let reference = dir.join("ref");
     let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
@@ -75,7 +98,6 @@ fn check_program(name: &str) {
         "{name}: output"
     );
     assert!(!got.stdout.is_empty(), "{name}: printed nothing");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -105,7 +127,7 @@ fn run_ir(name: &str, ir: &str) -> Option<i32> {
         return None;
     }
     let asm = hcc::backend::compile(ir).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let dir = scratch(name);
+    let dir = Scratch::new(name);
     let s = dir.join("prog.s");
     std::fs::write(&s, asm).expect("write assembly");
     let program = dir.join("prog");
@@ -116,9 +138,7 @@ fn run_ir(name: &str, ir: &str) -> Option<i32> {
         .status()
         .expect("run cc");
     assert!(status.success(), "{name}: cc rejected the assembly");
-    let code = run(&program).status.code();
-    let _ = std::fs::remove_dir_all(&dir);
-    code
+    run(&program).status.code()
 }
 
 const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
@@ -157,5 +177,20 @@ fn select_switch_and_extension() {
     );
     if let Some(code) = run_ir("select_switch", &ir) {
         assert_eq!(code, 10);
+    }
+}
+
+/// A sign-extended `i1` argument is still true, and a signed `i1`
+/// comparison treats true as -1.
+#[test]
+fn i1_values_at_the_edges() {
+    let ir = format!(
+        "{HEAD}define internal i32 @f(i1 %x) {{\nentry:\n  %t = icmp eq i1 %x, true\n  \
+         %s = icmp slt i1 %x, false\n  %a = zext i1 %t to i32\n  %b = zext i1 %s to i32\n  \
+         %c = shl i32 %b, 1\n  %r = or i32 %a, %c\n  ret i32 %r\n}}\n\
+         define i32 @main() {{\nentry:\n  %r = call i32 @f(i1 signext true)\n  ret i32 %r\n}}\n"
+    );
+    if let Some(code) = run_ir("i1_edges", &ir) {
+        assert_eq!(code, 3);
     }
 }
