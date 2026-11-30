@@ -335,30 +335,34 @@ impl Printer<'_> {
 
     /// Initialized data as a packed struct of byte runs and addresses.
     fn data(&self, data: &Data) -> Result<String, String> {
-        if data.relocs.is_empty() {
-            if data.bytes.iter().all(|b| *b == 0) {
-                return Ok(format!("[{} x i8] zeroinitializer", data.bytes.len()));
-            }
-            return Ok(format!(
-                "[{} x i8] c{}",
-                data.bytes.len(),
-                quote(&data.bytes)
-            ));
+        if data.relocs.is_empty() && data.bytes.iter().all(|b| *b == 0) {
+            return Ok(format!("[{} x i8] zeroinitializer", data.size));
+        }
+        if data.relocs.is_empty() && data.bytes.len() as u64 == data.size {
+            return Ok(format!("[{} x i8] c{}", data.size, quote(&data.bytes)));
         }
         let mut relocs: Vec<&Reloc> = data.relocs.iter().collect();
         relocs.sort_by_key(|r| r.offset);
         let mut types = Vec::new();
         let mut values = Vec::new();
         let mut at = 0u64;
+        // Bytes `from..to`: the stored part as a string, the zero tail
+        // past the stored prefix as `zeroinitializer`.
         let bytes = |from: u64, to: u64, types: &mut Vec<String>, values: &mut Vec<String>| {
-            if to > from {
-                let run = &data.bytes[from as usize..to as usize];
+            let stored = (data.bytes.len() as u64).clamp(from, to.max(from));
+            if stored > from {
+                let run = &data.bytes[from as usize..stored as usize];
                 let ty = format!("[{} x i8]", run.len());
                 values.push(if run.iter().all(|b| *b == 0) {
                     format!("{ty} zeroinitializer")
                 } else {
                     format!("{ty} c{}", quote(run))
                 });
+                types.push(ty);
+            }
+            if to > stored {
+                let ty = format!("[{} x i8]", to - stored);
+                values.push(format!("{ty} zeroinitializer"));
                 types.push(ty);
             }
         };
@@ -391,7 +395,7 @@ impl Printer<'_> {
             }
             at = reloc.offset + reloc.width as u64;
         }
-        bytes(at, data.bytes.len() as u64, &mut types, &mut values);
+        bytes(at, data.size, &mut types, &mut values);
         Ok(format!(
             "<{{ {} }}> <{{ {} }}>",
             types.join(", "),

@@ -128,9 +128,10 @@ fn globals_become_bytes_and_relocations() {
     );
     let t = &m.globals[1];
     let data = t.init.as_ref().expect("init");
-    assert_eq!(data.bytes.len(), 24);
+    assert_eq!(data.size, 24);
     assert_eq!(&data.bytes[0..4], &[1, 0, 0, 0]);
     assert_eq!(&data.bytes[16..20], &[0xff; 4]);
+    assert_eq!(data.bytes.len(), 20, "the zero tail is not stored");
     assert_eq!(
         data.relocs,
         [Reloc {
@@ -142,7 +143,31 @@ fn globals_become_bytes_and_relocations() {
     );
     let text = print_module(&m).expect("print");
     assert!(
-        text.contains("@t = internal global <{ [8 x i8], ptr, [8 x i8] }> <{ [8 x i8] c\"\\01\\00\\00\\00\\00\\00\\00\\00\", ptr getelementptr (i8, ptr @x, i64 2), [8 x i8] c\"\\FF\\FF\\FF\\FF\\00\\00\\00\\00\" }>, align 8"),
+        text.contains("@t = internal global <{ [8 x i8], ptr, [4 x i8], [4 x i8] }> <{ [8 x i8] c\"\\01\\00\\00\\00\\00\\00\\00\\00\", ptr getelementptr (i8, ptr @x, i64 2), [4 x i8] c\"\\FF\\FF\\FF\\FF\", [4 x i8] zeroinitializer }>, align 8"),
+        "{text}"
+    );
+}
+
+#[test]
+fn zero_filled_globals_stay_compact() {
+    let m = module(
+        "@big = global [1073741824 x i8] zeroinitializer, align 16\n\
+         @tail = global { i32, [1048576 x i8] } { i32 5, [1048576 x i8] zeroinitializer }, align 4\n",
+    );
+    let big = m.globals[0].init.as_ref().expect("init");
+    assert_eq!((big.size, big.bytes.len()), (1 << 30, 0));
+    let tail = m.globals[1].init.as_ref().expect("init");
+    assert_eq!((tail.size, tail.bytes.len()), (1048580, 4));
+    let text = print_module(&m).expect("print");
+    assert!(
+        text.contains("@big = global [1073741824 x i8] zeroinitializer, align 16"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "@tail = global <{ [4 x i8], [1048576 x i8] }> \
+             <{ [4 x i8] c\"\\05\\00\\00\\00\", [1048576 x i8] zeroinitializer }>, align 4"
+        ),
         "{text}"
     );
 }

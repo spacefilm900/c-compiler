@@ -442,12 +442,22 @@ pub struct Reloc {
     pub addend: i64,
 }
 
-/// The initial contents of a global: bytes plus relocations. The bytes
-/// under a relocation are zero.
+/// The initial contents of a global: `size` bytes plus relocations.
+/// `bytes` holds only a prefix, up to the last byte written; everything
+/// after it is zero, so a large zero-filled object costs no memory. The
+/// bytes under a relocation are zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Data {
+    pub size: u64,
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
+}
+
+impl Data {
+    /// The byte at `offset` (zero past the stored prefix).
+    pub fn byte(&self, offset: u64) -> u8 {
+        self.bytes.get(offset as usize).copied().unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

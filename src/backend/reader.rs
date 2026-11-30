@@ -360,7 +360,8 @@ impl Reader {
             None
         } else {
             let mut data = Data {
-                bytes: vec![0; size as usize],
+                size,
+                bytes: Vec::new(),
                 relocs: Vec::new(),
             };
             self.init_into(&ty, &mut data, 0)?;
@@ -632,7 +633,7 @@ impl Reader {
             }
             Tok::Word(w) if w == "true" || w == "false" => {
                 self.next();
-                data.bytes[at as usize] = u8::from(w == "true");
+                put(data, at, &[u8::from(w == "true")]);
                 Ok(())
             }
             Tok::Int(text) => {
@@ -770,9 +771,21 @@ impl Reader {
     }
 }
 
+/// Store `bytes` at `at`, growing the stored prefix only as far as needed
+/// (zero bytes past the prefix are not stored).
 fn put(data: &mut Data, at: u64, bytes: &[u8]) {
     let at = at as usize;
-    data.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+    let end = at + bytes.len();
+    if end > data.bytes.len() {
+        if bytes.iter().all(|b| *b == 0) {
+            if at < data.bytes.len() {
+                data.bytes[at..].fill(0);
+            }
+            return;
+        }
+        data.bytes.resize(end, 0);
+    }
+    data.bytes[at..end].copy_from_slice(bytes);
 }
 
 /// The low `bits` bits of a decimal integer as written.
