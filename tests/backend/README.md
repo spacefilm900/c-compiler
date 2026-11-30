@@ -1,0 +1,10 @@
+# Own back end programs (PLAN.md step 18)
+
+Hand-written C programs for the own back end's milestone gates
+(docs/BACKEND_DESIGN.md, section 14). `tests/backend_programs.rs` builds
+each one with `hcc --backend=own --link` and with the system C compiler
+(`$HCC_CC`, else `cc`, as a black-box oracle), runs both, and requires the
+same exit status and output. They print through `putchar`, so they need no
+string constants or global variables (milestone M2).
+
+- `m1_*.c`: milestone M1 (integer and pointer code in functions).

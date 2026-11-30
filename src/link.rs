@@ -26,6 +26,9 @@ use crate::target::Target;
 
 /// Link `options.inputs` into `options.output`. Returns the exit status.
 pub(crate) fn link(options: &Options) -> i32 {
+    if options.own_backend {
+        return crate::link_own::link_own(options);
+    }
     let output = options.output.as_deref().expect("checked by parse_args");
     let scratch = match Scratch::new() {
         Ok(scratch) => scratch,
@@ -307,7 +310,7 @@ fn threads_runtime() -> Option<PathBuf> {
 
 /// Temporary `.ll` files in a directory this run created, removed when
 /// dropped.
-struct Scratch {
+pub(crate) struct Scratch {
     dir: PathBuf,
 }
 
@@ -315,7 +318,7 @@ impl Scratch {
     /// A new directory under the temporary directory. `create_dir` fails if
     /// the path exists, so the directory is always this run's own; on Unix
     /// only the user can read it.
-    fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
@@ -347,11 +350,16 @@ impl Scratch {
     }
 
     fn path(&self, index: usize, input: &str) -> PathBuf {
+        self.path_with(index, input, "ll")
+    }
+
+    /// `index-stem.ext` in the scratch directory.
+    pub(crate) fn path_with(&self, index: usize, input: &str, ext: &str) -> PathBuf {
         let stem = Path::new(input)
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| "input".to_string());
-        self.dir.join(format!("{index}-{stem}.ll"))
+        self.dir.join(format!("{index}-{stem}.{ext}"))
     }
 }
 

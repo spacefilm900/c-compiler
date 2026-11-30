@@ -396,6 +396,12 @@ jobs:
           python3 harness/run_tests.py
           python3 harness/run_gcc_torture.py
 
+      - name: Code generation (M1) against the system cc and the harness
+        run: |
+          set -euo pipefail
+          cargo test --release --test backend_programs
+          python3 harness/run_tests.py --backend own
+
   perf:
     name: performance numbers
     runs-on: ubuntu-24.04

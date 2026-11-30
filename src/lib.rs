@@ -20,6 +20,7 @@ pub(crate) mod fxhash;
 pub mod irgen;
 pub mod lexer;
 mod link;
+mod link_own;
 pub mod parser;
 pub mod pp;
 pub mod sema;
