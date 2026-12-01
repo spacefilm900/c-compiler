@@ -40,6 +40,10 @@ files and captured output are deleted before each run.
 Exit status is 0 only when every requested level built with this compiler
 alone and every comparison matched.
 
+`--backend own` builds every object of ours with hcc's own back end
+(`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
+IR; the default level is then -O0 only.
+
 Env: CC_UNDER_TEST, CLANG, SQLITE_ROOT (default tests/external/sqlite).
 """
 

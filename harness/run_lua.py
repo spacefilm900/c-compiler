@@ -52,6 +52,10 @@ level. Then, with both builds:
 Exit status is 0 only when every requested level built with this compiler
 alone (both configurations) and every comparison matched.
 
+`--backend own` builds every object of ours with hcc's own back end
+(`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
+IR; the default level is then -O0 only.
+
 Env: CC_UNDER_TEST, CLANG, LUA_ROOT (default tests/external/lua).
 """
 
