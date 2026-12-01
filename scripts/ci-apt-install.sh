@@ -62,6 +62,11 @@ for pkg in "$@"; do
     patch)
       command -v patch >/dev/null 2>&1 || need="$need patch"
       ;;
+    valgrind)
+      # tools/perf_guard.py also runs callgrind_annotate from this package.
+      command -v valgrind >/dev/null 2>&1 &&
+        command -v callgrind_annotate >/dev/null 2>&1 || need="$need valgrind"
+      ;;
     *)
       need="$need $pkg"
       ;;

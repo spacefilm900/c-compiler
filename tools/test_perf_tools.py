@@ -88,49 +88,88 @@ class ScorecardUnitsTest(unittest.TestCase):
         self.assertIn("input doom is missing from the after run", err)
 
 
-def phases(lex: float, pre: float, parse: float, sema: float, irgen: float) -> dict[str, float]:
-    return {"lex": lex, "preprocess": pre, "parse": parse, "sema": sema, "irgen": irgen, "write": 0.02}
+def phases(pre: int, parse: int, sema: int, irgen: int) -> dict[str, int]:
+    return {"preprocess": pre, "parse": parse, "sema": sema, "irgen": irgen}
 
 
-# sqlite3.c, measured on one machine (seconds), at three points of the history.
-SQLITE_BEFORE_ATOMIC = phases(0.34, 0.40, 0.29, 0.15, 0.18)  # 44cc353, the performance phase
-SQLITE_WITH_REGRESSION = phases(0.34, 0.38, 0.33, 0.55, 0.21)  # 44073c7
-SQLITE_AFTER_FIX = phases(0.33, 0.38, 0.31, 0.28, 0.21)
+# sqlite3.c on x86-64, millions of instructions from callgrind.
+SQLITE_WITH_REGRESSION = phases(4915, 1553, 4384, 1380)  # 44073c7
+SQLITE_AFTER_FIX = phases(3311, 1478, 1509, 1377)  # 5bda983
+SQLITE_MAIN = phases(2133, 1287, 1507, 1378)  # a2c9f4f, faster preprocessor
+SHELL_MAIN = phases(905, 323, 283, 354)
+
+ANNOTATE = """\
+--------------------------------------------------------------------------------
+Ir                      file:function
+--------------------------------------------------------------------------------
+6,382,082,178 (100.0%)  PROGRAM TOTALS
+
+--------------------------------------------------------------------------------
+Ir                      file:function
+--------------------------------------------------------------------------------
+6,306,480,450 (98.82%)  ???:hcc::compile_impl [/w/build/hcc]
+2,132,884,927 (33.41%)  ???:hcc::pp::preprocess_tokens [/w/build/hcc]
+1,506,992,453 (23.61%)  ???:hcc::sema::analyze_dialect [/w/build/hcc]
+1,378,394,684 (21.60%)  ???:hcc::irgen::render [/w/build/hcc]
+1,287,387,449 (20.17%)  src/parser/mod.rs:hcc::parser::parse_with [/w/build/hcc]
+  900,000,000 (14.10%)  ???:hcc::sema::analyze_dialect'2 [/w/build/hcc]
+   12,000,000  ???:hcc::sema::analyze_dialect_helper [/w/build/hcc]
+"""
 
 
 class PerfGuardPhaseTest(unittest.TestCase):
-    def failures(self, run: dict[str, float]) -> list[str]:
-        return perf_guard.phase_failures(run, 0.45, 0.55)
+    def failures(self, run: dict[str, int]) -> list[str]:
+        return perf_guard.phase_failures(run, 0.55, 0.50)
 
     def test_the_semantic_analysis_regression_is_caught(self) -> None:
         failures = self.failures(SQLITE_WITH_REGRESSION)
         self.assertEqual(len(failures), 1)
         self.assertIn("sema", failures[0])
 
-    def test_healthy_runs_pass(self) -> None:
-        self.assertEqual(self.failures(SQLITE_BEFORE_ATOMIC), [])
-        self.assertEqual(self.failures(SQLITE_AFTER_FIX), [])
+    def test_healthy_compilers_pass_with_room(self) -> None:
+        for run in (SQLITE_AFTER_FIX, SQLITE_MAIN, SHELL_MAIN):
+            self.assertEqual(self.failures(run), [])
+            shares = perf_guard.phase_shares(run)
+            self.assertLess(shares["sema"] * 1.2, 0.55)
+            self.assertLess(shares["irgen"] * 1.2, 0.50)
 
     def test_a_slow_irgen_is_caught_too(self) -> None:
-        failures = self.failures(phases(0.34, 0.40, 0.29, 0.15, 0.80))
+        failures = self.failures(phases(2133, 1287, 1507, 2000))
         self.assertEqual(len(failures), 1)
         self.assertIn("irgen", failures[0])
 
-    def test_speed_of_the_machine_cancels_out(self) -> None:
-        slow = {name: seconds * 3 for name, seconds in SQLITE_AFTER_FIX.items()}
-        self.assertEqual(self.failures(slow), [])
-        slow = {name: seconds * 3 for name, seconds in SQLITE_WITH_REGRESSION.items()}
-        self.assertEqual(len(self.failures(slow)), 1)
+    def test_defaults_match_the_documented_limits(self) -> None:
+        self.assertIn("--max-sema-share 0.55", perf_guard.__doc__)
+        self.assertIn("--max-irgen-share 0.50", perf_guard.__doc__)
 
-    def test_no_front_half_time_is_an_error(self) -> None:
+    def test_no_front_half_instructions_is_an_error(self) -> None:
         with self.assertRaises(ValueError):
-            perf_guard.phase_shares(phases(0, 0, 0, 0.1, 0.1))
+            perf_guard.phase_shares(phases(0, 0, 100, 100))
 
-    def test_best_phases_takes_each_phase_from_its_fastest_run(self) -> None:
-        noisy = phases(0.50, 0.40, 0.29, 0.15, 0.18)
-        quiet = phases(0.34, 0.60, 0.29, 0.20, 0.18)
-        best = perf_guard.best_phases([noisy, quiet])
-        self.assertEqual((best["lex"], best["preprocess"], best["sema"]), (0.34, 0.40, 0.15))
+    def test_annotate_output_is_read_by_function(self) -> None:
+        self.assertEqual(
+            perf_guard.phases_from_annotate(ANNOTATE),
+            {"preprocess": 2132884927, "parse": 1287387449, "sema": 1506992453, "irgen": 1378394684},
+        )
+
+    def test_annotate_without_percentages_is_read_too(self) -> None:
+        text = "\n".join(
+            f"{count:,}  ???:{function} [/w/build/hcc]"
+            for count, function in zip((4, 3, 2, 1), perf_guard.PHASE_FUNCTIONS.values())
+        )
+        self.assertEqual(sorted(perf_guard.phases_from_annotate(text).values()), [1, 2, 3, 4])
+
+    def test_a_missing_phase_function_is_an_error(self) -> None:
+        text = ANNOTATE.replace("hcc::irgen::render", "hcc::irgen::render_module")
+        with self.assertRaisesRegex(ValueError, "hcc::irgen::render"):
+            perf_guard.phases_from_annotate(text)
+
+    def test_phase_functions_exist_in_the_source(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        lib = (root / "src" / "lib.rs").read_text()
+        for function in perf_guard.PHASE_FUNCTIONS.values():
+            module, name = function.split("::")[1:]
+            self.assertIn(f"{module}::{name}(", lib, f"compile_impl no longer calls {function}")
 
 
 if __name__ == "__main__":

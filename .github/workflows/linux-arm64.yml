@@ -147,7 +147,7 @@ jobs:
             key: arm64-suites-a
           - group: lua, sqlite, doom, perf
             suites: lua sqlite doom perf
-            apt: clang llvm make python3 unzip bison
+            apt: clang llvm make python3 unzip bison valgrind
             cache: |
               tests/external/lua
               tests/external/sqlite
