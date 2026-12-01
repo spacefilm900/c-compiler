@@ -138,7 +138,13 @@ class PerfGuardPhaseTest(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("irgen", failures[0])
 
-    def test_defaults_match_the_documented_limits(self) -> None:
+    def test_default_limits(self) -> None:
+        args = perf_guard.parse_args([])
+        self.assertEqual((args.max_sema_share, args.max_irgen_share), (0.55, 0.50))
+        args = perf_guard.parse_args(["--max-sema-share", "0.6", "--max-irgen-share", "0.4"])
+        self.assertEqual((args.max_sema_share, args.max_irgen_share), (0.6, 0.4))
+
+    def test_docstring_names_the_default_limits(self) -> None:
         self.assertIn("--max-sema-share 0.55", perf_guard.__doc__)
         self.assertIn("--max-irgen-share 0.50", perf_guard.__doc__)
 

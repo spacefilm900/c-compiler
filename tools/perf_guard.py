@@ -142,14 +142,19 @@ def count_phases(cmd: list[str], work: Path) -> dict[str, int]:
     return phases_from_annotate(text)
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """The command line; `argv` defaults to `sys.argv[1:]`."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--max-ratio", type=float, default=3.0)
     ap.add_argument("--max-seconds", type=float, default=10.0)
     ap.add_argument("--max-sema-share", type=float, default=0.55)
     ap.add_argument("--max-irgen-share", type=float, default=0.50)
-    args = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def main() -> int:
+    args = parse_args()
     failed = False
     checked = 0
     with tempfile.TemporaryDirectory() as tmp:
