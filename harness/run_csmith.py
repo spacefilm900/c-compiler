@@ -13,6 +13,10 @@ CI runs the seeds in harness/csmith_seeds.txt. A local batch uses
 programs inside a few seconds. They leave packed structs off: `#pragma
 pack` is ignored, so a packed layout would not match Clang.
 
+`--backend own` builds the candidate with the own back end
+(`--backend=own --link`, PLAN.md step 18) instead of IR plus Clang; the
+oracle is still Clang -O0, and the known-failure list is the same.
+
 harness/csmith_known_failures.txt lists seeds that still fail, with a
 reason category. An unlisted failure fails the run. A listed seed that
 passes fails the run. A compiler panic fails the run even when listed.
@@ -164,6 +168,13 @@ def candidate_ir_cmd(compiler: str | Path, src: str | Path, include: str | Path,
     return [str(compiler), "-std=gnu11", str(src), "-I", str(include), "-o", str(ll)]
 
 
+def own_cmd(compiler: str | Path, src: str | Path, include: str | Path, out: str | Path) -> list[str]:
+    return [
+        str(compiler), "-std=gnu11", "--backend=own", "--link", str(src),
+        "-I", str(include), "-o", str(out), "-lm",
+    ]
+
+
 def link_ir_cmd(clang: str, ll: str | Path, out: str | Path) -> list[str]:
     return [clang, "-std=gnu11", "-O0", "-w", str(ll), "-o", str(out), "-lm"]
 
@@ -172,7 +183,7 @@ def reference_cmd(clang: str, src: str | Path, include: str | Path, out: str | P
     return [clang, "-std=gnu11", "-O0", "-w", "-I", str(include), str(src), "-o", str(out), "-lm"]
 
 
-def one_seed(seed: str, work: Path) -> tuple[str, str]:
+def one_seed(seed: str, work: Path, own: bool = False) -> tuple[str, str]:
     """Return (status, detail). status is pass, fail, or panic."""
     src = work / f"{seed}.c"
     ll = work / f"{seed}.ll"
@@ -186,7 +197,7 @@ def one_seed(seed: str, work: Path) -> tuple[str, str]:
     if rc != 0 or not src.is_file():
         return "fail", f"csmith failed ({rc}): {clip(err)}"
     rc, _, err = run(
-        candidate_ir_cmd(COMPILER, src, INCLUDE, ll),
+        own_cmd(COMPILER, src, INCLUDE, mine) if own else candidate_ir_cmd(COMPILER, src, INCLUDE, ll),
         COMPILE_TIMEOUT,
         cwd=work,
     )
@@ -195,13 +206,14 @@ def one_seed(seed: str, work: Path) -> tuple[str, str]:
         return "panic", clip(err)
     if rc != 0:
         return "fail", f"compiler failed ({rc}): {clip(err)}"
-    rc, _, err = run(
-        link_ir_cmd(CLANG, ll, mine),
-        COMPILE_TIMEOUT,
-        cwd=work,
-    )
-    if rc != 0:
-        return "fail", f"clang rejected IR ({rc}): {clip(err)}"
+    if not own:
+        rc, _, err = run(
+            link_ir_cmd(CLANG, ll, mine),
+            COMPILE_TIMEOUT,
+            cwd=work,
+        )
+        if rc != 0:
+            return "fail", f"clang rejected IR ({rc}): {clip(err)}"
     rc, _, err = run(
         reference_cmd(CLANG, src, INCLUDE, ref),
         COMPILE_TIMEOUT,
@@ -244,7 +256,14 @@ def main() -> int:
         type=Path,
         help="write failing seeds as a known-failure list and exit 0",
     )
+    parser.add_argument(
+        "--backend",
+        choices=["llvm", "own"],
+        default="llvm",
+        help="build the candidate with IR plus Clang (llvm) or the own back end",
+    )
     args = parser.parse_args()
+    own = args.backend == "own"
     if not COMPILER.is_file():
         sys.exit(f"compiler not found: {COMPILER}")
     if not CSMITH.is_file():
@@ -261,7 +280,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="csmith-") as tmp:
         work = Path(tmp)
         for seed in seeds:
-            status, detail = one_seed(seed, work)
+            status, detail = one_seed(seed, work, own)
             reason = category(detail)
             if status == "pass" and seed in known:
                 problems.append(f"now passing {seed} (listed as {known[seed]})")

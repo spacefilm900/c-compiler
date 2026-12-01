@@ -149,6 +149,23 @@ class CommandConstructionTests(unittest.TestCase):
             self.assertIn("-lm", cmd, msg=opt)
             self.assertIn(f"-{opt}", cmd)
 
+    def test_own_backend_builds_an_object_and_links_it_unoptimised(self) -> None:
+        cand = camp.candidate_compile_cmd("cc", "s.c", "s.o", "/inc", "gnu11", "own")
+        self.assertIn("--backend=own", cand)
+        self.assertIn("-c", cand)
+        self.assertIn("-std=gnu11", cand)
+        self.assertEqual(cand[-2:], ["-o", "s.o"])
+        link = camp.candidate_link_cmd("clang", "s.o", "cand.exe", "O2", "own")
+        self.assertIn("-lm", link)
+        self.assertNotIn("-O2", link)
+        self.assertNotIn("--backend=own", camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11"))
+
+    def test_own_backend_defaults_to_o0(self) -> None:
+        args = camp.parse_args(["--backend", "own"])
+        self.assertEqual(args.backend, "own")
+        self.assertIsNone(args.opts)
+        self.assertEqual(camp.parse_args([]).backend, "llvm")
+
     def test_gnu11_mode_flags(self) -> None:
         cand = camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11")
         self.assertIn("-std=gnu11", cand)
