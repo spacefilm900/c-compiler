@@ -17,6 +17,7 @@ pub mod bir;
 pub mod call;
 pub mod data;
 pub mod emit;
+pub mod fp;
 pub mod frame;
 pub mod isel;
 pub mod layout;
@@ -25,6 +26,7 @@ pub mod printer;
 pub mod reader;
 mod reader_func;
 pub mod verify;
+pub mod wide;
 
 /// Read `ir` into BIR, check it and print it back as LLVM IR text.
 pub fn roundtrip(ir: &str) -> Result<String, String> {
