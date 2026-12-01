@@ -497,7 +497,28 @@ def _empty_totals(opts: list[str]) -> dict[str, Any]:
     }
 
 
+def stored_backends(out: Path) -> set[str]:
+    """The back ends of the results already under `out`. A record from
+    before the `backend` field was added is an LLVM result."""
+    found: set[str] = set()
+    seeds_root = out / "seeds"
+    if not seeds_root.is_dir():
+        return found
+    for result_path in seeds_root.glob("*/*/result.json"):
+        try:
+            rec = json.loads(result_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        if rec.get("status") == "generation-failed":
+            continue
+        found.add(rec.get("backend", "llvm"))
+    return found
+
+
 def summarize_tree(out: Path, opts: list[str] | None = None) -> dict[str, Any]:
+    backends = stored_backends(out)
+    if len(backends) > 1:
+        raise SystemExit(f"{out} mixes results from back ends {', '.join(sorted(backends))}")
     seeds_root = out / "seeds"
     records: list[dict[str, Any]] = []
     found_opts: set[str] = set(opts or [])
@@ -554,6 +575,7 @@ def summarize_tree(out: Path, opts: list[str] | None = None) -> dict[str, Any]:
         if rec.get("valid_comparison") or is_valid_comparison(status):
             valid[opt] += 1
     summary = {
+        "backend": next(iter(backends), "llvm"),
         "totals": totals,
         "valid_comparisons": valid,
         "records": records,
@@ -561,7 +583,7 @@ def summarize_tree(out: Path, opts: list[str] | None = None) -> dict[str, Any]:
     }
     write_json(
         out / "SUMMARY.json",
-        {k: summary[k] for k in ("totals", "valid_comparisons", "seed_count")}
+        {k: summary[k] for k in ("backend", "totals", "valid_comparisons", "seed_count")}
         | {"record_count": len(records)},
     )
     return summary
@@ -573,6 +595,14 @@ def _seed_key(name: str) -> tuple[int, str]:
 
 def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
     out = cfg.out
+    # One output directory holds one back end's results, so a resumed run
+    # never skips a seed, or counts a result, that another back end made.
+    other = stored_backends(out) - {cfg.backend}
+    if other:
+        raise SystemExit(
+            f"{out} holds results from --backend {', '.join(sorted(other))}; "
+            f"use another --out for --backend {cfg.backend}"
+        )
     out.mkdir(parents=True, exist_ok=True)
     (out / "seeds").mkdir(exist_ok=True)
     options = {
@@ -586,6 +616,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
         "opts": cfg.opts,
         "timeout": cfg.timeout,
         "mode": cfg.mode,
+        "backend": cfg.backend,
         "csmith_options": cfg.csmith_options,
     }
     shard_name = f"shard-{cfg.seed_start}-{cfg.seed_start + cfg.count - 1}.json"
@@ -612,6 +643,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
                     "seed": seed,
                     "opt": opt,
                     "mode": cfg.mode,
+                    "backend": cfg.backend,
                     "status": "generation-failed",
                     "valid_comparison": False,
                     "generation": gen,
@@ -712,7 +744,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.summarize:
         summary = summarize_tree(Path(args.summarize).resolve())
-        print(json.dumps({"totals": summary["totals"], "valid_comparisons": summary["valid_comparisons"]}, indent=2))
+        print(
+            json.dumps(
+                {k: summary[k] for k in ("backend", "totals", "valid_comparisons")},
+                indent=2,
+            )
+        )
         return 0
     for exe in (args.compiler, args.csmith, args.gcc, args.clang):
         if not _tool_ok(exe):

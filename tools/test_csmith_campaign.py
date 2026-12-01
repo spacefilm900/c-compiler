@@ -160,6 +160,32 @@ class CommandConstructionTests(unittest.TestCase):
         self.assertNotIn("-O2", link)
         self.assertNotIn("--backend=own", camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11"))
 
+    def test_results_of_another_backend_are_neither_reused_nor_counted(self) -> None:
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            work = out / "seeds" / "1" / "O0"
+            work.mkdir(parents=True)
+            (out / "seeds" / "1" / "source.c").write_text("int main(void){return 0;}\n")
+            # A record without a backend field is an LLVM result.
+            (work / "result.json").write_text(json.dumps({"seed": 1, "opt": "O0", "status": "agreement"}))
+            self.assertEqual(camp.stored_backends(out), {"llvm"})
+            self.assertEqual(camp.summarize_tree(out)["backend"], "llvm")
+            cfg = camp.CampaignConfig(
+                compiler="cc", csmith="csmith", gcc="gcc", clang="clang", csmith_include="/inc",
+                seed_start=1, count=1, opts=["O0"], timeout=1.0, out=out, backend="own",
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                camp.run_campaign(cfg)
+            self.assertIn("--backend llvm", str(ctx.exception))
+            other = out / "seeds" / "2" / "O0"
+            other.mkdir(parents=True)
+            (other / "result.json").write_text(
+                json.dumps({"seed": 2, "opt": "O0", "status": "agreement", "backend": "own"})
+            )
+            with self.assertRaises(SystemExit):
+                camp.summarize_tree(out)
+
     def test_own_backend_defaults_to_o0(self) -> None:
         args = camp.parse_args(["--backend", "own"])
         self.assertEqual(args.backend, "own")

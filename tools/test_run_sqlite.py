@@ -217,3 +217,8 @@ class OwnBackend(unittest.TestCase):
         self.assertIn("--backend=own", calls[0])
         self.assertIn("-c", calls[0])
         self.assertEqual(calls[0][-2:], ["-o", "out/s.o"])
+
+    def test_metadata_records_the_backend(self) -> None:
+        with mock.patch.object(run_sqlite, "OWN_BACKEND", True):
+            self.assertEqual(run_sqlite.metadata("gnu11")["backend"], "own")
+        self.assertEqual(run_sqlite.metadata("gnu11")["backend"], "llvm")

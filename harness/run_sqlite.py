@@ -519,6 +519,7 @@ def metadata(std: str) -> dict:
         "zip_sha3_256": parts[2] if len(parts) > 2 else "",
         "std": std,
         "defines": " ".join(DEFINES),
+        "backend": "own" if OWN_BACKEND else "llvm",
         "clang": version.splitlines()[0] if version else "",
     }
 
@@ -539,6 +540,8 @@ def kb(n: int) -> str:
 
 def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
     meta = payload.get("meta", {})
+    # A payload from before the backend field is an LLVM result.
+    own = meta.get("backend", "llvm") == "own"
     levels = payload["levels"]
     head = " | ".join(lvl["opt"] for lvl in levels)
     rule = " | ".join("---" for _ in levels)
@@ -581,6 +584,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
         f" `{meta.get('defines', '')}`, linked with `-lm -ldl -lpthread`, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
+        f"- Back end: {'hcc --backend=own (no optimisation levels)' if own else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}",
         "",
         f"| | {head} |",
@@ -595,10 +599,20 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         row("Compile peak memory", compile_mem),
         row("Workload run time, ours vs Clang", work_time),
         "",
-        "Compile time is this compiler producing LLVM IR plus Clang turning that",
-        "IR into an object, against Clang compiling the C directly. The frontend",
-        "does not take `-O`, so its IR is produced once and reused at every",
-        "level; the measured frontend time is included at each level. Run times",
+        *(
+            [
+                "Compile time is this compiler's own back end writing each object",
+                "(`--backend=own -c`, no optimisation levels), against Clang compiling",
+                "the C directly. Run times",
+            ]
+            if own
+            else [
+                "Compile time is this compiler producing LLVM IR plus Clang turning that",
+                "IR into an object, against Clang compiling the C directly. The frontend",
+                "does not take `-O`, so its IR is produced once and reused at every",
+                "level; the measured frontend time is included at each level. Run times",
+            ]
+        ),
         "are wall-clock times of all the workloads at that level. The two",
         "builds take turns to run first: Clang first at the first level and on",
         "every other workload in name order, this compiler first for the rest.",
@@ -735,6 +749,8 @@ def main() -> int:
 
     global OWN_BACKEND
     OWN_BACKEND = args.backend == "own"
+    if OWN_BACKEND and any(opt != "O0" for opt in args.opt or []):
+        ap.error("--backend own has no optimisation levels; use --opt O0 or no --opt")
     opts = args.opt or (["O0"] if args.ci or OWN_BACKEND else ["O0", "O2"])
     ir_dir = args.out / "ir"
     shutil.rmtree(ir_dir, ignore_errors=True)

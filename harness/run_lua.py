@@ -442,6 +442,7 @@ def metadata(std: str) -> dict:
         "lua_sha256": parts[1] if len(parts) > 1 else "",
         "tests_sha256": parts[2] if len(parts) > 2 else "",
         "std": std,
+        "backend": "own" if OWN_BACKEND else "llvm",
         "clang": version.splitlines()[0] if version else "",
     }
 
@@ -457,6 +458,8 @@ def ratio(ours: float, theirs: float) -> str:
 def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
     """A Markdown scorecard in the PLAN.md format for big programs."""
     meta = payload.get("meta", {})
+    # A payload from before the backend field is an LLVM result.
+    own = meta.get("backend", "llvm") == "own"
     levels = payload["levels"]
     head = " | ".join(lvl["opt"] for lvl in levels)
     rule = " | ".join("---" for _ in levels)
@@ -505,6 +508,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
         f" `{' '.join(DEFINES)}`, linked with `{' '.join(LIBS)}`, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
+        f"- Back end: {'hcc --backend=own (no optimisation levels)' if own else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}; test-suite runs at once: {payload.get('run_jobs', 1)}",
         "",
         f"| | {head} |",
@@ -523,9 +527,13 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         row("Test-suite run time, ours vs Clang", suite_time),
         row("Workload run time, ours vs Clang", work_time),
         "",
-        "Compile time is the sum over all files of both configurations: this",
-        "compiler plus Clang turning its IR into an object, against Clang",
-        "compiling the C directly. Run times are wall-clock times of the",
+        "Compile time is the sum over all files of both configurations: "
+        + (
+            "this compiler's own back end writing each object,"
+            if own
+            else "this compiler plus Clang turning its IR into an object,"
+        ),
+        "against Clang compiling the C directly. Run times are wall-clock times of the",
         "three test-suite runs and of all the workloads at that level. The",
         "two builds take turns to run first: Clang first for the user and",
         "internal suites and for every other workload in name order, this",
@@ -633,6 +641,8 @@ def main() -> int:
 
     global OWN_BACKEND
     OWN_BACKEND = args.backend == "own"
+    if OWN_BACKEND and any(opt != "O0" for opt in args.opt or []):
+        ap.error("--backend own has no optimisation levels; use --opt O0 or no --opt")
     suites = args.suite or [s[0] for s in SUITES]
     results = []
     for opt in args.opt or (["O0"] if OWN_BACKEND else ["O0", "O2"]):

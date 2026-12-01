@@ -154,6 +154,14 @@ class Scorecard(unittest.TestCase):
         self.assertIn("| Matches Clang | no |", text)
         self.assertIn("O2 release `lvm.c`: reject", text)
 
+    def test_backend_is_described(self):
+        own = run_lua.render_scorecard({"meta": {"backend": "own"}, "jobs": 1, "levels": [level()]}, "t")
+        self.assertIn("own back end writing each object", own)
+        self.assertIn("- Back end: hcc --backend=own", own)
+        old = run_lua.render_scorecard({"meta": {}, "jobs": 1, "levels": [level()]}, "t")
+        self.assertIn("Clang turning its IR into an object", old)
+        self.assertIn("- Back end: hcc IR compiled by Clang", old)
+
 
 class Sources(unittest.TestCase):
     def test_configurations_follow_the_makefile(self):
@@ -194,6 +202,11 @@ class OwnBackend(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("--backend=own", calls[0])
         self.assertEqual(calls[0][-2:], ["-o", "out/a.o"])
+
+    def test_scorecard_names_the_backend_and_old_payloads_are_llvm(self) -> None:
+        with mock.patch.object(run_lua, "OWN_BACKEND", True):
+            self.assertEqual(run_lua.metadata("gnu11")["backend"], "own")
+        self.assertEqual(run_lua.metadata("gnu11")["backend"], "llvm")
 
 if __name__ == "__main__":
     unittest.main()
