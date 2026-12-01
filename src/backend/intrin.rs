@@ -15,10 +15,40 @@
 //! the output (the IR's `$$` is a single `$`). Every value lives in its
 //! frame slot between instructions, so clobbered caller-saved registers
 //! need nothing; a clobbered callee-saved register (`%rbx`, `%r12` to
-//! `%r15`, psABI 3.2.1) is saved around the statement.
+//! `%r15`, psABI 3.2.1) is saved around the statement. A clobbered
+//! `%rbp` or `%rsp`, under any of its names, is rejected, since the frame
+//! is addressed through them, and so is a clobber that names no register,
+//! `cc` or `memory`.
 
 use super::bir::*;
 use super::isel::{width, Gen, Reg};
+
+/// Whether `name` is a clobber this back end knows: a general-purpose,
+/// vector or x87 register by any of its names, or one of `memory`, `cc`
+/// and the `dirflag`, `fpsr` and `flags` clobbers hcc adds to every x86
+/// `asm` (GCC manual, "Clobbers and Scratch Registers").
+fn known_clobber(name: &str) -> bool {
+    const GPRS: [&str; 30] = [
+        "rax", "eax", "ax", "al", "ah", "rbx", "ebx", "bx", "bl", "bh", "rcx", "ecx", "cx", "cl",
+        "ch", "rdx", "edx", "dx", "dl", "dh", "rsi", "esi", "si", "sil", "rdi", "edi", "di", "dil",
+        "memory", "cc",
+    ];
+    let numbered = |prefix: &str, max: u32, suffixes: &[&str]| {
+        name.strip_prefix(prefix).is_some_and(|rest| {
+            suffixes.iter().any(|s| {
+                rest.strip_suffix(s)
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n <= max && (prefix != "r" || n >= 8))
+            })
+        })
+    };
+    GPRS.contains(&name)
+        || matches!(name, "dirflag" | "fpsr" | "flags" | "st")
+        || numbered("r", 15, &["", "d", "w", "b"])
+        || numbered("xmm", 15, &[""])
+        || numbered("mm", 7, &[""])
+        || numbered("st(", 7, &[")"])
+}
 
 /// The callee-saved register a clobber names, by any of its sizes.
 fn callee_saved(name: &str) -> Option<&'static str> {
@@ -40,8 +70,14 @@ impl Gen<'_> {
                 .strip_prefix("~{")
                 .and_then(|r| r.strip_suffix('}'))
                 .ok_or_else(|| format!("inline asm with the operand constraint '{item}'"))?;
-            if matches!(reg, "rbp" | "ebp" | "bp" | "rsp" | "esp" | "sp") {
+            if matches!(
+                reg,
+                "rbp" | "ebp" | "bp" | "bpl" | "rsp" | "esp" | "sp" | "spl"
+            ) {
                 return Err(format!("inline asm that clobbers %{reg}"));
+            }
+            if !known_clobber(reg) {
+                return Err(format!("inline asm with the unknown clobber '{reg}'"));
             }
             if let Some(full) = callee_saved(reg) {
                 if !saved.contains(&full) {

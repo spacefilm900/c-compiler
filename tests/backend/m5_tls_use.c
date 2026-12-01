@@ -1,9 +1,10 @@
 /* Milestone M5, the half that uses m5_tls_def.c: thread-local variables
    defined in the other unit, read and written from several threads, and
    the 32-byte-aligned structure passed by value both ways. */
-#include <pthread.h>
-#include <stdatomic.h>
-#include <stdio.h>
+int printf(const char *, ...);
+typedef unsigned long pthread_t;
+int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
+int pthread_join(pthread_t, void **);
 
 extern _Thread_local int tls_counter;
 extern _Thread_local long tls_zero;
@@ -37,7 +38,7 @@ int main(void) {
         pthread_join(threads[i], 0);
     for (int i = 0; i < 4; i++)
         printf("thread %d: %d\n", i, args[i]);
-    printf("main: %d %ld total %d\n", tls_counter, tls_zero, atomic_load(&shared_total));
+    printf("main: %d %ld total %d\n", tls_counter, tls_zero, shared_total);
     printf("bump in main: %d\n", bump(7));
     struct Wide w = {1, {2, 3, 4, 5, 6}};
     printf("wide %ld %ld\n", wide_sum(10, w, 20), wide_pass(w));

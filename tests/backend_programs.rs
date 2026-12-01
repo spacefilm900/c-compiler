@@ -172,6 +172,11 @@ fn object(file: &str, own: bool, out: &Path) {
 /// and by the oracle in all four combinations must print the same, so a
 /// mistake cannot cancel out between two halves built the same way.
 fn check_mixed(def: &str, user: &str) {
+    check_mixed_with(def, user, &[]);
+}
+
+/// [`check_mixed`] with `extra` options on each link line.
+fn check_mixed_with(def: &str, user: &str, extra: &[&str]) {
     if !supported() {
         return;
     }
@@ -189,6 +194,7 @@ fn check_mixed(def: &str, user: &str) {
             .arg("-o")
             .arg(&exe)
             .arg("-lm")
+            .args(extra)
             .status()
             .expect("run cc");
         assert!(status.success(), "link failed");
@@ -234,7 +240,8 @@ fn m5_misc() {
 /// 32-byte-aligned structure by value.
 #[test]
 fn m5_tls_both_ways() {
-    check_mixed("m5_tls_def.c", "m5_tls_use.c");
+    // libpthread is a separate library before glibc 2.34.
+    check_mixed_with("m5_tls_def.c", "m5_tls_use.c", &["-pthread"]);
 }
 
 /// Milestone M5: hcc's own `<threads.h>` runtime (lib/threads.c, which a C

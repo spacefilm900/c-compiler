@@ -501,6 +501,45 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// A volatile `llvm.memcpy`, `llvm.memmove` or `llvm.memset` as `rep
+    /// movsb` or `rep stosb` (Intel SDM vol. 2). `memmove` copies backwards,
+    /// with the direction flag set and then cleared again (psABI 3.2.1
+    /// requires it clear at calls and returns), when the destination
+    /// starts inside the source.
+    fn volatile_mem(&mut self, base: &str, args: &[(Ty, ArgAttrs, Val)]) -> Result<(), String> {
+        self.load(&Ty::Ptr, &args[0].2, Reg::Di)?;
+        let (len_ty, _, len) = &args[2];
+        self.load(len_ty, len, Reg::Cx)?;
+        self.zero_extend64(len_ty, Reg::Cx)?;
+        if base == "memset" {
+            self.load(&args[1].0, &args[1].2, Reg::Ax)?;
+            self.ins("rep stosb");
+            return Ok(());
+        }
+        self.load(&Ty::Ptr, &args[1].2, Reg::Si)?;
+        if base == "memcpy" {
+            self.ins("rep movsb");
+            return Ok(());
+        }
+        let (forward, done) = (self.label(), self.label());
+        // Backwards only when src < dst < src + n.
+        self.ins("cmpq %rsi, %rdi");
+        self.ins(&format!("jbe {forward}"));
+        self.ins("leaq (%rsi,%rcx), %rax");
+        self.ins("cmpq %rax, %rdi");
+        self.ins(&format!("jae {forward}"));
+        self.ins("leaq -1(%rsi,%rcx), %rsi");
+        self.ins("leaq -1(%rdi,%rcx), %rdi");
+        self.ins("std");
+        self.ins("rep movsb");
+        self.ins("cld");
+        self.ins(&format!("jmp {done}"));
+        self.line(&format!("{forward}:"));
+        self.ins("rep movsb");
+        self.line(&format!("{done}:"));
+        Ok(())
+    }
+
     /// `llvm.memcpy`, `llvm.memmove` and `llvm.memset` become calls to
     /// the C library functions of the same name; `llvm.va_start`,
     /// `llvm.va_end` and `llvm.va_copy` work on the `va_list` in place;
@@ -545,9 +584,13 @@ impl Gen<'_> {
             _ => "",
         };
         match base {
-            // A volatile copy calls the C library too: every byte is still
-            // read and written exactly once.
             "memcpy" | "memmove" | "memset" if args.len() == 4 && def.is_none() => {
+                if args[3].2 != Val::Int(0) {
+                    // A volatile operation may not call code in this
+                    // module (LLVM Language Reference, `llvm.memcpy`),
+                    // which may define `memcpy` itself: copy inline.
+                    return self.volatile_mem(base, args);
+                }
                 for ((ty, _, val), reg) in args[..3].iter().zip(ARG_REGS) {
                     let (bytes, _) = width(ty)?;
                     self.load(ty, val, reg)?;

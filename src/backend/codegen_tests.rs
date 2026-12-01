@@ -559,7 +559,8 @@ fn sections_aliases_constructors_and_narrow_addresses() {
          @a = alias i32, ptr @g\n@fa = internal alias i8, ptr @f\n\
          define void @f() section \"my_text\" {\nentry:\n  ret void\n}\n");
     for want in [
-        "\t.section\tmy_data,\"aw\",@progbits\n",
+        // @g is in llvm.used, so its section is retained.
+        "\t.section\tmy_data,\"awR\",@progbits\n",
         "\t.section\t.rodata.mine,\"a\",@progbits\n",
         "\t.long\tg\n",
         "\t.section\tmy_text,\"ax\",@progbits\n",
@@ -676,4 +677,55 @@ fn block_local_values_share_one_region() {
         "{text}"
     );
     assert_eq!(text.matches("movq %rax, -24(%rbp)").count(), 2, "{text}");
+}
+
+#[test]
+fn review_fixes_for_m5_sections_used_and_volatile_copies() {
+    // A writable global makes its whole named section writable, whichever
+    // comes first; a symbol in llvm.used gets a retained section of its own.
+    let text = asm("@c = constant i32 1, section \"shared\", align 4\n\
+         @g = global i32 0, section \"shared\", align 4\n\
+         @u = internal global i32 3, align 4\n@z = global i32 0, align 4\n\
+         @llvm.used = appending global [3 x ptr] [ptr @u, ptr @z, ptr @f], section \"llvm.metadata\"\n\
+         define void @f() {\nentry:\n  ret void\n}\n");
+    assert_eq!(
+        text.matches("\t.section\tshared,\"aw\",@progbits\n")
+            .count(),
+        2,
+        "{text}"
+    );
+    for want in [
+        "\t.section\t.data.u,\"awR\",@progbits\n",
+        "\t.section\t.bss.z,\"awR\",@nobits\n",
+        "\t.section\t.text.f,\"axR\",@progbits\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // A volatile copy never calls a function the module may define.
+    let text = asm("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n\
+         declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n\
+         define void @memmove(ptr %d, ptr %s, i64 %n) {\nentry:\n  \
+         call void @llvm.memmove.p0.p0.i64(ptr %d, ptr %s, i64 %n, i1 true)\n  \
+         call void @llvm.memset.p0.i64(ptr %d, i8 7, i64 %n, i1 true)\n  ret void\n}\n");
+    assert!(!text.contains("call "), "{text}");
+    for want in [
+        "cmpq %rsi, %rdi\n\tjbe ",
+        "leaq -1(%rsi,%rcx), %rsi\n\tleaq -1(%rdi,%rcx), %rdi\n\tstd\n\trep movsb\n\tcld\n",
+        "rep stosb\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // Clobbers of the frame registers' byte names and unknown names are
+    // rejected; caller-saved ones are accepted.
+    for (clobber, want) in [
+        ("bpl", "inline asm that clobbers %bpl"),
+        ("spl", "inline asm that clobbers %spl"),
+        ("not_a_register", "the unknown clobber 'not_a_register'"),
+    ] {
+        let err = error(&format!(
+            "define void @f() {{\nentry:\n  call void asm sideeffect \"\", \"~{{{clobber}}}\"()\n  ret void\n}}\n"
+        ));
+        assert!(err.contains(want), "{err}");
+    }
+    asm("define void @f() {\nentry:\n  call void asm sideeffect \"\", \"~{rax},~{r8d},~{xmm15},~{st(7)},~{cc}\"()\n  ret void\n}\n");
 }

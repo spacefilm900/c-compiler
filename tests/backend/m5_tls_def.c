@@ -3,7 +3,6 @@
    counter, and functions taking and returning a structure aligned to 32
    bytes by value (the caller aligns its argument area). Built by the own
    back end and by cc, linked with m5_tls_use.c all four ways. */
-#include <stdatomic.h>
 
 _Thread_local int tls_counter = 100;
 _Thread_local long tls_zero;
@@ -19,7 +18,7 @@ int bump(int by) {
     tls_counter += by;
     tls_zero += 1;
     tls_hidden *= 2;
-    atomic_fetch_add(&shared_total, by);
+    shared_total += by;
     return tls_counter + (int)tls_zero + tls_hidden;
 }
 

@@ -9,7 +9,9 @@
 //! (`.set`) and the constructor and destructor tables (`.init_array` and
 //! `.fini_array`, with the priority in the section name as the GNU linker
 //! sorts them). A function with a `section` attribute goes in that
-//! section. `llvm.used` needs nothing: this back end drops no symbol.
+//! section. A function in `llvm.used` goes in a retained section of its
+//! own (`.text.NAME`, flag `R`), as do such globals ([`super::data`]), so
+//! a `--gc-sections` link keeps them; this back end itself drops nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -62,6 +64,8 @@ pub fn module(module: &Module) -> Result<String, String> {
             );
         }
     }
+    let used: HashSet<String> = module.used.iter().cloned().collect();
+    let sections = section_flags(module, &used);
     let info = ModuleInfo {
         local,
         types: module.types.clone(),
@@ -88,11 +92,17 @@ pub fn module(module: &Module) -> Result<String, String> {
             isel::function(func, index, &info).map_err(|e| format!("@{}: {e}", func.name))?;
         match &func.section {
             Some(name) => {
+                let retain = sections.get(name).is_some_and(|&(_, r)| r);
+                let flags = if retain { "axR" } else { "ax" };
                 let _ = writeln!(
                     out,
-                    "\n\t.section\t{},\"ax\",@progbits",
+                    "\n\t.section\t{},\"{flags}\",@progbits",
                     section_name(name)?
                 );
+            }
+            None if used.contains(&func.name) => {
+                let name = section_name(&format!(".text.{}", func.name))?;
+                let _ = writeln!(out, "\n\t.section\t{name},\"axR\",@progbits");
             }
             None => {
                 let _ = writeln!(out, "\n\t.text");
@@ -113,8 +123,13 @@ pub fn module(module: &Module) -> Result<String, String> {
         out.push_str(&body);
         let _ = writeln!(out, "\t.size\t{sym}, .-{sym}");
     }
+    let ctx = data::Context {
+        block_labels: &info.block_labels,
+        sections: &sections,
+        used: &used,
+    };
     for global in &module.globals {
-        data::global(&mut out, global, &info.block_labels)?;
+        data::global(&mut out, global, &ctx)?;
     }
     for alias in &module.aliases {
         alias_directives(&mut out, module, alias)?;
@@ -147,6 +162,29 @@ pub fn module(module: &Module) -> Result<String, String> {
 /// unit's calls reach directly, as inlining it everywhere would.
 fn local_copy(func: &Function) -> bool {
     func.linkage == Linkage::AvailableExternally && func.attrs.iter().any(|a| a == "alwaysinline")
+}
+
+/// The flags of each named section, `(writable, retained)`: writable if
+/// any global in it may be written (a variable, or a constant holding
+/// addresses the dynamic loader fills in), retained if any function or
+/// global in it is in `llvm.used`. The first `.section` directive for a
+/// name fixes its flags, so every directive for it uses these.
+fn section_flags(module: &Module, used: &HashSet<String>) -> HashMap<String, (bool, bool)> {
+    let mut sections: HashMap<String, (bool, bool)> = HashMap::new();
+    for global in &module.globals {
+        let (Some(name), Some(data)) = (&global.section, &global.init) else {
+            continue;
+        };
+        let entry = sections.entry(name.clone()).or_default();
+        entry.0 |= !(global.constant && data.relocs.is_empty());
+        entry.1 |= used.contains(&global.name);
+    }
+    for func in &module.funcs {
+        if let (Some(name), false) = (&func.section, func.is_declaration()) {
+            sections.entry(name.clone()).or_default().1 |= used.contains(&func.name);
+        }
+    }
+    sections
 }
 
 /// `.set alias, target+offset`, with the alias's binding and the type of

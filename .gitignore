@@ -6,7 +6,7 @@ __pycache__/
 tests/external/wacc/
 tests/external/csmith
 tests/external/onetrueawk/
-tests/external/gcc-torture/
+tests/external/gcc-torture
 tests/external/awk-posix-challenge/
 tests/external/awk-volume-tests/
 tests/external/awk-results/
@@ -16,8 +16,8 @@ reports/perf.json
 platform.info
 tests/external/doomgeneric/
 tests/external/freedoom/
-tests/external/lua/
+tests/external/lua
 tests/external/quickjs/
 
-tests/external/sqlite/
+tests/external/sqlite
 tests/external/zlib/

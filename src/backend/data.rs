@@ -12,9 +12,14 @@
 //! a block address is the block's local label. A thread-local variable
 //! goes in `.tdata` or, when zero, `.tbss` (the ELF thread-local storage
 //! specification), and a global with a `section` attribute in that
-//! section, writable unless it is a constant without addresses.
+//! section, writable unless every global in it is a constant without
+//! addresses (the first `.section` directive fixes a section's flags). A
+//! global listed in `llvm.used`, which the linker must keep even if
+//! nothing refers to it (LLVM Language Reference), goes in a section of
+//! its own, `.data.NAME` and the like, with the `R` flag
+//! (`SHF_GNU_RETAIN`), so a `--gc-sections` link keeps it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::bir::*;
@@ -23,11 +28,18 @@ use super::isel::symbol;
 
 /// The directives for one global: nothing for an ordinary external
 /// declaration, `.weak` for an `extern_weak` one.
-pub fn global(
-    out: &mut String,
-    global: &Global,
-    block_labels: &HashMap<(String, String), String>,
-) -> Result<(), String> {
+/// What the data directives need to know about the rest of the module.
+pub struct Context<'a> {
+    pub block_labels: &'a HashMap<(String, String), String>,
+    /// The flags of each named section: `(writable, retained)`, from all
+    /// the functions and globals in it.
+    pub sections: &'a HashMap<String, (bool, bool)>,
+    /// Symbols in `llvm.used`.
+    pub used: &'a HashSet<String>,
+}
+
+pub fn global(out: &mut String, global: &Global, ctx: &Context) -> Result<(), String> {
+    let block_labels = ctx.block_labels;
     let sym = symbol(&global.name)?;
     let Some(data) = &global.init else {
         if global.linkage == Linkage::ExternWeak {
@@ -49,15 +61,34 @@ pub fn global(
     }
     let zero = data.relocs.is_empty() && data.bytes.iter().all(|&b| b == 0);
     let section = if let Some(name) = &global.section {
-        let flags = match (
-            global.thread_local,
-            global.constant && data.relocs.is_empty(),
-        ) {
-            (true, _) => "awT",
-            (false, true) => "a",
-            (false, false) => "aw",
-        };
+        let (writable, retain) = ctx.sections.get(name).copied().unwrap_or((true, false));
+        let flags = format!(
+            "a{}{}{}",
+            if writable || global.thread_local {
+                "w"
+            } else {
+                ""
+            },
+            if global.thread_local { "T" } else { "" },
+            if retain { "R" } else { "" }
+        );
         format!("\t.section\t{},\"{flags}\",@progbits", section_name(name)?)
+    } else if ctx.used.contains(&global.name) {
+        let (prefix, flags, kind) = if global.thread_local && zero {
+            (".tbss", "awTR", "@nobits")
+        } else if global.thread_local {
+            (".tdata", "awTR", "@progbits")
+        } else if global.constant && data.relocs.is_empty() {
+            (".rodata", "aR", "@progbits")
+        } else if global.constant {
+            (".data.rel.ro", "awR", "@progbits")
+        } else if zero {
+            (".bss", "awR", "@nobits")
+        } else {
+            (".data", "awR", "@progbits")
+        };
+        let name = section_name(&format!("{prefix}.{}", global.name))?;
+        format!("\t.section\t{name},\"{flags}\",{kind}")
     } else if global.thread_local && zero {
         "\t.section\t.tbss,\"awT\",@nobits".into()
     } else if global.thread_local {

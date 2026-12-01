@@ -2,13 +2,14 @@
    point. Variable-length arrays in a loop (fresh stack each time, given
    back by the scope's stack restore), allocas aligned beyond 16 bytes,
    computed goto through a static table, GNU bit builtins, fabs, the frame
-   and return address, C11 atomics, basic asm with a callee-saved clobber,
-   constructors and destructors with priorities, a weak
-   definition, and data and code in named sections. */
-#include <stdatomic.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
+   and return address, operators on _Atomic objects (atomic read-modify-
+   write, loads and stores), basic asm with callee-saved clobbers,
+   constructors and destructors with priorities, a weak definition, and
+   data and code in named sections. The atomic library operations of
+   <stdatomic.h> are in the harness (tests/156_atomic.c and others). */
+int printf(const char *, ...);
+int puts(const char *);
+void *memset(void *, int, unsigned long);
 
 static int sum_vla(int n) {
     int total = 0;
@@ -32,7 +33,7 @@ static int aligned_ok(void) {
     _Alignas(128) char c[n];
     a[0] = 1;
     c[0] = 2;
-    return ((uintptr_t)a % 64 == 0) + ((uintptr_t)&b % 32 == 0) + ((uintptr_t)c % 128 == 0) +
+    return ((unsigned long)a % 64 == 0) + ((unsigned long)&b % 32 == 0) + ((unsigned long)c % 128 == 0) +
            a[0] + c[0] + b;
 }
 
@@ -68,23 +69,17 @@ static void bits(void) {
 static void atomics(void) {
     _Atomic int a = 10;
     _Atomic long b = 1;
-    _Atomic(char) c = 'a';
-    int old1 = atomic_fetch_add(&a, 5);
-    int old2 = atomic_fetch_sub_explicit(&a, 3, memory_order_relaxed);
-    int old3 = atomic_fetch_or(&a, 0x100);
-    int old4 = atomic_fetch_and(&a, 0x10f);
-    int old5 = atomic_fetch_xor(&a, 1);
-    long old6 = atomic_exchange(&b, 42);
-    char old7 = atomic_exchange(&c, 'z');
-    int expected = 0;
-    _Bool ok1 = atomic_compare_exchange_strong(&a, &expected, 7);
-    int expected2 = atomic_load(&a);
-    _Bool ok2 = atomic_compare_exchange_weak(&a, &expected2, 99);
-    atomic_store_explicit(&b, atomic_load_explicit(&b, memory_order_acquire) + 1, memory_order_release);
-    atomic_thread_fence(memory_order_seq_cst);
-    atomic_signal_fence(memory_order_acquire);
-    printf("atomic %d %d %d %d %d %ld %c %d %d %d %d %ld %c\n", old1, old2, old3, old4, old5, old6,
-           old7, ok1, expected, ok2, atomic_load(&a), atomic_load(&b), atomic_load(&c));
+    _Atomic char c = 'a';
+    a += 5;
+    a -= 3;
+    a |= 0x100;
+    a &= 0x10f;
+    a ^= 1;
+    int pre = ++a;
+    int post = a--;
+    b = b * 42;
+    c = 'z';
+    printf("atomic %d %d %d %ld %c\n", pre, post, a, b, c);
 }
 
 static int asm_clobbers(int x) {
