@@ -118,6 +118,15 @@ fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assi
             gp += 2;
             continue;
         }
+        if *ty == Ty::Int(128) {
+            // As LLVM lowers it (and so hcc's LLVM path and Clang): an
+            // `i128` that no longer fits in registers also uses up the
+            // last one, so later integer arguments go on the stack too.
+            // GCC still gives a later argument that register (psABI
+            // 3.2.3); see STATUS.md, M4, and abi_fuzz.py's
+            // only_last_int128.
+            gp = ARG_REGS.len();
+        }
         if is_pair(ty) {
             stack = align_up(stack, 16);
             places.push(Place::Stack16(stack));

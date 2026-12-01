@@ -71,16 +71,16 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
         Ok(-(used as i64))
     };
     let mut slot = vec![None; func.vreg_types.len()];
-    // A 16-byte value (`i128`, `x86_fp80`) has a 16-byte slot.
-    let value_size = |ty: &Ty| {
-        if matches!(ty, Ty::F80 | Ty::Int(128)) {
-            16
-        } else {
-            8
-        }
+    // A 16-byte value (`i128`, `x86_fp80`) has a 16-byte slot, an `i256`
+    // (overflow checks on 128-bit operands) a 32-byte one.
+    let value_size = |ty: &Ty| match ty {
+        Ty::F80 | Ty::Int(128) => 16,
+        Ty::Int(256) => 32,
+        _ => 8,
     };
     for param in &func.params {
-        slot[param.reg.0 as usize] = Some(take(value_size(&param.ty), value_size(&param.ty))?);
+        let size = value_size(&param.ty);
+        slot[param.reg.0 as usize] = Some(take(size, size.min(16))?);
     }
     let mut phi_in = HashMap::new();
     let mut alloca = HashMap::new();
@@ -102,11 +102,11 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
             } else {
                 value_size(ty)
             };
-            let align = if is_aggregate(ty) { 8 } else { size };
+            let align = if is_aggregate(ty) { 8 } else { size.min(16) };
             slot[def.0 as usize] = Some(take(size, align)?);
             match &inst.op {
                 Op::Phi { ty, .. } => {
-                    phi_in.insert(def, take(value_size(ty), value_size(ty))?);
+                    phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
                 }
                 Op::Alloca {
                     size,

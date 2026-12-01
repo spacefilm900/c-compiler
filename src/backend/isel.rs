@@ -579,6 +579,7 @@ impl Gen<'_> {
                 self.fbin(def, *op, ty, a, b)?
             }
             Op::Bin { op, ty, a, b } if *ty == Ty::Int(128) => self.wbin(def, *op, a, b)?,
+            Op::Bin { op, ty, a, b } if *ty == Ty::Int(256) => self.qbin(def, *op, a, b)?,
             Op::Bin { op, ty, a, b } => {
                 let (bytes, is_bool) = width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
@@ -602,6 +603,7 @@ impl Gen<'_> {
                 }
             }
             Op::ICmp { pred, ty, a, b } if *ty == Ty::Int(128) => self.wcmp(def, pred, a, b)?,
+            Op::ICmp { pred, ty, a, b } if *ty == Ty::Int(256) => self.qcmp(def, pred, a, b)?,
             Op::ICmp { pred, ty, a, b } => {
                 let (bytes, is_bool) = width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
@@ -633,6 +635,9 @@ impl Gen<'_> {
                     || matches!(to, Ty::Vector(..)) =>
             {
                 self.fcast(def, *op, from, a, to)?
+            }
+            Op::Cast { op, from, a, to } if *from == Ty::Int(256) || *to == Ty::Int(256) => {
+                self.qcast(def, *op, from, a, to)?
             }
             Op::Cast { op, from, a, to } if is_pair(from) || is_pair(to) => {
                 self.wcast(def, *op, from, a, to)?
