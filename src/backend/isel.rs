@@ -926,7 +926,7 @@ impl Gen<'_> {
                     Reg::Dx
                 })
             }
-            _ => Err("floating point is not supported yet (milestone M4)".into()),
+            _ => Err("a floating-point operation on integers".into()),
         }
     }
 
@@ -961,7 +961,7 @@ impl Gen<'_> {
                 }
             }
             CastOp::Trunc => return Err("a truncation to a wider type".into()),
-            _ => return Err("floating point is not supported yet (milestone M4)".into()),
+            _ => return Err("a floating-point conversion on integers".into()),
         }
         Ok(())
     }
