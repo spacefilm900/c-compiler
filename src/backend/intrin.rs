@@ -52,10 +52,8 @@ impl Gen<'_> {
         let mut text = Vec::with_capacity(template.len());
         let mut bytes = template.iter().copied().peekable();
         while let Some(b) = bytes.next() {
-            if b == b'$' {
-                if bytes.next_if_eq(&b'$').is_none() {
-                    return Err("inline asm with operands".into());
-                }
+            if b == b'$' && bytes.next_if_eq(&b'$').is_none() {
+                return Err("inline asm with operands".into());
             }
             text.push(b);
         }

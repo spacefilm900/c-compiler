@@ -1,7 +1,14 @@
 //! Stack frame layout for the spill-everything baseline
 //! (docs/BACKEND_DESIGN.md, sections 6 and 7).
 //!
-//! Every virtual register gets its own 8-byte slot below `%rbp`, every
+//! Every virtual register gets an 8-byte slot below `%rbp` (16 or 32
+//! bytes for the wide types, its own size for an aggregate). A value read
+//! only in the block that defines it (most of the temporaries of `-O0`
+//! IR; a `phi` operand counts as read at the end of its incoming block,
+//! where the edge copy runs) has its slot in a region shared by all
+//! blocks, whose offsets start again in each block, so the frame holds
+//! the largest block's temporaries rather than the whole function's.
+//! Every other value has a slot of its own. Every
 //! `phi` a second "incoming" slot that its predecessors write (so that the
 //! copies on an edge never read a value another copy on the same edge has
 //! already overwritten), and every fixed-size `alloca` its own area with
@@ -91,6 +98,9 @@ pub fn plan(
         Ok(-(used as i64))
     };
     let mut slot = vec![None; func.vreg_types.len()];
+    let local = block_local(func);
+    // Block-local values: (block, value, size, alignment), placed last.
+    let mut shared: Vec<(usize, VReg, u64, u64)> = Vec::new();
     // A 16-byte value (`i128`, `x86_fp80`) has a 16-byte slot, an `i256`
     // (overflow checks on 128-bit operands) a 32-byte one.
     let value_size = |ty: &Ty| match ty {
@@ -123,7 +133,11 @@ pub fn plan(
                 value_size(ty)
             };
             let align = if is_aggregate(ty) { 8 } else { size.min(16) };
-            slot[def.0 as usize] = Some(take(size, align)?);
+            if local[def.0 as usize] {
+                shared.push((index, def, size, align));
+            } else {
+                slot[def.0 as usize] = Some(take(size, align)?);
+            }
             match &inst.op {
                 Op::Phi { ty, .. } => {
                     phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
@@ -180,6 +194,25 @@ pub fn plan(
     } else {
         None
     };
+    // The shared region, 16-byte aligned so every slot in it keeps its
+    // alignment; each block's values are placed from its top again.
+    let base = used.div_ceil(16) * 16;
+    let mut region = 0u64;
+    let mut block = usize::MAX;
+    let mut at = 0u64;
+    for (index, def, size, align) in shared {
+        if index != block {
+            (block, at) = (index, 0);
+        }
+        at = (at + size).div_ceil(align) * align;
+        region = region.max(at);
+        let end = base
+            .checked_add(at)
+            .filter(|&end| end <= MAX_FRAME)
+            .ok_or_else(too_big)?;
+        slot[def.0 as usize] = Some(-(end as i64));
+    }
+    let used = base + region;
     let size = used.div_ceil(16) * 16;
     if size > MAX_FRAME {
         return Err(too_big());
@@ -194,6 +227,51 @@ pub fn plan(
         sp_save,
         size,
     })
+}
+
+/// For each virtual register, whether every read of it is in the block
+/// that defines it (a `phi` operand is read in its incoming block).
+/// Parameters and values never defined are not block-local.
+fn block_local(func: &Function) -> Vec<bool> {
+    let n = func.vreg_types.len();
+    let mut home = vec![usize::MAX; n];
+    for (index, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(def) = inst.def {
+                home[def.0 as usize] = index;
+            }
+        }
+    }
+    let mut local: Vec<bool> = home.iter().map(|&h| h != usize::MAX).collect();
+    let mut read = |val: &Val, index: usize| {
+        if let Val::Reg(r) = val {
+            if let Some(h) = home.get(r.0 as usize) {
+                if *h != index {
+                    local[r.0 as usize] = false;
+                }
+            }
+        }
+    };
+    for (index, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, from) in incoming {
+                        read(val, from.0 as usize);
+                    }
+                }
+                op => {
+                    for val in op_uses(op) {
+                        read(val, index);
+                    }
+                }
+            }
+        }
+        for val in term_uses(&block.term) {
+            read(val, index);
+        }
+    }
+    local
 }
 
 /// Whether any value, operand or result of `func` is floating point.

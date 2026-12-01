@@ -36,10 +36,14 @@ fn frames_are_16_byte_multiples_and_allocas_aligned() {
         "define i32 @f(i32 %a) {\nentry:\n  %p = alloca [3 x i8], align 1\n  %q = alloca i64, align 8\n  \
          %r = alloca [2 x i64], align 16\n  ret i32 %a\n}\n",
     );
-    // Slots: a, p, q, r (8 bytes each) = 32, then 3 bytes, 8 aligned to
-    // 8 (at 48), 16 aligned to 16 (at 64).
-    assert!(text.contains("subq $64, %rsp"), "{text}");
-    assert!(text.contains("leaq -64(%rbp), %rax"), "{text}");
+    // The parameter's slot (8), then 3 bytes (at 11), 8 aligned to 8 (at
+    // 24), 16 aligned to 16 (at 48); then the region shared by values
+    // read only in their own block (p, q, r: 24 bytes from 48), 80 in all.
+    assert!(text.contains("subq $80, %rsp"), "{text}");
+    assert!(
+        text.contains("leaq -48(%rbp), %rax\n\tmovq %rax, -72(%rbp)"),
+        "{text}"
+    );
     assert!(text.contains("movl %edi, -8(%rbp)"), "{text}");
 }
 
@@ -244,7 +248,7 @@ fn va_start_fills_the_va_list() {
          call void @llvm.va_start(ptr %ap)\n  call void @llvm.va_copy(ptr %cp, ptr %ap)\n  call void @llvm.va_end(ptr %ap)\n  ret i32 %n\n}\n",
     );
     for want in [
-        "\tsubq $256, %rsp\n\tmovq %rdi, -256(%rbp)\n",
+        "\tsubq $272, %rsp\n\tmovq %rdi, -256(%rbp)\n",
         "\tmovq %r9, -216(%rbp)\n\ttestb %al, %al\n\tje .LBB3_va\n\tmovaps %xmm0, -208(%rbp)\n",
         // Two named registers used, no stack arguments.
         "movl $16, (%rcx)\n\tmovl $48, 4(%rcx)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 8(%rcx)\n\tleaq -256(%rbp), %rax\n\tmovq %rax, 16(%rcx)",
@@ -347,9 +351,9 @@ fn sse_arithmetic_comparisons_and_the_float_abi() {
         "ucomisd %xmm1, %xmm0\n\tseta %al",
         "btcq $63, %rax",
         // A variadic call counts its vector registers in %al.
-        "movsd -72(%rbp), %xmm0\n\tmovq -24(%rbp), %rdi\n\tmovl $1, %eax\n\tcall printf@PLT",
+        "movsd -112(%rbp), %xmm0\n\tmovq -24(%rbp), %rdi\n\tmovl $1, %eax\n\tcall printf@PLT",
         // The result comes back in %xmm0.
-        "movsd -40(%rbp), %xmm0\n\tleave\n\tret",
+        "movsd -80(%rbp), %xmm0\n\tleave\n\tret",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
@@ -395,7 +399,7 @@ fn x87_results_and_i128_pairs() {
         // i128 parameters take two registers each.
         "movq %rdi, -16(%rbp)\n\tmovq %rsi, -8(%rbp)\n\tmovq %rdx, -32(%rbp)\n\tmovq %rcx, -24(%rbp)",
         // A result goes to its slot; an unnamed one is still popped.
-        "call g@PLT\n\tfstpt -48(%rbp)",
+        "call g@PLT\n\tfstpt -80(%rbp)",
         "call g@PLT\n\tfstp %st(0)",
         "addq %r8, %rax\n\tadcq %r9, %rdx",
         "mulq %r8\n\taddq %rcx, %rdx",
@@ -405,7 +409,7 @@ fn x87_results_and_i128_pairs() {
         // the next argument (as LLVM does).
         "movq %rax, 0(%rsp)\n\tmovq %rdx, 8(%rsp)",
         "movq $7, %rax\n\tmovq %rax, 16(%rsp)",
-        "fldt -48(%rbp)\n\tleave\n\tret",
+        "fldt -80(%rbp)\n\tleave\n\tret",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
@@ -655,4 +659,21 @@ fn an_over_aligned_byval_argument_realigns_the_call() {
         text.contains("call g@PLT\n\tmovq -16(%rbp), %rsp\n"),
         "{text}"
     );
+}
+
+#[test]
+fn block_local_values_share_one_region() {
+    // %x and %y are read only in their own blocks and share an offset;
+    // %k is read in another block and keeps a slot of its own.
+    let text = asm("define i64 @f(i64 %a) {\nentry:\n  %k = add i64 %a, 1\n  %x = add i64 %a, 2\n  \
+         %c = icmp eq i64 %x, 0\n  br i1 %c, label %b1, label %b2\nb1:\n  %y = mul i64 %k, 3\n  ret i64 %y\n\
+         b2:\n  ret i64 %k\n}\n");
+    // Slots: a at 8, k at 16; shared from 16: x at 24, c at 32 in entry,
+    // y at 24 in b1.
+    assert!(text.contains("subq $32, %rsp"), "{text}");
+    assert!(
+        text.contains("addq %rcx, %rax\n\tmovq %rax, -16(%rbp)"),
+        "{text}"
+    );
+    assert_eq!(text.matches("movq %rax, -24(%rbp)").count(), 2, "{text}");
 }
