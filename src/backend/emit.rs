@@ -5,11 +5,15 @@
 //! internal), `.p2align 4` and `.type f, @function`, and closed by
 //! `.size f, .-f`. The file ends with an empty `.note.GNU-stack` section so
 //! the program's stack is not made executable. Global variables and
-//! string constants follow the functions ([`super::data`]); aliases and
-//! constructor tables are milestone M5 and are rejected with a message
-//! naming them.
+//! string constants follow the functions ([`super::data`]), then aliases
+//! (`.set`) and the constructor and destructor tables (`.init_array` and
+//! `.fini_array`, with the priority in the section name as the GNU linker
+//! sorts them). A function with a `section` attribute goes in that
+//! section. A function in `llvm.used` goes in a retained section of its
+//! own (`.text.NAME`, flag `R`), as do such globals ([`super::data`]), so
+//! a `--gc-sections` link keeps them; this back end itself drops nothing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::bir::*;
@@ -17,15 +21,6 @@ use super::data;
 use super::isel::{self, symbol, ModuleInfo};
 
 pub fn module(module: &Module) -> Result<String, String> {
-    if !module.aliases.is_empty() || !module.ctors.is_empty() || !module.dtors.is_empty() {
-        return Err(
-            "aliases and constructor or destructor tables are not supported yet (milestone M5)"
-                .into(),
-        );
-    }
-    if !module.used.is_empty() {
-        return Err("llvm.used is not supported yet (milestone M5)".into());
-    }
     let local: HashSet<String> = module
         .funcs
         .iter()
@@ -46,22 +41,56 @@ pub fn module(module: &Module) -> Result<String, String> {
                 })
                 .map(|g| g.name.clone()),
         )
+        .chain(
+            module
+                .aliases
+                .iter()
+                .filter(|a| matches!(a.linkage, Linkage::Internal | Linkage::Private))
+                .map(|a| a.name.clone()),
+        )
         .collect();
+    let mut thread_locals: HashSet<String> = module
+        .globals
+        .iter()
+        .filter(|g| g.thread_local)
+        .map(|g| g.name.clone())
+        .collect();
+    // An alias of a thread-local variable (or of such an alias) is itself
+    // a TLS symbol: only TLS relocations may refer to it (ELF TLS
+    // specification), so it is addressed the same way.
+    loop {
+        let before = thread_locals.len();
+        for alias in &module.aliases {
+            if thread_locals.contains(&alias.target) {
+                thread_locals.insert(alias.name.clone());
+            }
+        }
+        if thread_locals.len() == before {
+            break;
+        }
+    }
+    let mut block_labels = HashMap::new();
+    for (index, func) in module.funcs.iter().enumerate() {
+        for (b, block) in func.blocks.iter().enumerate() {
+            block_labels.insert(
+                (func.name.clone(), block.name.clone()),
+                format!(".LBB{index}_{b}"),
+            );
+        }
+    }
+    let used: HashSet<String> = module.used.iter().cloned().collect();
+    let sections = section_flags(module, &used)?;
     let info = ModuleInfo {
         local,
         types: module.types.clone(),
+        thread_locals,
+        block_labels,
     };
     let mut out = String::new();
     if let Some(name) = &module.source_filename {
         let _ = writeln!(out, "\t.file\t{}", quote(name));
     }
     for (index, func) in module.funcs.iter().enumerate() {
-        if func.section.is_some() {
-            return Err(format!(
-                "@{}: functions in a named section are not supported yet (milestone M5)",
-                func.name
-            ));
-        }
         let sym = symbol(&func.name)?;
         if func.is_declaration() {
             if func.linkage == Linkage::ExternWeak {
@@ -75,7 +104,24 @@ pub fn module(module: &Module) -> Result<String, String> {
         }
         let body =
             isel::function(func, index, &info).map_err(|e| format!("@{}: {e}", func.name))?;
-        let _ = writeln!(out, "\n\t.text");
+        match &func.section {
+            Some(name) => {
+                let retain = sections.get(name).is_some_and(|&(_, r)| r);
+                let flags = if retain { "axR" } else { "ax" };
+                let _ = writeln!(
+                    out,
+                    "\n\t.section\t{},\"{flags}\",@progbits",
+                    section_name(name)?
+                );
+            }
+            None if used.contains(&func.name) => {
+                let name = section_name(&format!(".text.{}", func.name))?;
+                let _ = writeln!(out, "\n\t.section\t{name},\"axR\",@progbits");
+            }
+            None => {
+                let _ = writeln!(out, "\n\t.text");
+            }
+        }
         match func.linkage {
             Linkage::Internal | Linkage::Private | Linkage::AvailableExternally => {}
             Linkage::Weak => {
@@ -91,8 +137,33 @@ pub fn module(module: &Module) -> Result<String, String> {
         out.push_str(&body);
         let _ = writeln!(out, "\t.size\t{sym}, .-{sym}");
     }
+    let ctx = data::Context {
+        block_labels: &info.block_labels,
+        sections: &sections,
+        used: &used,
+    };
     for global in &module.globals {
-        data::global(&mut out, global)?;
+        data::global(&mut out, global, &ctx)?;
+    }
+    for alias in &module.aliases {
+        alias_directives(&mut out, module, alias)?;
+    }
+    for (list, section, kind) in [
+        (&module.ctors, ".init_array", "@init_array"),
+        (&module.dtors, ".fini_array", "@fini_array"),
+    ] {
+        for entry in list {
+            let name = if entry.priority == 65535 {
+                section.to_string()
+            } else {
+                let priority = u16::try_from(entry.priority)
+                    .map_err(|_| format!("a constructor priority of {}", entry.priority))?;
+                format!("{section}.{priority:05}")
+            };
+            let _ = writeln!(out, "\n\t.section\t{name},\"aw\",{kind}");
+            let _ = writeln!(out, "\t.p2align\t3");
+            let _ = writeln!(out, "\t.quad\t{}", symbol(&entry.func)?);
+        }
     }
     let _ = writeln!(out, "\n\t.section\t.note.GNU-stack,\"\",@progbits");
     Ok(out)
@@ -105,6 +176,91 @@ pub fn module(module: &Module) -> Result<String, String> {
 /// unit's calls reach directly, as inlining it everywhere would.
 fn local_copy(func: &Function) -> bool {
     func.linkage == Linkage::AvailableExternally && func.attrs.iter().any(|a| a == "alwaysinline")
+}
+
+/// The flags of each named section, `(writable, retained)`: writable if
+/// any global in it may be written (a variable, or a constant holding
+/// addresses the dynamic loader fills in), retained if any function or
+/// global in it is in `llvm.used`. The first `.section` directive for a
+/// name fixes its flags, so every directive for it uses these. A section
+/// holding both code and data, or both thread-local and other data, has
+/// no flags that suit all its members, and is rejected.
+fn section_flags(
+    module: &Module,
+    used: &HashSet<String>,
+) -> Result<HashMap<String, (bool, bool)>, String> {
+    let mut sections: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut tls: HashMap<&str, bool> = HashMap::new();
+    for global in &module.globals {
+        let (Some(name), Some(data)) = (&global.section, &global.init) else {
+            continue;
+        };
+        if *tls.entry(name).or_insert(global.thread_local) != global.thread_local {
+            return Err(format!(
+                "section '{name}' holds both thread-local and other variables"
+            ));
+        }
+        let entry = sections.entry(name.clone()).or_default();
+        entry.0 |= !(global.constant && data.relocs.is_empty());
+        entry.1 |= used.contains(&global.name);
+    }
+    for func in &module.funcs {
+        if let (Some(name), false) = (&func.section, func.is_declaration()) {
+            if tls.contains_key(name.as_str()) {
+                return Err(format!("section '{name}' holds both code and data"));
+            }
+            sections.entry(name.clone()).or_default().1 |= used.contains(&func.name);
+        }
+    }
+    Ok(sections)
+}
+
+/// `.set alias, target+offset`, with the alias's binding and the type of
+/// what it names.
+fn alias_directives(out: &mut String, module: &Module, alias: &Alias) -> Result<(), String> {
+    let sym = symbol(&alias.name)?;
+    let _ = writeln!(out);
+    match alias.linkage {
+        Linkage::Internal | Linkage::Private => {}
+        Linkage::Weak | Linkage::ExternWeak => {
+            let _ = writeln!(out, "\t.weak\t{sym}");
+        }
+        _ => {
+            let _ = writeln!(out, "\t.globl\t{sym}");
+        }
+    }
+    let kind = if module.funcs.iter().any(|f| f.name == alias.target) {
+        "@function"
+    } else if module
+        .globals
+        .iter()
+        .any(|g| g.name == alias.target && g.thread_local)
+    {
+        "@tls_object"
+    } else {
+        "@object"
+    };
+    let _ = writeln!(out, "\t.type\t{sym}, {kind}");
+    let target = symbol(&alias.target)?;
+    match alias.offset {
+        0 => writeln!(out, "\t.set\t{sym}, {target}"),
+        o if o > 0 => writeln!(out, "\t.set\t{sym}, {target}+{o}"),
+        o => writeln!(out, "\t.set\t{sym}, {target}{o}"),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// A section name for `.section`: plain if the assembler reads it as one
+/// word, else quoted.
+pub(super) fn section_name(name: &str) -> Result<String, String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'-');
+    if !name.is_empty() && name.bytes().all(plain) {
+        Ok(name.to_string())
+    } else if name.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        Ok(quote(name))
+    } else {
+        Err(format!("the section name '{name}' is not supported"))
+    }
 }
 
 /// A string for the assembler, with octal escapes for anything unusual.

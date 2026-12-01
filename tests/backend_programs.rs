@@ -67,6 +67,12 @@ fn check_program(name: &str) {
 /// Build the program made of `files` (in `tests/backend/`) both ways and
 /// compare the two.
 fn check_units(files: &[&str]) {
+    check_units_with(files, "c11", &[]);
+}
+
+/// [`check_units`] in the C dialect `std`, with `extra` options (such as
+/// libraries) for both builds.
+fn check_units_with(files: &[&str], std: &str, extra: &[&str]) {
     if !supported() {
         return;
     }
@@ -83,10 +89,12 @@ fn check_units(files: &[&str]) {
     let ours = dir.join("ours");
     let reference = dir.join("ref");
     let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .arg(format!("-std={std}"))
         .args(["--backend=own", "--link"])
         .args(&srcs)
         .arg("-o")
         .arg(&ours)
+        .args(extra)
         .output()
         .expect("run hcc");
     assert!(
@@ -95,10 +103,12 @@ fn check_units(files: &[&str]) {
         String::from_utf8_lossy(&build.stderr)
     );
     let oracle = Command::new(cc())
-        .args(["-w", "-std=c11"])
+        .arg("-w")
+        .arg(format!("-std={std}"))
         .args(&srcs)
         .arg("-o")
         .arg(&reference)
+        .args(extra)
         .status()
         .expect("run cc");
     assert!(oracle.success(), "{name}: the oracle failed to build it");
@@ -162,6 +172,11 @@ fn object(file: &str, own: bool, out: &Path) {
 /// and by the oracle in all four combinations must print the same, so a
 /// mistake cannot cancel out between two halves built the same way.
 fn check_mixed(def: &str, user: &str) {
+    check_mixed_with(def, user, &[]);
+}
+
+/// [`check_mixed`] with `extra` options on each link line.
+fn check_mixed_with(def: &str, user: &str, extra: &[&str]) {
     if !supported() {
         return;
     }
@@ -179,6 +194,7 @@ fn check_mixed(def: &str, user: &str) {
             .arg("-o")
             .arg(&exe)
             .arg("-lm")
+            .args(extra)
             .status()
             .expect("run cc");
         assert!(status.success(), "link failed");
@@ -210,6 +226,73 @@ fn m3_abi_both_ways() {
 #[test]
 fn m4_float_both_ways() {
     check_mixed("m4_float_def.c", "m4_float_use.c");
+}
+
+/// Milestone M5: VLAs, over-aligned allocas, computed goto, bit builtins,
+/// atomics, basic asm with clobbers, constructors and destructors, weak
+/// definitions and named sections.
+#[test]
+fn m5_misc() {
+    check_units_with(&["m5_misc.c"], "gnu11", &["-lm"]);
+}
+
+/// Milestone M5: thread-local variables across units and threads, and a
+/// 32-byte-aligned structure by value.
+#[test]
+fn m5_tls_both_ways() {
+    // libpthread is a separate library before glibc 2.34.
+    check_mixed_with("m5_tls_def.c", "m5_tls_use.c", &["-pthread"]);
+}
+
+/// Milestone M5: hcc's own `<threads.h>` runtime (lib/threads.c, which a C
+/// library without `<threads.h>` needs) built by the own back end, forced
+/// on here, against the C library's threads built by the oracle.
+#[test]
+fn m5_threads_runtime() {
+    if !supported() {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let test = root.join("tests/hosted/08_threads.c");
+    let dir = Scratch::new("threads");
+    let (ours, reference) = (dir.join("ours"), dir.join("ref"));
+    let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["--backend=own", "--link", "-D__HCC_THREADS_FORCE_SHIM"])
+        .arg(&test)
+        .arg(root.join("lib/threads.c"))
+        .arg("-o")
+        .arg(&ours)
+        .arg("-pthread")
+        .output()
+        .expect("run hcc");
+    assert!(
+        build.status.success(),
+        "hcc --backend=own failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let symbols = Command::new("nm").arg(&ours).output();
+    if let Ok(symbols) = symbols {
+        let text = String::from_utf8_lossy(&symbols.stdout);
+        assert!(
+            text.lines().any(|l| l.ends_with(" T thrd_create")),
+            "the runtime's thrd_create is not in the program"
+        );
+    }
+    let oracle = Command::new(cc())
+        .args(["-w", "-std=c11", "-pthread"])
+        .arg(&test)
+        .arg("-o")
+        .arg(&reference)
+        .status()
+        .expect("run cc");
+    assert!(oracle.success(), "the oracle failed to build it");
+    let (got, want) = (run(&ours), run(&reference));
+    assert_eq!(got.status.code(), want.status.code(), "exit status");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&want.stdout),
+        "output"
+    );
 }
 
 #[test]

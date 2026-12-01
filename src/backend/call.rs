@@ -55,6 +55,9 @@ struct Assigned {
     /// Integer and vector registers used.
     gp: usize,
     sse: u32,
+    /// The alignment the argument area needs: 16, or more for an
+    /// over-aligned `byval` argument.
+    align: u64,
 }
 
 /// The largest argument area: its size, rounded up to 16 and offset by
@@ -72,6 +75,7 @@ fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assi
     let mut stack = 0u64;
     let mut gp = 0;
     let mut sse = 0;
+    let mut area_align = 16;
     let grow = |stack: &mut u64, size: u64| -> Result<(), String> {
         *stack += size;
         if *stack > MAX_ARGS {
@@ -82,11 +86,15 @@ fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assi
     for (ty, attrs) in args {
         if let Some(size) = attrs.byval {
             let align = attrs.align.unwrap_or(8).max(8);
-            if align > 16 {
+            if !align.is_power_of_two() || align > MAX_BYVAL_ALIGN {
                 return Err(format!(
                     "a byval argument aligned to {align} bytes is not supported"
                 ));
             }
+            // The callee finds an over-aligned object at its alignment, so
+            // the caller aligns the whole area to it (as LLVM's lowering
+            // of the same IR does).
+            area_align = area_align.max(align);
             if size > MAX_ARGS {
                 return Err(too_large());
             }
@@ -147,8 +155,12 @@ fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assi
         stack,
         gp,
         sse,
+        align: area_align,
     })
 }
+
+/// The largest alignment of a `byval` argument.
+pub(super) const MAX_BYVAL_ALIGN: u64 = 4096;
 
 /// Where one element of an aggregate result travels.
 #[derive(Clone, Copy)]
@@ -352,14 +364,29 @@ impl Gen<'_> {
                 return self.intrinsic(intrinsic, def, args);
             }
         }
-        if let Callee::Asm { .. } = callee {
-            return Err("inline asm is not supported yet (milestone M5)".into());
+        if let Callee::Asm {
+            template,
+            constraints,
+        } = callee
+        {
+            if !args.is_empty() || *ret != Ty::Void {
+                return Err("inline asm with operands is not supported".into());
+            }
+            return self.asm(template, constraints);
         }
         let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
         let places = assigned.places;
         let area = align_up(assigned.stack, 16);
+        let realign = assigned.align > 16;
+        if realign {
+            let save = self.frame.sp_save.ok_or("no slot to save %rsp in")?;
+            self.ins(&format!("movq %rsp, {save}(%rbp)"));
+        }
         if area > 0 {
             self.ins(&format!("subq ${area}, %rsp"));
+        }
+        if realign {
+            self.ins(&format!("andq $-{}, %rsp", assigned.align));
         }
         // Stack arguments first: they use %rax, %rcx, %rdx, %rsi and %rdi.
         for ((ty, attrs, val), place) in args.iter().zip(&places) {
@@ -424,7 +451,10 @@ impl Gen<'_> {
             }
             _ => self.ins("call *%r10"),
         }
-        if area > 0 {
+        if realign {
+            let save = self.frame.sp_save.ok_or("no slot to save %rsp in")?;
+            self.ins(&format!("movq {save}(%rbp), %rsp"));
+        } else if area > 0 {
             self.ins(&format!("addq ${area}, %rsp"));
         }
         if *ret == Ty::Void {
@@ -471,9 +501,49 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// A volatile `llvm.memcpy`, `llvm.memmove` or `llvm.memset` as `rep
+    /// movsb` or `rep stosb` (Intel SDM vol. 2). `memmove` copies backwards,
+    /// with the direction flag set and then cleared again (psABI 3.2.1
+    /// requires it clear at calls and returns), when the destination
+    /// starts inside the source.
+    fn volatile_mem(&mut self, base: &str, args: &[(Ty, ArgAttrs, Val)]) -> Result<(), String> {
+        self.load(&Ty::Ptr, &args[0].2, Reg::Di)?;
+        let (len_ty, _, len) = &args[2];
+        self.load(len_ty, len, Reg::Cx)?;
+        self.zero_extend64(len_ty, Reg::Cx)?;
+        if base == "memset" {
+            self.load(&args[1].0, &args[1].2, Reg::Ax)?;
+            self.ins("rep stosb");
+            return Ok(());
+        }
+        self.load(&Ty::Ptr, &args[1].2, Reg::Si)?;
+        if base == "memcpy" {
+            self.ins("rep movsb");
+            return Ok(());
+        }
+        let (forward, done) = (self.label(), self.label());
+        // Backwards only when src < dst < src + n.
+        self.ins("cmpq %rsi, %rdi");
+        self.ins(&format!("jbe {forward}"));
+        self.ins("leaq (%rsi,%rcx), %rax");
+        self.ins("cmpq %rax, %rdi");
+        self.ins(&format!("jae {forward}"));
+        self.ins("leaq -1(%rsi,%rcx), %rsi");
+        self.ins("leaq -1(%rdi,%rcx), %rdi");
+        self.ins("std");
+        self.ins("rep movsb");
+        self.ins("cld");
+        self.ins(&format!("jmp {done}"));
+        self.line(&format!("{forward}:"));
+        self.ins("rep movsb");
+        self.line(&format!("{done}:"));
+        Ok(())
+    }
+
     /// `llvm.memcpy`, `llvm.memmove` and `llvm.memset` become calls to
     /// the C library functions of the same name; `llvm.va_start`,
-    /// `llvm.va_end` and `llvm.va_copy` work on the `va_list` in place.
+    /// `llvm.va_end` and `llvm.va_copy` work on the `va_list` in place;
+    /// the others are in [`super::intrin`] and [`super::stack`].
     fn intrinsic(
         &mut self,
         name: &str,
@@ -516,9 +586,10 @@ impl Gen<'_> {
         match base {
             "memcpy" | "memmove" | "memset" if args.len() == 4 && def.is_none() => {
                 if args[3].2 != Val::Int(0) {
-                    return Err(format!(
-                        "a volatile llvm.{name} is not supported yet (milestone M5)"
-                    ));
+                    // A volatile operation may not call code in this
+                    // module (LLVM Language Reference, `llvm.memcpy`),
+                    // which may define `memcpy` itself: copy inline.
+                    return self.volatile_mem(base, args);
                 }
                 for ((ty, _, val), reg) in args[..3].iter().zip(ARG_REGS) {
                     let (bytes, _) = width(ty)?;
@@ -534,9 +605,9 @@ impl Gen<'_> {
                 self.ins(&format!("call {base}@PLT"));
                 Ok(())
             }
-            _ => Err(format!(
-                "the intrinsic llvm.{name} is not supported yet (milestone M5)"
-            )),
+            _ => self
+                .bit_intrinsic(name, def, args)
+                .unwrap_or_else(|| Err(format!("the intrinsic llvm.{name} is not supported"))),
         }
     }
 }

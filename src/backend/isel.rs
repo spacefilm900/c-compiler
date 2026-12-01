@@ -17,15 +17,19 @@
 //! arithmetic, `select`, `phi`, branches and `switch`, and (since M3)
 //! two-element integer aggregates for `extractvalue`, `insertvalue` and
 //! returns. Calls, parameters and `va_start` follow the calling
-//! convention in [`super::call`]. Anything else is an error naming the
-//! construct, never a guess.
+//! convention in [`super::call`]; floating point and `i128` are in
+//! [`super::fp`] and [`super::wide`] (M4); stack memory, thread-local
+//! addresses, atomics and the remaining intrinsics in [`super::stack`],
+//! [`super::atomic`] and [`super::intrin`] (M5), and `indirectbr` here.
+//! Anything else is an error naming the construct, never a guess.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::bir::*;
 use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
+use super::verify::{op_uses, term_uses};
 
 /// Registers for the first six integer arguments (psABI 3.2.3).
 pub(super) const ARG_REGS: [Reg; 6] = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
@@ -156,6 +160,11 @@ pub struct ModuleInfo {
     pub local: HashSet<String>,
     /// The module's named struct types, for aggregate layouts.
     pub types: Vec<NamedType>,
+    /// Thread-local globals, defined here or declared.
+    pub thread_locals: HashSet<String>,
+    /// The assembler label of each block whose address is taken
+    /// (`blockaddress(@func, %label)`), by function and block name.
+    pub block_labels: HashMap<(String, String), String>,
 }
 
 /// Assembly-safe spelling of a symbol, or an error. A name with other
@@ -201,7 +210,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
     let layout = Layout::new(&info.types);
     let mut gen = Gen {
         func,
-        frame: plan(func, &layout)?,
+        frame: plan(func, &layout, &info.thread_locals)?,
         info,
         layout,
         prefix: format!(".LBB{index}_"),
@@ -270,6 +279,16 @@ impl Gen<'_> {
             Val::Null | Val::Undef | Val::Poison | Val::Zero => {
                 self.ins(&format!("xorl {0}, {0}", reg.name(4)));
             }
+            Val::Sym(name, offset) if self.info.thread_locals.contains(name) => {
+                // Computed by `thread_locals` at the start of the instruction.
+                let slot = *self
+                    .frame
+                    .tls
+                    .get(name)
+                    .ok_or_else(|| format!("@{name}: a thread-local address without a slot"))?;
+                self.ins(&format!("movq {slot}(%rbp), {r}"));
+                self.add_offset(reg, *offset);
+            }
             Val::Sym(name, offset) => {
                 let sym = symbol(name)?;
                 if self.info.local.contains(name) {
@@ -279,10 +298,13 @@ impl Gen<'_> {
                 }
                 self.add_offset(reg, *offset);
             }
-            Val::BlockAddr(..) => {
-                return Err(
-                    "label addresses (computed goto) are not supported yet (milestone M5)".into(),
-                )
+            Val::BlockAddr(func, block) => {
+                let label = self
+                    .info
+                    .block_labels
+                    .get(&(func.clone(), block.clone()))
+                    .ok_or_else(|| format!("blockaddress(@{func}, %{block}): no such block"))?;
+                self.ins(&format!("leaq {label}(%rip), {r}"));
             }
             Val::Float(bits) => {
                 // The constant's bits, moved like an integer.
@@ -574,6 +596,7 @@ impl Gen<'_> {
 
     fn inst(&mut self, inst: &Inst) -> Result<(), String> {
         let def = inst.def;
+        self.thread_locals(op_uses(&inst.op))?;
         match &inst.op {
             Op::Bin { op, ty, a, b } if ty.is_float() || matches!(ty, Ty::Vector(..)) => {
                 self.fbin(def, *op, ty, a, b)?
@@ -653,8 +676,11 @@ impl Gen<'_> {
                 ty, ptr, atomic, ..
             } => {
                 if atomic.is_some() {
-                    return Err("atomic loads are not supported yet (milestone M5)".into());
+                    self.atomic_width(ty)?;
                 }
+                // An aligned load of up to 8 bytes is atomic on x86-64 and
+                // every ordering is kept by its loads (Intel SDM vol. 3,
+                // 9.1.1 and 9.2.2).
                 move_width(ty)?;
                 self.load(&Ty::Ptr, ptr, Reg::Cx)?;
                 self.load_mem_any(ty)?;
@@ -670,8 +696,9 @@ impl Gen<'_> {
                 atomic,
                 ..
             } => {
-                if atomic.is_some() {
-                    return Err("atomic stores are not supported yet (milestone M5)".into());
+                if let Some(ordering) = atomic {
+                    self.atomic_store(ty, val, ptr, *ordering)?;
+                    return Ok(());
                 }
                 self.load_any(ty, val)?;
                 self.load(&Ty::Ptr, ptr, Reg::Cx)?;
@@ -685,16 +712,7 @@ impl Gen<'_> {
                 self.ins(&format!("movq ${size}, %rcx"));
                 self.ins("rep stosb");
             }
-            Op::Alloca { .. } => {
-                let def = def.ok_or("an alloca without a name")?;
-                let at = *self
-                    .frame
-                    .alloca
-                    .get(&def)
-                    .ok_or("an alloca without a frame area")?;
-                self.ins(&format!("leaq {at}(%rbp), %rax"));
-                self.store_def(def, Reg::Ax, 8);
-            }
+            Op::Alloca { size, count, align } => self.alloca(def, *size, count.as_ref(), *align)?,
             Op::PtrOff { base, offset } => {
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.add_offset(Reg::Ax, *offset);
@@ -822,8 +840,26 @@ impl Gen<'_> {
                 self.ins(&format!("leaq {}(%rbp), %rcx", dst + offset as i64));
                 self.store_mem_any(val_ty)?;
             }
-            Op::AtomicRmw { .. } | Op::CmpXchg { .. } | Op::Fence { .. } => {
-                return Err("atomic operations are not supported yet (milestone M5)".into())
+            Op::AtomicRmw {
+                op, ty, ptr, val, ..
+            } => self.atomic_rmw(def, *op, ty, ptr, val)?,
+            Op::CmpXchg {
+                ty,
+                ptr,
+                expected,
+                new,
+                ..
+            } => self.cmpxchg(def, ty, ptr, expected, new)?,
+            Op::Fence {
+                ordering,
+                single_thread,
+            } => {
+                // Only a sequentially consistent fence between threads
+                // needs an instruction: x86-64 keeps every other ordering
+                // (Intel SDM vol. 3, 9.2.2).
+                if *ordering == Ordering::SeqCst && !single_thread {
+                    self.ins("mfence");
+                }
             }
         }
         Ok(())
@@ -893,7 +929,7 @@ impl Gen<'_> {
                     Reg::Dx
                 })
             }
-            _ => Err("floating point is not supported yet (milestone M4)".into()),
+            _ => Err("a floating-point operation on integers".into()),
         }
     }
 
@@ -928,7 +964,7 @@ impl Gen<'_> {
                 }
             }
             CastOp::Trunc => return Err("a truncation to a wider type".into()),
-            _ => return Err("floating point is not supported yet (milestone M4)".into()),
+            _ => return Err("a floating-point conversion on integers".into()),
         }
         Ok(())
     }
@@ -961,6 +997,15 @@ impl Gen<'_> {
     }
 
     fn term(&mut self, here: BlockId, term: &Term) -> Result<(), String> {
+        let mut uses: Vec<&Val> = term_uses(term);
+        for to in term.successors() {
+            for inst in &self.func.blocks[to.0 as usize].insts {
+                if let Op::Phi { incoming, .. } = &inst.op {
+                    uses.extend(incoming.iter().filter(|(_, b)| *b == here).map(|(v, _)| v));
+                }
+            }
+        }
+        self.thread_locals(uses)?;
         let mut targets = term.successors();
         targets.sort();
         targets.dedup();
@@ -1024,8 +1069,10 @@ impl Gen<'_> {
                 }
                 self.jump(*default);
             }
-            Term::IndirectBr { .. } => {
-                return Err("computed goto is not supported yet (milestone M5)".into())
+            Term::IndirectBr { addr, .. } => {
+                // The phi copies for every destination are already made.
+                self.load(&Ty::Ptr, addr, Reg::Ax)?;
+                self.ins("jmp *%rax");
             }
             Term::Unreachable => self.ins("ud2"),
         }

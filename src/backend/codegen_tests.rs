@@ -36,10 +36,14 @@ fn frames_are_16_byte_multiples_and_allocas_aligned() {
         "define i32 @f(i32 %a) {\nentry:\n  %p = alloca [3 x i8], align 1\n  %q = alloca i64, align 8\n  \
          %r = alloca [2 x i64], align 16\n  ret i32 %a\n}\n",
     );
-    // Slots: a, p, q, r (8 bytes each) = 32, then 3 bytes, 8 aligned to
-    // 8 (at 48), 16 aligned to 16 (at 64).
-    assert!(text.contains("subq $64, %rsp"), "{text}");
-    assert!(text.contains("leaq -64(%rbp), %rax"), "{text}");
+    // The parameter's slot (8), then 3 bytes (at 11), 8 aligned to 8 (at
+    // 24), 16 aligned to 16 (at 48); then the region shared by values
+    // read only in their own block (p, q, r: 24 bytes from 48), 80 in all.
+    assert!(text.contains("subq $80, %rsp"), "{text}");
+    assert!(
+        text.contains("leaq -48(%rbp), %rax\n\tmovq %rax, -72(%rbp)"),
+        "{text}"
+    );
     assert!(text.contains("movl %edi, -8(%rbp)"), "{text}");
 }
 
@@ -96,23 +100,24 @@ fn wide_constants_use_movabs() {
 }
 
 #[test]
-fn unsupported_constructs_name_their_milestone() {
+fn unsupported_constructs_are_named() {
     for (body, want) in [
-        ("@g = thread_local global i32 1, align 4\n", "thread-local variables (@g) are not supported yet (milestone M5)"),
-        ("@g = global i32 1, section \"s\", align 4\n", "globals in a named section (@g) are not supported yet (milestone M5)"),
-        ("@g = global i32 ptrtoint (ptr @g to i32), align 4\n", "an address stored in 4 bytes is not supported yet (milestone M5)"),
+        ("@g = global i16 ptrtoint (ptr @g to i16), align 2\n", "an address stored in 2 bytes is not supported"),
         ("define i72 @f(i72 %x) {\nentry:\n  ret i72 %x\n}\n", "72-bit integers are not supported"),
         ("define i1 @f(i128 %a, i8 %n) {\nentry:\n  %x = sext i128 %a to i256\n  %y = zext i8 %n to i256\n  %r = shl i256 %x, %y\n  %t = trunc i256 %r to i1\n  ret i1 %t\n}\n", "an i256 shift by a variable amount"),
         ("define { i64, i64, i64 } @f() {\nentry:\n  ret { i64, i64, i64 } zeroinitializer\n}\n", "a 3-element aggregate in registers"),
-        ("define void @f() {\nentry:\n  call void asm sideeffect \"nop\", \"~{memory}\"()\n  ret void\n}\n", "inline asm"),
-        ("define void @f(i64 %n) {\nentry:\n  %p = alloca i8, i64 %n, align 1\n  ret void\n}\n", "dynamic alloca"),
-        ("define void @f() {\nentry:\n  fence seq_cst\n  ret void\n}\n", "atomic operations"),
+        ("define void @f() {\nentry:\n  call void asm sideeffect \"movl $0, %eax\", \"~{memory}\"()\n  ret void\n}\n", "inline asm with operands"),
+        ("define void @f() {\nentry:\n  call void asm sideeffect \"nop\", \"~{rbp}\"()\n  ret void\n}\n", "inline asm that clobbers %rbp"),
+        ("define void @f(ptr %p) {\nentry:\n  store atomic i128 0, ptr %p seq_cst, align 16\n  ret void\n}\n", "an atomic access of type Int(128)"),
+        ("define void @f() {\nentry:\n  %p = alloca i8, align 24\n  ret void\n}\n", "an alloca aligned to 24 bytes"),
     ] {
         let err = error(body);
         assert!(err.contains(want), "{err}");
     }
-    let err = error("define void @f() {\nentry:\n  fence seq_cst\n  ret void\n}\n");
+    let err = error("define void @f() {\nentry:\n  %p = alloca i8, align 24\n  ret void\n}\n");
     assert!(err.starts_with("@f: "), "{err}");
+    let err = error("define i32 @f(i32 %x) {\nentry:\n  %r = call i32 @llvm.ctlz.i32(i32 %x)\n  ret i32 %r\n}\n");
+    assert!(err.contains("llvm.ctlz"), "{err}");
 }
 
 #[test]
@@ -140,18 +145,9 @@ fn review_fixes_for_i1_intrinsics_and_symbols() {
     assert!(text.contains("call g@PLT"), "{text}");
     for (body, want) in [
         (
-            "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n\
-             define void @f(ptr %p) {\nentry:\n  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 4, i1 true)\n  ret void\n}\n",
-            "a volatile llvm.memset.p0.i64",
-        ),
-        (
             "declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64, i1)\n\
              define void @f(ptr %p) {\nentry:\n  call void @llvm.memcpy.inline.p0.p0.i64(ptr %p, ptr %p, i64 4, i1 false)\n  ret void\n}\n",
-            "the intrinsic llvm.memcpy.inline.p0.p0.i64 is not supported yet",
-        ),
-        (
-            "define void @f() {\nentry:\n  br label %l\nl:\n  %p = alloca i8, align 1\n  br label %l\n}\n",
-            "an alloca outside the entry block",
+            "the intrinsic llvm.memcpy.inline.p0.p0.i64 is not supported",
         ),
         (
             "define void @f() {\nentry:\n  %p = alloca [2147483632 x i8], align 1\n  ret void\n}\n",
@@ -252,7 +248,7 @@ fn va_start_fills_the_va_list() {
          call void @llvm.va_start(ptr %ap)\n  call void @llvm.va_copy(ptr %cp, ptr %ap)\n  call void @llvm.va_end(ptr %ap)\n  ret i32 %n\n}\n",
     );
     for want in [
-        "\tsubq $256, %rsp\n\tmovq %rdi, -256(%rbp)\n",
+        "\tsubq $272, %rsp\n\tmovq %rdi, -256(%rbp)\n",
         "\tmovq %r9, -216(%rbp)\n\ttestb %al, %al\n\tje .LBB3_va\n\tmovaps %xmm0, -208(%rbp)\n",
         // Two named registers used, no stack arguments.
         "movl $16, (%rcx)\n\tmovl $48, 4(%rcx)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 8(%rcx)\n\tleaq -256(%rbp), %rax\n\tmovq %rax, 16(%rcx)",
@@ -355,9 +351,9 @@ fn sse_arithmetic_comparisons_and_the_float_abi() {
         "ucomisd %xmm1, %xmm0\n\tseta %al",
         "btcq $63, %rax",
         // A variadic call counts its vector registers in %al.
-        "movsd -72(%rbp), %xmm0\n\tmovq -24(%rbp), %rdi\n\tmovl $1, %eax\n\tcall printf@PLT",
+        "movsd -112(%rbp), %xmm0\n\tmovq -24(%rbp), %rdi\n\tmovl $1, %eax\n\tcall printf@PLT",
         // The result comes back in %xmm0.
-        "movsd -40(%rbp), %xmm0\n\tleave\n\tret",
+        "movsd -80(%rbp), %xmm0\n\tleave\n\tret",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
@@ -403,7 +399,7 @@ fn x87_results_and_i128_pairs() {
         // i128 parameters take two registers each.
         "movq %rdi, -16(%rbp)\n\tmovq %rsi, -8(%rbp)\n\tmovq %rdx, -32(%rbp)\n\tmovq %rcx, -24(%rbp)",
         // A result goes to its slot; an unnamed one is still popped.
-        "call g@PLT\n\tfstpt -48(%rbp)",
+        "call g@PLT\n\tfstpt -80(%rbp)",
         "call g@PLT\n\tfstp %st(0)",
         "addq %r8, %rax\n\tadcq %r9, %rdx",
         "mulq %r8\n\taddq %rcx, %rdx",
@@ -413,7 +409,7 @@ fn x87_results_and_i128_pairs() {
         // the next argument (as LLVM does).
         "movq %rax, 0(%rsp)\n\tmovq %rdx, 8(%rsp)",
         "movq $7, %rax\n\tmovq %rax, 16(%rsp)",
-        "fldt -48(%rbp)\n\tleave\n\tret",
+        "fldt -80(%rbp)\n\tleave\n\tret",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
@@ -510,4 +506,262 @@ mod driver {
         assert!(err(&["--backend=own", "-S", "-E", "a.c"]).contains("-E or a --dump"));
         assert!(err(&["--backend=fast", "a.c"]).contains("unknown back end"));
     }
+}
+
+#[test]
+fn allocas_outside_the_frame_and_over_aligned() {
+    // A dynamic alloca and a fixed one outside the entry block come from
+    // below %rsp, in multiples of 16; one aligned to 64 rounds up within
+    // its frame area.
+    let text = asm("declare ptr @llvm.stacksave()\ndeclare void @llvm.stackrestore(ptr)\n\
+         define void @f(i32 %n) {\nentry:\n  %a = alloca i8, align 64\n  %s = call ptr @llvm.stacksave()\n  \
+         %v = alloca i32, i32 %n, align 4\n  br label %l\nl:\n  %w = alloca i64, align 32\n  \
+         call void @llvm.stackrestore(ptr %s)\n  ret void\n}\n");
+    for want in [
+        "andq $-64, %rax\n",
+        "movq %rsp, %rax\n",
+        "movl %eax, %eax\n\timulq $4, %rax, %rax\n\taddq $15, %rax\n\tandq $-16, %rax\n",
+        "subq %rax, %rsp\n",
+        "movabsq $8, %rax\n",
+        "subq %rax, %rsp\n\tandq $-32, %rsp\n\tmovq %rsp, %rax\n",
+        "movq %rax, %rsp\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn thread_locals_use_the_general_dynamic_model() {
+    let text = asm("@t = thread_local global i32 3, align 4\n@z = internal thread_local global i64 0, align 8\n\
+         @e = external thread_local global i32, align 4\n\
+         define i32 @f() {\nentry:\n  %a = load i32, ptr @t, align 4\n  store i64 1, ptr @z, align 8\n  \
+         %b = load i32, ptr @e, align 4\n  %c = add i32 %a, %b\n  ret i32 %c\n}\n");
+    for want in [
+        "\t.byte 0x66\n\tleaq t@tlsgd(%rip), %rdi\n\t.value 0x6666\n\trex64\n\tcall __tls_get_addr@PLT\n",
+        "leaq z@tlsgd(%rip), %rdi",
+        "leaq e@tlsgd(%rip), %rdi",
+        ".section\t.tdata,\"awT\",@progbits\n",
+        ".type\tt, @tls_object\n",
+        ".section\t.tbss,\"awT\",@nobits\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn sections_aliases_constructors_and_narrow_addresses() {
+    let text = asm("@g = global i32 1, section \"my_data\", align 4\n\
+         @c = constant i32 2, section \".rodata.mine\", align 4\n\
+         @n = global i32 ptrtoint (ptr @g to i32), align 4\n\
+         @llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @f, ptr null }, { i32, ptr, ptr } { i32 101, ptr @f, ptr null }]\n\
+         @llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @f, ptr null }]\n\
+         @llvm.used = appending global [1 x ptr] [ptr @g], section \"llvm.metadata\"\n\
+         @a = alias i32, ptr @g\n@fa = internal alias i8, ptr @f\n\
+         define void @f() section \"my_text\" {\nentry:\n  ret void\n}\n");
+    for want in [
+        // @g is in llvm.used, so its section is retained.
+        "\t.section\tmy_data,\"awR\",@progbits\n",
+        "\t.section\t.rodata.mine,\"a\",@progbits\n",
+        "\t.long\tg\n",
+        "\t.section\tmy_text,\"ax\",@progbits\n",
+        "\t.section\t.init_array,\"aw\",@init_array\n\t.p2align\t3\n\t.quad\tf\n",
+        "\t.section\t.init_array.00101,\"aw\",@init_array\n",
+        "\t.section\t.fini_array,\"aw\",@fini_array\n",
+        "\t.globl\ta\n\t.type\ta, @object\n\t.set\ta, g\n",
+        "\t.type\tfa, @function\n\t.set\tfa, f\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert!(!text.contains(".globl\tfa"), "{text}");
+}
+
+#[test]
+fn computed_goto_and_block_addresses() {
+    let text = asm("@tab = internal constant [2 x ptr] [ptr blockaddress(@f, %a), ptr blockaddress(@f, %b)], align 16\n\
+         define i32 @f(i64 %i) {\nentry:\n  %p = getelementptr [2 x ptr], ptr @tab, i64 0, i64 %i\n  \
+         %t = load ptr, ptr %p, align 8\n  indirectbr ptr %t, [label %a, label %b]\na:\n  ret i32 1\nb:\n  \
+         %q = phi ptr [ blockaddress(@f, %a), %entry ]\n  ret i32 2\n}\n");
+    for want in [
+        "\t.quad\t.LBB0_1\n\t.quad\t.LBB0_2\n",
+        "jmp *%rax\n",
+        "leaq .LBB0_1(%rip), %rax\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn atomics_use_locked_instructions() {
+    let text = asm("define i32 @f(ptr %p, i32 %v) {\nentry:\n  store atomic i32 %v, ptr %p seq_cst, align 4\n  \
+         store atomic i32 %v, ptr %p release, align 4\n  %l = load atomic i32, ptr %p acquire, align 4\n  \
+         %a = atomicrmw add ptr %p, i32 %v seq_cst\n  %s = atomicrmw sub ptr %p, i32 1 seq_cst\n  \
+         %x = atomicrmw xchg ptr %p, i32 %v seq_cst\n  %o = atomicrmw or ptr %p, i32 %v seq_cst\n  \
+         %m = atomicrmw max ptr %p, i32 %v seq_cst\n  %c = cmpxchg ptr %p, i32 %v, i32 7 seq_cst seq_cst\n  \
+         %ok = extractvalue { i32, i1 } %c, 1\n  fence seq_cst\n  fence acquire\n  \
+         fence syncscope(\"singlethread\") seq_cst\n  ret i32 %l\n}\n");
+    for want in [
+        "xchgl %eax, (%rcx)\n",
+        "movl %eax, (%rcx)\n",
+        "lock xaddl %eax, (%rcx)\n",
+        "negl %eax\n\tlock xaddl %eax, (%rcx)\n",
+        "movl %eax, %edx\n\torl %r8d, %edx\n\tlock cmpxchgl %edx, (%rcx)\n\tjne .LBB0_x",
+        "cmpl %r8d, %edx\n\tcmovll %r8d, %edx\n",
+        "lock cmpxchgl %edx, (%rcx)\n\tsete %r8b\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert_eq!(text.matches("mfence").count(), 1, "{text}");
+}
+
+#[test]
+fn bit_intrinsics_traps_and_frame_addresses() {
+    let text = asm("define i64 @f(i32 %x, i64 %y, i16 %h, double %d, x86_fp80 %e) {\nentry:\n  \
+         %a = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  %b = call i64 @llvm.cttz.i64(i64 %y, i1 true)\n  \
+         %c = call i32 @llvm.ctpop.i32(i32 %x)\n  %s = call i16 @llvm.bswap.i16(i16 %h)\n  \
+         %t = call i64 @llvm.bswap.i64(i64 %y)\n  %f = call double @llvm.fabs.f64(double %d)\n  \
+         %g = call x86_fp80 @llvm.fabs.f80(x86_fp80 %e)\n  %r = call ptr @llvm.returnaddress(i32 1)\n  \
+         %fr = call ptr @llvm.frameaddress.p0(i32 0)\n  call void @llvm.debugtrap()\n  call void @llvm.trap()\n  \
+         unreachable\n}\n");
+    for want in [
+        "movq $-1, %rdx\n\tbsrq %rax, %rax\n\tcmovzq %rdx, %rax\n\tmovq $31, %rcx\n",
+        "movq $64, %rdx\n\tbsfq %rax, %rax\n\tcmovzq %rdx, %rax\n",
+        "imulq %rcx, %rax\n\tshrq $56, %rax\n",
+        "rolw $8, %ax\n",
+        "bswapq %rax\n",
+        "btrq $63, %rax\n",
+        "andl $32767, %edx\n",
+        "movq %rbp, %rax\n\tmovq (%rax), %rax\n\tmovq 8(%rax), %rax\n",
+        "int3\n\tud2\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn basic_asm_keeps_callee_saved_registers() {
+    let text = asm("define void @f() {\nentry:\n  \
+         call void asm sideeffect \"movl $$1, %ebx\\0A\\09nop\", \"~{rbx},~{r12},~{memory},~{dirflag},~{fpsr},~{flags}\"()\n  \
+         call void asm sideeffect \"\", \"~{memory}\"()\n  ret void\n}\n");
+    assert!(
+        text.contains("\tpushq %rbx\n\tpushq %r12\n#APP\n\tmovl $1, %ebx\n\t\tnop\n#NO_APP\n\tpopq %r12\n\tpopq %rbx\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_over_aligned_byval_argument_realigns_the_call() {
+    let text = asm("%struct.W = type { i64, [5 x i64] }\ndeclare void @g(ptr byval(%struct.W) align 32)\n\
+         define void @f(ptr %p) {\nentry:\n  call void @g(ptr byval(%struct.W) align 32 %p)\n  ret void\n}\n");
+    assert!(
+        text.contains("movq %rsp, -16(%rbp)\n\tsubq $48, %rsp\n\tandq $-32, %rsp\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("call g@PLT\n\tmovq -16(%rbp), %rsp\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn block_local_values_share_one_region() {
+    // %x and %y are read only in their own blocks and share an offset;
+    // %k is read in another block and keeps a slot of its own.
+    let text = asm("define i64 @f(i64 %a) {\nentry:\n  %k = add i64 %a, 1\n  %x = add i64 %a, 2\n  \
+         %c = icmp eq i64 %x, 0\n  br i1 %c, label %b1, label %b2\nb1:\n  %y = mul i64 %k, 3\n  ret i64 %y\n\
+         b2:\n  ret i64 %k\n}\n");
+    // Slots: a at 8, k at 16; shared from 16: x at 24, c at 32 in entry,
+    // y at 24 in b1.
+    assert!(text.contains("subq $32, %rsp"), "{text}");
+    assert!(
+        text.contains("addq %rcx, %rax\n\tmovq %rax, -16(%rbp)"),
+        "{text}"
+    );
+    assert_eq!(text.matches("movq %rax, -24(%rbp)").count(), 2, "{text}");
+}
+
+#[test]
+fn review_fixes_for_m5_sections_used_and_volatile_copies() {
+    // A writable global makes its whole named section writable, whichever
+    // comes first; a symbol in llvm.used gets a retained section of its own.
+    let text = asm("@c = constant i32 1, section \"shared\", align 4\n\
+         @g = global i32 0, section \"shared\", align 4\n\
+         @u = internal global i32 3, align 4\n@z = global i32 0, align 4\n\
+         @llvm.used = appending global [3 x ptr] [ptr @u, ptr @z, ptr @f], section \"llvm.metadata\"\n\
+         define void @f() {\nentry:\n  ret void\n}\n");
+    assert_eq!(
+        text.matches("\t.section\tshared,\"aw\",@progbits\n")
+            .count(),
+        2,
+        "{text}"
+    );
+    for want in [
+        "\t.section\t.data.u,\"awR\",@progbits\n",
+        "\t.section\t.bss.z,\"awR\",@nobits\n",
+        "\t.section\t.text.f,\"axR\",@progbits\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // A volatile copy never calls a function the module may define.
+    let text = asm("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n\
+         declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n\
+         define void @memmove(ptr %d, ptr %s, i64 %n) {\nentry:\n  \
+         call void @llvm.memmove.p0.p0.i64(ptr %d, ptr %s, i64 %n, i1 true)\n  \
+         call void @llvm.memset.p0.i64(ptr %d, i8 7, i64 %n, i1 true)\n  ret void\n}\n");
+    assert!(!text.contains("call "), "{text}");
+    for want in [
+        "cmpq %rsi, %rdi\n\tjbe ",
+        "leaq -1(%rsi,%rcx), %rsi\n\tleaq -1(%rdi,%rcx), %rdi\n\tstd\n\trep movsb\n\tcld\n",
+        "rep stosb\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // Clobbers of the frame registers' byte names and unknown names are
+    // rejected; caller-saved ones are accepted.
+    for (clobber, want) in [
+        ("bpl", "inline asm that clobbers %bpl"),
+        ("spl", "inline asm that clobbers %spl"),
+        ("not_a_register", "the unknown clobber 'not_a_register'"),
+    ] {
+        let err = error(&format!(
+            "define void @f() {{\nentry:\n  call void asm sideeffect \"\", \"~{{{clobber}}}\"()\n  ret void\n}}\n"
+        ));
+        assert!(err.contains(want), "{err}");
+    }
+    asm("define void @f() {\nentry:\n  call void asm sideeffect \"\", \"~{rax},~{r8d},~{xmm15},~{st(7)},~{cc}\"()\n  ret void\n}\n");
+}
+
+#[test]
+fn tls_aliases_and_sections_mixing_code_or_tls() {
+    // An alias of a thread-local variable is a TLS symbol, so it is
+    // addressed through __tls_get_addr, never the GOT.
+    let text = asm("@t = thread_local global i32 1, align 4\n\
+         @a = thread_local alias i32, ptr @t\n@b = alias i32, ptr @a\n\
+         define i32 @f() {\nentry:\n  %x = load i32, ptr @a\n  %y = load i32, ptr @b\n  \
+         %s = add i32 %x, %y\n  ret i32 %s\n}\n");
+    for want in [
+        "leaq a@tlsgd(%rip), %rdi",
+        "leaq b@tlsgd(%rip), %rdi",
+        "\t.type\ta, @tls_object\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert!(!text.contains("GOTPCREL"), "{text}");
+    // No flags suit a section of both code and data, or of thread-local
+    // and other data.
+    let err = error(
+        "@g = global i32 1, section \"shared\", align 4\n\
+         define void @f() section \"shared\" {\nentry:\n  ret void\n}\n",
+    );
+    assert!(
+        err.contains("section 'shared' holds both code and data"),
+        "{err}"
+    );
+    let err = error(
+        "@g = global i32 1, section \"s\", align 4\n\
+         @t = thread_local global i32 1, section \"s\", align 4\n",
+    );
+    assert!(
+        err.contains("section 's' holds both thread-local and other variables"),
+        "{err}"
+    );
 }

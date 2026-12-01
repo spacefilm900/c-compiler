@@ -1,17 +1,32 @@
 //! Stack frame layout for the spill-everything baseline
 //! (docs/BACKEND_DESIGN.md, sections 6 and 7).
 //!
-//! Every virtual register gets its own 8-byte slot below `%rbp`, every
+//! Every virtual register gets an 8-byte slot below `%rbp` (16 or 32
+//! bytes for the wide types, its own size for an aggregate). A value read
+//! only in the block that defines it (most of the temporaries of `-O0`
+//! IR; a `phi` operand counts as read at the end of its incoming block,
+//! where the edge copy runs) has its slot in a region shared by all
+//! blocks, whose offsets start again in each block, so the frame holds
+//! the largest block's temporaries rather than the whole function's.
+//! Every other value has a slot of its own. Every
 //! `phi` a second "incoming" slot that its predecessors write (so that the
 //! copies on an edge never read a value another copy on the same edge has
 //! already overwritten), and every fixed-size `alloca` its own area with
 //! the alignment the IR asks for. The frame size is a multiple of 16, so
 //! `%rsp` is 16-byte aligned at every call (psABI 3.2.2).
+//!
+//! An `alloca` aligned to more than 16 bytes gets `align - 16` spare bytes
+//! and its address is rounded up when the function runs. A dynamic
+//! `alloca` (a variable-length array), and any `alloca` outside the entry
+//! block, has no area here: it is carved from the stack below `%rsp` each
+//! time it runs, so a loop gets fresh memory every iteration (LLVM
+//! Language Reference, `alloca`), and `leave` gives it all back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::bir::*;
 use super::layout::{align_up, Layout};
+use super::verify::{op_uses, term_uses};
 
 /// Where each value of one function lives, as offsets from `%rbp`.
 pub struct Frame {
@@ -19,8 +34,13 @@ pub struct Frame {
     pub slot: Vec<Option<i64>>,
     /// The incoming slot of each `phi`.
     pub phi_in: HashMap<VReg, i64>,
-    /// The memory of each fixed-size `alloca`.
+    /// The memory of each fixed-size `alloca` in the entry block (with
+    /// spare bytes below an over-aligned one).
     pub alloca: HashMap<VReg, i64>,
+    /// One slot per thread-local symbol the function uses, holding its
+    /// address for the current thread, computed at the start of each
+    /// instruction that needs it.
+    pub tls: HashMap<String, i64>,
     /// The register save area of a variadic function (psABI 3.5.7): the
     /// six integer argument registers, then `%xmm0` to `%xmm7`, 176
     /// bytes, 16-byte aligned.
@@ -30,6 +50,9 @@ pub struct Frame {
     /// passed through memory to `fild`/`fistp`. Present when the function
     /// uses a floating-point type anywhere.
     pub scratch: Option<i64>,
+    /// Where a call with an over-aligned `byval` argument saves `%rsp`
+    /// before aligning its argument area.
+    pub sp_save: Option<i64>,
     /// Bytes reserved below `%rbp` (a multiple of 16).
     pub size: u64,
 }
@@ -58,7 +81,11 @@ fn too_big() -> String {
     "a stack frame of 2 GiB or more is not supported".into()
 }
 
-pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
+pub fn plan(
+    func: &Function,
+    layout: &Layout,
+    thread_locals: &HashSet<String>,
+) -> Result<Frame, String> {
     let mut used: u64 = 0;
     // `subq $N, %rsp` and every `N(%rbp)` take a signed 32-bit
     // displacement, so the frame must stay below 2 GiB.
@@ -71,6 +98,9 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
         Ok(-(used as i64))
     };
     let mut slot = vec![None; func.vreg_types.len()];
+    let local = block_local(func);
+    // Block-local values: (block, value, size, alignment), placed last.
+    let mut shared: Vec<(usize, VReg, u64, u64)> = Vec::new();
     // A 16-byte value (`i128`, `x86_fp80`) has a 16-byte slot, an `i256`
     // (overflow checks on 128-bit operands) a 32-byte one.
     let value_size = |ty: &Ty| match ty {
@@ -103,35 +133,33 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
                 value_size(ty)
             };
             let align = if is_aggregate(ty) { 8 } else { size.min(16) };
-            slot[def.0 as usize] = Some(take(size, align)?);
+            if local[def.0 as usize] {
+                shared.push((index, def, size, align));
+            } else {
+                slot[def.0 as usize] = Some(take(size, align)?);
+            }
             match &inst.op {
                 Op::Phi { ty, .. } => {
                     phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
                 }
+                // Outside the entry block a fixed area would be shared by
+                // every execution (a loop), while each must get fresh
+                // memory: such an alloca is dynamic.
                 Op::Alloca {
                     size,
                     count: None,
                     align,
-                } => {
-                    if index != 0 {
-                        // A fixed area would be shared by every execution
-                        // (a loop), while each must get fresh memory.
-                        return Err(
-                            "an alloca outside the entry block is not supported yet (milestone M5)"
-                                .into(),
-                        );
+                } if index == 0 => {
+                    if !align.is_power_of_two() {
+                        return Err(format!("an alloca aligned to {align} bytes"));
                     }
-                    if *align > MAX_ALIGN {
-                        return Err(format!(
-                            "an alloca aligned to {align} bytes is not supported yet (milestone M5)"
-                        ));
-                    }
-                    alloca.insert(def, take((*size).max(1), (*align).max(1))?);
+                    let at = if *align > MAX_ALIGN {
+                        take((*size).max(1) + (align - MAX_ALIGN), MAX_ALIGN)?
+                    } else {
+                        take((*size).max(1), (*align).max(1))?
+                    };
+                    alloca.insert(def, at);
                 }
-                Op::Alloca { count: Some(_), .. } => return Err(
-                    "a dynamic alloca (variable-length array) is not supported yet (milestone M5)"
-                        .into(),
-                ),
                 _ => {}
             }
         }
@@ -141,11 +169,50 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
     } else {
         None
     };
+    let mut tls = HashMap::new();
+    for block in &func.blocks {
+        let uses = block
+            .insts
+            .iter()
+            .flat_map(|inst| op_uses(&inst.op))
+            .chain(term_uses(&block.term));
+        for val in uses {
+            if let Val::Sym(name, _) = val {
+                if thread_locals.contains(name) && !tls.contains_key(name) {
+                    tls.insert(name.clone(), take(8, 8)?);
+                }
+            }
+        }
+    }
+    let realigns = func.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        matches!(&inst.op, Op::Call { args, .. }
+            if args.iter().any(|(_, a, _)| a.byval.is_some() && a.align.unwrap_or(0) > MAX_ALIGN))
+    });
+    let sp_save = if realigns { Some(take(8, 8)?) } else { None };
     let scratch = if uses_float(func) {
         Some(take(32, 16)?)
     } else {
         None
     };
+    // The shared region, 16-byte aligned so every slot in it keeps its
+    // alignment; each block's values are placed from its top again.
+    let base = used.div_ceil(16) * 16;
+    let mut region = 0u64;
+    let mut block = usize::MAX;
+    let mut at = 0u64;
+    for (index, def, size, align) in shared {
+        if index != block {
+            (block, at) = (index, 0);
+        }
+        at = (at + size).div_ceil(align) * align;
+        region = region.max(at);
+        let end = base
+            .checked_add(at)
+            .filter(|&end| end <= MAX_FRAME)
+            .ok_or_else(too_big)?;
+        slot[def.0 as usize] = Some(-(end as i64));
+    }
+    let used = base + region;
     let size = used.div_ceil(16) * 16;
     if size > MAX_FRAME {
         return Err(too_big());
@@ -154,10 +221,57 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
         slot,
         phi_in,
         alloca,
+        tls,
         reg_save,
         scratch,
+        sp_save,
         size,
     })
+}
+
+/// For each virtual register, whether every read of it is in the block
+/// that defines it (a `phi` operand is read in its incoming block).
+/// Parameters and values never defined are not block-local.
+fn block_local(func: &Function) -> Vec<bool> {
+    let n = func.vreg_types.len();
+    let mut home = vec![usize::MAX; n];
+    for (index, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(def) = inst.def {
+                home[def.0 as usize] = index;
+            }
+        }
+    }
+    let mut local: Vec<bool> = home.iter().map(|&h| h != usize::MAX).collect();
+    let mut read = |val: &Val, index: usize| {
+        if let Val::Reg(r) = val {
+            if let Some(h) = home.get(r.0 as usize) {
+                if *h != index {
+                    local[r.0 as usize] = false;
+                }
+            }
+        }
+    };
+    for (index, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, from) in incoming {
+                        read(val, from.0 as usize);
+                    }
+                }
+                op => {
+                    for val in op_uses(op) {
+                        read(val, index);
+                    }
+                }
+            }
+        }
+        for val in term_uses(&block.term) {
+            read(val, index);
+        }
+    }
+    local
 }
 
 /// Whether any value, operand or result of `func` is floating point.

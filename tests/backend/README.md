@@ -18,3 +18,13 @@ no headers), so they need no string constants or global variables.
 - `m4_float_def.c` and `m4_float_use.c`: milestone M4 (`float`, `double`,
   `long double` and `__int128` across the calling convention, NaN
   comparisons and conversions), linked the same four ways.
+- `m5_misc.c`: milestone M5 (variable-length arrays in a loop, allocas
+  aligned to 32 to 128 bytes, computed goto through a static table, the
+  bit and byte-swap builtins, `fabs`, operators on `_Atomic` objects, basic `asm` with
+  callee-saved clobbers, constructors and destructors with priorities, a
+  weak definition, named sections). Built in GNU C11 with `-lm`. Like
+  the other programs here it declares what it uses instead of including
+  system headers.
+- `m5_tls_def.c` and `m5_tls_use.c`: milestone M5 (thread-local variables
+  across units and threads, an atomic counter, a structure aligned to 32
+  bytes passed by value), linked the four ways with `-pthread`.
