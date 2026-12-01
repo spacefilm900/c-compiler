@@ -71,6 +71,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
+# `--backend own`: hcc's own back end writes each object (`--backend=own
+# -c`, PLAN.md step 18) instead of Clang compiling hcc's IR.
+OWN_BACKEND = False
 CLANG = os.environ.get("CLANG", "clang")
 VERSION = "5.4.7"
 LUA_ROOT = Path(os.environ.get("LUA_ROOT", ROOT / "tests" / "external" / "lua"))
@@ -164,7 +167,10 @@ def clang_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dic
 
 def ours_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dict:
     ll = obj.with_suffix(".ll")
-    cmd = [str(COMPILER), f"-std={std}", *flags, str(src), "-o", str(ll)]
+    if OWN_BACKEND:
+        cmd = [str(COMPILER), f"-std={std}", "--backend=own", "-c", *flags, str(src), "-o", str(obj)]
+    else:
+        cmd = [str(COMPILER), f"-std={std}", *flags, str(src), "-o", str(ll)]
     rc, err, front = run(cmd, 300)
     result = {"file": src.name, "frontend_seconds": front, "backend_seconds": 0.0}
     if rc != 0:
@@ -176,6 +182,10 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dict
         else:
             status = "reject"
         result.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
+        return result
+    if OWN_BACKEND:
+        # The whole compile is hcc's; frontend_seconds covers it.
+        result.update(status="ok", stderr="")
         return result
     rc, err, back = run([CLANG, f"-{opt}", "-w", "-c", str(ll), "-o", str(obj)], 300)
     result["backend_seconds"] = back
@@ -579,6 +589,12 @@ def main() -> int:
         choices=[s[0] for s in SUITES],
         help="test-suite mode to run (repeatable; default all three)",
     )
+    ap.add_argument(
+        "--backend",
+        choices=["llvm", "own"],
+        default="llvm",
+        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; default level O0 only)",
+    )
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument(
         "--run-jobs",
@@ -611,9 +627,11 @@ def main() -> int:
         print(f"missing {COMPILER}. Run make first.", file=sys.stderr)
         return 2
 
+    global OWN_BACKEND
+    OWN_BACKEND = args.backend == "own"
     suites = args.suite or [s[0] for s in SUITES]
     results = []
-    for opt in args.opt or ["O0", "O2"]:
+    for opt in args.opt or (["O0"] if OWN_BACKEND else ["O0", "O2"]):
         res = level(opt, args.std, args.out, args.jobs, args.run_jobs, suites)
         print(summary(res), flush=True)
         results.append(res)

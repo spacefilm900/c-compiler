@@ -60,6 +60,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 CLANG = os.environ.get("CLANG", "clang")
+# `--backend own`: hcc's own back end writes each object (`--backend=own
+# -c`, PLAN.md step 18) instead of Clang compiling hcc's IR.
+OWN_BACKEND = False
 VERSION = "3.54.1"
 AMALGAMATION = "sqlite-amalgamation-3540100"
 SQLITE_ROOT = Path(os.environ.get("SQLITE_ROOT", ROOT / "tests" / "external" / "sqlite"))
@@ -208,6 +211,22 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, ll: Path) -> dict:
         "backend_seconds": 0.0,
         "backend_max_rss_kb": 0,
     }
+    if OWN_BACKEND:
+        cmd = [str(COMPILER), f"-std={std}", "--backend=own", "-c", *flags(), str(src), "-o", str(obj)]
+        rc, err, front, rss, timed_out = run_text(cmd, COMPILE_TIMEOUT)
+        result["frontend_seconds"] = front
+        result["frontend_max_rss_kb"] = rss
+        if rc != 0 or timed_out:
+            if timed_out or rc == 124:
+                status = "timeout"
+            elif rc < 0 or rc == 101 or "panicked" in err:
+                status = "ice"
+            else:
+                status = "reject"
+            result.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
+        else:
+            result.update(status="ok", stderr="")
+        return result
     if not ll.is_file():
         cmd = [str(COMPILER), f"-std={std}", *flags(), str(src), "-o", str(ll)]
         rc, err, front, rss, timed_out = run_text(cmd, COMPILE_TIMEOUT)
@@ -669,6 +688,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--opt", action="append", choices=["O0", "O1", "O2", "O3"], help="repeatable; default O0 and O2")
     ap.add_argument("--std", default="gnu11", choices=["c11", "gnu11"], help="language mode for both compilers")
+    ap.add_argument(
+        "--backend",
+        choices=["llvm", "own"],
+        default="llvm",
+        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; default level O0 only)",
+    )
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "sqlite")
     ap.add_argument("--json", type=Path, help="write the full results here")
@@ -704,7 +729,9 @@ def main() -> int:
         print(f"missing workloads in {WORKLOADS}", file=sys.stderr)
         return 2
 
-    opts = args.opt or (["O0"] if args.ci else ["O0", "O2"])
+    global OWN_BACKEND
+    OWN_BACKEND = args.backend == "own"
+    opts = args.opt or (["O0"] if args.ci or OWN_BACKEND else ["O0", "O2"])
     ir_dir = args.out / "ir"
     shutil.rmtree(ir_dir, ignore_errors=True)
     ir_dir.mkdir(parents=True, exist_ok=True)

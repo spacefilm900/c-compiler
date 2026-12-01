@@ -351,10 +351,10 @@ jobs:
 
   own-backend:
     # Step 18 (docs/BACKEND_DESIGN.md): only for pull requests into the
-    # own-backend branch, and allowed to fail until milestone M6.
+    # own-backend branch. Since milestone M6 a failure fails the run (no
+    # continue-on-error); the owner makes it a required check on that branch.
     name: own back end (step 18)
     if: github.base_ref == 'own-backend'
-    continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -368,10 +368,10 @@ jobs:
         with:
           toolchain: "1.85.1"
 
-      - name: Install Clang, LLVM, make, and Python
+      - name: Install Clang, LLVM, make, Python, and a C++ compiler
         run: |
           set -euo pipefail
-          scripts/ci-apt-install.sh clang llvm make python3
+          scripts/ci-apt-install.sh clang llvm make python3 g++
           major="$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
           if [ -z "${major}" ] || [ "${major}" -lt 18 ]; then
             echo "Clang/LLVM >= 18 is required. Got: $(clang --version | head -n 1)" >&2
@@ -383,6 +383,12 @@ jobs:
         with:
           path: tests/external/gcc-torture
           key: gcc-torture-5115c7e447fc07457443df874bf57840e8316d5f-${{ runner.os }}
+
+      - name: Cache the pinned Csmith build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/external/csmith
+          key: csmith-30dccd73b78652c4719f36572994778a5b233a4e-${{ runner.os }}
 
       - name: Back-end unit tests
         run: cargo test --release --lib backend
@@ -403,6 +409,12 @@ jobs:
           python3 harness/run_tests.py --backend own
           python3 harness/run_gcc_torture.py --backend own
           python3 tools/abi_fuzz.py --int128 --backend own --count 200
+
+      - name: Fixed Csmith seeds with the own back end
+        run: |
+          set -euo pipefail
+          scripts/fetch_csmith.sh
+          python3 harness/run_csmith.py --backend own
 
   perf:
     name: performance numbers
