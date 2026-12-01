@@ -200,3 +200,25 @@ class TimeoutMatch(unittest.TestCase):
         self.assertFalse(rows[0]["output_match"])
 
 
+class OwnBackend(unittest.TestCase):
+    def test_own_backend_writes_the_object_itself(self) -> None:
+        calls = []
+
+        def fake_run_text(cmd, timeout):
+            calls.append(cmd)
+            return 0, "", 0.5, 1000, False
+
+        with mock.patch.object(run_sqlite, "run_text", fake_run_text), mock.patch.object(
+            run_sqlite, "OWN_BACKEND", True
+        ):
+            res = run_sqlite.ours_obj(Path("s.c"), Path("out/s.o"), "O0", "gnu11", Path("ir/s.ll"))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--backend=own", calls[0])
+        self.assertIn("-c", calls[0])
+        self.assertEqual(calls[0][-2:], ["-o", "out/s.o"])
+
+    def test_metadata_records_the_backend(self) -> None:
+        with mock.patch.object(run_sqlite, "OWN_BACKEND", True):
+            self.assertEqual(run_sqlite.metadata("gnu11")["backend"], "own")
+        self.assertEqual(run_sqlite.metadata("gnu11")["backend"], "llvm")

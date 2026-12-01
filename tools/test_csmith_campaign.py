@@ -149,6 +149,70 @@ class CommandConstructionTests(unittest.TestCase):
             self.assertIn("-lm", cmd, msg=opt)
             self.assertIn(f"-{opt}", cmd)
 
+    def test_own_backend_builds_an_object_and_links_it_unoptimised(self) -> None:
+        cand = camp.candidate_compile_cmd("cc", "s.c", "s.o", "/inc", "gnu11", "own")
+        self.assertIn("--backend=own", cand)
+        self.assertIn("-c", cand)
+        self.assertIn("-std=gnu11", cand)
+        self.assertEqual(cand[-2:], ["-o", "s.o"])
+        link = camp.candidate_link_cmd("clang", "s.o", "cand.exe", "O2", "own")
+        self.assertIn("-lm", link)
+        self.assertNotIn("-O2", link)
+        self.assertNotIn("--backend=own", camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11"))
+
+    def test_results_of_another_backend_are_neither_reused_nor_counted(self) -> None:
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            work = out / "seeds" / "1" / "O0"
+            work.mkdir(parents=True)
+            (out / "seeds" / "1" / "source.c").write_text("int main(void){return 0;}\n")
+            # A record without a backend field is an LLVM result.
+            (work / "result.json").write_text(json.dumps({"seed": 1, "opt": "O0", "status": "agreement"}))
+            self.assertEqual(camp.stored_backends(out), {"llvm"})
+            self.assertEqual(camp.summarize_tree(out)["backend"], "llvm")
+            cfg = camp.CampaignConfig(
+                compiler="cc", csmith="csmith", gcc="gcc", clang="clang", csmith_include="/inc",
+                seed_start=1, count=1, opts=["O0"], timeout=1.0, out=out, backend="own",
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                camp.run_campaign(cfg)
+            self.assertIn("--backend llvm", str(ctx.exception))
+            other = out / "seeds" / "2" / "O0"
+            other.mkdir(parents=True)
+            (other / "result.json").write_text(
+                json.dumps({"seed": 2, "opt": "O0", "status": "agreement", "backend": "own"})
+            )
+            with self.assertRaises(SystemExit):
+                camp.summarize_tree(out)
+
+    def test_generation_failures_and_the_marker_name_the_backend(self) -> None:
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            work = out / "seeds" / "1" / "O0"
+            work.mkdir(parents=True)
+            (work / "result.json").write_text(
+                json.dumps({"seed": 1, "opt": "O0", "status": "generation-failed", "backend": "own"})
+            )
+            self.assertEqual(camp.stored_backends(out), {"own"})
+            self.assertEqual(camp.summarize_tree(out)["backend"], "own")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            camp.claim_backend(out, "own")
+            camp.claim_backend(out, "own")  # the same back end shares it
+            with self.assertRaises(SystemExit) as ctx:
+                camp.claim_backend(out, "llvm")
+            self.assertIn("--backend own", str(ctx.exception))
+            self.assertEqual(camp.summarize_tree(out)["backend"], "own")
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["BACKEND", "SUMMARY.json"])
+
+    def test_own_backend_defaults_to_o0(self) -> None:
+        args = camp.parse_args(["--backend", "own"])
+        self.assertEqual(args.backend, "own")
+        self.assertIsNone(args.opts)
+        self.assertEqual(camp.parse_args([]).backend, "llvm")
+
     def test_gnu11_mode_flags(self) -> None:
         cand = camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11")
         self.assertIn("-std=gnu11", cand)

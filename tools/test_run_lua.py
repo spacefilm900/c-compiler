@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -153,6 +154,14 @@ class Scorecard(unittest.TestCase):
         self.assertIn("| Matches Clang | no |", text)
         self.assertIn("O2 release `lvm.c`: reject", text)
 
+    def test_backend_is_described(self):
+        own = run_lua.render_scorecard({"meta": {"backend": "own"}, "jobs": 1, "levels": [level()]}, "t")
+        self.assertIn("own back end writing each object", own)
+        self.assertIn("- Back end: hcc --backend=own", own)
+        old = run_lua.render_scorecard({"meta": {}, "jobs": 1, "levels": [level()]}, "t")
+        self.assertIn("Clang turning its IR into an object", old)
+        self.assertIn("- Back end: hcc IR compiled by Clang", old)
+
 
 class Sources(unittest.TestCase):
     def test_configurations_follow_the_makefile(self):
@@ -177,6 +186,27 @@ class Sources(unittest.TestCase):
     def test_first_difference(self):
         self.assertEqual(run_lua.first_difference(b"a\nb\n", b"a\nc\n"), "line 2: clang 'b' / ours 'c'")
 
+
+
+class OwnBackend(unittest.TestCase):
+    def test_own_backend_writes_the_object_itself(self) -> None:
+        calls = []
+
+        def fake_run(cmd, timeout):
+            calls.append(cmd)
+            return 0, "", 0.5
+
+        with mock.patch.object(run_lua, "run", fake_run), mock.patch.object(run_lua, "OWN_BACKEND", True):
+            res = run_lua.ours_obj(Path("a.c"), Path("out/a.o"), "O0", "gnu11", ["-DX"])
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--backend=own", calls[0])
+        self.assertEqual(calls[0][-2:], ["-o", "out/a.o"])
+
+    def test_scorecard_names_the_backend_and_old_payloads_are_llvm(self) -> None:
+        with mock.patch.object(run_lua, "OWN_BACKEND", True):
+            self.assertEqual(run_lua.metadata("gnu11")["backend"], "own")
+        self.assertEqual(run_lua.metadata("gnu11")["backend"], "llvm")
 
 if __name__ == "__main__":
     unittest.main()

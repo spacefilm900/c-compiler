@@ -22,6 +22,12 @@ Usage (from the repository root, after `make` and `scripts/fetch_csmith.sh`):
     --opt O0 --opt O2 \\
     --out /tmp/csmith-coverage
 
+`--backend own` builds the candidate with the own back end
+(`--backend=own -c`, PLAN.md step 18) and links its object with Clang.
+The own back end has no optimisation levels, so the default level is then
+O0 only; `--opt O2` still compares the same -O0 candidate against GCC and
+Clang at -O2.
+
 Shards use different `--seed-start` / `--count` values and the same
 `--out`. Re-running a range skips seeds that already have a complete
 result. `--summarize DIR` rebuilds SUMMARY.json from the seed tree.
@@ -107,10 +113,14 @@ def candidate_compile_cmd(
     output: str,
     include: str,
     mode: str,
+    backend: str = "llvm",
 ) -> list[str]:
+    """The candidate's compile: IR (llvm) or an object file (own)."""
     cmd = [compiler]
     if mode == "gnu11":
         cmd.append("-std=gnu11")
+    if backend == "own":
+        cmd += ["--backend=own", "-c"]
     if include:
         cmd += ["-I", include]
     cmd += [source, "-o", output]
@@ -118,8 +128,12 @@ def candidate_compile_cmd(
 
 
 def candidate_link_cmd(
-    clang: str, ir: str, output: str, opt: str
+    clang: str, ir: str, output: str, opt: str, backend: str = "llvm"
 ) -> list[str]:
+    """Link the candidate. LLVM IR is optimised at `opt`; an object from
+    the own back end is linked as it is."""
+    if backend == "own":
+        return [clang, "-w", ir, "-o", output, "-lm"]
     return [clang, f"-{opt}", "-w", ir, "-o", output, "-lm"]
 
 
@@ -257,6 +271,7 @@ class CampaignConfig:
         default_factory=lambda: list(DEFAULT_CSMITH_OPTIONS)
     )
     keep_binaries: bool = True
+    backend: str = "llvm"
 
 
 def _limit_program(cpu: int) -> None:
@@ -377,7 +392,7 @@ def run_one_opt(
     include = cfg.csmith_include
     gcc_exe = work / "gcc.exe"
     clang_exe = work / "clang.exe"
-    cand_ir = work / "candidate.ll"
+    cand_ir = work / ("candidate.o" if cfg.backend == "own" else "candidate.ll")
     cand_exe = work / "candidate.exe"
     wall = cfg.timeout * 2
     cpu = max(1, int(cfg.timeout))
@@ -398,7 +413,7 @@ def run_one_opt(
     )
     cand_build = call(
         candidate_compile_cmd(
-            cfg.compiler, str(source), str(cand_ir), include, cfg.mode
+            cfg.compiler, str(source), str(cand_ir), include, cfg.mode, cfg.backend
         ),
         work,
         COMPILE_TIMEOUT,
@@ -407,7 +422,7 @@ def run_one_opt(
     cand_link: dict[str, Any] | None = None
     if cand_build.get("code") == 0 and cand_ir.is_file():
         cand_link = call(
-            candidate_link_cmd(cfg.clang, str(cand_ir), str(cand_exe), opt),
+            candidate_link_cmd(cfg.clang, str(cand_ir), str(cand_exe), opt, cfg.backend),
             work,
             COMPILE_TIMEOUT,
         )
@@ -441,6 +456,7 @@ def run_one_opt(
         "seed": seed,
         "opt": opt,
         "mode": cfg.mode,
+        "backend": cfg.backend,
         "status": status,
         "valid_comparison": is_valid_comparison(status),
         "source_sha256": _sha256(source) if source.is_file() else "",
@@ -481,7 +497,54 @@ def _empty_totals(opts: list[str]) -> dict[str, Any]:
     }
 
 
+def stored_backends(out: Path) -> set[str]:
+    """The back ends of the results already under `out`. A record from
+    before the `backend` field was added is an LLVM result."""
+    found: set[str] = set()
+    seeds_root = out / "seeds"
+    if not seeds_root.is_dir():
+        return found
+    for result_path in seeds_root.glob("*/*/result.json"):
+        try:
+            rec = json.loads(result_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        found.add(rec.get("backend", "llvm"))
+    return found
+
+
+BACKEND_MARKER = "BACKEND"
+
+
+def claim_backend(out: Path, backend: str) -> None:
+    """Record `backend` as the one back end of `out`, or stop if another
+    back end has it. The marker file is created with its content in one
+    step (a hard link to a finished temporary file fails if the marker
+    exists), so of two campaigns starting together with different back ends
+    only one gets the directory; campaigns with the same back end share it."""
+    marker = out / BACKEND_MARKER
+    fd, tmp = tempfile.mkstemp(dir=out, prefix=".backend-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(backend + "\n")
+        try:
+            os.link(tmp, marker)
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(tmp)
+    owner = marker.read_text(encoding="utf-8").strip()
+    if owner != backend:
+        raise SystemExit(f"{out} holds results from --backend {owner}; use another --out for --backend {backend}")
+
+
 def summarize_tree(out: Path, opts: list[str] | None = None) -> dict[str, Any]:
+    backends = stored_backends(out)
+    marker = out / BACKEND_MARKER
+    if marker.is_file():
+        backends.add(marker.read_text(encoding="utf-8").strip())
+    if len(backends) > 1:
+        raise SystemExit(f"{out} mixes results from back ends {', '.join(sorted(backends))}")
     seeds_root = out / "seeds"
     records: list[dict[str, Any]] = []
     found_opts: set[str] = set(opts or [])
@@ -538,6 +601,7 @@ def summarize_tree(out: Path, opts: list[str] | None = None) -> dict[str, Any]:
         if rec.get("valid_comparison") or is_valid_comparison(status):
             valid[opt] += 1
     summary = {
+        "backend": next(iter(backends), "llvm"),
         "totals": totals,
         "valid_comparisons": valid,
         "records": records,
@@ -545,7 +609,7 @@ def summarize_tree(out: Path, opts: list[str] | None = None) -> dict[str, Any]:
     }
     write_json(
         out / "SUMMARY.json",
-        {k: summary[k] for k in ("totals", "valid_comparisons", "seed_count")}
+        {k: summary[k] for k in ("backend", "totals", "valid_comparisons", "seed_count")}
         | {"record_count": len(records)},
     )
     return summary
@@ -557,7 +621,16 @@ def _seed_key(name: str) -> tuple[int, str]:
 
 def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
     out = cfg.out
+    # One output directory holds one back end's results, so a resumed run
+    # never skips a seed, or counts a result, that another back end made.
+    other = stored_backends(out) - {cfg.backend}
+    if other:
+        raise SystemExit(
+            f"{out} holds results from --backend {', '.join(sorted(other))}; "
+            f"use another --out for --backend {cfg.backend}"
+        )
     out.mkdir(parents=True, exist_ok=True)
+    claim_backend(out, cfg.backend)
     (out / "seeds").mkdir(exist_ok=True)
     options = {
         "compiler": cfg.compiler,
@@ -570,6 +643,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
         "opts": cfg.opts,
         "timeout": cfg.timeout,
         "mode": cfg.mode,
+        "backend": cfg.backend,
         "csmith_options": cfg.csmith_options,
     }
     shard_name = f"shard-{cfg.seed_start}-{cfg.seed_start + cfg.count - 1}.json"
@@ -596,6 +670,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
                     "seed": seed,
                     "opt": opt,
                     "mode": cfg.mode,
+                    "backend": cfg.backend,
                     "status": "generation-failed",
                     "valid_comparison": False,
                     "generation": gen,
@@ -657,11 +732,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         choices=["O0", "O2"],
         dest="opts",
-        help="Optimisation level. Repeat to run more than one. Default: O0 and O2.",
+        help="Optimisation level. Repeat to run more than one. Default: O0 and O2 (O0 with --backend own).",
     )
     p.add_argument("--timeout", type=float, default=8.0, help="CPU run timeout in seconds (wall timeout is twice this).")
     p.add_argument("--out", default="csmith-campaign-results")
     p.add_argument("--mode", choices=["gnu11", "strict"], default="gnu11")
+    p.add_argument(
+        "--backend",
+        choices=["llvm", "own"],
+        default="llvm",
+        help="Build the candidate as IR linked by Clang (llvm) or with hcc's own back end (own).",
+    )
     p.add_argument(
         "--csmith-option",
         action="append",
@@ -690,7 +771,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.summarize:
         summary = summarize_tree(Path(args.summarize).resolve())
-        print(json.dumps({"totals": summary["totals"], "valid_comparisons": summary["valid_comparisons"]}, indent=2))
+        print(
+            json.dumps(
+                {k: summary[k] for k in ("backend", "totals", "valid_comparisons")},
+                indent=2,
+            )
+        )
         return 0
     for exe in (args.compiler, args.csmith, args.gcc, args.clang):
         if not _tool_ok(exe):
@@ -698,7 +784,7 @@ def main(argv: list[str] | None = None) -> int:
     include = _resolve_include(Path(args.csmith_include))
     if not (include / "csmith.h").is_file():
         raise SystemExit(f"csmith.h not found in {include}")
-    opts = args.opts or ["O0", "O2"]
+    opts = args.opts or (["O0"] if args.backend == "own" else ["O0", "O2"])
     csmith_options = [] if args.no_default_csmith_options else list(DEFAULT_CSMITH_OPTIONS)
     csmith_options.extend(args.csmith_option)
     cfg = CampaignConfig(
@@ -715,6 +801,7 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         csmith_options=csmith_options,
         keep_binaries=not args.discard_binaries,
+        backend=args.backend,
     )
     summary = run_campaign(cfg)
     print(

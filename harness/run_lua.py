@@ -52,6 +52,10 @@ level. Then, with both builds:
 Exit status is 0 only when every requested level built with this compiler
 alone (both configurations) and every comparison matched.
 
+`--backend own` builds every object of ours with hcc's own back end
+(`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
+IR; the default level is then -O0 only.
+
 Env: CC_UNDER_TEST, CLANG, LUA_ROOT (default tests/external/lua).
 """
 
@@ -71,6 +75,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
+# `--backend own`: hcc's own back end writes each object (`--backend=own
+# -c`, PLAN.md step 18) instead of Clang compiling hcc's IR.
+OWN_BACKEND = False
 CLANG = os.environ.get("CLANG", "clang")
 VERSION = "5.4.7"
 LUA_ROOT = Path(os.environ.get("LUA_ROOT", ROOT / "tests" / "external" / "lua"))
@@ -164,7 +171,10 @@ def clang_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dic
 
 def ours_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dict:
     ll = obj.with_suffix(".ll")
-    cmd = [str(COMPILER), f"-std={std}", *flags, str(src), "-o", str(ll)]
+    if OWN_BACKEND:
+        cmd = [str(COMPILER), f"-std={std}", "--backend=own", "-c", *flags, str(src), "-o", str(obj)]
+    else:
+        cmd = [str(COMPILER), f"-std={std}", *flags, str(src), "-o", str(ll)]
     rc, err, front = run(cmd, 300)
     result = {"file": src.name, "frontend_seconds": front, "backend_seconds": 0.0}
     if rc != 0:
@@ -176,6 +186,10 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dict
         else:
             status = "reject"
         result.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
+        return result
+    if OWN_BACKEND:
+        # The whole compile is hcc's; frontend_seconds covers it.
+        result.update(status="ok", stderr="")
         return result
     rc, err, back = run([CLANG, f"-{opt}", "-w", "-c", str(ll), "-o", str(obj)], 300)
     result["backend_seconds"] = back
@@ -428,6 +442,7 @@ def metadata(std: str) -> dict:
         "lua_sha256": parts[1] if len(parts) > 1 else "",
         "tests_sha256": parts[2] if len(parts) > 2 else "",
         "std": std,
+        "backend": "own" if OWN_BACKEND else "llvm",
         "clang": version.splitlines()[0] if version else "",
     }
 
@@ -443,6 +458,8 @@ def ratio(ours: float, theirs: float) -> str:
 def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
     """A Markdown scorecard in the PLAN.md format for big programs."""
     meta = payload.get("meta", {})
+    # A payload from before the backend field is an LLVM result.
+    own = meta.get("backend", "llvm") == "own"
     levels = payload["levels"]
     head = " | ".join(lvl["opt"] for lvl in levels)
     rule = " | ".join("---" for _ in levels)
@@ -491,6 +508,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
         f" `{' '.join(DEFINES)}`, linked with `{' '.join(LIBS)}`, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
+        f"- Back end: {'hcc --backend=own (no optimisation levels)' if own else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}; test-suite runs at once: {payload.get('run_jobs', 1)}",
         "",
         f"| | {head} |",
@@ -509,9 +527,13 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         row("Test-suite run time, ours vs Clang", suite_time),
         row("Workload run time, ours vs Clang", work_time),
         "",
-        "Compile time is the sum over all files of both configurations: this",
-        "compiler plus Clang turning its IR into an object, against Clang",
-        "compiling the C directly. Run times are wall-clock times of the",
+        "Compile time is the sum over all files of both configurations: "
+        + (
+            "this compiler's own back end writing each object,"
+            if own
+            else "this compiler plus Clang turning its IR into an object,"
+        ),
+        "against Clang compiling the C directly. Run times are wall-clock times of the",
         "three test-suite runs and of all the workloads at that level. The",
         "two builds take turns to run first: Clang first for the user and",
         "internal suites and for every other workload in name order, this",
@@ -579,6 +601,12 @@ def main() -> int:
         choices=[s[0] for s in SUITES],
         help="test-suite mode to run (repeatable; default all three)",
     )
+    ap.add_argument(
+        "--backend",
+        choices=["llvm", "own"],
+        default="llvm",
+        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; default level O0 only)",
+    )
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument(
         "--run-jobs",
@@ -611,9 +639,13 @@ def main() -> int:
         print(f"missing {COMPILER}. Run make first.", file=sys.stderr)
         return 2
 
+    global OWN_BACKEND
+    OWN_BACKEND = args.backend == "own"
+    if OWN_BACKEND and any(opt != "O0" for opt in args.opt or []):
+        ap.error("--backend own has no optimisation levels; use --opt O0 or no --opt")
     suites = args.suite or [s[0] for s in SUITES]
     results = []
-    for opt in args.opt or ["O0", "O2"]:
+    for opt in args.opt or (["O0"] if OWN_BACKEND else ["O0", "O2"]):
         res = level(opt, args.std, args.out, args.jobs, args.run_jobs, suites)
         print(summary(res), flush=True)
         results.append(res)

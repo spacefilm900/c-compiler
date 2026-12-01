@@ -40,6 +40,10 @@ files and captured output are deleted before each run.
 Exit status is 0 only when every requested level built with this compiler
 alone and every comparison matched.
 
+`--backend own` builds every object of ours with hcc's own back end
+(`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
+IR; the default level is then -O0 only.
+
 Env: CC_UNDER_TEST, CLANG, SQLITE_ROOT (default tests/external/sqlite).
 """
 
@@ -60,6 +64,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 CLANG = os.environ.get("CLANG", "clang")
+# `--backend own`: hcc's own back end writes each object (`--backend=own
+# -c`, PLAN.md step 18) instead of Clang compiling hcc's IR.
+OWN_BACKEND = False
 VERSION = "3.54.1"
 AMALGAMATION = "sqlite-amalgamation-3540100"
 SQLITE_ROOT = Path(os.environ.get("SQLITE_ROOT", ROOT / "tests" / "external" / "sqlite"))
@@ -208,6 +215,22 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, ll: Path) -> dict:
         "backend_seconds": 0.0,
         "backend_max_rss_kb": 0,
     }
+    if OWN_BACKEND:
+        cmd = [str(COMPILER), f"-std={std}", "--backend=own", "-c", *flags(), str(src), "-o", str(obj)]
+        rc, err, front, rss, timed_out = run_text(cmd, COMPILE_TIMEOUT)
+        result["frontend_seconds"] = front
+        result["frontend_max_rss_kb"] = rss
+        if rc != 0 or timed_out:
+            if timed_out or rc == 124:
+                status = "timeout"
+            elif rc < 0 or rc == 101 or "panicked" in err:
+                status = "ice"
+            else:
+                status = "reject"
+            result.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
+        else:
+            result.update(status="ok", stderr="")
+        return result
     if not ll.is_file():
         cmd = [str(COMPILER), f"-std={std}", *flags(), str(src), "-o", str(ll)]
         rc, err, front, rss, timed_out = run_text(cmd, COMPILE_TIMEOUT)
@@ -496,6 +519,7 @@ def metadata(std: str) -> dict:
         "zip_sha3_256": parts[2] if len(parts) > 2 else "",
         "std": std,
         "defines": " ".join(DEFINES),
+        "backend": "own" if OWN_BACKEND else "llvm",
         "clang": version.splitlines()[0] if version else "",
     }
 
@@ -516,6 +540,8 @@ def kb(n: int) -> str:
 
 def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
     meta = payload.get("meta", {})
+    # A payload from before the backend field is an LLVM result.
+    own = meta.get("backend", "llvm") == "own"
     levels = payload["levels"]
     head = " | ".join(lvl["opt"] for lvl in levels)
     rule = " | ".join("---" for _ in levels)
@@ -558,6 +584,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
         f" `{meta.get('defines', '')}`, linked with `-lm -ldl -lpthread`, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
+        f"- Back end: {'hcc --backend=own (no optimisation levels)' if own else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}",
         "",
         f"| | {head} |",
@@ -572,10 +599,20 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         row("Compile peak memory", compile_mem),
         row("Workload run time, ours vs Clang", work_time),
         "",
-        "Compile time is this compiler producing LLVM IR plus Clang turning that",
-        "IR into an object, against Clang compiling the C directly. The frontend",
-        "does not take `-O`, so its IR is produced once and reused at every",
-        "level; the measured frontend time is included at each level. Run times",
+        *(
+            [
+                "Compile time is this compiler's own back end writing each object",
+                "(`--backend=own -c`, no optimisation levels), against Clang compiling",
+                "the C directly. Run times",
+            ]
+            if own
+            else [
+                "Compile time is this compiler producing LLVM IR plus Clang turning that",
+                "IR into an object, against Clang compiling the C directly. The frontend",
+                "does not take `-O`, so its IR is produced once and reused at every",
+                "level; the measured frontend time is included at each level. Run times",
+            ]
+        ),
         "are wall-clock times of all the workloads at that level. The two",
         "builds take turns to run first: Clang first at the first level and on",
         "every other workload in name order, this compiler first for the rest.",
@@ -669,6 +706,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--opt", action="append", choices=["O0", "O1", "O2", "O3"], help="repeatable; default O0 and O2")
     ap.add_argument("--std", default="gnu11", choices=["c11", "gnu11"], help="language mode for both compilers")
+    ap.add_argument(
+        "--backend",
+        choices=["llvm", "own"],
+        default="llvm",
+        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; default level O0 only)",
+    )
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "sqlite")
     ap.add_argument("--json", type=Path, help="write the full results here")
@@ -704,7 +747,11 @@ def main() -> int:
         print(f"missing workloads in {WORKLOADS}", file=sys.stderr)
         return 2
 
-    opts = args.opt or (["O0"] if args.ci else ["O0", "O2"])
+    global OWN_BACKEND
+    OWN_BACKEND = args.backend == "own"
+    if OWN_BACKEND and any(opt != "O0" for opt in args.opt or []):
+        ap.error("--backend own has no optimisation levels; use --opt O0 or no --opt")
+    opts = args.opt or (["O0"] if args.ci or OWN_BACKEND else ["O0", "O2"])
     ir_dir = args.out / "ir"
     shutil.rmtree(ir_dir, ignore_errors=True)
     ir_dir.mkdir(parents=True, exist_ok=True)
