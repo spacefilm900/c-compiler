@@ -751,7 +751,10 @@ impl Reader {
             "extractvalue" => {
                 let (agg_ty, agg) = self.typed_val(body)?;
                 self.expect_punct(',')?;
-                let index = self.expect_u64()? as u32;
+                let index = self.expect_u64()?;
+                let Ok(index) = u32::try_from(index) else {
+                    return self.err("aggregate index out of range");
+                };
                 let ty = self.member_type(&agg_ty, index)?;
                 Ok((Op::ExtractValue { agg_ty, agg, index }, ty))
             }
@@ -760,7 +763,10 @@ impl Reader {
                 self.expect_punct(',')?;
                 let (val_ty, val) = self.typed_val(body)?;
                 self.expect_punct(',')?;
-                let index = self.expect_u64()? as u32;
+                let index = self.expect_u64()?;
+                let Ok(index) = u32::try_from(index) else {
+                    return self.err("aggregate index out of range");
+                };
                 Ok((
                     Op::InsertValue {
                         agg_ty: agg_ty.clone(),

@@ -312,6 +312,14 @@ fn review_fixes_for_m3_limits() {
             "array index 1 out of range",
         ),
         (
+            "define void @f() {\nentry:\n  %x = extractvalue [1 x i64] zeroinitializer, 4294967296\n  ret void\n}\n",
+            "aggregate index out of range",
+        ),
+        (
+            "define void @f() {\nentry:\n  %x = insertvalue { [18446744073709551615 x i8], i8 } zeroinitializer, i8 1, 1\n  ret void\n}\n",
+            "struct too large",
+        ),
+        (
             "define { i8, i8 } @f() {\nentry:\n  %x = insertvalue { i8, i8 } zeroinitializer, i64 7, 1\n  ret { i8, i8 } %x\n}\n",
             "the value's type does not match the element",
         ),
