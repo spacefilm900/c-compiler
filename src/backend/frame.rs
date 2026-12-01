@@ -7,11 +7,19 @@
 //! already overwritten), and every fixed-size `alloca` its own area with
 //! the alignment the IR asks for. The frame size is a multiple of 16, so
 //! `%rsp` is 16-byte aligned at every call (psABI 3.2.2).
+//!
+//! An `alloca` aligned to more than 16 bytes gets `align - 16` spare bytes
+//! and its address is rounded up when the function runs. A dynamic
+//! `alloca` (a variable-length array), and any `alloca` outside the entry
+//! block, has no area here: it is carved from the stack below `%rsp` each
+//! time it runs, so a loop gets fresh memory every iteration (LLVM
+//! Language Reference, `alloca`), and `leave` gives it all back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::bir::*;
 use super::layout::{align_up, Layout};
+use super::verify::{op_uses, term_uses};
 
 /// Where each value of one function lives, as offsets from `%rbp`.
 pub struct Frame {
@@ -19,8 +27,13 @@ pub struct Frame {
     pub slot: Vec<Option<i64>>,
     /// The incoming slot of each `phi`.
     pub phi_in: HashMap<VReg, i64>,
-    /// The memory of each fixed-size `alloca`.
+    /// The memory of each fixed-size `alloca` in the entry block (with
+    /// spare bytes below an over-aligned one).
     pub alloca: HashMap<VReg, i64>,
+    /// One slot per thread-local symbol the function uses, holding its
+    /// address for the current thread, computed at the start of each
+    /// instruction that needs it.
+    pub tls: HashMap<String, i64>,
     /// The register save area of a variadic function (psABI 3.5.7): the
     /// six integer argument registers, then `%xmm0` to `%xmm7`, 176
     /// bytes, 16-byte aligned.
@@ -58,7 +71,11 @@ fn too_big() -> String {
     "a stack frame of 2 GiB or more is not supported".into()
 }
 
-pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
+pub fn plan(
+    func: &Function,
+    layout: &Layout,
+    thread_locals: &HashSet<String>,
+) -> Result<Frame, String> {
     let mut used: u64 = 0;
     // `subq $N, %rsp` and every `N(%rbp)` take a signed 32-bit
     // displacement, so the frame must stay below 2 GiB.
@@ -108,30 +125,24 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
                 Op::Phi { ty, .. } => {
                     phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
                 }
+                // Outside the entry block a fixed area would be shared by
+                // every execution (a loop), while each must get fresh
+                // memory: such an alloca is dynamic.
                 Op::Alloca {
                     size,
                     count: None,
                     align,
-                } => {
-                    if index != 0 {
-                        // A fixed area would be shared by every execution
-                        // (a loop), while each must get fresh memory.
-                        return Err(
-                            "an alloca outside the entry block is not supported yet (milestone M5)"
-                                .into(),
-                        );
+                } if index == 0 => {
+                    if !align.is_power_of_two() {
+                        return Err(format!("an alloca aligned to {align} bytes"));
                     }
-                    if *align > MAX_ALIGN {
-                        return Err(format!(
-                            "an alloca aligned to {align} bytes is not supported yet (milestone M5)"
-                        ));
-                    }
-                    alloca.insert(def, take((*size).max(1), (*align).max(1))?);
+                    let at = if *align > MAX_ALIGN {
+                        take((*size).max(1) + (align - MAX_ALIGN), MAX_ALIGN)?
+                    } else {
+                        take((*size).max(1), (*align).max(1))?
+                    };
+                    alloca.insert(def, at);
                 }
-                Op::Alloca { count: Some(_), .. } => return Err(
-                    "a dynamic alloca (variable-length array) is not supported yet (milestone M5)"
-                        .into(),
-                ),
                 _ => {}
             }
         }
@@ -141,6 +152,21 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
     } else {
         None
     };
+    let mut tls = HashMap::new();
+    for block in &func.blocks {
+        let uses = block
+            .insts
+            .iter()
+            .flat_map(|inst| op_uses(&inst.op))
+            .chain(term_uses(&block.term));
+        for val in uses {
+            if let Val::Sym(name, _) = val {
+                if thread_locals.contains(name) && !tls.contains_key(name) {
+                    tls.insert(name.clone(), take(8, 8)?);
+                }
+            }
+        }
+    }
     let scratch = if uses_float(func) {
         Some(take(32, 16)?)
     } else {
@@ -154,6 +180,7 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
         slot,
         phi_in,
         alloca,
+        tls,
         reg_save,
         scratch,
         size,

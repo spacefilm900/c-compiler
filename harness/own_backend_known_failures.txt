@@ -3,22 +3,3 @@
 # error; the milestone it waits for is noted. Remove a line as soon as the
 # milestone that covers it lands (run_tests.py prints "now passing").
 # One label per line, as run_tests.py prints it.
-152_alignas.c                           # an alloca aligned to 32 bytes is not supported yet (milestone M5)
-153_thread_local.c                      # thread-local variables (@g) are not supported yet (milestone M5)
-155_vla.c                               # a dynamic alloca (variable-length array) is not supported yet (milestone M5)
-156_atomic.c                            # atomic stores are not supported yet (milestone M5)
-157_alignas_nested.c                    # an alloca aligned to 32 bytes is not supported yet (milestone M5)
-hosted/06_stdalign.c                    # an alloca aligned to 32 bytes is not supported yet (milestone M5)
-hosted/07_stdatomic.c                   # atomic stores are not supported yet (milestone M5)
-hosted/08_threads.c                     # thread-local variables (@tls) are not supported yet (milestone M5)
-posix/01_tls_threads.c                  # thread-local variables (@slot) are not supported yet (milestone M5)
-posix/02_atomic.c                       # atomic operations are not supported yet (milestone M5)
-gnu/10_labels_as_values.c               # computed goto is not supported yet (milestone M5)
-gnu/11_label_address_constants.c        # computed goto is not supported yet (milestone M5)
-gnu/12_generic_unevaluated_state.c      # label addresses (computed goto) are not supported yet (milestone M5)
-gnu/18_record_self_cast.c               # a volatile llvm.memmove.p0.p0.i64 is not supported yet (milestone M5)
-gnu/23_ucn_label_values.c               # computed goto is not supported yet (milestone M5)
-gnu/both/01_attributes.c                # llvm.used is not supported yet (milestone M5)
-gnu/both/02_builtins_bits.c             # the intrinsic llvm.ctlz.i32 is not supported yet (milestone M5)
-gnu/both/03_builtins_misc.c             # the intrinsic llvm.trap is not supported yet (milestone M5)
-gnu/both/07_asm_statements.c            # inline asm is not supported yet (milestone M5)

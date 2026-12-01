@@ -352,8 +352,15 @@ impl Gen<'_> {
                 return self.intrinsic(intrinsic, def, args);
             }
         }
-        if let Callee::Asm { .. } = callee {
-            return Err("inline asm is not supported yet (milestone M5)".into());
+        if let Callee::Asm {
+            template,
+            constraints,
+        } = callee
+        {
+            if !args.is_empty() || *ret != Ty::Void {
+                return Err("inline asm with operands is not supported".into());
+            }
+            return self.asm(template, constraints);
         }
         let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
         let places = assigned.places;
@@ -473,7 +480,8 @@ impl Gen<'_> {
 
     /// `llvm.memcpy`, `llvm.memmove` and `llvm.memset` become calls to
     /// the C library functions of the same name; `llvm.va_start`,
-    /// `llvm.va_end` and `llvm.va_copy` work on the `va_list` in place.
+    /// `llvm.va_end` and `llvm.va_copy` work on the `va_list` in place;
+    /// the others are in [`super::intrin`] and [`super::stack`].
     fn intrinsic(
         &mut self,
         name: &str,
@@ -514,12 +522,9 @@ impl Gen<'_> {
             _ => "",
         };
         match base {
+            // A volatile copy calls the C library too: every byte is still
+            // read and written exactly once.
             "memcpy" | "memmove" | "memset" if args.len() == 4 && def.is_none() => {
-                if args[3].2 != Val::Int(0) {
-                    return Err(format!(
-                        "a volatile llvm.{name} is not supported yet (milestone M5)"
-                    ));
-                }
                 for ((ty, _, val), reg) in args[..3].iter().zip(ARG_REGS) {
                     let (bytes, _) = width(ty)?;
                     self.load(ty, val, reg)?;
@@ -534,9 +539,9 @@ impl Gen<'_> {
                 self.ins(&format!("call {base}@PLT"));
                 Ok(())
             }
-            _ => Err(format!(
-                "the intrinsic llvm.{name} is not supported yet (milestone M5)"
-            )),
+            _ => self
+                .bit_intrinsic(name, def, args)
+                .unwrap_or_else(|| Err(format!("the intrinsic llvm.{name} is not supported"))),
         }
     }
 }

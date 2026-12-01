@@ -5,11 +5,13 @@
 //! internal), `.p2align 4` and `.type f, @function`, and closed by
 //! `.size f, .-f`. The file ends with an empty `.note.GNU-stack` section so
 //! the program's stack is not made executable. Global variables and
-//! string constants follow the functions ([`super::data`]); aliases and
-//! constructor tables are milestone M5 and are rejected with a message
-//! naming them.
+//! string constants follow the functions ([`super::data`]), then aliases
+//! (`.set`) and the constructor and destructor tables (`.init_array` and
+//! `.fini_array`, with the priority in the section name as the GNU linker
+//! sorts them). A function with a `section` attribute goes in that
+//! section. `llvm.used` needs nothing: this back end drops no symbol.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::bir::*;
@@ -17,15 +19,6 @@ use super::data;
 use super::isel::{self, symbol, ModuleInfo};
 
 pub fn module(module: &Module) -> Result<String, String> {
-    if !module.aliases.is_empty() || !module.ctors.is_empty() || !module.dtors.is_empty() {
-        return Err(
-            "aliases and constructor or destructor tables are not supported yet (milestone M5)"
-                .into(),
-        );
-    }
-    if !module.used.is_empty() {
-        return Err("llvm.used is not supported yet (milestone M5)".into());
-    }
     let local: HashSet<String> = module
         .funcs
         .iter()
@@ -46,22 +39,40 @@ pub fn module(module: &Module) -> Result<String, String> {
                 })
                 .map(|g| g.name.clone()),
         )
+        .chain(
+            module
+                .aliases
+                .iter()
+                .filter(|a| matches!(a.linkage, Linkage::Internal | Linkage::Private))
+                .map(|a| a.name.clone()),
+        )
         .collect();
+    let thread_locals = module
+        .globals
+        .iter()
+        .filter(|g| g.thread_local)
+        .map(|g| g.name.clone())
+        .collect();
+    let mut block_labels = HashMap::new();
+    for (index, func) in module.funcs.iter().enumerate() {
+        for (b, block) in func.blocks.iter().enumerate() {
+            block_labels.insert(
+                (func.name.clone(), block.name.clone()),
+                format!(".LBB{index}_{b}"),
+            );
+        }
+    }
     let info = ModuleInfo {
         local,
         types: module.types.clone(),
+        thread_locals,
+        block_labels,
     };
     let mut out = String::new();
     if let Some(name) = &module.source_filename {
         let _ = writeln!(out, "\t.file\t{}", quote(name));
     }
     for (index, func) in module.funcs.iter().enumerate() {
-        if func.section.is_some() {
-            return Err(format!(
-                "@{}: functions in a named section are not supported yet (milestone M5)",
-                func.name
-            ));
-        }
         let sym = symbol(&func.name)?;
         if func.is_declaration() {
             if func.linkage == Linkage::ExternWeak {
@@ -75,7 +86,18 @@ pub fn module(module: &Module) -> Result<String, String> {
         }
         let body =
             isel::function(func, index, &info).map_err(|e| format!("@{}: {e}", func.name))?;
-        let _ = writeln!(out, "\n\t.text");
+        match &func.section {
+            Some(name) => {
+                let _ = writeln!(
+                    out,
+                    "\n\t.section\t{},\"ax\",@progbits",
+                    section_name(name)?
+                );
+            }
+            None => {
+                let _ = writeln!(out, "\n\t.text");
+            }
+        }
         match func.linkage {
             Linkage::Internal | Linkage::Private | Linkage::AvailableExternally => {}
             Linkage::Weak => {
@@ -92,7 +114,27 @@ pub fn module(module: &Module) -> Result<String, String> {
         let _ = writeln!(out, "\t.size\t{sym}, .-{sym}");
     }
     for global in &module.globals {
-        data::global(&mut out, global)?;
+        data::global(&mut out, global, &info.block_labels)?;
+    }
+    for alias in &module.aliases {
+        alias_directives(&mut out, module, alias)?;
+    }
+    for (list, section, kind) in [
+        (&module.ctors, ".init_array", "@init_array"),
+        (&module.dtors, ".fini_array", "@fini_array"),
+    ] {
+        for entry in list {
+            let name = if entry.priority == 65535 {
+                section.to_string()
+            } else {
+                let priority = u16::try_from(entry.priority)
+                    .map_err(|_| format!("a constructor priority of {}", entry.priority))?;
+                format!("{section}.{priority:05}")
+            };
+            let _ = writeln!(out, "\n\t.section\t{name},\"aw\",{kind}");
+            let _ = writeln!(out, "\t.p2align\t3");
+            let _ = writeln!(out, "\t.quad\t{}", symbol(&entry.func)?);
+        }
     }
     let _ = writeln!(out, "\n\t.section\t.note.GNU-stack,\"\",@progbits");
     Ok(out)
@@ -105,6 +147,54 @@ pub fn module(module: &Module) -> Result<String, String> {
 /// unit's calls reach directly, as inlining it everywhere would.
 fn local_copy(func: &Function) -> bool {
     func.linkage == Linkage::AvailableExternally && func.attrs.iter().any(|a| a == "alwaysinline")
+}
+
+/// `.set alias, target+offset`, with the alias's binding and the type of
+/// what it names.
+fn alias_directives(out: &mut String, module: &Module, alias: &Alias) -> Result<(), String> {
+    let sym = symbol(&alias.name)?;
+    let _ = writeln!(out);
+    match alias.linkage {
+        Linkage::Internal | Linkage::Private => {}
+        Linkage::Weak | Linkage::ExternWeak => {
+            let _ = writeln!(out, "\t.weak\t{sym}");
+        }
+        _ => {
+            let _ = writeln!(out, "\t.globl\t{sym}");
+        }
+    }
+    let kind = if module.funcs.iter().any(|f| f.name == alias.target) {
+        "@function"
+    } else if module
+        .globals
+        .iter()
+        .any(|g| g.name == alias.target && g.thread_local)
+    {
+        "@tls_object"
+    } else {
+        "@object"
+    };
+    let _ = writeln!(out, "\t.type\t{sym}, {kind}");
+    let target = symbol(&alias.target)?;
+    match alias.offset {
+        0 => writeln!(out, "\t.set\t{sym}, {target}"),
+        o if o > 0 => writeln!(out, "\t.set\t{sym}, {target}+{o}"),
+        o => writeln!(out, "\t.set\t{sym}, {target}{o}"),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// A section name for `.section`: plain if the assembler reads it as one
+/// word, else quoted.
+pub(super) fn section_name(name: &str) -> Result<String, String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'-');
+    if !name.is_empty() && name.bytes().all(plain) {
+        Ok(name.to_string())
+    } else if name.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        Ok(quote(name))
+    } else {
+        Err(format!("the section name '{name}' is not supported"))
+    }
 }
 
 /// A string for the assembler, with octal escapes for anything unusual.

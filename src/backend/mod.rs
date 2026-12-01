@@ -13,18 +13,21 @@
 //! system C compiler driver assembles and links the result
 //! (`src/link.rs`).
 
+pub mod atomic;
 pub mod bir;
 pub mod call;
 pub mod data;
 pub mod emit;
 pub mod fp;
 pub mod frame;
+pub mod intrin;
 pub mod isel;
 pub mod layout;
 mod lex;
 pub mod printer;
 pub mod reader;
 mod reader_func;
+pub mod stack;
 pub mod verify;
 pub mod wide;
 
