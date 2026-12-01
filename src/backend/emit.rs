@@ -49,12 +49,26 @@ pub fn module(module: &Module) -> Result<String, String> {
                 .map(|a| a.name.clone()),
         )
         .collect();
-    let thread_locals = module
+    let mut thread_locals: HashSet<String> = module
         .globals
         .iter()
         .filter(|g| g.thread_local)
         .map(|g| g.name.clone())
         .collect();
+    // An alias of a thread-local variable (or of such an alias) is itself
+    // a TLS symbol: only TLS relocations may refer to it (ELF TLS
+    // specification), so it is addressed the same way.
+    loop {
+        let before = thread_locals.len();
+        for alias in &module.aliases {
+            if thread_locals.contains(&alias.target) {
+                thread_locals.insert(alias.name.clone());
+            }
+        }
+        if thread_locals.len() == before {
+            break;
+        }
+    }
     let mut block_labels = HashMap::new();
     for (index, func) in module.funcs.iter().enumerate() {
         for (b, block) in func.blocks.iter().enumerate() {
@@ -65,7 +79,7 @@ pub fn module(module: &Module) -> Result<String, String> {
         }
     }
     let used: HashSet<String> = module.used.iter().cloned().collect();
-    let sections = section_flags(module, &used);
+    let sections = section_flags(module, &used)?;
     let info = ModuleInfo {
         local,
         types: module.types.clone(),
@@ -168,23 +182,37 @@ fn local_copy(func: &Function) -> bool {
 /// any global in it may be written (a variable, or a constant holding
 /// addresses the dynamic loader fills in), retained if any function or
 /// global in it is in `llvm.used`. The first `.section` directive for a
-/// name fixes its flags, so every directive for it uses these.
-fn section_flags(module: &Module, used: &HashSet<String>) -> HashMap<String, (bool, bool)> {
+/// name fixes its flags, so every directive for it uses these. A section
+/// holding both code and data, or both thread-local and other data, has
+/// no flags that suit all its members, and is rejected.
+fn section_flags(
+    module: &Module,
+    used: &HashSet<String>,
+) -> Result<HashMap<String, (bool, bool)>, String> {
     let mut sections: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut tls: HashMap<&str, bool> = HashMap::new();
     for global in &module.globals {
         let (Some(name), Some(data)) = (&global.section, &global.init) else {
             continue;
         };
+        if *tls.entry(name).or_insert(global.thread_local) != global.thread_local {
+            return Err(format!(
+                "section '{name}' holds both thread-local and other variables"
+            ));
+        }
         let entry = sections.entry(name.clone()).or_default();
         entry.0 |= !(global.constant && data.relocs.is_empty());
         entry.1 |= used.contains(&global.name);
     }
     for func in &module.funcs {
         if let (Some(name), false) = (&func.section, func.is_declaration()) {
+            if tls.contains_key(name.as_str()) {
+                return Err(format!("section '{name}' holds both code and data"));
+            }
             sections.entry(name.clone()).or_default().1 |= used.contains(&func.name);
         }
     }
-    sections
+    Ok(sections)
 }
 
 /// `.set alias, target+offset`, with the alias's binding and the type of

@@ -729,3 +729,39 @@ fn review_fixes_for_m5_sections_used_and_volatile_copies() {
     }
     asm("define void @f() {\nentry:\n  call void asm sideeffect \"\", \"~{rax},~{r8d},~{xmm15},~{st(7)},~{cc}\"()\n  ret void\n}\n");
 }
+
+#[test]
+fn tls_aliases_and_sections_mixing_code_or_tls() {
+    // An alias of a thread-local variable is a TLS symbol, so it is
+    // addressed through __tls_get_addr, never the GOT.
+    let text = asm("@t = thread_local global i32 1, align 4\n\
+         @a = thread_local alias i32, ptr @t\n@b = alias i32, ptr @a\n\
+         define i32 @f() {\nentry:\n  %x = load i32, ptr @a\n  %y = load i32, ptr @b\n  \
+         %s = add i32 %x, %y\n  ret i32 %s\n}\n");
+    for want in [
+        "leaq a@tlsgd(%rip), %rdi",
+        "leaq b@tlsgd(%rip), %rdi",
+        "\t.type\ta, @tls_object\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert!(!text.contains("GOTPCREL"), "{text}");
+    // No flags suit a section of both code and data, or of thread-local
+    // and other data.
+    let err = error(
+        "@g = global i32 1, section \"shared\", align 4\n\
+         define void @f() section \"shared\" {\nentry:\n  ret void\n}\n",
+    );
+    assert!(
+        err.contains("section 'shared' holds both code and data"),
+        "{err}"
+    );
+    let err = error(
+        "@g = global i32 1, section \"s\", align 4\n\
+         @t = thread_local global i32 1, section \"s\", align 4\n",
+    );
+    assert!(
+        err.contains("section 's' holds both thread-local and other variables"),
+        "{err}"
+    );
+}
