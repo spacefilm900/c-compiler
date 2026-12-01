@@ -77,15 +77,39 @@ pub(super) fn width(ty: &Ty) -> Result<(u32, bool), String> {
         Ty::Int(32) => Ok((4, false)),
         Ty::Int(64) | Ty::Ptr => Ok((8, false)),
         Ty::Int(bits) if odd_bits(ty).is_some() => Ok((if *bits < 32 { 4 } else { 8 }, false)),
-        Ty::Int(bits) => Err(format!(
-            "{bits}-bit integers are not supported yet (milestone M4)"
-        )),
+        Ty::Int(128) => Err("a 128-bit integer in this position is not supported".into()),
+        Ty::Int(bits) => Err(format!("{bits}-bit integers are not supported")),
         Ty::F32 | Ty::F64 | Ty::F80 | Ty::Vector(..) => {
-            Err("floating point is not supported yet (milestone M4)".into())
+            Err("a floating-point value in this position is not supported".into())
         }
         Ty::Void => Err("a void value".into()),
         _ => Err("an aggregate value in this position is not supported".into()),
     }
+}
+
+/// The bytes of a value's slot that a copy moves: an integer's or
+/// pointer's [`width`], 4 for `float`, 8 for `double` and `<2 x float>`
+/// (moved as raw bits through the integer registers), and 16 for `i128`
+/// and `x86_fp80`, which move as a pair (`%rax` low, `%rdx` high).
+pub(super) fn move_width(ty: &Ty) -> Result<u32, String> {
+    match ty {
+        Ty::F32 => Ok(4),
+        Ty::F64 => Ok(8),
+        Ty::Vector(2, elem) if **elem == Ty::F32 => Ok(8),
+        Ty::Vector(..) => Err("this vector type is not supported".into()),
+        Ty::F80 | Ty::Int(128) => Ok(16),
+        _ => Ok(width(ty)?.0),
+    }
+}
+
+/// Whether a value of this type is a 16-byte pair (`i128`, `x86_fp80`).
+pub(super) fn is_pair(ty: &Ty) -> bool {
+    matches!(ty, Ty::F80 | Ty::Int(128))
+}
+
+/// Whether a value of this type is computed in an XMM register.
+pub(super) fn is_sse(ty: &Ty) -> bool {
+    matches!(ty, Ty::F32 | Ty::F64) || matches!(ty, Ty::Vector(2, e) if **e == Ty::F32)
 }
 
 /// The bit width of an integer that is a multiple of 8 between 8 and 64
@@ -102,9 +126,10 @@ pub(super) fn odd_bits(ty: &Ty) -> Option<u32> {
 
 /// The bytes a load or store of an integer or pointer type touches.
 fn mem_bytes(ty: &Ty) -> Result<u32, String> {
-    match odd_bits(ty) {
-        Some(bits) => Ok(bits / 8),
-        None => Ok(width(ty)?.0),
+    match (odd_bits(ty), ty) {
+        (Some(bits), _) => Ok(bits / 8),
+        (None, Ty::F80) => Ok(10),
+        (None, _) => move_width(ty),
     }
 }
 
@@ -165,7 +190,9 @@ pub(super) struct Gen<'a> {
     pub(super) prefix: String,
     /// For a variadic function: `va_start`'s `gp_offset` and the offset
     /// from `%rbp` of the first variadic stack argument.
-    pub(super) va: Option<(u64, i64)>,
+    pub(super) va: Option<(u64, u64, i64)>,
+    /// The next number for a local label inside an instruction pattern.
+    pub(super) labels: u32,
     pub(super) out: String,
 }
 
@@ -179,6 +206,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         layout,
         prefix: format!(".LBB{index}_"),
         va: None,
+        labels: 0,
         out: String::new(),
     };
     gen.prologue()?;
@@ -190,14 +218,8 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 if is_aggregate(ty) {
                     return Err("a phi of an aggregate value is not supported".into());
                 }
-                let (bytes, _) = width(ty)?;
                 let from = gen.frame.phi_in[&def];
-                gen.ins(&format!(
-                    "mov{} {from}(%rbp), {}",
-                    suffix(bytes),
-                    Reg::Ax.name(bytes)
-                ));
-                gen.store_def(def, Reg::Ax, bytes);
+                gen.copy_slot(ty, from, gen.slot(def)?)?;
             }
         }
         for inst in &block.insts {
@@ -227,7 +249,10 @@ impl Gen<'_> {
     /// Load `val` (of type `ty`) into all 64 bits of `reg`; only the low
     /// `width(ty)` bytes are meaningful.
     pub(super) fn load(&mut self, ty: &Ty, val: &Val, reg: Reg) -> Result<(), String> {
-        let (bytes, _) = width(ty)?;
+        let bytes = move_width(ty)?;
+        if bytes == 16 {
+            return Err("a 16-byte value loaded into one register".into());
+        }
         let r = reg.name(8);
         match val {
             Val::Reg(v) => {
@@ -259,11 +284,106 @@ impl Gen<'_> {
                     "label addresses (computed goto) are not supported yet (milestone M5)".into(),
                 )
             }
-            Val::Float(_) | Val::FloatPair(..) => {
-                return Err("floating point is not supported yet (milestone M4)".into())
+            Val::Float(bits) => {
+                // The constant's bits, moved like an integer.
+                let value = signed_imm(*bits, bytes);
+                if i32::try_from(value).is_ok() {
+                    self.ins(&format!("movq ${value}, {r}"));
+                } else {
+                    self.ins(&format!("movabsq ${value}, {r}"));
+                }
+            }
+            Val::FloatPair(lo, hi) => {
+                let value = ((u64::from(*hi) << 32) | u64::from(*lo)) as i64;
+                self.ins(&format!("movabsq ${value}, {r}"));
             }
         }
         Ok(())
+    }
+
+    /// Load a 16-byte value (`i128`, `x86_fp80`) into `lo` and `hi`.
+    pub(super) fn load2(&mut self, val: &Val, lo: Reg, hi: Reg) -> Result<(), String> {
+        let (l, h) = (lo.name(8), hi.name(8));
+        let imm = |reg: &str, value: u64| {
+            let value = value as i64;
+            if i32::try_from(value).is_ok() {
+                format!("movq ${value}, {reg}")
+            } else {
+                format!("movabsq ${value}, {reg}")
+            }
+        };
+        match val {
+            Val::Reg(v) => {
+                let slot = self.slot(*v)?;
+                self.ins(&format!("movq {slot}(%rbp), {l}"));
+                self.ins(&format!("movq {}(%rbp), {h}", slot + 8));
+            }
+            Val::Int(bits) | Val::Float(bits) => {
+                self.ins(&imm(l, *bits as u64));
+                self.ins(&imm(h, (*bits >> 64) as u64));
+            }
+            Val::Null | Val::Undef | Val::Poison | Val::Zero => {
+                self.ins(&format!("xorl {0}, {0}", lo.name(4)));
+                self.ins(&format!("xorl {0}, {0}", hi.name(4)));
+            }
+            _ => return Err("this 16-byte constant is not supported".into()),
+        }
+        Ok(())
+    }
+
+    /// Load any non-aggregate value: into `%rax`, or `%rax` and `%rdx`.
+    pub(super) fn load_any(&mut self, ty: &Ty, val: &Val) -> Result<(), String> {
+        if is_pair(ty) {
+            self.load2(val, Reg::Ax, Reg::Dx)
+        } else {
+            self.load(ty, val, Reg::Ax)
+        }
+    }
+
+    /// Store `%rax` (and `%rdx` for a pair) to the slot at `slot`.
+    pub(super) fn store_any(&mut self, ty: &Ty, slot: i64) -> Result<(), String> {
+        let bytes = move_width(ty)?;
+        if bytes == 16 {
+            self.ins(&format!("movq %rax, {slot}(%rbp)"));
+            self.ins(&format!("movq %rdx, {}(%rbp)", slot + 8));
+        } else {
+            self.ins(&format!(
+                "mov{} {}, {slot}(%rbp)",
+                suffix(bytes),
+                Reg::Ax.name(bytes)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Store `%rax` (and `%rdx`) as the value of `def`, if it has a slot.
+    pub(super) fn store_def_any(&mut self, def: Option<VReg>, ty: &Ty) -> Result<(), String> {
+        if let Some(slot) = def.and_then(|d| self.slot(d).ok()) {
+            self.store_any(ty, slot)?;
+        }
+        Ok(())
+    }
+
+    /// Copy a value of type `ty` from one slot to another.
+    pub(super) fn copy_slot(&mut self, ty: &Ty, from: i64, to: i64) -> Result<(), String> {
+        if is_pair(ty) {
+            self.ins(&format!("movq {from}(%rbp), %rax"));
+            self.ins(&format!("movq {}(%rbp), %rdx", from + 8));
+        } else {
+            let bytes = move_width(ty)?;
+            self.ins(&format!(
+                "mov{} {from}(%rbp), {}",
+                suffix(bytes),
+                Reg::Ax.name(bytes)
+            ));
+        }
+        self.store_any(ty, to)
+    }
+
+    /// A fresh local label for a pattern with its own branches.
+    pub(super) fn label(&mut self) -> String {
+        self.labels += 1;
+        format!("{}x{}", self.prefix, self.labels)
     }
 
     pub(super) fn add_offset(&mut self, reg: Reg, offset: i64) {
@@ -351,7 +471,7 @@ impl Gen<'_> {
     /// clobbered for an odd width, which is zero-extended).
     pub(super) fn load_mem(&mut self, ty: &Ty) -> Result<(), String> {
         let total = mem_bytes(ty)?;
-        let (bytes, _) = width(ty)?;
+        let bytes = move_width(ty)?;
         if total == bytes {
             let s = suffix(bytes);
             self.ins(&format!("mov{s} (%rcx), {}", Reg::Ax.name(bytes)));
@@ -389,6 +509,39 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Store any non-aggregate value in `%rax` (and `%rdx`) at `(%rcx)`.
+    pub(super) fn store_mem_any(&mut self, ty: &Ty) -> Result<(), String> {
+        match ty {
+            Ty::Int(128) => {
+                self.ins("movq %rax, (%rcx)");
+                self.ins("movq %rdx, 8(%rcx)");
+            }
+            // An x86_fp80 is 10 bytes in memory (its store size).
+            Ty::F80 => {
+                self.ins("movq %rax, (%rcx)");
+                self.ins("movw %dx, 8(%rcx)");
+            }
+            _ => self.store_mem(ty)?,
+        }
+        Ok(())
+    }
+
+    /// Load any non-aggregate value from `(%rcx)` into `%rax` (and `%rdx`).
+    pub(super) fn load_mem_any(&mut self, ty: &Ty) -> Result<(), String> {
+        match ty {
+            Ty::Int(128) => {
+                self.ins("movq 8(%rcx), %rdx");
+                self.ins("movq (%rcx), %rax");
+            }
+            Ty::F80 => {
+                self.ins("movzwl 8(%rcx), %edx");
+                self.ins("movq (%rcx), %rax");
+            }
+            _ => self.load_mem(ty)?,
+        }
+        Ok(())
+    }
+
     /// The frame offset of an aggregate value, or `None` for one that is
     /// all zero or undefined.
     pub(super) fn agg_base(&self, val: &Val) -> Result<Option<i64>, String> {
@@ -422,6 +575,11 @@ impl Gen<'_> {
     fn inst(&mut self, inst: &Inst) -> Result<(), String> {
         let def = inst.def;
         match &inst.op {
+            Op::Bin { op, ty, a, b } if ty.is_float() || matches!(ty, Ty::Vector(..)) => {
+                self.fbin(def, *op, ty, a, b)?
+            }
+            Op::Bin { op, ty, a, b } if *ty == Ty::Int(128) => self.wbin(def, *op, a, b)?,
+            Op::Bin { op, ty, a, b } if *ty == Ty::Int(256) => self.qbin(def, *op, a, b)?,
             Op::Bin { op, ty, a, b } => {
                 let (bytes, is_bool) = width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
@@ -444,6 +602,8 @@ impl Gen<'_> {
                     self.store_def(def, result, bytes);
                 }
             }
+            Op::ICmp { pred, ty, a, b } if *ty == Ty::Int(128) => self.wcmp(def, pred, a, b)?,
+            Op::ICmp { pred, ty, a, b } if *ty == Ty::Int(256) => self.qcmp(def, pred, a, b)?,
             Op::ICmp { pred, ty, a, b } => {
                 let (bytes, is_bool) = width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
@@ -468,6 +628,20 @@ impl Gen<'_> {
                     self.store_def(def, Reg::Ax, 1);
                 }
             }
+            Op::Cast { op, from, a, to }
+                if from.is_float()
+                    || to.is_float()
+                    || matches!(from, Ty::Vector(..))
+                    || matches!(to, Ty::Vector(..)) =>
+            {
+                self.fcast(def, *op, from, a, to)?
+            }
+            Op::Cast { op, from, a, to } if *from == Ty::Int(256) || *to == Ty::Int(256) => {
+                self.qcast(def, *op, from, a, to)?
+            }
+            Op::Cast { op, from, a, to } if is_pair(from) || is_pair(to) => {
+                self.wcast(def, *op, from, a, to)?
+            }
             Op::Cast { op, from, a, to } => {
                 self.cast(*op, from, a, to)?;
                 if let Some(def) = def {
@@ -481,15 +655,13 @@ impl Gen<'_> {
                 if atomic.is_some() {
                     return Err("atomic loads are not supported yet (milestone M5)".into());
                 }
-                let (bytes, is_bool) = width(ty)?;
+                move_width(ty)?;
                 self.load(&Ty::Ptr, ptr, Reg::Cx)?;
-                self.load_mem(ty)?;
-                if is_bool {
+                self.load_mem_any(ty)?;
+                if *ty == Ty::Int(1) {
                     self.ins("andb $1, %al");
                 }
-                if let Some(def) = def {
-                    self.store_def(def, Reg::Ax, bytes);
-                }
+                self.store_def_any(def, ty)?;
             }
             Op::Store {
                 ty,
@@ -501,10 +673,9 @@ impl Gen<'_> {
                 if atomic.is_some() {
                     return Err("atomic stores are not supported yet (milestone M5)".into());
                 }
-                width(ty)?;
-                self.load(ty, val, Reg::Ax)?;
+                self.load_any(ty, val)?;
                 self.load(&Ty::Ptr, ptr, Reg::Cx)?;
-                self.store_mem(ty)?;
+                self.store_mem_any(ty)?;
             }
             Op::MemZero { ptr, size, .. } => {
                 // `rep stosb` stores %al to (%rdi), %rcx times; the direction
@@ -568,8 +739,17 @@ impl Gen<'_> {
                     self.store_def(def, Reg::Ax, 8);
                 }
             }
+            Op::Select { ty, cond, a, b } if is_pair(ty) => {
+                self.load2(a, Reg::Ax, Reg::Dx)?;
+                self.load2(b, Reg::R8, Reg::R9)?;
+                self.load(&Ty::Int(1), cond, Reg::Cx)?;
+                self.ins("testb $1, %cl");
+                self.ins("cmoveq %r8, %rax");
+                self.ins("cmoveq %r9, %rdx");
+                self.store_def_any(def, ty)?;
+            }
             Op::Select { ty, cond, a, b } => {
-                let (bytes, _) = width(ty)?;
+                let bytes = move_width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
                 self.load(ty, b, Reg::Cx)?;
                 self.load(&Ty::Int(1), cond, Reg::Dx)?;
@@ -587,25 +767,25 @@ impl Gen<'_> {
                 args,
             } => self.call(def, ret, ret_attrs, callee, sig.as_ref(), args)?,
             Op::Phi { .. } => unreachable!("phis are read at the start of their block"),
-            Op::FNeg { .. } | Op::FCmp { .. } => {
-                return Err("floating point is not supported yet (milestone M4)".into())
-            }
+            Op::FNeg { ty, a } => self.fneg(def, ty, a)?,
+            Op::FCmp { pred, ty, a, b } => self.fcmp(def, pred, ty, a, b)?,
             Op::ExtractValue { agg_ty, agg, index } => {
                 let (offset, ty) = self.element(agg_ty, *index)?;
                 if is_aggregate(&ty) {
                     return Err("extractvalue of a nested aggregate is not supported".into());
                 }
-                let (bytes, _) = width(&ty)?;
+                move_width(&ty)?;
                 match self.agg_base(agg)? {
                     Some(base) => {
                         self.ins(&format!("leaq {}(%rbp), %rcx", base + offset as i64));
-                        self.load_mem(&ty)?;
+                        self.load_mem_any(&ty)?;
                     }
-                    None => self.ins("xorl %eax, %eax"),
+                    None => {
+                        self.ins("xorl %eax, %eax");
+                        self.ins("xorl %edx, %edx");
+                    }
                 }
-                if let Some(def) = def {
-                    self.store_def(def, Reg::Ax, bytes);
-                }
+                self.store_def_any(def, &ty)?;
             }
             Op::InsertValue {
                 agg_ty,
@@ -638,9 +818,9 @@ impl Gen<'_> {
                         }
                     }
                 }
-                self.load(val_ty, val, Reg::Ax)?;
+                self.load_any(val_ty, val)?;
                 self.ins(&format!("leaq {}(%rbp), %rcx", dst + offset as i64));
-                self.store_mem(val_ty)?;
+                self.store_mem_any(val_ty)?;
             }
             Op::AtomicRmw { .. } | Op::CmpXchg { .. } | Op::Fence { .. } => {
                 return Err("atomic operations are not supported yet (milestone M5)".into())
@@ -769,13 +949,8 @@ impl Gen<'_> {
             }
         }
         for (ty, val, slot) in copies {
-            let (bytes, _) = width(&ty)?;
-            self.load(&ty, &val, Reg::Ax)?;
-            self.ins(&format!(
-                "mov{} {}, {slot}(%rbp)",
-                suffix(bytes),
-                Reg::Ax.name(bytes)
-            ));
+            self.load_any(&ty, &val)?;
+            self.store_any(&ty, slot)?;
         }
         Ok(())
     }
@@ -811,6 +986,25 @@ impl Gen<'_> {
                 val,
                 default,
                 cases,
+            } if *ty == Ty::Int(128) => {
+                self.load2(val, Reg::Ax, Reg::Dx)?;
+                for (value, to) in cases {
+                    let next = self.label();
+                    self.load2(&Val::Int(*value), Reg::Cx, Reg::R8)?;
+                    self.ins("cmpq %rcx, %rax");
+                    self.ins(&format!("jne {next}"));
+                    self.ins("cmpq %r8, %rdx");
+                    let label = format!("{}{}", self.prefix, to.0);
+                    self.ins(&format!("je {label}"));
+                    self.line(&format!("{next}:"));
+                }
+                self.jump(*default);
+            }
+            Term::Switch {
+                ty,
+                val,
+                default,
+                cases,
             } => {
                 let (bytes, _) = width(ty)?;
                 self.load(ty, val, Reg::Ax)?;
@@ -840,7 +1034,7 @@ impl Gen<'_> {
 }
 
 /// The `setcc` / `jcc` condition for an `icmp` predicate.
-fn condition(pred: &str) -> Result<&'static str, String> {
+pub(super) fn condition(pred: &str) -> Result<&'static str, String> {
     Ok(match pred {
         "eq" => "e",
         "ne" => "ne",

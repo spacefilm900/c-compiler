@@ -15,3 +15,6 @@ no headers), so they need no string constants or global variables.
 - `m3_abi_def.c` and `m3_abi_use.c`: milestone M3 (the calling
   convention). Each half is built by the own back end and by `cc`, and
   all four combinations must print the same.
+- `m4_float_def.c` and `m4_float_use.c`: milestone M4 (`float`, `double`,
+  `long double` and `__int128` across the calling convention, NaN
+  comparisons and conversions), linked the same four ways.

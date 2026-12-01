@@ -25,6 +25,11 @@ pub struct Frame {
     /// six integer argument registers, then `%xmm0` to `%xmm7`, 176
     /// bytes, 16-byte aligned.
     pub reg_save: Option<i64>,
+    /// 32 bytes, 16-byte aligned, for the floating-point patterns: x87
+    /// operands that are constants, the x87 control word, and integers
+    /// passed through memory to `fild`/`fistp`. Present when the function
+    /// uses a floating-point type anywhere.
+    pub scratch: Option<i64>,
     /// Bytes reserved below `%rbp` (a multiple of 16).
     pub size: u64,
 }
@@ -41,12 +46,12 @@ pub const REG_SAVE_SIZE: u64 = 176;
 /// The largest alignment the frame can provide: `%rbp` is 16-byte aligned.
 pub const MAX_ALIGN: u64 = 16;
 
-/// The largest frame: its size and offsets must fit a signed 32-bit
-/// immediate, rounded down to a multiple of 16.
 /// The largest aggregate SSA value (`insertvalue` result, aggregate call
 /// result) a frame holds.
 pub const MAX_AGGREGATE: u64 = 64;
 
+/// The largest frame: its size and offsets must fit a signed 32-bit
+/// immediate, rounded down to a multiple of 16.
 const MAX_FRAME: u64 = (i32::MAX as u64) & !15;
 
 fn too_big() -> String {
@@ -66,8 +71,16 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
         Ok(-(used as i64))
     };
     let mut slot = vec![None; func.vreg_types.len()];
+    // A 16-byte value (`i128`, `x86_fp80`) has a 16-byte slot, an `i256`
+    // (overflow checks on 128-bit operands) a 32-byte one.
+    let value_size = |ty: &Ty| match ty {
+        Ty::F80 | Ty::Int(128) => 16,
+        Ty::Int(256) => 32,
+        _ => 8,
+    };
     for param in &func.params {
-        slot[param.reg.0 as usize] = Some(take(8, 8)?);
+        let size = value_size(&param.ty);
+        slot[param.reg.0 as usize] = Some(take(size, size.min(16))?);
     }
     let mut phi_in = HashMap::new();
     let mut alloca = HashMap::new();
@@ -87,12 +100,13 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
                 }
                 align_up(size.max(1), 8)
             } else {
-                8
+                value_size(ty)
             };
-            slot[def.0 as usize] = Some(take(size, 8)?);
+            let align = if is_aggregate(ty) { 8 } else { size.min(16) };
+            slot[def.0 as usize] = Some(take(size, align)?);
             match &inst.op {
-                Op::Phi { .. } => {
-                    phi_in.insert(def, take(8, 8)?);
+                Op::Phi { ty, .. } => {
+                    phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
                 }
                 Op::Alloca {
                     size,
@@ -127,6 +141,11 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
     } else {
         None
     };
+    let scratch = if uses_float(func) {
+        Some(take(32, 16)?)
+    } else {
+        None
+    };
     let size = used.div_ceil(16) * 16;
     if size > MAX_FRAME {
         return Err(too_big());
@@ -136,6 +155,29 @@ pub fn plan(func: &Function, layout: &Layout) -> Result<Frame, String> {
         phi_in,
         alloca,
         reg_save,
+        scratch,
         size,
+    })
+}
+
+/// Whether any value, operand or result of `func` is floating point.
+fn uses_float(func: &Function) -> bool {
+    let float = |ty: &Ty| ty.is_float() || matches!(ty, Ty::Vector(..));
+    if float(&func.ret) || func.vreg_types.iter().any(float) {
+        return true;
+    }
+    func.blocks.iter().any(|block| {
+        let term = matches!(&block.term, Term::Ret(Some((ty, _))) if float(ty));
+        term || block.insts.iter().any(|inst| match &inst.op {
+            Op::Bin { ty, .. }
+            | Op::FNeg { ty, .. }
+            | Op::FCmp { ty, .. }
+            | Op::Store { ty, .. }
+            | Op::Select { ty, .. } => float(ty),
+            Op::Cast { from, to, .. } => float(from) || float(to),
+            Op::Call { args, .. } => args.iter().any(|(ty, _, _)| float(ty)),
+            Op::InsertValue { val_ty, .. } => float(val_ty),
+            _ => false,
+        })
     })
 }

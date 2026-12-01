@@ -178,6 +178,7 @@ fn check_mixed(def: &str, user: &str) {
             .arg(&u)
             .arg("-o")
             .arg(&exe)
+            .arg("-lm")
             .status()
             .expect("run cc");
         assert!(status.success(), "link failed");
@@ -200,6 +201,15 @@ fn check_mixed(def: &str, user: &str) {
 #[test]
 fn m3_abi_both_ways() {
     check_mixed("m3_abi_def.c", "m3_abi_use.c");
+}
+
+/// Milestone M4: `float` and `double` in `%xmm` registers and on the stack,
+/// mixed integer and SSE structs, `long double` in memory and `%st(0)`,
+/// `__int128` pairs, `va_arg` of doubles, long doubles and `__int128`,
+/// NaN comparisons and the unsigned and x87 conversion sequences.
+#[test]
+fn m4_float_both_ways() {
+    check_mixed("m4_float_def.c", "m4_float_use.c");
 }
 
 #[test]

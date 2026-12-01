@@ -64,7 +64,7 @@ fn variadic_calls_set_al_and_extensions_are_explicit() {
          call void @take(i8 signext %c, i16 zeroext 7)\n  ret void\n}\n",
     );
     assert!(
-        text.contains("\txorl %eax, %eax\n\tcall printf@PLT"),
+        text.contains("\tmovl $0, %eax\n\tcall printf@PLT"),
         "{text}"
     );
     assert!(text.contains("movsbl %dil, %edi"), "{text}");
@@ -101,9 +101,8 @@ fn unsupported_constructs_name_their_milestone() {
         ("@g = thread_local global i32 1, align 4\n", "thread-local variables (@g) are not supported yet (milestone M5)"),
         ("@g = global i32 1, section \"s\", align 4\n", "globals in a named section (@g) are not supported yet (milestone M5)"),
         ("@g = global i32 ptrtoint (ptr @g to i32), align 4\n", "an address stored in 4 bytes is not supported yet (milestone M5)"),
-        ("define double @f(double %x) {\nentry:\n  ret double %x\n}\n", "floating point is not supported yet (milestone M4)"),
-        ("define i128 @f(i128 %x) {\nentry:\n  ret i128 %x\n}\n", "128-bit integers are not supported yet"),
-        ("define i72 @f(i72 %x) {\nentry:\n  ret i72 %x\n}\n", "72-bit integers are not supported yet (milestone M4)"),
+        ("define i72 @f(i72 %x) {\nentry:\n  ret i72 %x\n}\n", "72-bit integers are not supported"),
+        ("define i1 @f(i128 %a, i8 %n) {\nentry:\n  %x = sext i128 %a to i256\n  %y = zext i8 %n to i256\n  %r = shl i256 %x, %y\n  %t = trunc i256 %r to i1\n  ret i1 %t\n}\n", "an i256 shift by a variable amount"),
         ("define { i64, i64, i64 } @f() {\nentry:\n  ret { i64, i64, i64 } zeroinitializer\n}\n", "a 3-element aggregate in registers"),
         ("define void @f() {\nentry:\n  call void asm sideeffect \"nop\", \"~{memory}\"()\n  ret void\n}\n", "inline asm"),
         ("define void @f(i64 %n) {\nentry:\n  %p = alloca i8, i64 %n, align 1\n  ret void\n}\n", "dynamic alloca"),
@@ -272,11 +271,11 @@ fn two_register_aggregates_and_odd_widths() {
          store i24 %e, ptr %p, align 1\n  %l = load i24, ptr %p, align 1\n  %z = lshr i24 %l, 4\n  %w = sext i24 %z to i32\n  ret i32 %w\n}\n",
     );
     for want in [
-        // Element 1 is read first, kept in %r11, and returned in %rdx.
+        // Each element waits in %r11 or %r10 and is returned in %rax, %rdx.
         "movq %rax, %r11\n",
-        "movq %r11, %rdx\n\tleave\n\tret",
+        "movq %r11, %rax\n\tmovq %r10, %rdx\n\tleave\n\tret",
         // The result is stored element by element.
-        "\tcall f@PLT\n\tmovq %rdx, %r11\n",
+        "\tcall f@PLT\n\tmovq %rax, %r11\n\tmovq %rdx, %r10\n",
         // An i24 store and load touch three bytes.
         "movw %ax, (%rcx)\n\tshrq $16, %rax\n\tmovb %al, 2(%rcx)",
         "movzbl 2(%rcx), %edx\n\tshlq $8, %rax\n\torq %rdx, %rax\n\tmovzwl (%rcx), %edx\n\tshlq $16, %rax",
@@ -333,6 +332,121 @@ fn review_fixes_for_m3_limits() {
     // inttoptr from an odd width drops the container's stray high bits.
     let text = asm("define ptr @f(i24 %a) {\nentry:\n  %s = add i24 %a, 1\n  %p = inttoptr i24 %s to ptr\n  ret ptr %p\n}\n");
     assert!(text.contains("shll $8, %eax\n\tshrl $8, %eax"), "{text}");
+}
+
+#[test]
+fn sse_arithmetic_comparisons_and_the_float_abi() {
+    let text = asm(
+        "declare i32 @printf(ptr, ...)\n\
+         define double @f(double %a, float %b, ptr %p) {\nentry:\n  %e = fpext float %b to double\n  \
+         %s = fadd double %a, %e\n  %q = fcmp oeq double %s, %a\n  %u = fcmp une double %s, %a\n  \
+         %l = fcmp olt double %s, %a\n  %n = fneg double %s\n  \
+         %c = call i32 (ptr, ...) @printf(ptr %p, double %n)\n  ret double %s\n}\n",
+    );
+    for want in [
+        // Parameters arrive in %xmm0, %xmm1 and %rdi.
+        "movsd %xmm0, -8(%rbp)\n\tmovss %xmm1, -16(%rbp)\n\tmovq %rdi, -24(%rbp)",
+        "cvtss2sd %xmm0, %xmm0",
+        "addsd %xmm1, %xmm0",
+        // oeq is equal and ordered; une is unequal or unordered.
+        "ucomisd %xmm1, %xmm0\n\tsete %al\n\tsetnp %cl\n\tandb %cl, %al",
+        "setne %al\n\tsetp %cl\n\torb %cl, %al",
+        // olt swaps the operands so that "above" is false for NaN.
+        "ucomisd %xmm1, %xmm0\n\tseta %al",
+        "btcq $63, %rax",
+        // A variadic call counts its vector registers in %al.
+        "movsd -72(%rbp), %xmm0\n\tmovq -24(%rbp), %rdi\n\tmovl $1, %eax\n\tcall printf@PLT",
+        // The result comes back in %xmm0.
+        "movsd -40(%rbp), %xmm0\n\tleave\n\tret",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn conversions_use_fixups_and_the_x87_control_word() {
+    let text = asm(
+        "define i64 @f(double %a, i64 %b, x86_fp80 %c) {\nentry:\n  %u = fptoui double %a to i64\n  \
+         %d = uitofp i64 %b to double\n  %t = fptosi x86_fp80 %c to i32\n  \
+         %s = fadd x86_fp80 %c, %c\n  %w = fptoui x86_fp80 %s to i64\n  ret i64 %u\n}\n",
+    );
+    for want in [
+        // fptoui to i64 subtracts 2**63 from a large value.
+        "movabsq $0x43e0000000000000, %rcx\n\tmovq %rcx, %xmm1\n\tucomisd %xmm1, %xmm0",
+        "subsd %xmm1, %xmm0\n\tcvttsd2si %xmm0, %rax\n\tbtcq $63, %rax",
+        // uitofp of a value with the top bit set halves it, keeping the low bit.
+        "shrq %rcx\n\tandl $1, %eax\n\torq %rax, %rcx\n\tcvtsi2sdq %rcx, %xmm0\n\taddsd %xmm0, %xmm0",
+        // An x87 long double arrives on the stack and is truncated with the
+        // rounding mode set to "toward zero", then restored.
+        "fldt",
+        "fnstcw",
+        "orl $3072, %eax",
+        "fistpll",
+        "fadd %st(1), %st",
+        "flds",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert_eq!(text.matches("fldcw").count(), 4, "{text}");
+}
+
+#[test]
+fn x87_results_and_i128_pairs() {
+    let text = asm(
+        "declare x86_fp80 @g()\ndeclare void @h(i32, i32, i32, i32, i32, i128, i64)\n\
+         define x86_fp80 @f(i128 %a, i128 %b) {\nentry:\n  %r = call x86_fp80 @g()\n  \
+         call x86_fp80 @g()\n  %s = add i128 %a, %b\n  %m = mul i128 %a, %b\n  \
+         %c = icmp sgt i128 %a, %b\n  call void @h(i32 1, i32 2, i32 3, i32 4, i32 5, i128 %s, i64 7)\n  \
+         ret x86_fp80 %r\n}\n",
+    );
+    for want in [
+        // i128 parameters take two registers each.
+        "movq %rdi, -16(%rbp)\n\tmovq %rsi, -8(%rbp)\n\tmovq %rdx, -32(%rbp)\n\tmovq %rcx, -24(%rbp)",
+        // A result goes to its slot; an unnamed one is still popped.
+        "call g@PLT\n\tfstpt -48(%rbp)",
+        "call g@PLT\n\tfstp %st(0)",
+        "addq %r8, %rax\n\tadcq %r9, %rdx",
+        "mulq %r8\n\taddq %rcx, %rdx",
+        // a > b is b < a: the flags of b - a.
+        "cmpq %rax, %r8\n\tsbbq %rdx, %r9\n\tsetl %al",
+        // With one register left the i128 goes on the stack, and so does
+        // the next argument (as LLVM does).
+        "movq %rax, 0(%rsp)\n\tmovq %rdx, 8(%rsp)",
+        "movq $7, %rax\n\tmovq %rax, 16(%rsp)",
+        "fldt -48(%rbp)\n\tleave\n\tret",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert!(!text.contains("%r9\n\tcall h"), "{text}");
+}
+
+#[test]
+fn va_start_counts_named_vector_registers() {
+    let text = asm("declare void @llvm.va_start(ptr)\n\
+         define void @f(double %d, i32 %n, ...) {\nentry:\n  %ap = alloca [24 x i8], align 16\n  \
+         call void @llvm.va_start(ptr %ap)\n  ret void\n}\n");
+    assert!(
+        text.contains("movl $8, (%rcx)\n\tmovl $64, 4(%rcx)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn i256_overflow_arithmetic() {
+    let text = asm(
+        "define i1 @f(i128 %a, i128 %b) {\nentry:\n  %x = sext i128 %a to i256\n  %y = zext i128 %b to i256\n  \
+         %p = mul i256 %x, %y\n  %s = shl i256 1, 127\n  %m = sub i256 %s, 1\n  \
+         %ok = icmp sle i256 %p, %m\n  %t = trunc i256 %p to i128\n  ret i1 %ok\n}\n",
+    );
+    for want in [
+        "sarq $63, %rdx",
+        "mulq %rcx",
+        "adcq $0,",
+        "shldq $63, %rcx, %rax",
+        "sbbq %rcx, %rax\n\tsetge %al",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
 }
 
 mod driver {

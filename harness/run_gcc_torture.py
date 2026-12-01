@@ -40,7 +40,8 @@ result the same way, for what the macOS SDK and C library change.
 (`--backend=own --link`, PLAN.md step 18) instead of IR plus Clang. A
 test the back end rejects with its "not supported yet (milestone Mx)"
 error is counted as deferred, not failed; every other result is judged
-against the same list.
+against the same list, adjusted by harness/gcc_torture_known_failures_own.txt
+for failures that come from the LLVM path itself.
 
 Env: CC_UNDER_TEST, CLANG, TORTURE_ROOT, TORTURE_JOBS, TORTURE_RUN_TIMEOUT.
 """
@@ -314,6 +315,8 @@ def main() -> int:
     if not args.record:
         for overlay in target_overlays(triple, arch):
             apply_target_overlay(known, overlay)
+        if own:
+            apply_target_overlay(known, "own")
     if arch != "x86_64":
         print(f"target {triple}")
     results: list[tuple[str, str, str]] = []

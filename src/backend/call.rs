@@ -1,52 +1,84 @@
-//! The System V x86-64 calling convention for integer, pointer and
-//! aggregate values (docs/BACKEND_DESIGN.md, section 8; psABI 3.2.3 and
-//! 3.5.7), milestone M3.
+//! The System V x86-64 calling convention (docs/BACKEND_DESIGN.md,
+//! section 7; psABI 3.2.3 and 3.5.7), milestones M3 and M4.
 //!
 //! hcc has already classified every C argument (`src/abi.rs`), so in the
-//! IR each one is an integer or pointer piece, a `byval` pointer to an
-//! object passed in memory, or an `sret` pointer to the result buffer.
-//! Here the pieces take `%rdi`, `%rsi`, `%rdx`, `%rcx`, `%r8` and `%r9` in
-//! order and then 8-byte stack slots; a `byval` object is copied to the
-//! stack at its alignment (8 or 16) and uses no register. The stack
-//! argument area starts at `%rsp` at the call, which is 16-byte aligned,
-//! so the callee finds it at `16(%rbp)`. An `sret` pointer is an ordinary
-//! first argument, and the callee returns it in `%rax`. A two-element
-//! integer aggregate is returned in `%rax` and `%rdx`.
+//! IR each one is an integer, pointer or floating piece, a `byval`
+//! pointer to an object passed in memory, or an `sret` pointer to the
+//! result buffer. Here integer and pointer pieces take `%rdi`, `%rsi`,
+//! `%rdx`, `%rcx`, `%r8` and `%r9` in order, `float`, `double` and
+//! `<2 x float>` pieces take `%xmm0` to `%xmm7`, and the rest go in
+//! 8-byte stack slots. An `i128` takes two integer registers, or 16
+//! bytes of stack at 16-byte alignment when fewer than two are left; an
+//! `x86_fp80` always goes on the stack the same way. A `byval` object is
+//! copied to the stack at its alignment (8 or 16) and uses no register.
+//! The stack argument area starts at `%rsp` at the call, which is 16-byte
+//! aligned, so the callee finds it at `16(%rbp)`. An `sret` pointer is an
+//! ordinary first argument, and the callee returns it in `%rax`.
 //!
-//! A variadic function saves the six argument registers, and `%xmm0` to
-//! `%xmm7` when `%al` is not zero, in its register save area, and
-//! `llvm.va_start` fills the `va_list` (`gp_offset`, `fp_offset`,
+//! Results come back in `%rax` (an `i128` in `%rax:%rdx`), `%xmm0`, or
+//! `%st(0)` for `x86_fp80`; a two-element aggregate puts each integer
+//! element in the next of `%rax`, `%rdx` and each floating element in the
+//! next of `%xmm0`, `%xmm1`. A variadic call sets `%al` to the number of
+//! vector registers used.
+//!
+//! A variadic function saves the six integer argument registers, and
+//! `%xmm0` to `%xmm7` when `%al` is not zero, in its register save area,
+//! and `llvm.va_start` fills the `va_list` (`gp_offset`, `fp_offset`,
 //! `overflow_arg_area`, `reg_save_area`); hcc writes `va_arg` itself.
 
 use super::bir::*;
 use super::frame::is_aggregate;
-use super::isel::{symbol, width, Gen, Reg, ARG_REGS};
+use super::isel::{is_pair, is_sse, symbol, width, Gen, Reg, ARG_REGS};
 use super::layout::align_up;
 
 /// Where an argument travels.
 #[derive(Clone, Copy)]
 enum Place {
     Reg(Reg),
+    /// `%xmm{n}`.
+    Xmm(u32),
+    /// An `i128` in two integer registers, low first.
+    Pair(Reg, Reg),
     /// An 8-byte stack slot at this offset in the argument area.
     Stack(u64),
+    /// A 16-byte, 16-aligned stack slot (`i128`, `x86_fp80`).
+    Stack16(u64),
     /// A `byval` copy of this many bytes at this offset.
     Memory(u64, u64),
 }
 
-/// The places of the arguments, the size of the stack argument area and
-/// the number of registers used.
+/// The places of a call's arguments.
+struct Assigned {
+    places: Vec<Place>,
+    /// The size of the stack argument area.
+    stack: u64,
+    /// Integer and vector registers used.
+    gp: usize,
+    sse: u32,
+}
+
 /// The largest argument area: its size, rounded up to 16 and offset by
 /// `INCOMING`, must still fit a signed 32-bit immediate or displacement
 /// (`subq`/`addq` around a call, `leaq` in `va_start` and for incoming
 /// arguments).
 const MAX_ARGS: u64 = ((i32::MAX as u64) & !15) - 32;
 
-fn assign<'t>(
-    args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>,
-) -> Result<(Vec<Place>, u64, usize), String> {
+fn too_large() -> String {
+    "the stack arguments of this call are too large".into()
+}
+
+fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assigned, String> {
     let mut places = Vec::new();
     let mut stack = 0u64;
-    let mut regs = 0;
+    let mut gp = 0;
+    let mut sse = 0;
+    let grow = |stack: &mut u64, size: u64| -> Result<(), String> {
+        *stack += size;
+        if *stack > MAX_ARGS {
+            return Err(too_large());
+        }
+        Ok(())
+    };
     for (ty, attrs) in args {
         if let Some(size) = attrs.byval {
             let align = attrs.align.unwrap_or(8).max(8);
@@ -56,7 +88,7 @@ fn assign<'t>(
                 ));
             }
             if size > MAX_ARGS {
-                return Err("the stack arguments of this call are too large".into());
+                return Err(too_large());
             }
             stack = align_up(stack, align);
             places.push(Place::Memory(stack, size));
@@ -65,33 +97,78 @@ fn assign<'t>(
             // LLVM's lowering of the same IR expect. GCC and Clang pass
             // nothing for it; that difference is in hcc's classification,
             // not here (see STATUS.md, M3).
-            stack += align_up(size.max(1), 8);
-            if stack > MAX_ARGS {
-                return Err("the stack arguments of this call are too large".into());
-            }
+            grow(&mut stack, align_up(size.max(1), 8))?;
             continue;
         }
         if is_aggregate(ty) {
             return Err("an aggregate argument passed by value is not supported".into());
         }
+        if is_sse(ty) {
+            if sse < 8 {
+                places.push(Place::Xmm(sse));
+                sse += 1;
+            } else {
+                places.push(Place::Stack(stack));
+                grow(&mut stack, 8)?;
+            }
+            continue;
+        }
+        if *ty == Ty::Int(128) && gp + 2 <= ARG_REGS.len() {
+            places.push(Place::Pair(ARG_REGS[gp], ARG_REGS[gp + 1]));
+            gp += 2;
+            continue;
+        }
+        if *ty == Ty::Int(128) {
+            // As LLVM lowers it (and so hcc's LLVM path and Clang): an
+            // `i128` that no longer fits in registers also uses up the
+            // last one, so later integer arguments go on the stack too.
+            // GCC still gives a later argument that register (psABI
+            // 3.2.3); see STATUS.md, M4, and abi_fuzz.py's
+            // only_last_int128.
+            gp = ARG_REGS.len();
+        }
+        if is_pair(ty) {
+            stack = align_up(stack, 16);
+            places.push(Place::Stack16(stack));
+            grow(&mut stack, 16)?;
+            continue;
+        }
         width(ty)?;
-        if regs < ARG_REGS.len() {
-            places.push(Place::Reg(ARG_REGS[regs]));
-            regs += 1;
+        if gp < ARG_REGS.len() {
+            places.push(Place::Reg(ARG_REGS[gp]));
+            gp += 1;
         } else {
             places.push(Place::Stack(stack));
-            stack += 8;
-            if stack > MAX_ARGS {
-                return Err("the stack arguments of this call are too large".into());
-            }
+            grow(&mut stack, 8)?;
         }
     }
-    Ok((places, stack, regs))
+    Ok(Assigned {
+        places,
+        stack,
+        gp,
+        sse,
+    })
+}
+
+/// Where one element of an aggregate result travels.
+#[derive(Clone, Copy)]
+enum RetReg {
+    /// The first or second integer result register.
+    Gp(usize),
+    Xmm(u32),
 }
 
 /// The offset of the stack arguments from `%rbp` in the callee: above the
 /// saved `%rbp` and the return address.
 const INCOMING: i64 = 16;
+
+fn sse_move(ty: &Ty) -> &'static str {
+    if *ty == Ty::F32 {
+        "movss"
+    } else {
+        "movsd"
+    }
+}
 
 impl Gen<'_> {
     pub(super) fn prologue(&mut self) -> Result<(), String> {
@@ -102,7 +179,7 @@ impl Gen<'_> {
             self.ins(&format!("subq ${size}, %rsp"));
         }
         let func = self.func;
-        let (places, stack, regs) = assign(func.params.iter().map(|p| (&p.ty, &p.attrs)))?;
+        let assigned = assign(func.params.iter().map(|p| (&p.ty, &p.attrs)))?;
         if let Some(save) = self.frame.reg_save {
             // Before anything clobbers %al or the argument registers.
             for (i, reg) in ARG_REGS.iter().enumerate() {
@@ -119,13 +196,17 @@ impl Gen<'_> {
                 self.ins(&format!("movaps %xmm{i}, {}(%rbp)", save + 48 + 16 * i));
             }
             self.line(&format!("{skip}:"));
-            self.va = Some((8 * regs as u64, INCOMING + stack as i64));
+            self.va = Some((
+                8 * assigned.gp as u64,
+                48 + 16 * u64::from(assigned.sse),
+                INCOMING + assigned.stack as i64,
+            ));
         }
-        for (param, place) in func.params.iter().zip(places) {
-            let (bytes, is_bool) = width(&param.ty)?;
+        for (param, place) in func.params.iter().zip(assigned.places) {
             let slot = self.slot(param.reg)?;
             match place {
                 Place::Reg(reg) => {
+                    let (bytes, is_bool) = width(&param.ty)?;
                     if is_bool {
                         // A caller may pass a sign-extended true (0xff).
                         self.ins(&format!("andb $1, {}", reg.name(1)));
@@ -136,12 +217,25 @@ impl Gen<'_> {
                         reg.name(bytes)
                     ));
                 }
+                Place::Xmm(n) => {
+                    self.ins(&format!("{} %xmm{n}, {slot}(%rbp)", sse_move(&param.ty)));
+                }
+                Place::Pair(lo, hi) => {
+                    self.ins(&format!("movq {}, {slot}(%rbp)", lo.name(8)));
+                    self.ins(&format!("movq {}, {}(%rbp)", hi.name(8), slot + 8));
+                }
                 Place::Stack(at) => {
                     self.ins(&format!("movq {}(%rbp), %rax", INCOMING + at as i64));
-                    if is_bool {
+                    if param.ty == Ty::Int(1) {
                         self.ins("andb $1, %al");
                     }
                     self.ins(&format!("movq %rax, {slot}(%rbp)"));
+                }
+                Place::Stack16(at) => {
+                    for k in [0, 8] {
+                        self.ins(&format!("movq {}(%rbp), %rax", INCOMING + at as i64 + k));
+                        self.ins(&format!("movq %rax, {}(%rbp)", slot + k));
+                    }
                 }
                 Place::Memory(at, _) => {
                     self.ins(&format!("leaq {}(%rbp), %rax", INCOMING + at as i64));
@@ -152,9 +246,10 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// The elements of an aggregate returned in registers: at most two,
-    /// each an integer or pointer, in `%rax` then `%rdx`.
-    fn ret_elements(&self, ty: &Ty) -> Result<Vec<(i64, Ty)>, String> {
+    /// The elements of an aggregate returned in registers (at most two,
+    /// each an integer, pointer, `float`, `double` or `<2 x float>`), with
+    /// their offsets and result registers.
+    fn ret_elements(&self, ty: &Ty) -> Result<Vec<(i64, Ty, RetReg)>, String> {
         let literal = self.layout.literal(ty)?;
         let Ty::Struct(fields, _) = &literal else {
             return Err("returning an array value is not supported".into());
@@ -166,13 +261,21 @@ impl Gen<'_> {
             ));
         }
         let (offsets, _) = self.layout.struct_layout(&literal)?;
+        let (mut gp, mut sse) = (0, 0);
         let mut out = Vec::new();
         for (field, offset) in fields.iter().zip(offsets) {
             if is_aggregate(field) {
                 return Err("returning a nested aggregate is not supported".into());
             }
-            width(field)?;
-            out.push((offset as i64, field.clone()));
+            let reg = if is_sse(field) {
+                sse += 1;
+                RetReg::Xmm(sse - 1)
+            } else {
+                width(field)?;
+                gp += 1;
+                RetReg::Gp(gp - 1)
+            };
+            out.push((offset as i64, field.clone(), reg));
         }
         Ok(out)
     }
@@ -189,25 +292,40 @@ impl Gen<'_> {
         };
         if is_aggregate(ty) {
             let elements = self.ret_elements(ty)?;
-            match self.agg_base(val)? {
-                Some(base) => {
-                    for (i, (offset, field)) in elements.iter().enumerate().rev() {
+            let base = self.agg_base(val)?;
+            // Integer elements wait in %r11 and %r10: loading an odd-width
+            // element clobbers %rdx.
+            for (offset, field, reg) in &elements {
+                match base {
+                    Some(base) => {
                         self.ins(&format!("leaq {}(%rbp), %rcx", base + offset));
                         self.load_mem(field)?;
-                        if i == 1 {
-                            self.ins("movq %rax, %r11");
-                        }
                     }
-                    if elements.len() == 2 {
-                        self.ins("movq %r11, %rdx");
-                    }
+                    None => self.ins("xorl %eax, %eax"),
                 }
-                None => {
-                    self.ins("xorl %eax, %eax");
-                    self.ins("xorl %edx, %edx");
+                match reg {
+                    RetReg::Gp(0) => self.ins("movq %rax, %r11"),
+                    RetReg::Gp(_) => self.ins("movq %rax, %r10"),
+                    RetReg::Xmm(n) => self.ins(&format!("movq %rax, %xmm{n}")),
+                }
+            }
+            for (_, _, reg) in &elements {
+                match reg {
+                    RetReg::Gp(0) => self.ins("movq %r11, %rax"),
+                    RetReg::Gp(_) => self.ins("movq %r10, %rdx"),
+                    RetReg::Xmm(_) => {}
                 }
             }
             return Ok(());
+        }
+        if is_sse(ty) {
+            return self.xmm(ty, val, 0);
+        }
+        if *ty == Ty::F80 {
+            return self.fld(ty, val, 0);
+        }
+        if is_pair(ty) {
+            return self.load2(val, Reg::Ax, Reg::Dx);
         }
         let (bytes, is_bool) = width(ty)?;
         self.load(ty, val, Reg::Ax)?;
@@ -237,21 +355,27 @@ impl Gen<'_> {
         if let Callee::Asm { .. } = callee {
             return Err("inline asm is not supported yet (milestone M5)".into());
         }
-        let (places, stack, _) = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
-        let area = align_up(stack, 16);
+        let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
+        let places = assigned.places;
+        let area = align_up(assigned.stack, 16);
         if area > 0 {
             self.ins(&format!("subq ${area}, %rsp"));
         }
-        // Stack arguments first: they use %rax, %rcx, %rsi and %rdi.
+        // Stack arguments first: they use %rax, %rcx, %rdx, %rsi and %rdi.
         for ((ty, attrs, val), place) in args.iter().zip(&places) {
             match *place {
                 Place::Stack(at) => {
-                    let (bytes, is_bool) = width(ty)?;
                     self.load(ty, val, Reg::Ax)?;
-                    if attrs.signext || attrs.zeroext {
+                    if (attrs.signext || attrs.zeroext) && ty.is_int() {
+                        let (bytes, is_bool) = width(ty)?;
                         self.extend32(Reg::Ax, bytes, is_bool, attrs.signext);
                     }
                     self.ins(&format!("movq %rax, {at}(%rsp)"));
+                }
+                Place::Stack16(at) => {
+                    self.load2(val, Reg::Ax, Reg::Dx)?;
+                    self.ins(&format!("movq %rax, {at}(%rsp)"));
+                    self.ins(&format!("movq %rdx, {}(%rsp)", at + 8));
                 }
                 Place::Memory(at, size) => {
                     // `rep movsb` copies %rcx bytes from (%rsi) to (%rdi).
@@ -260,16 +384,26 @@ impl Gen<'_> {
                     self.ins(&format!("movq ${size}, %rcx"));
                     self.ins("rep movsb");
                 }
-                Place::Reg(_) => {}
+                Place::Reg(_) | Place::Xmm(_) | Place::Pair(..) => {}
+            }
+        }
+        // Then the vector registers, which use %rax for constants.
+        for ((ty, _, val), place) in args.iter().zip(&places) {
+            if let Place::Xmm(n) = *place {
+                self.xmm(ty, val, n)?;
             }
         }
         for ((ty, attrs, val), place) in args.iter().zip(&places) {
-            if let Place::Reg(reg) = *place {
-                let (bytes, is_bool) = width(ty)?;
-                self.load(ty, val, reg)?;
-                if attrs.signext || attrs.zeroext {
-                    self.extend32(reg, bytes, is_bool, attrs.signext);
+            match *place {
+                Place::Reg(reg) => {
+                    let (bytes, is_bool) = width(ty)?;
+                    self.load(ty, val, reg)?;
+                    if attrs.signext || attrs.zeroext {
+                        self.extend32(reg, bytes, is_bool, attrs.signext);
+                    }
                 }
+                Place::Pair(lo, hi) => self.load2(val, lo, hi)?,
+                _ => {}
             }
         }
         if let Callee::Indirect(target) = callee {
@@ -277,7 +411,7 @@ impl Gen<'_> {
         }
         if sig.is_some_and(|s| s.variadic) {
             // %al: an upper bound on the vector registers used (psABI 3.2.3).
-            self.ins("xorl %eax, %eax");
+            self.ins(&format!("movl ${}, %eax", assigned.sse));
         }
         match callee {
             Callee::Direct(name) => {
@@ -296,20 +430,33 @@ impl Gen<'_> {
         if *ret == Ty::Void {
             return Ok(());
         }
+        if *ret == Ty::F80 {
+            // Always pop %st(0), even when the result is unused.
+            return self.fstp_def(def, ret);
+        }
         if is_aggregate(ret) {
             let elements = self.ret_elements(ret)?;
             if let Some(def) = def {
                 let base = self.slot(def)?;
-                self.ins("movq %rdx, %r11");
-                for (i, (offset, field)) in elements.iter().enumerate() {
-                    if i == 1 {
-                        self.ins("movq %r11, %rax");
+                self.ins("movq %rax, %r11");
+                self.ins("movq %rdx, %r10");
+                for (offset, field, reg) in &elements {
+                    match reg {
+                        RetReg::Gp(0) => self.ins("movq %r11, %rax"),
+                        RetReg::Gp(_) => self.ins("movq %r10, %rax"),
+                        RetReg::Xmm(n) => self.ins(&format!("movq %xmm{n}, %rax")),
                     }
                     self.ins(&format!("leaq {}(%rbp), %rcx", base + offset));
                     self.store_mem(field)?;
                 }
             }
             return Ok(());
+        }
+        if is_sse(ret) {
+            return self.store_xmm(def, ret, 0);
+        }
+        if is_pair(ret) {
+            return self.store_def_any(def, ret);
         }
         let (bytes, is_bool) = width(ret)?;
         if is_bool || ret_attrs.zeroext || ret_attrs.signext {
@@ -335,14 +482,13 @@ impl Gen<'_> {
     ) -> Result<(), String> {
         match name {
             "va_start" | "va_start.p0" if args.len() == 1 => {
-                let (gp, overflow) = self
+                let (gp, fp, overflow) = self
                     .va
                     .ok_or("llvm.va_start in a function that is not variadic")?;
                 let save = self.frame.reg_save.ok_or("no register save area")?;
                 self.load(&Ty::Ptr, &args[0].2, Reg::Cx)?;
                 self.ins(&format!("movl ${gp}, (%rcx)"));
-                // No named floating-point parameters before milestone M4.
-                self.ins("movl $48, 4(%rcx)");
+                self.ins(&format!("movl ${fp}, 4(%rcx)"));
                 self.ins(&format!("leaq {overflow}(%rbp), %rax"));
                 self.ins("movq %rax, 8(%rcx)");
                 self.ins(&format!("leaq {save}(%rbp), %rax"));

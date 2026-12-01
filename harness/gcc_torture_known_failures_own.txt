@@ -1,0 +1,5 @@
+# Adjusts harness/gcc_torture_known_failures.txt for `--backend own`
+# (run_gcc_torture.py applies it after the target overlays). `-TEST reason`
+# drops a listed failure that comes from the LLVM path itself, which the own
+# back end does not use; `+TEST category reason` would add one.
+-pr28982b.c LLVM 19's x86 instruction selection crashes on hcc's IR for foo (a 256 KiB struct passed by value); the own back end builds and runs it
