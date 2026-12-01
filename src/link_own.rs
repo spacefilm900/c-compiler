@@ -6,7 +6,9 @@
 //! as a black-box tool: it assembles the `.s` files the back end writes
 //! and links them with the C library, the start-up files and the other
 //! inputs. Clang is not needed on this path. Inputs and options keep their
-//! command-line order, as with the LLVM path's `--link`.
+//! command-line order, as with the LLVM path's `--link`. A program that
+//! uses `<threads.h>` on a C library without one gets hcc's runtime,
+//! `lib/threads.c`, compiled by this back end too.
 
 use std::ffi::OsString;
 use std::io::{self, Write};

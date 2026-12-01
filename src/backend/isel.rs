@@ -17,8 +17,11 @@
 //! arithmetic, `select`, `phi`, branches and `switch`, and (since M3)
 //! two-element integer aggregates for `extractvalue`, `insertvalue` and
 //! returns. Calls, parameters and `va_start` follow the calling
-//! convention in [`super::call`]. Anything else is an error naming the
-//! construct, never a guess.
+//! convention in [`super::call`]; floating point and `i128` are in
+//! [`super::fp`] and [`super::wide`] (M4); stack memory, thread-local
+//! addresses, atomics and the remaining intrinsics in [`super::stack`],
+//! [`super::atomic`] and [`super::intrin`] (M5), and `indirectbr` here.
+//! Anything else is an error naming the construct, never a guess.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
