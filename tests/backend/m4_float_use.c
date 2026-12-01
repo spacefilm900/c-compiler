@@ -61,6 +61,8 @@ int main(void) {
     p128("tq", take_q(get_q(1000), -9));
     struct DI v = {0.5, 6};
     printf("va %.17g\n", sum_va(6, 0, 1.25, 1, 2.5L, 2, v, 3, (__int128)1 << 80, 4, 7L, 0, -0.5));
+    /* Small values only, so an error in any one argument shows. */
+    printf("va small %.17g\n", sum_va(6, 0, 1.25, 1, 2.5L, 2, v, 3, (__int128)-5, 4, 7L, 0, -0.5));
     double nan = __builtin_nan("");
     printf("cmp %d %d %d %d\n", classify(1, 2), classify(2, 2), classify(nan, 1), classify(1, nan));
     printf("cmpld %d %d %d\n", classify_ld(1, 2), classify_ld(2, 2), classify_ld(nan, 1));

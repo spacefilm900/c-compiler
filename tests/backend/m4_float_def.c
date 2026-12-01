@@ -35,7 +35,7 @@ unsigned __int128 div128(unsigned __int128 a, unsigned __int128 b, int *rem) {
     *rem = (int)(a % b);
     return a / b;
 }
-struct Q get_q(__int128 a) { struct Q r = {a << 3}; return r; }
+struct Q get_q(__int128 a) { struct Q r = {a * 8}; return r; }
 __int128 take_q(struct Q v, long z) { return (v.q >> 2) + z; }
 
 double sum_va(int n, ...) {
