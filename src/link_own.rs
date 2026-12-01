@@ -14,7 +14,8 @@ use std::process::Command;
 
 use crate::driver::{compile_source, own_assembly, read_source, LinkArg, Options};
 use crate::link::{
-    declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, Scratch,
+    declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, runtime_ir,
+    threads_runtime, Scratch,
 };
 
 /// The system C compiler driver.
@@ -130,12 +131,27 @@ pub(crate) fn link_own(options: &Options) -> i32 {
     }
     if uses_threads {
         if needs_threads_runtime(options.pp.target, &options.pp.system_dirs) {
-            let _ = writeln!(
-                io::stderr(),
-                "hcc: error: the program uses <threads.h>, which needs lib/threads.c on this \
-                 system; the own back end cannot build it yet"
-            );
-            return 1;
+            // The C library has no <threads.h>: build hcc's own runtime
+            // with this back end too, as the LLVM path builds it with its.
+            let Some(runtime) = threads_runtime() else {
+                let _ = writeln!(
+                    io::stderr(),
+                    "hcc: error: the program uses <threads.h>, which needs lib/threads.c on \
+                     this system, but it was not found next to hcc (expected ../lib/threads.c)"
+                );
+                return 1;
+            };
+            let name = runtime.display().to_string();
+            let asm = match runtime_ir(options, &runtime).and_then(|ir| own_assembly(&name, &ir)) {
+                Ok(asm) => asm,
+                Err(status) => return status,
+            };
+            let path = scratch.path_with(usize::MAX, "threads.c", "s");
+            if let Err(err) = std::fs::write(&path, asm) {
+                let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+                return 1;
+            }
+            args.push(path.into_os_string());
         }
         args.push("-pthread".into());
     }

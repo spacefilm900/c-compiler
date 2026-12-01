@@ -43,6 +43,9 @@ pub struct Frame {
     /// passed through memory to `fild`/`fistp`. Present when the function
     /// uses a floating-point type anywhere.
     pub scratch: Option<i64>,
+    /// Where a call with an over-aligned `byval` argument saves `%rsp`
+    /// before aligning its argument area.
+    pub sp_save: Option<i64>,
     /// Bytes reserved below `%rbp` (a multiple of 16).
     pub size: u64,
 }
@@ -167,6 +170,11 @@ pub fn plan(
             }
         }
     }
+    let realigns = func.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        matches!(&inst.op, Op::Call { args, .. }
+            if args.iter().any(|(_, a, _)| a.byval.is_some() && a.align.unwrap_or(0) > MAX_ALIGN))
+    });
+    let sp_save = if realigns { Some(take(8, 8)?) } else { None };
     let scratch = if uses_float(func) {
         Some(take(32, 16)?)
     } else {
@@ -183,6 +191,7 @@ pub fn plan(
         tls,
         reg_save,
         scratch,
+        sp_save,
         size,
     })
 }

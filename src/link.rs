@@ -146,11 +146,24 @@ fn compile_runtime(
     scratch: &Scratch,
     clang_args: &mut Vec<std::ffi::OsString>,
 ) -> i32 {
-    let path = runtime.display().to_string();
-    let source = match read_source(&path) {
-        Ok(text) => text,
+    let ir = match runtime_ir(options, runtime) {
+        Ok(ir) => ir,
         Err(status) => return status,
     };
+    let ll = scratch.path(usize::MAX, "threads.c");
+    if let Err(err) = std::fs::write(&ll, &ir) {
+        let _ = writeln!(io::stderr(), "{}: error: {err}", ll.display());
+        return 1;
+    }
+    clang_args.push(ll.into());
+    0
+}
+
+/// `lib/threads.c` compiled to IR in strict C11 for the program's target,
+/// without the program's macros and include directories.
+pub(crate) fn runtime_ir(options: &Options, runtime: &Path) -> Result<String, i32> {
+    let path = runtime.display().to_string();
+    let source = read_source(&path)?;
     let mut pp = options.pp.clone();
     pp.definitions.clear();
     pp.include_dirs.clear();
@@ -158,17 +171,7 @@ fn compile_runtime(
     let mut runtime_options = options.clone();
     runtime_options.pp = pp;
     runtime_options.dialect = crate::Dialect::C11;
-    let compiled = match compile_source(&runtime_options, &path, &source) {
-        Ok(compiled) => compiled,
-        Err(status) => return status,
-    };
-    let ll = scratch.path(usize::MAX, "threads.c");
-    if let Err(err) = std::fs::write(&ll, &compiled.ir) {
-        let _ = writeln!(io::stderr(), "{}: error: {err}", ll.display());
-        return 1;
-    }
-    clang_args.push(ll.into());
-    0
+    Ok(compile_source(&runtime_options, &path, &source)?.ir)
 }
 
 /// A C source file, or preprocessed C written by `hcc -E` (`.i`):
@@ -290,7 +293,7 @@ pub(crate) fn needs_threads_runtime(target: Target, system_dirs: &[PathBuf]) -> 
 
 /// `lib/threads.c` next to the compiler: `../lib` from the executable (an
 /// installed release or `build/hcc`), or the source tree it was built from.
-fn threads_runtime() -> Option<PathBuf> {
+pub(crate) fn threads_runtime() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent().map(Path::to_path_buf);

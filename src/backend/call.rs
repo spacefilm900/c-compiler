@@ -55,6 +55,9 @@ struct Assigned {
     /// Integer and vector registers used.
     gp: usize,
     sse: u32,
+    /// The alignment the argument area needs: 16, or more for an
+    /// over-aligned `byval` argument.
+    align: u64,
 }
 
 /// The largest argument area: its size, rounded up to 16 and offset by
@@ -72,6 +75,7 @@ fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assi
     let mut stack = 0u64;
     let mut gp = 0;
     let mut sse = 0;
+    let mut area_align = 16;
     let grow = |stack: &mut u64, size: u64| -> Result<(), String> {
         *stack += size;
         if *stack > MAX_ARGS {
@@ -82,11 +86,15 @@ fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assi
     for (ty, attrs) in args {
         if let Some(size) = attrs.byval {
             let align = attrs.align.unwrap_or(8).max(8);
-            if align > 16 {
+            if !align.is_power_of_two() || align > MAX_BYVAL_ALIGN {
                 return Err(format!(
                     "a byval argument aligned to {align} bytes is not supported"
                 ));
             }
+            // The callee finds an over-aligned object at its alignment, so
+            // the caller aligns the whole area to it (as LLVM's lowering
+            // of the same IR does).
+            area_align = area_align.max(align);
             if size > MAX_ARGS {
                 return Err(too_large());
             }
@@ -147,8 +155,12 @@ fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assi
         stack,
         gp,
         sse,
+        align: area_align,
     })
 }
+
+/// The largest alignment of a `byval` argument.
+pub(super) const MAX_BYVAL_ALIGN: u64 = 4096;
 
 /// Where one element of an aggregate result travels.
 #[derive(Clone, Copy)]
@@ -365,8 +377,16 @@ impl Gen<'_> {
         let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
         let places = assigned.places;
         let area = align_up(assigned.stack, 16);
+        let realign = assigned.align > 16;
+        if realign {
+            let save = self.frame.sp_save.ok_or("no slot to save %rsp in")?;
+            self.ins(&format!("movq %rsp, {save}(%rbp)"));
+        }
         if area > 0 {
             self.ins(&format!("subq ${area}, %rsp"));
+        }
+        if realign {
+            self.ins(&format!("andq $-{}, %rsp", assigned.align));
         }
         // Stack arguments first: they use %rax, %rcx, %rdx, %rsi and %rdi.
         for ((ty, attrs, val), place) in args.iter().zip(&places) {
@@ -431,7 +451,10 @@ impl Gen<'_> {
             }
             _ => self.ins("call *%r10"),
         }
-        if area > 0 {
+        if realign {
+            let save = self.frame.sp_save.ok_or("no slot to save %rsp in")?;
+            self.ins(&format!("movq {save}(%rbp), %rsp"));
+        } else if area > 0 {
             self.ins(&format!("addq ${area}, %rsp"));
         }
         if *ret == Ty::Void {
