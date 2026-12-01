@@ -88,6 +88,32 @@ class RunTimeout(unittest.TestCase):
         self.assertEqual(abi_fuzz.make_pair(7), abi_fuzz.make_pair(7))
 
 
+
+class IntOnly(unittest.TestCase):
+    def test_int_only_pairs_have_no_floating_types(self):
+        saved = dict(abi_fuzz.OPTIONS)
+        try:
+            abi_fuzz.OPTIONS["int_only"] = True
+            for seed in range(1, 41):
+                d, u = abi_fuzz.make_pair(seed)
+                for text in (d, u):
+                    for word in ("float", "double"):
+                        self.assertNotIn(word, text, f"seed {seed}")
+        finally:
+            abi_fuzz.OPTIONS.clear()
+            abi_fuzz.OPTIONS.update(saved)
+
+    def test_int_only_pairs_still_spill_and_use_varargs(self):
+        saved = dict(abi_fuzz.OPTIONS)
+        try:
+            abi_fuzz.OPTIONS["int_only"] = True
+            texts = [abi_fuzz.make_pair(seed)[0] for seed in range(1, 41)]
+            self.assertTrue(any("va_arg" in t for t in texts))
+            self.assertTrue(any(" p7" in t for t in texts))
+        finally:
+            abi_fuzz.OPTIONS.clear()
+            abi_fuzz.OPTIONS.update(saved)
+
 if __name__ == "__main__":
     unittest.main()
 

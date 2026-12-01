@@ -103,8 +103,8 @@ fn unsupported_constructs_name_their_milestone() {
         ("@g = global i32 ptrtoint (ptr @g to i32), align 4\n", "an address stored in 4 bytes is not supported yet (milestone M5)"),
         ("define double @f(double %x) {\nentry:\n  ret double %x\n}\n", "floating point is not supported yet (milestone M4)"),
         ("define i128 @f(i128 %x) {\nentry:\n  ret i128 %x\n}\n", "128-bit integers are not supported yet"),
-        ("define i32 @f(i32 %a, ...) {\nentry:\n  ret i32 %a\n}\n", "variadic function definitions"),
-        ("define void @f(i32 %a, i32 %b, i32 %c, i32 %d, i32 %e, i32 %f, i32 %g) {\nentry:\n  ret void\n}\n", "more than six parameters"),
+        ("define i72 @f(i72 %x) {\nentry:\n  ret i72 %x\n}\n", "72-bit integers are not supported yet (milestone M4)"),
+        ("define { i64, i64, i64 } @f() {\nentry:\n  ret { i64, i64, i64 } zeroinitializer\n}\n", "a 3-element aggregate in registers"),
         ("define void @f() {\nentry:\n  call void asm sideeffect \"nop\", \"~{memory}\"()\n  ret void\n}\n", "inline asm"),
         ("define void @f(i64 %n) {\nentry:\n  %p = alloca i8, i64 %n, align 1\n  ret void\n}\n", "dynamic alloca"),
         ("define void @f() {\nentry:\n  fence seq_cst\n  ret void\n}\n", "atomic operations"),
@@ -217,6 +217,122 @@ fn unusual_symbol_names_are_quoted() {
     );
     let err = error("@\"a\\22b\" = global i32 1, align 4\n");
     assert!(err.contains("is not supported yet"), "{err}");
+}
+
+#[test]
+fn stack_arguments_byval_copies_and_the_sret_result() {
+    let text = asm(
+        "%struct.big = type { [5 x i64] }\n\
+         declare void @take(i32, i32, i32, i32, i32, i32, i8 signext, ptr byval(%struct.big) align 16, i64)\n\
+         define void @f(ptr sret(%struct.big) align 8 %r, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %g, ptr byval(%struct.big) align 8 %big) {\n\
+         entry:\n  call void @take(i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i8 signext -1, ptr byval(%struct.big) align 16 %big, i64 %g)\n  ret void\n}\n",
+    );
+    for want in [
+        // The seventh parameter is the first stack slot; the byval object
+        // follows it, 8-aligned.
+        "movq 16(%rbp), %rax\n\tmovq %rax, -56(%rbp)",
+        "leaq 24(%rbp), %rax\n\tmovq %rax, -64(%rbp)",
+        // A 16-aligned byval copy after one 8-byte slot: 64 bytes in all.
+        "subq $64, %rsp",
+        "movsbl %al, %eax\n\tmovq %rax, 0(%rsp)",
+        "leaq 16(%rsp), %rdi\n\tmovq $40, %rcx\n\trep movsb",
+        "movq %rax, 56(%rsp)",
+        "addq $64, %rsp",
+        // The sret pointer comes back in %rax.
+        "movq -8(%rbp), %rax\n\tleave\n\tret",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn va_start_fills_the_va_list() {
+    let text = asm(
+        "declare void @llvm.va_start(ptr)\ndeclare void @llvm.va_copy(ptr, ptr)\ndeclare void @llvm.va_end(ptr)\n\
+         define i32 @f(i32 %n, i64 %a, ...) {\nentry:\n  %ap = alloca [24 x i8], align 16\n  %cp = alloca [24 x i8], align 16\n  \
+         call void @llvm.va_start(ptr %ap)\n  call void @llvm.va_copy(ptr %cp, ptr %ap)\n  call void @llvm.va_end(ptr %ap)\n  ret i32 %n\n}\n",
+    );
+    for want in [
+        "\tsubq $256, %rsp\n\tmovq %rdi, -256(%rbp)\n",
+        "\tmovq %r9, -216(%rbp)\n\ttestb %al, %al\n\tje .LBB3_va\n\tmovaps %xmm0, -208(%rbp)\n",
+        // Two named registers used, no stack arguments.
+        "movl $16, (%rcx)\n\tmovl $48, 4(%rcx)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 8(%rcx)\n\tleaq -256(%rbp), %rax\n\tmovq %rax, 16(%rcx)",
+        "movq 16(%rdx), %rax\n\tmovq %rax, 16(%rcx)",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn two_register_aggregates_and_odd_widths() {
+    let text = asm(
+        "define { i64, i24 } @f(i64 %a, i24 %b) {\nentry:\n  %x = insertvalue { i64, i24 } poison, i64 %a, 0\n  \
+         %y = insertvalue { i64, i24 } %x, i24 %b, 1\n  ret { i64, i24 } %y\n}\n\
+         define i32 @g(ptr %p) {\nentry:\n  %r = call { i64, i24 } @f(i64 1, i24 2)\n  %e = extractvalue { i64, i24 } %r, 1\n  \
+         store i24 %e, ptr %p, align 1\n  %l = load i24, ptr %p, align 1\n  %z = lshr i24 %l, 4\n  %w = sext i24 %z to i32\n  ret i32 %w\n}\n",
+    );
+    for want in [
+        // Element 1 is read first, kept in %r11, and returned in %rdx.
+        "movq %rax, %r11\n",
+        "movq %r11, %rdx\n\tleave\n\tret",
+        // The result is stored element by element.
+        "\tcall f@PLT\n\tmovq %rdx, %r11\n",
+        // An i24 store and load touch three bytes.
+        "movw %ax, (%rcx)\n\tshrq $16, %rax\n\tmovb %al, 2(%rcx)",
+        "movzbl 2(%rcx), %edx\n\tshlq $8, %rax\n\torq %rdx, %rax\n\tmovzwl (%rcx), %edx\n\tshlq $16, %rax",
+        // lshr zero-extends from 24 bits first; sext sign-extends.
+        "shll $8, %eax\n\tshrl $8, %eax\n\tshrl %cl, %eax",
+        "shll $8, %eax\n\tsarl $8, %eax",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn review_fixes_for_m3_limits() {
+    let cases = [
+        (
+            "define void @f(ptr %p) {\nentry:\n  call void @g(ptr byval([2147483648 x i8]) align 8 %p)\n  ret void\n}\ndeclare void @g(ptr)\n",
+            "the stack arguments of this call are too large",
+        ),
+        (
+            "define void @f(ptr byval([2147483632 x i8]) align 8 %p, ...) {\nentry:\n  ret void\n}\n",
+            "the stack arguments of this call are too large",
+        ),
+        (
+            "define [18446744073709551615 x i8] @f() {\nentry:\n  %x = insertvalue [18446744073709551615 x i8] zeroinitializer, i8 1, 0\n  ret [18446744073709551615 x i8] %x\n}\n",
+            "is not supported (at most 64)",
+        ),
+        (
+            "define [8388608 x i64] @f() {\nentry:\n  %x = insertvalue [8388608 x i64] zeroinitializer, i64 1, 0\n  ret [8388608 x i64] %x\n}\n",
+            "an aggregate value of 67108864 bytes is not supported",
+        ),
+        (
+            "define [1 x i64] @f() {\nentry:\n  %x = insertvalue [1 x i64] zeroinitializer, i64 7, 1\n  ret [1 x i64] %x\n}\n",
+            "array index 1 out of range",
+        ),
+        (
+            "define void @f() {\nentry:\n  %x = extractvalue [1 x i64] zeroinitializer, 4294967296\n  ret void\n}\n",
+            "aggregate index out of range",
+        ),
+        (
+            "define void @f() {\nentry:\n  %x = insertvalue { [18446744073709551615 x i8], i8 } zeroinitializer, i8 1, 1\n  ret void\n}\n",
+            "struct too large",
+        ),
+        (
+            "define { i8, i8 } @f() {\nentry:\n  %x = insertvalue { i8, i8 } zeroinitializer, i64 7, 1\n  ret { i8, i8 } %x\n}\n",
+            "the value's type does not match the element",
+        ),
+    ];
+    for (body, want) in cases {
+        let e = error(body);
+        assert!(e.contains(want), "{want:?} not in {e:?}");
+    }
+    asm("define void @f() {\nentry:\n  %x = insertvalue [1 x i64] zeroinitializer, i64 7, 0\n  ret void\n}\n");
+    asm("define void @f() {\nentry:\n  %x = insertvalue { i8, i8 } zeroinitializer, i8 7, 1\n  ret void\n}\n");
+    // inttoptr from an odd width drops the container's stray high bits.
+    let text = asm("define ptr @f(i24 %a) {\nentry:\n  %s = add i24 %a, 1\n  %p = inttoptr i24 %s to ptr\n  ret ptr %p\n}\n");
+    assert!(text.contains("shll $8, %eax\n\tshrl $8, %eax"), "{text}");
 }
 
 mod driver {

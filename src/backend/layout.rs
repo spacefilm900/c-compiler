@@ -105,11 +105,14 @@ impl<'a> Layout<'a> {
         for field in fields {
             let align = if packed { 1 } else { self.align(field)? };
             max_align = max_align.max(align);
-            at = align_up(at, align);
+            at = checked_align_up(at, align).ok_or_else(too_large)?;
             offsets.push(at);
-            at += self.alloc_size(field)?;
+            at = at
+                .checked_add(self.alloc_size(field)?)
+                .ok_or_else(too_large)?;
         }
-        Ok((offsets, align_up(at, max_align)))
+        let size = checked_align_up(at, max_align).ok_or_else(too_large)?;
+        Ok((offsets, size))
     }
 
     /// The offset of field `index` of a struct type, and the field's type.
@@ -155,6 +158,19 @@ fn int_align(bits: u32) -> u64 {
         17..=32 => 4,
         33..=64 => 8,
         _ => 16,
+    }
+}
+
+fn too_large() -> String {
+    "struct too large".to_string()
+}
+
+/// `align_up`, or `None` when the result does not fit in 64 bits.
+fn checked_align_up(value: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        Some(value)
+    } else {
+        value.div_ceil(align).checked_mul(align)
     }
 }
 

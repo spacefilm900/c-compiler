@@ -14,6 +14,7 @@
 //! (`src/link.rs`).
 
 pub mod bir;
+pub mod call;
 pub mod data;
 pub mod emit;
 pub mod frame;

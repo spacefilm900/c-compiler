@@ -46,7 +46,10 @@ pub fn module(module: &Module) -> Result<String, String> {
                 .map(|g| g.name.clone()),
         )
         .collect();
-    let info = ModuleInfo { local };
+    let info = ModuleInfo {
+        local,
+        types: module.types.clone(),
+    };
     let mut out = String::new();
     if let Some(name) = &module.source_filename {
         let _ = writeln!(out, "\t.file\t{}", quote(name));

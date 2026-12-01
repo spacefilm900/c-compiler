@@ -11,20 +11,24 @@
 //! only the width it needs, and arguments and results the ABI requires
 //! extended (`signext`, `zeroext`) are extended explicitly.
 //!
-//! Milestone M1 covers integer and pointer values of 1, 8, 16, 32 and 64
-//! bits: arithmetic, comparisons, conversions, loads and stores, address
-//! arithmetic, `select`, `phi`, branches, `switch`, and direct and
-//! indirect calls with up to six integer or pointer arguments. Anything
-//! else is an error naming the construct, never a guess.
+//! Covered: integer and pointer values of 1 to 64 bits (milestone M1;
+//! the odd widths hcc writes for struct pieces, such as `i24`, since M3),
+//! arithmetic, comparisons, conversions, loads and stores, address
+//! arithmetic, `select`, `phi`, branches and `switch`, and (since M3)
+//! two-element integer aggregates for `extractvalue`, `insertvalue` and
+//! returns. Calls, parameters and `va_start` follow the calling
+//! convention in [`super::call`]. Anything else is an error naming the
+//! construct, never a guess.
 
 use std::collections::HashSet;
 use std::fmt::Write;
 
 use super::bir::*;
-use super::frame::{plan, Frame};
+use super::frame::{is_aggregate, plan, Frame};
+use super::layout::{align_up, Layout};
 
 /// Registers for the first six integer arguments (psABI 3.2.3).
-const ARG_REGS: [Reg; 6] = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
+pub(super) const ARG_REGS: [Reg; 6] = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reg {
@@ -62,15 +66,17 @@ impl Reg {
     }
 }
 
-/// The width in bytes of an integer or pointer value, and whether it is
-/// `i1` (kept as 0 or 1 in a byte).
-fn width(ty: &Ty) -> Result<(u32, bool), String> {
+/// The width in bytes at which an integer or pointer value is computed,
+/// and whether it is `i1` (kept as 0 or 1 in a byte). An odd width such
+/// as `i24` or `i48` is computed in 32 or 64 bits (see [`odd_bits`]).
+pub(super) fn width(ty: &Ty) -> Result<(u32, bool), String> {
     match ty {
         Ty::Int(1) => Ok((1, true)),
         Ty::Int(8) => Ok((1, false)),
         Ty::Int(16) => Ok((2, false)),
         Ty::Int(32) => Ok((4, false)),
         Ty::Int(64) | Ty::Ptr => Ok((8, false)),
+        Ty::Int(bits) if odd_bits(ty).is_some() => Ok((if *bits < 32 { 4 } else { 8 }, false)),
         Ty::Int(bits) => Err(format!(
             "{bits}-bit integers are not supported yet (milestone M4)"
         )),
@@ -78,7 +84,27 @@ fn width(ty: &Ty) -> Result<(u32, bool), String> {
             Err("floating point is not supported yet (milestone M4)".into())
         }
         Ty::Void => Err("a void value".into()),
-        _ => Err("aggregate values are not supported yet (milestone M3)".into()),
+        _ => Err("an aggregate value in this position is not supported".into()),
+    }
+}
+
+/// The bit width of an integer that is a multiple of 8 between 8 and 64
+/// but not a register width (`i24`, `i40`, `i48`, `i56`). Its upper
+/// container bits are unspecified, so operations that read them extend
+/// the value first ([`Gen::normalize`]), and loads and stores touch only
+/// its own bytes.
+pub(super) fn odd_bits(ty: &Ty) -> Option<u32> {
+    match ty {
+        Ty::Int(bits @ (24 | 40 | 48 | 56)) => Some(*bits),
+        _ => None,
+    }
+}
+
+/// The bytes a load or store of an integer or pointer type touches.
+fn mem_bytes(ty: &Ty) -> Result<u32, String> {
+    match odd_bits(ty) {
+        Some(bits) => Ok(bits / 8),
+        None => Ok(width(ty)?.0),
     }
 }
 
@@ -103,6 +129,8 @@ pub struct ModuleInfo {
     /// Symbols defined in this module that cannot be preempted (they may
     /// be addressed `%rip`-relative and called directly).
     pub local: HashSet<String>,
+    /// The module's named struct types, for aggregate layouts.
+    pub types: Vec<NamedType>,
 }
 
 /// Assembly-safe spelling of a symbol, or an error. A name with other
@@ -128,25 +156,29 @@ pub fn symbol(name: &str) -> Result<String, String> {
     Err(format!("the symbol name '{name}' is not supported yet"))
 }
 
-struct Gen<'a> {
-    func: &'a Function,
-    frame: Frame,
-    info: &'a ModuleInfo,
+pub(super) struct Gen<'a> {
+    pub(super) func: &'a Function,
+    pub(super) frame: Frame,
+    pub(super) info: &'a ModuleInfo,
+    pub(super) layout: Layout<'a>,
     /// Assembler label prefix for this function's blocks.
-    prefix: String,
-    out: String,
+    pub(super) prefix: String,
+    /// For a variadic function: `va_start`'s `gp_offset` and the offset
+    /// from `%rbp` of the first variadic stack argument.
+    pub(super) va: Option<(u64, i64)>,
+    pub(super) out: String,
 }
 
 /// The body of one function, from its label to its last instruction.
 pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<String, String> {
-    if func.variadic {
-        return Err("variadic function definitions are not supported yet (milestone M3)".into());
-    }
+    let layout = Layout::new(&info.types);
     let mut gen = Gen {
         func,
-        frame: plan(func)?,
+        frame: plan(func, &layout)?,
         info,
+        layout,
         prefix: format!(".LBB{index}_"),
+        va: None,
         out: String::new(),
     };
     gen.prologue()?;
@@ -155,6 +187,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         // Each phi takes the value its predecessor left in its incoming slot.
         for inst in &block.insts {
             if let (Op::Phi { ty, .. }, Some(def)) = (&inst.op, inst.def) {
+                if is_aggregate(ty) {
+                    return Err("a phi of an aggregate value is not supported".into());
+                }
                 let (bytes, _) = width(ty)?;
                 let from = gen.frame.phi_in[&def];
                 gen.ins(&format!(
@@ -176,53 +211,22 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
 }
 
 impl Gen<'_> {
-    fn line(&mut self, text: &str) {
+    pub(super) fn line(&mut self, text: &str) {
         self.out.push_str(text);
         self.out.push('\n');
     }
 
-    fn ins(&mut self, text: &str) {
+    pub(super) fn ins(&mut self, text: &str) {
         let _ = writeln!(self.out, "\t{text}");
     }
 
-    fn slot(&self, reg: VReg) -> Result<i64, String> {
+    pub(super) fn slot(&self, reg: VReg) -> Result<i64, String> {
         self.frame.slot[reg.0 as usize].ok_or_else(|| format!("{reg} has no slot"))
-    }
-
-    fn prologue(&mut self) -> Result<(), String> {
-        self.ins("pushq %rbp");
-        self.ins("movq %rsp, %rbp");
-        if self.frame.size > 0 {
-            let size = self.frame.size;
-            self.ins(&format!("subq ${size}, %rsp"));
-        }
-        if self.func.params.len() > ARG_REGS.len() {
-            return Err("more than six parameters are not supported yet (milestone M3)".into());
-        }
-        for (param, reg) in self.func.params.iter().zip(ARG_REGS) {
-            if param.attrs.byval.is_some() || param.attrs.sret.is_some() {
-                return Err(
-                    "byval and sret parameters are not supported yet (milestone M3)".into(),
-                );
-            }
-            let (bytes, is_bool) = width(&param.ty)?;
-            if is_bool {
-                // A caller may pass a sign-extended true (0xff).
-                self.ins(&format!("andb $1, {}", reg.name(1)));
-            }
-            let slot = self.slot(param.reg)?;
-            self.ins(&format!(
-                "mov{} {}, {slot}(%rbp)",
-                suffix(bytes),
-                reg.name(bytes)
-            ));
-        }
-        Ok(())
     }
 
     /// Load `val` (of type `ty`) into all 64 bits of `reg`; only the low
     /// `width(ty)` bytes are meaningful.
-    fn load(&mut self, ty: &Ty, val: &Val, reg: Reg) -> Result<(), String> {
+    pub(super) fn load(&mut self, ty: &Ty, val: &Val, reg: Reg) -> Result<(), String> {
         let (bytes, _) = width(ty)?;
         let r = reg.name(8);
         match val {
@@ -262,7 +266,7 @@ impl Gen<'_> {
         Ok(())
     }
 
-    fn add_offset(&mut self, reg: Reg, offset: i64) {
+    pub(super) fn add_offset(&mut self, reg: Reg, offset: i64) {
         let r = reg.name(8);
         if offset == 0 {
         } else if i32::try_from(offset).is_ok() {
@@ -273,7 +277,7 @@ impl Gen<'_> {
         }
     }
 
-    fn store_def(&mut self, def: VReg, reg: Reg, bytes: u32) {
+    pub(super) fn store_def(&mut self, def: VReg, reg: Reg, bytes: u32) {
         if let Ok(slot) = self.slot(def) {
             self.ins(&format!(
                 "mov{} {}, {slot}(%rbp)",
@@ -285,7 +289,7 @@ impl Gen<'_> {
 
     /// Sign- or zero-extend the low `bytes` of `reg` to 32 bits (an `i1`
     /// is masked first).
-    fn extend32(&mut self, reg: Reg, bytes: u32, is_bool: bool, signed: bool) {
+    pub(super) fn extend32(&mut self, reg: Reg, bytes: u32, is_bool: bool, signed: bool) {
         if is_bool {
             self.ins(&format!("andl $1, {}", reg.name(4)));
             if signed {
@@ -303,6 +307,118 @@ impl Gen<'_> {
         self.ins(&format!("{op} {}, {}", reg.name(bytes), reg.name(4)));
     }
 
+    /// Sign- or zero-extend an odd-width integer in `reg` to its 32- or
+    /// 64-bit container; other types are left alone.
+    pub(super) fn normalize(&mut self, reg: Reg, ty: &Ty, signed: bool) {
+        let Some(bits) = odd_bits(ty) else { return };
+        let container = if bits < 32 { 32 } else { 64 };
+        let shift = container - bits;
+        let (s, r) = (suffix(container / 8), reg.name(container / 8));
+        self.ins(&format!("shl{s} ${shift}, {r}"));
+        let right = if signed { "sar" } else { "shr" };
+        self.ins(&format!("{right}{s} ${shift}, {r}"));
+    }
+
+    /// Store the value of type `ty` in `%rax` at `(%rcx)`, touching only
+    /// its own bytes (`%rax` is clobbered for an odd width).
+    pub(super) fn store_mem(&mut self, ty: &Ty) -> Result<(), String> {
+        let total = mem_bytes(ty)?;
+        let mut at = 0;
+        while at < total {
+            let piece = [8, 4, 2, 1]
+                .into_iter()
+                .find(|&p| p <= total - at)
+                .unwrap_or(1);
+            let dst = if at == 0 {
+                "(%rcx)".to_string()
+            } else {
+                format!("{at}(%rcx)")
+            };
+            self.ins(&format!(
+                "mov{} {}, {dst}",
+                suffix(piece),
+                Reg::Ax.name(piece)
+            ));
+            at += piece;
+            if at < total {
+                self.ins(&format!("shrq ${}, %rax", 8 * piece));
+            }
+        }
+        Ok(())
+    }
+
+    /// Load a value of type `ty` from `(%rcx)` into `%rax` (`%rdx` is
+    /// clobbered for an odd width, which is zero-extended).
+    pub(super) fn load_mem(&mut self, ty: &Ty) -> Result<(), String> {
+        let total = mem_bytes(ty)?;
+        let (bytes, _) = width(ty)?;
+        if total == bytes {
+            let s = suffix(bytes);
+            self.ins(&format!("mov{s} (%rcx), {}", Reg::Ax.name(bytes)));
+            return Ok(());
+        }
+        // Pieces from the highest address down, shifted in.
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        while at < total {
+            let piece = if total - at >= 4 {
+                4
+            } else if total - at >= 2 {
+                2
+            } else {
+                1
+            };
+            pieces.push((at, piece));
+            at += piece;
+        }
+        self.ins("xorl %eax, %eax");
+        for (at, piece) in pieces.into_iter().rev() {
+            let src = if at == 0 {
+                "(%rcx)".to_string()
+            } else {
+                format!("{at}(%rcx)")
+            };
+            match piece {
+                4 => self.ins(&format!("movl {src}, %edx")),
+                2 => self.ins(&format!("movzwl {src}, %edx")),
+                _ => self.ins(&format!("movzbl {src}, %edx")),
+            }
+            self.ins(&format!("shlq ${}, %rax", 8 * piece));
+            self.ins("orq %rdx, %rax");
+        }
+        Ok(())
+    }
+
+    /// The frame offset of an aggregate value, or `None` for one that is
+    /// all zero or undefined.
+    pub(super) fn agg_base(&self, val: &Val) -> Result<Option<i64>, String> {
+        match val {
+            Val::Reg(v) => Ok(Some(self.slot(*v)?)),
+            Val::Zero | Val::Undef | Val::Poison => Ok(None),
+            _ => Err("this aggregate constant is not supported".into()),
+        }
+    }
+
+    /// The offset and type of element `index` of an aggregate type.
+    fn element(&self, agg_ty: &Ty, index: u32) -> Result<(u64, Ty), String> {
+        match agg_ty {
+            Ty::Array(len, elem) => {
+                if u64::from(index) >= *len {
+                    return Err(format!("array index {index} out of range"));
+                }
+                Ok((
+                    u64::from(index) * self.layout.alloc_size(elem)?,
+                    (**elem).clone(),
+                ))
+            }
+            _ => {
+                let literal = self.layout.literal(agg_ty)?;
+                let (offset, field) = self.layout.field(&literal, u64::from(index))?;
+                Ok((offset, field.clone()))
+            }
+        }
+    }
+
     fn inst(&mut self, inst: &Inst) -> Result<(), String> {
         let def = inst.def;
         match &inst.op {
@@ -310,6 +426,16 @@ impl Gen<'_> {
                 let (bytes, is_bool) = width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
                 self.load(ty, b, Reg::Cx)?;
+                match op {
+                    BinOp::LShr => self.normalize(Reg::Ax, ty, false),
+                    BinOp::AShr => self.normalize(Reg::Ax, ty, true),
+                    BinOp::UDiv | BinOp::URem | BinOp::SDiv | BinOp::SRem => {
+                        let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+                        self.normalize(Reg::Ax, ty, signed);
+                        self.normalize(Reg::Cx, ty, signed);
+                    }
+                    _ => {}
+                }
                 let result = self.bin(*op, bytes)?;
                 if is_bool {
                     self.ins(&format!("andb $1, {}", result.name(1)));
@@ -323,6 +449,9 @@ impl Gen<'_> {
                 self.load(ty, a, Reg::Ax)?;
                 self.load(ty, b, Reg::Cx)?;
                 let cc = condition(pred)?;
+                let signed = matches!(cc, "l" | "le" | "g" | "ge");
+                self.normalize(Reg::Ax, ty, signed);
+                self.normalize(Reg::Cx, ty, signed);
                 if is_bool && matches!(cc, "l" | "le" | "g" | "ge") {
                     // A signed i1 is 0 or -1.
                     self.ins("negb %al");
@@ -354,8 +483,7 @@ impl Gen<'_> {
                 }
                 let (bytes, is_bool) = width(ty)?;
                 self.load(&Ty::Ptr, ptr, Reg::Cx)?;
-                let s = suffix(bytes);
-                self.ins(&format!("mov{s} (%rcx), {}", Reg::Ax.name(bytes)));
+                self.load_mem(ty)?;
                 if is_bool {
                     self.ins("andb $1, %al");
                 }
@@ -373,11 +501,10 @@ impl Gen<'_> {
                 if atomic.is_some() {
                     return Err("atomic stores are not supported yet (milestone M5)".into());
                 }
-                let (bytes, _) = width(ty)?;
+                width(ty)?;
                 self.load(ty, val, Reg::Ax)?;
                 self.load(&Ty::Ptr, ptr, Reg::Cx)?;
-                let s = suffix(bytes);
-                self.ins(&format!("mov{s} {}, (%rcx)", Reg::Ax.name(bytes)));
+                self.store_mem(ty)?;
             }
             Op::MemZero { ptr, size, .. } => {
                 // `rep stosb` stores %al to (%rdi), %rcx times; the direction
@@ -413,6 +540,7 @@ impl Gen<'_> {
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.load(index_ty, index, Reg::Cx)?;
                 let (bytes, is_bool) = width(index_ty)?;
+                self.normalize(Reg::Cx, index_ty, true);
                 if is_bool {
                     self.extend32(Reg::Cx, 1, true, true);
                     self.ins("movslq %ecx, %rcx");
@@ -462,10 +590,57 @@ impl Gen<'_> {
             Op::FNeg { .. } | Op::FCmp { .. } => {
                 return Err("floating point is not supported yet (milestone M4)".into())
             }
-            Op::ExtractValue { .. } | Op::InsertValue { .. } => {
-                return Err(
-                    "extractvalue and insertvalue are not supported yet (milestone M3)".into(),
-                )
+            Op::ExtractValue { agg_ty, agg, index } => {
+                let (offset, ty) = self.element(agg_ty, *index)?;
+                if is_aggregate(&ty) {
+                    return Err("extractvalue of a nested aggregate is not supported".into());
+                }
+                let (bytes, _) = width(&ty)?;
+                match self.agg_base(agg)? {
+                    Some(base) => {
+                        self.ins(&format!("leaq {}(%rbp), %rcx", base + offset as i64));
+                        self.load_mem(&ty)?;
+                    }
+                    None => self.ins("xorl %eax, %eax"),
+                }
+                if let Some(def) = def {
+                    self.store_def(def, Reg::Ax, bytes);
+                }
+            }
+            Op::InsertValue {
+                agg_ty,
+                agg,
+                val_ty,
+                val,
+                index,
+            } => {
+                let def = def.ok_or("an insertvalue without a name")?;
+                let (offset, field) = self.element(agg_ty, *index)?;
+                if is_aggregate(val_ty) || is_aggregate(&field) {
+                    return Err("insertvalue of a nested aggregate is not supported".into());
+                }
+                if *val_ty != field {
+                    return Err("insertvalue: the value's type does not match the element".into());
+                }
+                let dst = self.slot(def)?;
+                let size = align_up(self.layout.alloc_size(agg_ty)?.max(1), 8) as i64;
+                match self.agg_base(agg)? {
+                    Some(src) => {
+                        for k in (0..size).step_by(8) {
+                            self.ins(&format!("movq {}(%rbp), %rax", src + k));
+                            self.ins(&format!("movq %rax, {}(%rbp)", dst + k));
+                        }
+                    }
+                    None => {
+                        self.ins("xorl %eax, %eax");
+                        for k in (0..size).step_by(8) {
+                            self.ins(&format!("movq %rax, {}(%rbp)", dst + k));
+                        }
+                    }
+                }
+                self.load(val_ty, val, Reg::Ax)?;
+                self.ins(&format!("leaq {}(%rbp), %rcx", dst + offset as i64));
+                self.store_mem(val_ty)?;
             }
             Op::AtomicRmw { .. } | Op::CmpXchg { .. } | Op::Fence { .. } => {
                 return Err("atomic operations are not supported yet (milestone M5)".into())
@@ -548,6 +723,12 @@ impl Gen<'_> {
         let (tb, to_bool) = width(to)?;
         self.load(from, a, Reg::Ax)?;
         match op {
+            // An odd-width integer's container may hold stray high bits.
+            CastOp::ZExt | CastOp::IntToPtr => self.normalize(Reg::Ax, from, false),
+            CastOp::SExt => self.normalize(Reg::Ax, from, true),
+            _ => {}
+        }
+        match op {
             CastOp::Trunc | CastOp::PtrToInt | CastOp::IntToPtr | CastOp::Bitcast if tb <= fb => {
                 if to_bool {
                     self.ins("andb $1, %al");
@@ -570,113 +751,6 @@ impl Gen<'_> {
             _ => return Err("floating point is not supported yet (milestone M4)".into()),
         }
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn call(
-        &mut self,
-        def: Option<VReg>,
-        ret: &Ty,
-        ret_attrs: &ArgAttrs,
-        callee: &Callee,
-        sig: Option<&FnSig>,
-        args: &[(Ty, ArgAttrs, Val)],
-    ) -> Result<(), String> {
-        if args.len() > ARG_REGS.len() {
-            return Err(
-                "calls with more than six arguments are not supported yet (milestone M3)".into(),
-            );
-        }
-        if let Callee::Direct(name) = callee {
-            if let Some(intrinsic) = name.strip_prefix("llvm.") {
-                return self.intrinsic(intrinsic, def, args);
-            }
-        }
-        if let Callee::Indirect(target) = callee {
-            self.load(&Ty::Ptr, target, Reg::R10)?;
-        }
-        for ((ty, attrs, val), reg) in args.iter().zip(ARG_REGS) {
-            if attrs.byval.is_some() || attrs.sret.is_some() {
-                return Err("byval and sret arguments are not supported yet (milestone M3)".into());
-            }
-            let (bytes, is_bool) = width(ty)?;
-            self.load(ty, val, reg)?;
-            if attrs.signext || attrs.zeroext {
-                self.extend32(reg, bytes, is_bool, attrs.signext);
-            }
-        }
-        if sig.is_some_and(|s| s.variadic) {
-            // %al: an upper bound on the vector registers used (psABI 3.2.3).
-            self.ins("xorl %eax, %eax");
-        }
-        match callee {
-            Callee::Direct(name) => {
-                let sym = symbol(name)?;
-                if self.info.local.contains(name) {
-                    self.ins(&format!("call {sym}"));
-                } else {
-                    self.ins(&format!("call {sym}@PLT"));
-                }
-            }
-            Callee::Indirect(_) => self.ins("call *%r10"),
-            Callee::Asm { .. } => {
-                return Err("inline asm is not supported yet (milestone M5)".into())
-            }
-        }
-        if *ret != Ty::Void {
-            let (bytes, is_bool) = width(ret)?;
-            if is_bool || ret_attrs.zeroext || ret_attrs.signext {
-                // The callee extended the value; mask an i1 anyway.
-                if is_bool {
-                    self.ins("andb $1, %al");
-                }
-            }
-            if let Some(def) = def {
-                self.store_def(def, Reg::Ax, bytes);
-            }
-        }
-        Ok(())
-    }
-
-    /// `llvm.memcpy`, `llvm.memmove` and `llvm.memset` become calls to
-    /// the C library functions of the same name.
-    fn intrinsic(
-        &mut self,
-        name: &str,
-        def: Option<VReg>,
-        args: &[(Ty, ArgAttrs, Val)],
-    ) -> Result<(), String> {
-        let base = match name {
-            "memcpy.p0.p0.i64" | "memcpy.p0.p0.i32" => "memcpy",
-            "memmove.p0.p0.i64" | "memmove.p0.p0.i32" => "memmove",
-            "memset.p0.i64" | "memset.p0.i32" => "memset",
-            _ => "",
-        };
-        match base {
-            "memcpy" | "memmove" | "memset" if args.len() == 4 && def.is_none() => {
-                if args[3].2 != Val::Int(0) {
-                    return Err(format!(
-                        "a volatile llvm.{name} is not supported yet (milestone M5)"
-                    ));
-                }
-                for ((ty, _, val), reg) in args[..3].iter().zip(ARG_REGS) {
-                    let (bytes, _) = width(ty)?;
-                    self.load(ty, val, reg)?;
-                    match bytes {
-                        // memset's fill byte, as an int.
-                        1 => self.extend32(reg, 1, false, false),
-                        // An i32 length, zero-extended to size_t.
-                        4 => self.ins(&format!("movl {0}, {0}", reg.name(4))),
-                        _ => {}
-                    }
-                }
-                self.ins(&format!("call {base}@PLT"));
-                Ok(())
-            }
-            _ => Err(format!(
-                "the intrinsic llvm.{name} is not supported yet (milestone M5)"
-            )),
-        }
     }
 
     /// Copy the values `to`'s phis take on the edge from `from` into their
@@ -720,15 +794,7 @@ impl Gen<'_> {
         }
         match term {
             Term::Ret(value) => {
-                if let Some((ty, val)) = value {
-                    let (bytes, is_bool) = width(ty)?;
-                    self.load(ty, val, Reg::Ax)?;
-                    let attrs = &self.func.ret_attrs;
-                    if attrs.signext || attrs.zeroext || is_bool {
-                        let signed = attrs.signext;
-                        self.extend32(Reg::Ax, bytes, is_bool, signed);
-                    }
-                }
+                self.ret(value.as_ref())?;
                 self.ins("leave");
                 self.ins("ret");
             }
@@ -748,6 +814,7 @@ impl Gen<'_> {
             } => {
                 let (bytes, _) = width(ty)?;
                 self.load(ty, val, Reg::Ax)?;
+                self.normalize(Reg::Ax, ty, false);
                 let s = suffix(bytes);
                 let a = Reg::Ax.name(bytes);
                 for (value, to) in cases {

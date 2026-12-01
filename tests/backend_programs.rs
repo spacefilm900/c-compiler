@@ -129,6 +129,79 @@ fn m2_units() {
     check_units(&["m2_units_main.c", "m2_units_lib.c"]);
 }
 
+/// Compile `file` with the own back end or with the oracle into an
+/// object file.
+fn object(file: &str, own: bool, out: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/backend")
+        .join(file);
+    let output = if own {
+        Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .args(["--backend=own", "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(out)
+            .output()
+    } else {
+        Command::new(cc())
+            .args(["-w", "-std=c11", "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(out)
+            .output()
+    }
+    .expect("run the compiler");
+    assert!(
+        output.status.success(),
+        "{file} (own: {own}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The calling-convention gate: `def` and `use` built by the own back end
+/// and by the oracle in all four combinations must print the same, so a
+/// mistake cannot cancel out between two halves built the same way.
+fn check_mixed(def: &str, user: &str) {
+    if !supported() {
+        return;
+    }
+    let dir = Scratch::new(def);
+    let mut outputs = Vec::new();
+    for (def_own, use_own) in [(false, false), (true, false), (false, true), (true, true)] {
+        let d = dir.join(&format!("def{}.o", u8::from(def_own)));
+        let u = dir.join(&format!("use{}.o", u8::from(use_own)));
+        object(def, def_own, &d);
+        object(user, use_own, &u);
+        let exe = dir.join(&format!("prog{}{}", u8::from(def_own), u8::from(use_own)));
+        let status = Command::new(cc())
+            .arg(&d)
+            .arg(&u)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .expect("run cc");
+        assert!(status.success(), "link failed");
+        let got = run(&exe);
+        assert_eq!(
+            got.status.code(),
+            Some(0),
+            "def own {def_own}, use own {use_own}"
+        );
+        outputs.push(String::from_utf8_lossy(&got.stdout).into_owned());
+    }
+    assert!(!outputs[0].is_empty(), "printed nothing");
+    for (i, label) in ["own callee", "own caller", "both own"].iter().enumerate() {
+        assert_eq!(outputs[i + 1], outputs[0], "{label} differs from cc");
+    }
+}
+
+/// Milestone M3: stack arguments, `byval`, `sret`, two-register returns,
+/// odd-width struct pieces, variadic definitions with `va_copy`.
+#[test]
+fn m3_abi_both_ways() {
+    check_mixed("m3_abi_def.c", "m3_abi_use.c");
+}
+
 #[test]
 fn m1_arith() {
     check_program("m1_arith.c");
