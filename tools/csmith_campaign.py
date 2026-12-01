@@ -509,14 +509,40 @@ def stored_backends(out: Path) -> set[str]:
             rec = json.loads(result_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             continue
-        if rec.get("status") == "generation-failed":
-            continue
         found.add(rec.get("backend", "llvm"))
     return found
 
 
+BACKEND_MARKER = "BACKEND"
+
+
+def claim_backend(out: Path, backend: str) -> None:
+    """Record `backend` as the one back end of `out`, or stop if another
+    back end has it. The marker file is created with its content in one
+    step (a hard link to a finished temporary file fails if the marker
+    exists), so of two campaigns starting together with different back ends
+    only one gets the directory; campaigns with the same back end share it."""
+    marker = out / BACKEND_MARKER
+    fd, tmp = tempfile.mkstemp(dir=out, prefix=".backend-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(backend + "\n")
+        try:
+            os.link(tmp, marker)
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(tmp)
+    owner = marker.read_text(encoding="utf-8").strip()
+    if owner != backend:
+        raise SystemExit(f"{out} holds results from --backend {owner}; use another --out for --backend {backend}")
+
+
 def summarize_tree(out: Path, opts: list[str] | None = None) -> dict[str, Any]:
     backends = stored_backends(out)
+    marker = out / BACKEND_MARKER
+    if marker.is_file():
+        backends.add(marker.read_text(encoding="utf-8").strip())
     if len(backends) > 1:
         raise SystemExit(f"{out} mixes results from back ends {', '.join(sorted(backends))}")
     seeds_root = out / "seeds"
@@ -604,6 +630,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             f"use another --out for --backend {cfg.backend}"
         )
     out.mkdir(parents=True, exist_ok=True)
+    claim_backend(out, cfg.backend)
     (out / "seeds").mkdir(exist_ok=True)
     options = {
         "compiler": cfg.compiler,

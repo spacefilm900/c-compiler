@@ -186,6 +186,27 @@ class CommandConstructionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 camp.summarize_tree(out)
 
+    def test_generation_failures_and_the_marker_name_the_backend(self) -> None:
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            work = out / "seeds" / "1" / "O0"
+            work.mkdir(parents=True)
+            (work / "result.json").write_text(
+                json.dumps({"seed": 1, "opt": "O0", "status": "generation-failed", "backend": "own"})
+            )
+            self.assertEqual(camp.stored_backends(out), {"own"})
+            self.assertEqual(camp.summarize_tree(out)["backend"], "own")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            camp.claim_backend(out, "own")
+            camp.claim_backend(out, "own")  # the same back end shares it
+            with self.assertRaises(SystemExit) as ctx:
+                camp.claim_backend(out, "llvm")
+            self.assertIn("--backend own", str(ctx.exception))
+            self.assertEqual(camp.summarize_tree(out)["backend"], "own")
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["BACKEND", "SUMMARY.json"])
+
     def test_own_backend_defaults_to_o0(self) -> None:
         args = camp.parse_args(["--backend", "own"])
         self.assertEqual(args.backend, "own")
