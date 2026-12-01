@@ -33,7 +33,8 @@ pub fn module(module: &Module) -> Result<String, String> {
         // one without `dso_local` (hcc writes none) may be preempted by a
         // shared library, so it is reached through the PLT or the GOT.
         .filter(|f| {
-            !f.is_declaration() && matches!(f.linkage, Linkage::Internal | Linkage::Private)
+            !f.is_declaration()
+                && (matches!(f.linkage, Linkage::Internal | Linkage::Private) || local_copy(f))
         })
         .map(|f| f.name.clone())
         .chain(
@@ -68,7 +69,7 @@ pub fn module(module: &Module) -> Result<String, String> {
             }
             continue;
         }
-        if func.linkage == Linkage::AvailableExternally {
+        if func.linkage == Linkage::AvailableExternally && !local_copy(func) {
             // Only an inlining hint: another unit defines the function.
             continue;
         }
@@ -76,7 +77,7 @@ pub fn module(module: &Module) -> Result<String, String> {
             isel::function(func, index, &info).map_err(|e| format!("@{}: {e}", func.name))?;
         let _ = writeln!(out, "\n\t.text");
         match func.linkage {
-            Linkage::Internal | Linkage::Private => {}
+            Linkage::Internal | Linkage::Private | Linkage::AvailableExternally => {}
             Linkage::Weak => {
                 let _ = writeln!(out, "\t.weak\t{sym}");
             }
@@ -95,6 +96,15 @@ pub fn module(module: &Module) -> Result<String, String> {
     }
     let _ = writeln!(out, "\n\t.section\t.note.GNU-stack,\"\",@progbits");
     Ok(out)
+}
+
+/// An `available_externally` function that must be inlined
+/// (`alwaysinline`, from a C99 `inline` definition with GNU
+/// `always_inline`): no other unit need define it, so this back end,
+/// which does not inline, emits the body as a local symbol that this
+/// unit's calls reach directly, as inlining it everywhere would.
+fn local_copy(func: &Function) -> bool {
+    func.linkage == Linkage::AvailableExternally && func.attrs.iter().any(|a| a == "alwaysinline")
 }
 
 /// A string for the assembler, with octal escapes for anything unusual.
