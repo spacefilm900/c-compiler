@@ -1,0 +1,317 @@
+//! Unit tests for the optimisations: BIR before and after each pass.
+
+use std::collections::HashSet;
+
+use super::super::bir::*;
+use super::super::printer::print_module;
+use super::super::reader::read_module;
+use super::super::verify::verify_module;
+use super::{constfold, dce, run, Passes};
+
+const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
+
+fn module(body: &str) -> Module {
+    let m = read_module(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}"));
+    m
+}
+
+/// The module after `passes`, printed.
+fn after(body: &str, passes: Passes) -> String {
+    let mut m = module(body);
+    run(&mut m, passes).unwrap_or_else(|e| panic!("{e}"));
+    print_module(&m).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn folded(body: &str) -> String {
+    after(body, Passes::ALL)
+}
+
+/// The single returned value of `@f` after both passes, for an operation
+/// on constants written as `ret TY OPERATION`.
+fn ret_of(ty: &str, op: &str) -> String {
+    let text = folded(&format!(
+        "define {ty} @f() {{\nentry:\n  %t = {op}\n  ret {ty} %t\n}}\n"
+    ));
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("ret "))
+        .unwrap_or_else(|| panic!("no ret in\n{text}"));
+    line.trim().to_string()
+}
+
+#[test]
+fn levels_and_pass_lists() {
+    assert_eq!(Passes::for_level(0), Passes::NONE);
+    assert_eq!(Passes::for_level(1), Passes::ALL);
+    assert_eq!(Passes::parse("none"), Ok(Passes::NONE));
+    assert_eq!(Passes::parse("all"), Ok(Passes::ALL));
+    assert_eq!(
+        Passes::parse("dce"),
+        Ok(Passes {
+            constfold: false,
+            dce: true
+        })
+    );
+    assert_eq!(Passes::parse("constfold,dce"), Ok(Passes::ALL));
+    assert!(Passes::parse("inline").unwrap_err().contains("unknown"));
+}
+
+#[test]
+fn o0_changes_nothing() {
+    let body = "define i32 @f() {\nentry:\n  %t = add i32 2, 3\n  ret i32 %t\n}\n";
+    let before = print_module(&module(body)).unwrap();
+    assert_eq!(after(body, Passes::NONE), before);
+}
+
+#[test]
+fn integer_arithmetic_wraps_at_the_width() {
+    assert_eq!(ret_of("i32", "add i32 2, 3"), "ret i32 5");
+    assert_eq!(ret_of("i8", "add i8 200, 100"), "ret i8 44");
+    assert_eq!(ret_of("i32", "sub i32 0, 1"), "ret i32 -1");
+    assert_eq!(ret_of("i16", "mul i16 300, 300"), "ret i16 24464");
+    assert_eq!(ret_of("i64", "mul i64 4294967296, 4294967296"), "ret i64 0");
+    assert_eq!(ret_of("i32", "and i32 12, 10"), "ret i32 8");
+    assert_eq!(ret_of("i32", "or i32 12, 10"), "ret i32 14");
+    assert_eq!(ret_of("i32", "xor i32 12, 10"), "ret i32 6");
+}
+
+#[test]
+fn shifts_and_divisions() {
+    assert_eq!(ret_of("i32", "shl i32 1, 31"), "ret i32 -2147483648");
+    assert_eq!(ret_of("i32", "lshr i32 -1, 28"), "ret i32 15");
+    assert_eq!(ret_of("i32", "ashr i32 -16, 2"), "ret i32 -4");
+    assert_eq!(ret_of("i32", "sdiv i32 -7, 2"), "ret i32 -3");
+    assert_eq!(ret_of("i32", "srem i32 -7, 2"), "ret i32 -1");
+    assert_eq!(ret_of("i32", "udiv i32 -1, 2"), "ret i32 2147483647");
+    assert_eq!(ret_of("i32", "urem i32 7, 4"), "ret i32 3");
+}
+
+#[test]
+fn poison_and_traps_are_left_to_run_time() {
+    for op in [
+        "shl i32 1, 32",
+        "lshr i32 1, 40",
+        "sdiv i32 1, 0",
+        "udiv i32 1, 0",
+        "srem i32 -2147483648, -1",
+        "sdiv i32 -2147483648, -1",
+    ] {
+        assert_eq!(ret_of("i32", op), "ret i32 %r0", "{op}");
+    }
+}
+
+#[test]
+fn comparisons() {
+    assert_eq!(ret_of("i1", "icmp slt i32 -1, 0"), "ret i1 true");
+    assert_eq!(ret_of("i1", "icmp ult i32 -1, 0"), "ret i1 false");
+    assert_eq!(ret_of("i1", "icmp eq i64 8, 8"), "ret i1 true");
+    assert_eq!(ret_of("i1", "icmp sge i8 127, -128"), "ret i1 true");
+    assert_eq!(ret_of("i1", "fcmp olt double 1.0, 2.0"), "ret i1 true");
+    assert_eq!(ret_of("i1", "fcmp une double 1.0, 1.0"), "ret i1 false");
+}
+
+#[test]
+fn nan_comparisons_follow_ordered_and_unordered_rules() {
+    let nan = "0x7FF8000000000000";
+    assert_eq!(
+        ret_of("i1", &format!("fcmp oeq double {nan}, 1.0")),
+        "ret i1 false"
+    );
+    assert_eq!(
+        ret_of("i1", &format!("fcmp une double {nan}, {nan}")),
+        "ret i1 true"
+    );
+    assert_eq!(
+        ret_of("i1", &format!("fcmp uno double {nan}, 1.0")),
+        "ret i1 true"
+    );
+    assert_eq!(ret_of("i1", "fcmp ord double 1.0, 1.0"), "ret i1 true");
+}
+
+#[test]
+fn conversions() {
+    assert_eq!(ret_of("i64", "sext i32 -1 to i64"), "ret i64 -1");
+    assert_eq!(ret_of("i64", "zext i32 -1 to i64"), "ret i64 4294967295");
+    assert_eq!(ret_of("i8", "trunc i32 257 to i8"), "ret i8 1");
+    assert_eq!(ret_of("i32", "zext i1 true to i32"), "ret i32 1");
+    assert_eq!(ret_of("i32", "sext i1 true to i32"), "ret i32 -1");
+    assert_eq!(ret_of("i32", "fptosi double -2.75 to i32"), "ret i32 -2");
+    assert_eq!(ret_of("i32", "fptoui double 3.99 to i32"), "ret i32 3");
+    // Out of range is poison: left alone.
+    assert_eq!(ret_of("i32", "fptosi double 1.0e10 to i32"), "ret i32 %r0");
+    assert_eq!(ret_of("i32", "fptoui double -1.0 to i32"), "ret i32 %r0");
+}
+
+#[test]
+fn floating_conversions_round_once() {
+    // 2^53 + 1 rounds to even as a double; 2^24 + 1 as a float.
+    let d = ret_of("double", "sitofp i64 9007199254740993 to double");
+    assert!(d.contains("0x4340000000000000"), "{d}");
+    let f = ret_of("float", "uitofp i32 16777217 to float");
+    assert!(f.contains("0x4170000000000000"), "{f}");
+    let t = ret_of("float", "fptrunc double 0x3FB999999999999A to float");
+    assert!(t.contains("0x3FB99999A0000000"), "{t}");
+}
+
+#[test]
+fn ieee_arithmetic_in_the_types_own_precision() {
+    let d = ret_of(
+        "double",
+        "fadd double 0x3FB999999999999A, 0x3FC999999999999A",
+    );
+    assert!(d.contains("0x3FD3333333333334"), "{d}");
+    // In float, 0.1f + 0.2f is 0x3E99999A, exactly 0x3FD3333340000000.
+    let f = ret_of("float", "fadd float 0x3FB99999A0000000, 0x3FC99999A0000000");
+    assert!(f.contains("0x3FD3333340000000"), "{f}");
+    let neg = ret_of("double", "fneg double 0.0");
+    assert!(
+        neg.contains("-0.0") || neg.contains("0x8000000000000000"),
+        "{neg}"
+    );
+    let rem = ret_of("double", "frem double 7.5, 2.0");
+    assert!(
+        rem.contains("1.5") || rem.contains("0x3FF8000000000000"),
+        "{rem}"
+    );
+}
+
+#[test]
+fn nan_results_and_long_double_are_left_alone() {
+    assert_eq!(ret_of("double", "fdiv double 0.0, 0.0"), "ret double %r0");
+    assert_eq!(
+        ret_of(
+            "x86_fp80",
+            "fadd x86_fp80 0xK3FFF8000000000000000, 0xK3FFF8000000000000000"
+        ),
+        "ret x86_fp80 %r0"
+    );
+    assert_eq!(ret_of("i128", "add i128 1, 2"), "ret i128 %r0");
+}
+
+#[test]
+fn chains_fold_in_one_go() {
+    let text = folded(
+        "define i32 @f() {\nentry:\n  %a = mul i32 3, 4\n  %b = add i32 %a, 10\n  \
+         %c = shl i32 %b, 2\n  ret i32 %c\n}\n",
+    );
+    assert!(text.contains("ret i32 88"), "{text}");
+    assert!(!text.contains("mul"), "{text}");
+}
+
+#[test]
+fn constant_branches_become_jumps_and_dead_blocks_go() {
+    let text = folded(
+        "define i32 @f(i32 %x) {\nentry:\n  %c = icmp ne i32 1, 0\n  br i1 %c, label %yes, label %no\n\
+         yes:\n  br label %join\nno:\n  br label %join\njoin:\n  \
+         %p = phi i32 [ %x, %yes ], [ 7, %no ]\n  ret i32 %p\n}\n",
+    );
+    assert!(!text.contains("no:"), "{text}");
+    assert!(!text.contains("phi"), "{text}");
+    assert!(text.contains("ret i32 %r0"), "{text}");
+}
+
+#[test]
+fn a_constant_switch_takes_its_case() {
+    let text = folded(
+        "define i32 @f() {\nentry:\n  switch i32 2, label %d [ i32 1, label %a i32 2, label %b ]\n\
+         a:\n  ret i32 10\nb:\n  ret i32 20\nd:\n  ret i32 30\n}\n",
+    );
+    assert!(text.contains("ret i32 20"), "{text}");
+    assert!(
+        !text.contains("ret i32 10") && !text.contains("ret i32 30"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_select_on_a_constant_picks_its_side() {
+    assert_eq!(ret_of("i32", "select i1 false, i32 1, i32 2"), "ret i32 2");
+}
+
+#[test]
+fn a_constant_index_becomes_an_offset() {
+    let text = folded(
+        "define ptr @f(ptr %p) {\nentry:\n  %i = add i64 1, 2\n  \
+         %q = getelementptr i32, ptr %p, i64 %i\n  ret ptr %q\n}\n",
+    );
+    assert!(text.contains("getelementptr i8, ptr %r0, i64 12"), "{text}");
+}
+
+#[test]
+fn unused_pure_instructions_go_and_side_effects_stay() {
+    let text = after(
+        "@g = global i32 0\ndeclare i32 @h()\n\
+         define void @f(ptr %p, i32 %x, i32 %y) {\nentry:\n  %a = alloca i32\n  \
+         %dead = add i32 %x, 1\n  %dead2 = mul i32 %dead, 3\n  %l = load i32, ptr %p\n  \
+         %v = load volatile i32, ptr %p\n  %c = call i32 @h()\n  %d = sdiv i32 %x, %y\n  \
+         %e = sdiv i32 %x, 4\n  %m = sdiv i32 %x, -1\n  store i32 %x, ptr @g\n  ret void\n}\n",
+        Passes {
+            constfold: false,
+            dce: true,
+        },
+    );
+    for gone in ["alloca", " add ", " mul ", "sdiv i32 %r1, 4", "load i32,"] {
+        assert!(!text.contains(gone), "{gone} in\n{text}");
+    }
+    for kept in [
+        "load volatile",
+        "call i32 @h()",
+        "sdiv i32 %r1, %r2",
+        "sdiv i32 %r1, -1",
+        "store i32",
+    ] {
+        assert!(text.contains(kept), "{kept} missing in\n{text}");
+    }
+}
+
+#[test]
+fn a_block_whose_address_is_taken_survives() {
+    let text = folded(
+        "@tab = global ptr blockaddress(@f, %there)\n\
+         define i32 @f() {\nentry:\n  ret i32 0\nthere:\n  ret i32 1\n}\n",
+    );
+    assert!(text.contains("there:"), "{text}");
+}
+
+#[test]
+fn each_pass_can_run_alone() {
+    let body = "define i32 @f(i32 %x) {\nentry:\n  %a = add i32 1, 2\n  \
+                %u = add i32 %x, 5\n  ret i32 %a\n}\n";
+    let fold_only = after(
+        body,
+        Passes {
+            constfold: true,
+            dce: false,
+        },
+    );
+    assert!(fold_only.contains("ret i32 3"), "{fold_only}");
+    assert!(fold_only.contains("add i32 %r0, 5"), "{fold_only}");
+    let dce_only = after(
+        body,
+        Passes {
+            constfold: false,
+            dce: true,
+        },
+    );
+    assert!(dce_only.contains("add i32 1, 2"), "{dce_only}");
+    assert!(!dce_only.contains("add i32 %r0, 5"), "{dce_only}");
+}
+
+#[test]
+fn loop_phis_survive_folding() {
+    let text = folded(
+        "define i32 @f(i32 %n) {\nentry:\n  br label %loop\nloop:\n  \
+         %i = phi i32 [ 0, %entry ], [ %next, %loop ]\n  %next = add i32 %i, 1\n  \
+         %done = icmp eq i32 %next, %n\n  br i1 %done, label %out, label %loop\n\
+         out:\n  ret i32 %next\n}\n",
+    );
+    assert!(text.contains("phi i32 [ 0, %entry ]"), "{text}");
+}
+
+#[test]
+fn the_passes_report_whether_they_changed_anything() {
+    let mut m = module("define i32 @f(i32 %x) {\nentry:\n  ret i32 %x\n}\n");
+    assert!(!constfold::run(&mut m.funcs[0]));
+    assert!(!dce::run(&mut m.funcs[0], &HashSet::new()));
+}

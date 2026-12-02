@@ -12,6 +12,9 @@
 //! instruction pattern, and [`emit`] adds the module's directives. The
 //! system C compiler driver assembles and links the result
 //! (`src/link.rs`).
+//!
+//! From milestone M7, [`compile_with`] first runs the optimisations in
+//! [`opt`] (constant folding and dead-code removal) at `-O1` and above.
 
 pub mod atomic;
 pub mod bir;
@@ -24,6 +27,7 @@ pub mod intrin;
 pub mod isel;
 pub mod layout;
 mod lex;
+pub mod opt;
 pub mod printer;
 pub mod reader;
 mod reader_func;
@@ -38,10 +42,18 @@ pub fn roundtrip(ir: &str) -> Result<String, String> {
     printer::print_module(&module)
 }
 
-/// Read `ir`, check it and generate x86-64 Linux assembly (AT&T syntax).
+/// Read `ir`, check it and generate x86-64 Linux assembly (AT&T syntax)
+/// with the spill-everything baseline and no optimisation (`-O0`).
 pub fn compile(ir: &str) -> Result<String, String> {
-    let module = reader::read_module(ir)?;
+    compile_with(ir, opt::Passes::NONE)
+}
+
+/// [`compile`], running the optimisations in `passes` on the BIR first
+/// (`-O1` and above run [`opt::Passes::ALL`]).
+pub fn compile_with(ir: &str, passes: opt::Passes) -> Result<String, String> {
+    let mut module = reader::read_module(ir)?;
     verify::verify_module(&module)?;
+    opt::run(&mut module, passes)?;
     emit::module(&module)
 }
 

@@ -120,7 +120,7 @@ pub(crate) fn link_own(options: &Options) -> i32 {
             Err(status) => return status,
         };
         uses_threads |= declares_c11_threads(&compiled.ir);
-        let asm = match own_assembly(input, &compiled.ir) {
+        let asm = match own_assembly(options, input, &compiled.ir) {
             Ok(asm) => asm,
             Err(status) => return status,
         };
@@ -144,7 +144,9 @@ pub(crate) fn link_own(options: &Options) -> i32 {
                 return 1;
             };
             let name = runtime.display().to_string();
-            let asm = match runtime_ir(options, &runtime).and_then(|ir| own_assembly(&name, &ir)) {
+            let asm = match runtime_ir(options, &runtime)
+                .and_then(|ir| own_assembly(options, &name, &ir))
+            {
                 Ok(asm) => asm,
                 Err(status) => return status,
             };
