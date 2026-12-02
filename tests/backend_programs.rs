@@ -86,22 +86,7 @@ fn check_units_with(files: &[&str], std: &str, extra: &[&str]) {
         })
         .collect();
     let dir = Scratch::new(name);
-    let ours = dir.join("ours");
     let reference = dir.join("ref");
-    let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .arg(format!("-std={std}"))
-        .args(["--backend=own", "--link"])
-        .args(&srcs)
-        .arg("-o")
-        .arg(&ours)
-        .args(extra)
-        .output()
-        .expect("run hcc");
-    assert!(
-        build.status.success(),
-        "{name}: hcc --backend=own failed: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
     let oracle = Command::new(cc())
         .arg("-w")
         .arg(format!("-std={std}"))
@@ -112,19 +97,43 @@ fn check_units_with(files: &[&str], std: &str, extra: &[&str]) {
         .status()
         .expect("run cc");
     assert!(oracle.success(), "{name}: the oracle failed to build it");
-    let (got, want) = (run(&ours), run(&reference));
-    assert!(
-        got.status.code().is_some(),
-        "{name}: the program was killed: {}",
-        got.status
-    );
-    assert_eq!(got.status.code(), want.status.code(), "{name}: exit status");
-    assert_eq!(
-        String::from_utf8_lossy(&got.stdout),
-        String::from_utf8_lossy(&want.stdout),
-        "{name}: output"
-    );
-    assert!(!got.stdout.is_empty(), "{name}: printed nothing");
+    let want = run(&reference);
+    // Each optimisation level (section 13, item 7): -O0 is the
+    // spill-everything baseline, -O1 runs the optimisations.
+    for level in ["-O0", "-O1"] {
+        let ours = dir.join(&format!("ours{level}"));
+        let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .arg(format!("-std={std}"))
+            .args(["--backend=own", level, "--link"])
+            .args(&srcs)
+            .arg("-o")
+            .arg(&ours)
+            .args(extra)
+            .output()
+            .expect("run hcc");
+        assert!(
+            build.status.success(),
+            "{name} {level}: hcc --backend=own failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let got = run(&ours);
+        assert!(
+            got.status.code().is_some(),
+            "{name} {level}: the program was killed: {}",
+            got.status
+        );
+        assert_eq!(
+            got.status.code(),
+            want.status.code(),
+            "{name} {level}: exit status"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&got.stdout),
+            String::from_utf8_lossy(&want.stdout),
+            "{name} {level}: output"
+        );
+        assert!(!got.stdout.is_empty(), "{name} {level}: printed nothing");
+    }
 }
 
 #[test]

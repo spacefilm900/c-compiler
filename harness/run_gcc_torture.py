@@ -41,7 +41,9 @@ result the same way, for what the macOS SDK and C library change.
 test the back end rejects with its "not supported yet (milestone Mx)"
 error is counted as deferred, not failed; every other result is judged
 against the same list, adjusted by harness/gcc_torture_known_failures_own.txt
-for failures that come from the LLVM path itself.
+for failures that come from the LLVM path itself. `--own-opt O1` builds
+at -O1, with the own back end's optimisations, and then also applies
+harness/gcc_torture_known_failures_own_O1.txt.
 
 Env: CC_UNDER_TEST, CLANG, TORTURE_ROOT, TORTURE_JOBS, TORTURE_RUN_TIMEOUT.
 """
@@ -236,9 +238,9 @@ def dg_flags(path: Path) -> list[str]:
 MILESTONE = re.compile(r"own back end: .*not supported yet \(milestone (M\d)\)")
 
 
-def one_test(src: str, own: bool = False) -> tuple[str, str, str]:
+def one_test(src: str, own: bool = False, own_opt: str = "O0") -> tuple[str, str, str]:
     """Return (rel, status, detail). status is pass, fail, panic, or (with
-    the own back end) deferred."""
+    the own back end, built at `own_opt`) deferred."""
     path = Path(src)
     rel = path.relative_to(EXECUTE).as_posix()
     with tempfile.TemporaryDirectory(prefix="torture-") as tmp:
@@ -247,7 +249,7 @@ def one_test(src: str, own: bool = False) -> tuple[str, str, str]:
         exe = work / "t"
         if own:
             rc, _, err = run(
-                [str(COMPILER), "-std=gnu11", *dg_flags(path), "--backend=own", "--link",
+                [str(COMPILER), "-std=gnu11", *dg_flags(path), "--backend=own", f"-{own_opt}", "--link",
                  str(path), "-o", str(exe), "-lm"],
                 COMPILE_TIMEOUT,
             )
@@ -295,8 +297,13 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("TORTURE_JOBS", "8")))
     parser.add_argument("--backend", choices=["llvm", "own"], default="llvm",
                         help="own: build with the experimental own back end")
+    parser.add_argument("--own-opt", choices=["O0", "O1"], default=None,
+                        help="with --backend own: the -O level (default O0; O1 runs its optimisations)")
     args = parser.parse_args()
     own = args.backend == "own"
+    if args.own_opt and not own:
+        parser.error("--own-opt needs --backend own")
+    own_opt = args.own_opt or "O0"
     if not COMPILER.is_file():
         sys.exit(f"compiler not found: {COMPILER}")
     if not EXECUTE.is_dir():
@@ -317,12 +324,14 @@ def main() -> int:
             apply_target_overlay(known, overlay)
         if own:
             apply_target_overlay(known, "own")
+            if own_opt == "O1":
+                apply_target_overlay(known, "own_O1")
     if arch != "x86_64":
         print(f"target {triple}")
     results: list[tuple[str, str, str]] = []
     jobs = max(1, args.jobs)
     with ProcessPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(one_test, str(src), own) for src in sources]
+        futures = [pool.submit(one_test, str(src), own, own_opt) for src in sources]
         for fut in as_completed(futures):
             results.append(fut.result())
     results.sort()

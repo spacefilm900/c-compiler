@@ -1,4 +1,4 @@
-"""Unit tests for tools/bench_compile.py, tools/perf_guard.py and tools/perf_scorecard.py."""
+"""Unit tests for tools/bench_compile.py, tools/perf_guard.py, tools/perf_scorecard.py and tools/own_bench.py."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench_compile  # noqa: E402
+import own_bench  # noqa: E402
 import perf_guard  # noqa: E402
 import perf_scorecard  # noqa: E402
 
@@ -131,6 +132,74 @@ class PerfGuardPhaseTest(unittest.TestCase):
         quiet = phases(0.34, 0.60, 0.29, 0.20, 0.18)
         best = perf_guard.best_phases([noisy, quiet])
         self.assertEqual((best["lex"], best["preprocess"], best["sema"]), (0.34, 0.40, 0.15))
+
+
+
+class OwnBenchTest(unittest.TestCase):
+    def test_text_size_reads_the_section_headers(self) -> None:
+        cc = shutil.which("cc")
+        if not cc or sys.platform != "linux":
+            self.skipTest("needs cc on Linux")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "a.c"
+            src.write_text("int f(int x) { return x + 1; }\n"
+                           "__attribute__((section(\".text.hot\"))) int g(void) { return 2; }\n")
+            obj = Path(tmp) / "a.o"
+            import subprocess
+            subprocess.run([cc, "-O0", "-c", str(src), "-o", str(obj)], check=True)
+            size = own_bench.text_size(obj)
+            self.assertGreater(size, 8)
+            (Path(tmp) / "b").write_bytes(b"not elf")
+            with self.assertRaises(ValueError):
+                own_bench.text_size(Path(tmp) / "b")
+
+    def test_markdown_shows_each_level_and_the_size_change(self) -> None:
+        result = {
+            "levels": ["O0", "O1"],
+            "size": {"files": 2, "skipped": [], "text_bytes": {"O0": 1000, "O1": 800}},
+            "speed": [{"program": "harness/x.c",
+                       "seconds": {"own-O0": 2.0, "own-O1": 1.0, "clang-O0": 0.5, "clang-O2": None},
+                       "match": {"own-O0": True, "own-O1": False, "clang-O0": True, "clang-O2": "build failed"}}],
+        }
+        text = own_bench.markdown(result)
+        self.assertIn("| harness/x.c | 2.000 | 1.000 (differs) | 0.500 | failed |", text)
+        self.assertIn("O0 1,000, O1 800 (-20.0%)", text)
+        result["speed"][0]["seconds"]["own-O1"] = None
+        result["speed"][0]["match"]["own-O1"] = "timeout"
+        self.assertIn("| harness/x.c | 2.000 | timeout | 0.500 | failed |", own_bench.markdown(result))
+
+    def test_speed_rotates_the_build_order_and_keeps_it(self) -> None:
+        calls = []
+
+        def fake_run(cmd, cwd=None, timeout=300):
+            return 0, ""
+
+        def fake_cpu(exe, timeout=120):
+            calls.append(exe.name)
+            return 1.0 if "own" in exe.name else 0.5, 0, "same"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(own_bench, "programs", lambda w: [("t/x.c", Path("x.c"), [])]), \
+                mock.patch.object(own_bench, "run", fake_run), \
+                mock.patch.object(own_bench, "cpu_run", fake_cpu):
+            rows = own_bench.speed(Path(tmp), ["O0", "O1"], 4)
+        row = rows[0]
+        self.assertEqual([o[0] for o in row["order"]], ["clang-O0", "clang-O2", "own-O0", "own-O1"])
+        self.assertEqual(len(calls), 16)
+        self.assertEqual(row["samples"]["own-O1"], [1.0] * 4)
+        self.assertEqual(row["seconds"]["clang-O0"], 0.5)
+        self.assertTrue(all(row["match"][k] is True for k in row["match"]))
+
+    def test_a_run_that_times_out_has_no_status(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("needs a POSIX shell")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "slow"
+            script.write_text("#!/bin/sh\nsleep 5\n")
+            script.chmod(0o755)
+            _, code, out = own_bench.cpu_run(script, timeout=0.2)
+            self.assertIsNone(code)
+            self.assertEqual(out, "")
 
 
 if __name__ == "__main__":

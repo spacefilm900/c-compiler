@@ -9,7 +9,17 @@ oracle) builds the same program with -fsanitize=undefined; a program with
 undefined behaviour, or one Clang rejects as not constant, is discarded.
 The candidate must print what Clang prints, at -O0 and -O2.
 
+With --backend own (PLAN.md step 18, milestone M7) the program also
+evaluates the expression a third time, written with its literals inside
+`main`, which the front end turns into IR operations on constants for the
+own back end's constant folding to compute. The candidate is then built
+with `hcc --backend=own --link` at -O0 (no folding: the instructions
+compute it) and at -O1 (folded at compile time). A program this
+compiler's front end rejects is counted as `frontend-rejects` and not
+compared (the LLVM-path run reports those).
+
 Usage: python3 tools/constfold_fuzz.py --count 2000 --jobs 4 --out DIR
+                                       [--backend llvm|own]
 Failing programs are kept in DIR/fail/.
 """
 import argparse
@@ -118,7 +128,8 @@ def type_of(lit):
     return "unsigned long long"
 
 
-def program(seed):
+def program(seed, literal=False):
+    """The test program for `seed`; `literal` adds the in-function form."""
     rng = random.Random(seed)
     gen = Gen(rng)
     const, runtime = gen.expr(rng.randint(2, 5))
@@ -126,13 +137,18 @@ def program(seed):
     vols = "\n".join(
         f"    volatile {type_of(lit)} v{i} = {lit};" for i, (_, lit) in enumerate(gen.leaves)
     )
-    fmt = '"%.17g %.17g\\n", (double)g, (double)r' if result == "double" else \
-        '"%llx %llx\\n", (unsigned long long)g, (unsigned long long)r'
+    names = ["g", "r"] + (["k"] if literal else [])
+    if result == "double":
+        fmt = '"' + " ".join(["%.17g"] * len(names)) + '\\n", ' + ", ".join(f"(double){n}" for n in names)
+    else:
+        fmt = '"' + " ".join(["%llx"] * len(names)) + '\\n", ' + ", ".join(
+            f"(unsigned long long){n}" for n in names)
+    in_main = f"\n    {result} k = ({result})({const});" if literal else ""
     return f"""#include <stdio.h>
 static {result} g = ({result})({const});
 int main(void) {{
 {vols}
-    {result} r = ({result})({runtime});
+    {result} r = ({result})({runtime});{in_main}
     printf({fmt});
     return 0;
 }}
@@ -152,7 +168,8 @@ def one(seed, args):
     work = Path(tempfile.mkdtemp(prefix=f"cf{seed}-"))
     try:
         src = work / "t.c"
-        src.write_text(program(seed))
+        own = args.backend == "own"
+        src.write_text(program(seed, literal=own))
         code, _, _ = run([args.clang, "-O0", "-w", "-fsanitize=undefined",
                           "-fno-sanitize-recover=all", str(src), "-o", "ref"], work)
         if code != 0:
@@ -160,6 +177,8 @@ def one(seed, args):
         code, ref, _ = run(["./ref"], work, 20)
         if code != 0:
             return seed, "invalid"
+        if own:
+            return seed, own_builds(seed, work, args, ref)
         code, _, err = run([args.compiler, str(src), "-o", "t.ll"], work)
         if code != 0:
             status = "rejects" if code == 1 else "crash"
@@ -174,6 +193,25 @@ def one(seed, args):
         return seed, "agreement"
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def own_builds(seed, work, args, ref):
+    """Build t.c with the own back end at -O0 and -O1 and compare. A
+    program the front end itself rejects (an initializer Clang accepts
+    but this compiler finds undefined, say) is the LLVM-path fuzzer's
+    concern, not the back end's: it counts as `frontend-rejects`."""
+    code, _, _ = run([args.compiler, "t.c", "-o", "t.ll"], work)
+    if code == 1:
+        return "frontend-rejects"
+    for opt in ("-O0", "-O1"):
+        code, _, err = run([args.compiler, "--backend=own", opt, "--link", "t.c", "-o", "c", "-lm"], work)
+        if code != 0:
+            status = "rejects" if code == 1 else "crash"
+            return keep(seed, work, args, f"{status} {opt}: {err[-500:]}")
+        code, out, _ = run(["./c"], work, 20)
+        if code != 0 or out != ref:
+            return keep(seed, work, args, f"wrong {opt}: want {ref!r} got {out!r}")
+    return "agreement"
 
 
 def keep(seed, work, args, why):
@@ -197,6 +235,8 @@ def main():
     ap.add_argument("--count", type=int, default=1000)
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--backend", choices=["llvm", "own"], default="llvm",
+                    help="own: build with hcc's own back end at -O0 and -O1")
     args = ap.parse_args()
     # Each seed runs in its own temporary directory, so a relative tool
     # path must be made absolute first; a bare name is left to PATH.
@@ -208,10 +248,16 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for seed, status in pool.map(lambda s: one(s, args), seeds):
             totals[status] = totals.get(status, 0) + 1
-            if status not in ("agreement", "invalid"):
+            if status not in ("agreement", "invalid", "frontend-rejects"):
                 print(f"SEED {seed} {status}", flush=True)
     print(totals)
-    return 1 if set(totals) - {"agreement", "invalid"} else 0
+    if args.count and not totals.get("agreement"):
+        # Every program discarded usually means Clang cannot build with
+        # -fsanitize=undefined here, so nothing was compared.
+        print("no program was compared (is -fsanitize=undefined available?)", file=sys.stderr)
+        return 1
+    fine = {"agreement", "invalid"} | ({"frontend-rejects"} if args.backend == "own" else set())
+    return 1 if set(totals) - fine else 0
 
 
 if __name__ == "__main__":

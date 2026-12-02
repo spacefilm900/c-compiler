@@ -168,9 +168,11 @@ def candidate_ir_cmd(compiler: str | Path, src: str | Path, include: str | Path,
     return [str(compiler), "-std=gnu11", str(src), "-I", str(include), "-o", str(ll)]
 
 
-def own_cmd(compiler: str | Path, src: str | Path, include: str | Path, out: str | Path) -> list[str]:
+def own_cmd(
+    compiler: str | Path, src: str | Path, include: str | Path, out: str | Path, opt: str = "O0"
+) -> list[str]:
     return [
-        str(compiler), "-std=gnu11", "--backend=own", "--link", str(src),
+        str(compiler), "-std=gnu11", "--backend=own", f"-{opt}", "--link", str(src),
         "-I", str(include), "-o", str(out), "-lm",
     ]
 
@@ -183,7 +185,7 @@ def reference_cmd(clang: str, src: str | Path, include: str | Path, out: str | P
     return [clang, "-std=gnu11", "-O0", "-w", "-I", str(include), str(src), "-o", str(out), "-lm"]
 
 
-def one_seed(seed: str, work: Path, own: bool = False) -> tuple[str, str]:
+def one_seed(seed: str, work: Path, own: bool = False, own_opt: str = "O0") -> tuple[str, str]:
     """Return (status, detail). status is pass, fail, or panic."""
     src = work / f"{seed}.c"
     ll = work / f"{seed}.ll"
@@ -197,7 +199,7 @@ def one_seed(seed: str, work: Path, own: bool = False) -> tuple[str, str]:
     if rc != 0 or not src.is_file():
         return "fail", f"csmith failed ({rc}): {clip(err)}"
     rc, _, err = run(
-        own_cmd(COMPILER, src, INCLUDE, mine) if own else candidate_ir_cmd(COMPILER, src, INCLUDE, ll),
+        own_cmd(COMPILER, src, INCLUDE, mine, own_opt) if own else candidate_ir_cmd(COMPILER, src, INCLUDE, ll),
         COMPILE_TIMEOUT,
         cwd=work,
     )
@@ -262,8 +264,17 @@ def main() -> int:
         default="llvm",
         help="build the candidate with IR plus Clang (llvm) or the own back end",
     )
+    parser.add_argument(
+        "--own-opt",
+        choices=["O0", "O1"],
+        default=None,
+        help="with --backend own: the -O level (default O0; O1 runs its optimisations)",
+    )
     args = parser.parse_args()
     own = args.backend == "own"
+    if args.own_opt and not own:
+        parser.error("--own-opt needs --backend own")
+    own_opt = args.own_opt or "O0"
     if not COMPILER.is_file():
         sys.exit(f"compiler not found: {COMPILER}")
     if not CSMITH.is_file():
@@ -280,7 +291,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="csmith-") as tmp:
         work = Path(tmp)
         for seed in seeds:
-            status, detail = one_seed(seed, work, own)
+            status, detail = one_seed(seed, work, own, own_opt)
             reason = category(detail)
             if status == "pass" and seed in known:
                 problems.append(f"now passing {seed} (listed as {known[seed]})")

@@ -410,11 +410,20 @@ jobs:
           python3 harness/run_gcc_torture.py --backend own
           python3 tools/abi_fuzz.py --int128 --backend own --count 200
 
+      - name: The same at -O1, with the own back end's optimisations (M7)
+        run: |
+          set -euo pipefail
+          python3 harness/run_tests.py --backend own --own-opt O1
+          python3 harness/run_gcc_torture.py --backend own --own-opt O1
+          python3 tools/abi_fuzz.py --int128 --backend own --own-opt O1 --count 200
+          python3 tools/constfold_fuzz.py --backend own --count 300 --jobs 4 --out "$RUNNER_TEMP/constfold-own"
+
       - name: Fixed Csmith seeds with the own back end
         run: |
           set -euo pipefail
           scripts/fetch_csmith.sh
           python3 harness/run_csmith.py --backend own
+          python3 harness/run_csmith.py --backend own --own-opt O1
 
   perf:
     name: performance numbers

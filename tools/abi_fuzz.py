@@ -19,7 +19,7 @@ compiler for one file and Clang for the other (both ways), and this
 compiler for both. All four must print the same text.
 
 Usage: tools/abi_fuzz.py [--seed-start N] [--count N] [--out DIR]
-                         [--int128] [--int-only] [--backend llvm|own]
+                         [--int128] [--int-only] [--backend llvm|own] [--own-opt O0|O1]
                          [--target x86_64-apple-macos|
                                      x86_64-w64-windows-gnu|x86_64-pc-windows-msvc]
 (--out DIR keeps each failing pair in DIR/seedN.)
@@ -30,7 +30,8 @@ without it). --int-only leaves out every floating type (scalars and HFAs), for t
 back end before its floating-point milestone (PLAN.md step 18, M3); the
 programs for a seed differ from those without it. --backend own builds
 this compiler's files with `--backend=own -c` (x86-64 Linux only), so
-its objects are linked with Clang's.
+its objects are linked with Clang's; --own-opt O1 builds them at -O1,
+with the own back end's optimisations.
 --target x86_64-apple-macos builds both compilers' code for
 Intel macOS and runs it through the Linux stand-in in
 harness/intel_mac_proxy.py. --target x86_64-w64-windows-gnu or
@@ -92,7 +93,7 @@ INT128 = [
 I128_MACRO = ("#define I128(x) (unsigned long long)((unsigned __int128)(x) >> 64), "
               "(unsigned long long)(x)")
 # Set by --int128.
-OPTIONS = {"int128": False, "int_only": False, "own": False}
+OPTIONS = {"int128": False, "int_only": False, "own": False, "own_opt": "O0"}
 
 
 def float_pool():
@@ -449,7 +450,7 @@ def build_and_run(work: Path, d: Path, u: Path, ours: set[str], tag: str):
             objs.append(str(obj))
         elif src.name in ours and OPTIONS["own"]:
             obj = work / f"{src.stem}.{tag}.own.o"
-            rc, _, err = run([COMPILER, "--backend=own", "-c", str(src), "-o", str(obj)])
+            rc, _, err = run([COMPILER, "--backend=own", f"-{OPTIONS['own_opt']}", "-c", str(src), "-o", str(obj)])
             if rc != 0:
                 return f"compiler failed on {src.name} ({rc}): {err.decode(errors='replace')[:300]}"
             objs.append(str(obj))
@@ -504,7 +505,12 @@ def main() -> int:
                     help="no floating types (for the own back end before M4)")
     ap.add_argument("--backend", choices=["llvm", "own"], default="llvm",
                     help="own: build this compiler's files with --backend=own -c")
+    ap.add_argument("--own-opt", choices=["O0", "O1"], default=None,
+                    help="with --backend own: the -O level (default O0)")
     args = ap.parse_args()
+    if args.own_opt and args.backend != "own":
+        ap.error("--own-opt needs --backend own")
+    OPTIONS["own_opt"] = args.own_opt or "O0"
     OPTIONS["int128"] = args.int128
     OPTIONS["int_only"] = args.int_only
     OPTIONS["own"] = args.backend == "own"

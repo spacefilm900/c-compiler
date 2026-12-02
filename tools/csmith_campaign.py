@@ -24,9 +24,11 @@ Usage (from the repository root, after `make` and `scripts/fetch_csmith.sh`):
 
 `--backend own` builds the candidate with the own back end
 (`--backend=own -c`, PLAN.md step 18) and links its object with Clang.
-The own back end has no optimisation levels, so the default level is then
-O0 only; `--opt O2` still compares the same -O0 candidate against GCC and
-Clang at -O2.
+The candidate is built once, at -O0 (`--backend own`) or at -O1, which
+runs the own back end's optimisations (`--backend own-O1`); the default
+level is then O0 only, and `--opt O2` still compares the same candidate
+against GCC and Clang at -O2. The two own settings are different back
+ends as far as an --out directory is concerned.
 
 Shards use different `--seed-start` / `--count` values and the same
 `--out`. Re-running a range skips seeds that already have a complete
@@ -121,6 +123,8 @@ def candidate_compile_cmd(
         cmd.append("-std=gnu11")
     if backend == "own":
         cmd += ["--backend=own", "-c"]
+    elif backend == "own-O1":
+        cmd += ["--backend=own", "-O1", "-c"]
     if include:
         cmd += ["-I", include]
     cmd += [source, "-o", output]
@@ -132,7 +136,7 @@ def candidate_link_cmd(
 ) -> list[str]:
     """Link the candidate. LLVM IR is optimised at `opt`; an object from
     the own back end is linked as it is."""
-    if backend == "own":
+    if backend.startswith("own"):
         return [clang, "-w", ir, "-o", output, "-lm"]
     return [clang, f"-{opt}", "-w", ir, "-o", output, "-lm"]
 
@@ -392,7 +396,7 @@ def run_one_opt(
     include = cfg.csmith_include
     gcc_exe = work / "gcc.exe"
     clang_exe = work / "clang.exe"
-    cand_ir = work / ("candidate.o" if cfg.backend == "own" else "candidate.ll")
+    cand_ir = work / ("candidate.o" if cfg.backend.startswith("own") else "candidate.ll")
     cand_exe = work / "candidate.exe"
     wall = cfg.timeout * 2
     cpu = max(1, int(cfg.timeout))
@@ -739,9 +743,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mode", choices=["gnu11", "strict"], default="gnu11")
     p.add_argument(
         "--backend",
-        choices=["llvm", "own"],
+        choices=["llvm", "own", "own-O1"],
         default="llvm",
-        help="Build the candidate as IR linked by Clang (llvm) or with hcc's own back end (own).",
+        help="Build the candidate as IR linked by Clang (llvm) or with hcc's own back end "
+        "at -O0 (own) or -O1 (own-O1).",
     )
     p.add_argument(
         "--csmith-option",
@@ -784,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
     include = _resolve_include(Path(args.csmith_include))
     if not (include / "csmith.h").is_file():
         raise SystemExit(f"csmith.h not found in {include}")
-    opts = args.opts or (["O0"] if args.backend == "own" else ["O0", "O2"])
+    opts = args.opts or (["O0"] if args.backend.startswith("own") else ["O0", "O2"])
     csmith_options = [] if args.no_default_csmith_options else list(DEFAULT_CSMITH_OPTIONS)
     csmith_options.extend(args.csmith_option)
     cfg = CampaignConfig(

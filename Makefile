@@ -5,7 +5,7 @@ CARGO ?= cargo
 
 all: build/hcc
 
-build/hcc: Cargo.toml $(wildcard src/*.rs src/*/*.rs)
+build/hcc: Cargo.toml $(wildcard src/*.rs src/*/*.rs src/*/*/*.rs)
 	$(CARGO) build --release
 	mkdir -p build
 	cp -f target/release/hcc $@

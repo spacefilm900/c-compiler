@@ -20,7 +20,7 @@ use super::bir::*;
 use super::data;
 use super::isel::{self, symbol, ModuleInfo};
 
-pub fn module(module: &Module) -> Result<String, String> {
+pub fn module(module: &Module, fall_through: bool) -> Result<String, String> {
     let local: HashSet<String> = module
         .funcs
         .iter()
@@ -85,6 +85,7 @@ pub fn module(module: &Module) -> Result<String, String> {
         types: module.types.clone(),
         thread_locals,
         block_labels,
+        fall_through,
     };
     let mut out = String::new();
     if let Some(name) = &module.source_filename {

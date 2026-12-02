@@ -91,9 +91,13 @@ Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
   -c              write an object file (assembled by $HCC_CC, else cc)
   --link          build a program; .c inputs go through the own back end,
                   .s, .o and .a inputs and the link options go to $HCC_CC
-                  (else cc). Experimental: milestone M1 handles integer
-                  and pointer code in functions; anything else is an
-                  error naming what is missing
+                  (else cc). Experimental: anything the back end does
+                  not handle is an error naming what is missing
+  -O0             (the default) spill-everything code, no optimisation;
+                  -O1 and above fold constants and remove dead code
+  --own-passes=LIST
+                  run exactly these optimisations whatever the -O level:
+                  constfold, dce, all or none, comma-separated
   --roundtrip-ir  pass the IR through the own back end's reader and
                   printer before writing or linking it (x86_64-linux-gnu
                   only; a test of the reader)
@@ -160,6 +164,9 @@ pub(crate) struct Options {
     pub(crate) own_backend: bool,
     /// With `--backend=own`: `-S` (assembly) or `-c` (an object file).
     own_output: OwnOutput,
+    /// With `--backend=own`: the optimisations to run, from the `-O`
+    /// level or `--own-passes=LIST`.
+    pub(crate) own_passes: crate::backend::opt::Passes,
 }
 
 /// What `--backend=own` writes without `--link`.
@@ -249,7 +256,7 @@ pub fn run(args: &[String]) -> i32 {
 /// `--backend=own -S` or `-c`: generate assembly from the IR and write it,
 /// or assemble it into an object with the system C compiler driver.
 fn write_own(options: &Options, ir: &str, output: &str) -> i32 {
-    let asm = match own_assembly(options.input(), ir) {
+    let asm = match own_assembly(options, options.input(), ir) {
         Ok(asm) => asm,
         Err(status) => return status,
     };
@@ -261,8 +268,8 @@ fn write_own(options: &Options, ir: &str, output: &str) -> i32 {
 
 /// The own back end's assembly for one translation unit's IR, or the
 /// error printed and exit status 1.
-pub(crate) fn own_assembly(path: &str, ir: &str) -> Result<String, i32> {
-    crate::backend::compile(ir).map_err(|message| {
+pub(crate) fn own_assembly(options: &Options, path: &str, ir: &str) -> Result<String, i32> {
+    crate::backend::compile_with(ir, options.own_passes).map_err(|message| {
         let _ = writeln!(io::stderr(), "{path}: error: own back end: {message}");
         1
     })
@@ -545,8 +552,12 @@ fn link_option(arg: &str) -> Option<bool> {
     let attached = ["-l", "-L", "-Wl,"]
         .iter()
         .any(|prefix| arg.len() > prefix.len() && arg.starts_with(prefix));
-    let level = matches!(arg, "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz");
-    (attached || level || matches!(arg, "-pthread" | "-static")).then_some(false)
+    (attached || is_opt_level(arg) || matches!(arg, "-pthread" | "-static")).then_some(false)
+}
+
+/// `-O`, `-O0` to `-O3`, `-Os` or `-Oz`.
+fn is_opt_level(arg: &str) -> bool {
+    matches!(arg, "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz")
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -566,6 +577,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut own_backend = false;
     let mut roundtrip_ir = false;
     let mut own_output = OwnOutput::None;
+    let mut opt_level = 0u8;
+    let mut own_passes = None;
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
@@ -582,6 +595,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--backend=llvm" => own_backend = false,
             "--backend=own" => own_backend = true,
             "--roundtrip-ir" => roundtrip_ir = true,
+            _ if arg.starts_with("--own-passes=") => {
+                own_passes = Some(crate::backend::opt::Passes::parse(
+                    &arg["--own-passes=".len()..],
+                )?);
+            }
             "-S" | "-c" => {
                 let kind = if arg == "-S" {
                     OwnOutput::Assembly
@@ -641,6 +659,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                     pp.definitions.push(CliMacro::Undef(name));
                     continue;
                 } else if let Some(takes_value) = link_option(arg) {
+                    if is_opt_level(arg) {
+                        opt_level = u8::from(arg != "-O0");
+                    }
                     let mut option = vec![arg.clone()];
                     if takes_value {
                         option.push(value_of(args, &mut index, arg)?);
@@ -664,6 +685,14 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         return Err(
             "-S and -c need --backend=own; the LLVM path writes IR with -o FILE.ll".to_string(),
         );
+    }
+    if own_passes.is_some() && !own_backend {
+        return Err("--own-passes needs --backend=own".to_string());
+    }
+    if own_backend && !link {
+        // The own back end reads the optimisation level itself; it is a
+        // link option only for the LLVM path.
+        link_args.retain(|arg: &String| !is_opt_level(arg));
     }
     if own_backend {
         if target != crate::target::Target::X86_64Linux {
@@ -751,6 +780,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         roundtrip_ir,
         own_backend,
         own_output,
+        own_passes: own_passes.unwrap_or_else(|| crate::backend::opt::Passes::for_level(opt_level)),
     })
 }
 
