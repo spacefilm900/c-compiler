@@ -48,6 +48,14 @@ A candidate is interesting when a predicate holds. Built-in predicates
 --clang-valid adds a condition to ice, crash and cmd: Clang must accept the
 candidate as well, so the result stays a valid C program.
 
+--backend own builds the candidate with the own back end (`--backend=own
+--link`, PLAN.md step 18) instead of IR plus Clang, in the ice, crash,
+reject and miscompile modes; bad-ir is about LLVM IR and needs the default
+--backend llvm. --opt O2 makes Clang's link of our IR, and its reference (unless --ref-opt
+says otherwise), use -O2 (miscompile and bad-ir). --check tests the input once, writes nothing,
+and exits 0 when it is interesting, 1 when it is not: that is the
+interestingness test tools/auto_reduce.py hands to C-Vise.
+
 Every command has a time limit (--timeout), runs in its own process group
 (killed with all its descendants when the time is up), and may write at
 most --output-limit bytes to stdout or stderr and files of at most
@@ -63,7 +71,8 @@ Usage:
   python3 tools/reduce/reduce.py INPUT.c --mode cmd --cmd '"$CHECK" {}'
 Exit status: 0 when a result was written, 2 when the input itself is not
 interesting, on a usage error, when a needed compiler is missing, or when
-the inherited file-size limit is below --output-limit.
+the inherited file-size limit is below --output-limit. With --check: 0
+interesting, 1 not interesting, 2 as above.
 """
 import argparse
 import hashlib
@@ -569,6 +578,9 @@ class Runner:
         self.clang_valid = args.clang_valid
         self.cmd = args.cmd
         self.mode = args.mode
+        self.backend = args.backend
+        self.opt = "-" + args.opt
+        self.ref_opt = "-" + (args.ref_opt or args.opt)
         self.include = [f"-I{Path(args.input).resolve().parent}"]
         self.scratch = tempfile.mkdtemp(prefix="reduce-")
         self.count = 0
@@ -661,6 +673,17 @@ class Runner:
         return self.run([self.compiler, f"-std={self.std}", *self.include, *self.flags,
                          str(path), *extra])
 
+    def build_ours(self, path, suffix=".ll"):
+        """Build `path` with this compiler: (status, stderr, output path). The
+        output is LLVM IR by default, or an executable with --backend own."""
+        if self.backend == "own":
+            exe = path.with_suffix(".own")
+            status, _, err = self.ours(path, "--backend=own", "--link", "-o", str(exe))
+            return status, err, exe
+        out = path.with_suffix(suffix)
+        status, _, err = self.ours(path, "-o", str(out))
+        return status, err, out
+
     def clang_syntax(self, path, pedantic):
         argv = [self.clang, f"-std={self.std}", "-fsyntax-only", *self.include,
                 *self.clang_flags, str(path)]
@@ -683,18 +706,18 @@ class Runner:
         return not self.clang_valid or self.clang_syntax(path, pedantic=False)[0] == 0
 
     def mode_ice(self, path):
-        status, _, err = self.ours(path, "-o", str(path.with_suffix(".ll")))
+        status, err, _ = self.build_ours(path)
         return status == 3 and self.message_in(err) and self.valid_for_clang(path)
 
     def mode_crash(self, path):
-        status, _, err = self.ours(path, "-o", str(path.with_suffix(".ll")))
+        status, err, _ = self.build_ours(path)
         # A signal or a Rust panic (101). (SIGXFSZ, from --file-limit, is
         # already None.)
         crashed = status is not None and (status < 0 or status == 101)
         return crashed and self.message_in(err) and self.valid_for_clang(path)
 
     def mode_reject(self, path):
-        status, _, err = self.ours(path, "-o", str(path.with_suffix(".ll")))
+        status, err, _ = self.build_ours(path)
         if status != 1 or not self.message_in(err):
             return False
         return self.clang_syntax(path, pedantic=True)[0] == 0
@@ -711,7 +734,7 @@ class Runner:
         status, _, _ = self.ours(path, "-o", str(ll))
         if status != 0:
             return False
-        status, _, err = self.run([self.clang, "-c", "-w", str(ll), "-o",
+        status, _, err = self.run([self.clang, self.opt, "-c", "-w", str(ll), "-o",
                                    str(path.with_suffix(".o"))])
         return status not in (0, None) and self.message_in(err)
 
@@ -721,8 +744,9 @@ class Runner:
 
     def mode_miscompile(self, path):
         ref = path.with_suffix(".ref")
-        status, _, _ = self.run([self.clang, f"-std={self.std}", "-O0", *self.include,
-                                 *self.clang_flags, *UB_WARNINGS, str(path), "-o", str(ref)])
+        status, _, _ = self.run([self.clang, f"-std={self.std}", self.ref_opt, *self.include,
+                                 *self.clang_flags, *UB_WARNINGS, str(path), "-o", str(ref),
+                                 "-lm"])
         if status != 0:
             return False
         expected = self.program_result(ref)
@@ -733,7 +757,7 @@ class Runner:
             status, _, _ = self.run([self.ub_cc, f"-std={self.std}", "-O0", "-g",
                                      "-fsanitize=address,undefined",
                                      "-fno-sanitize-recover=all", *self.include,
-                                     *self.clang_flags, str(path), "-o", str(checked)])
+                                     *self.clang_flags, str(path), "-o", str(checked), "-lm"])
             if status != 0:
                 return False
             status, out, err = self.run([str(checked)], env=dict(os.environ, **SANITIZER_ENV))
@@ -742,14 +766,14 @@ class Runner:
                 return False
             if (status, out) != expected:
                 return False
-        ll = path.with_suffix(".ll")
-        status, _, _ = self.ours(path, "-o", str(ll))
+        status, _, exe = self.build_ours(path)
         if status != 0:
             return False
-        exe = path.with_suffix(".ours")
-        status, _, _ = self.run([self.clang, "-w", str(ll), "-o", str(exe), "-lm"])
-        if status != 0:
-            return False
+        if self.backend != "own":
+            ll, exe = exe, path.with_suffix(".ours")
+            status, _, _ = self.run([self.clang, self.opt, "-w", str(ll), "-o", str(exe), "-lm"])
+            if status != 0:
+                return False
         actual = self.program_result(exe)
         return actual is not None and actual != expected
 
@@ -789,6 +813,17 @@ def parse_args(argv):
     parser.add_argument("--ub-cc", default="auto",
                         help="miscompile: compiler for the sanitizer build (default: Clang, "
                         "else GCC)")
+    parser.add_argument("--backend", default="llvm", choices=["llvm", "own"],
+                        help="how this compiler builds a candidate: LLVM IR linked by Clang "
+                        "(default) or the own back end (--backend=own --link)")
+    parser.add_argument("--opt", default="O0", choices=["O0", "O2"],
+                        help="miscompile, bad-ir: optimisation level of Clang's reference and "
+                        "of its link of our IR (default O0)")
+    parser.add_argument("--ref-opt", choices=["O0", "O2"],
+                        help="miscompile: optimisation level of Clang's reference "
+                        "(default: the same as --opt)")
+    parser.add_argument("--check", action="store_true",
+                        help="test the input once and exit 0 (interesting) or 1; no reduction")
     parser.add_argument("--clang-valid", action="store_true",
                         help="ice, crash, cmd: Clang must accept every candidate too")
     parser.add_argument("--passes", default="lines,decls,blocks,tokens",
@@ -799,6 +834,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.mode == "cmd" and not args.cmd:
         parser.error("--mode cmd needs --cmd")
+    if args.backend == "own" and args.mode in ("bad-ir", "accept", "cmd"):
+        parser.error(f"--backend own does not apply to --mode {args.mode}")
     passes = [name.strip() for name in args.passes.split(",") if name.strip()]
     unknown = [name for name in passes if name not in ("lines", "decls", "blocks", "tokens")]
     if unknown:
@@ -838,6 +875,12 @@ def main(argv=None):
     except LimitError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
+    if args.check:
+        try:
+            runner.pick_ub_cc(log)
+            return 0 if runner(text) else 1
+        finally:
+            runner.close()
     reducer = Reducer(runner, log=log, max_tests=args.max_tests)
     started = time.monotonic()
     try:

@@ -37,6 +37,13 @@ another target, and `--clang-valid` with `ice`, `crash` or `cmd` to keep the
 result valid C. A preprocessed file (`compiler -E big.c -o big.i`, renamed
 to `.c`) reduces better than one with many `#include`s, because the
 reducer can then remove unused header declarations too.
+A fuzzer or Csmith run can do this for you: `--reduce` on
+`harness/run_csmith.py`, `tools/csmith_campaign.py`, `tools/constfold_fuzz.py`
+and `tools/layout_fuzz.py` shrinks each new failure with `tools/auto_reduce.py`
+(C-Vise if installed, otherwise `reduce.py`), and
+`python3 tools/auto_reduce.py big.c --mode miscompile -o small.c` does it
+for a saved file; see [FUZZING.md](FUZZING.md). Check that the result still
+shows the original symptom.
 `tools/reduce/README.md` lists every mode and option. A typical result is
 under 20 lines: the demo turns a 118-line program into 14 lines.
 
@@ -143,7 +150,7 @@ cargo clippy --offline --all-targets -- -D warnings
 cargo test --offline --lib
 make && python3 harness/run_tests.py
 python3 harness/run_dump_tests.py
-python3 -m unittest tools/reduce/test_reduce.py
+python3 -m unittest tools/reduce/test_reduce.py tools/test_auto_reduce.py
 ```
 
 CI runs these plus WACC, GCC torture, Csmith, DOOM, Lua, SQLite and

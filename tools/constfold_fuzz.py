@@ -10,7 +10,9 @@ undefined behaviour, or one Clang rejects as not constant, is discarded.
 The candidate must print what Clang prints, at -O0 and -O2.
 
 Usage: python3 tools/constfold_fuzz.py --count 2000 --jobs 4 --out DIR
-Failing programs are kept in DIR/fail/.
+Failing programs are kept in DIR/fail/. With --reduce each is then shrunk
+(tools/auto_reduce.py: C-Vise if installed, else tools/reduce/reduce.py)
+into DIR/reduced/<seed>.reduced.c, once the run has finished.
 """
 import argparse
 import concurrent.futures
@@ -181,6 +183,7 @@ def keep(seed, work, args, why):
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy(work / "t.c", dest / f"{seed}.c")
     (dest / f"{seed}.txt").write_text(why + "\n")
+    args.kept.append((seed, why))
     return why.split(":")[0].split()[0]
 
 
@@ -197,7 +200,12 @@ def main():
     ap.add_argument("--count", type=int, default=1000)
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--out", required=True)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import auto_reduce
+
+    auto_reduce.add_reduce_options(ap)
     args = ap.parse_args()
+    args.kept = []
     # Each seed runs in its own temporary directory, so a relative tool
     # path must be made absolute first; a bare name is left to PATH.
     args.compiler = resolve_tool(args.compiler)
@@ -211,6 +219,11 @@ def main():
             if status not in ("agreement", "invalid"):
                 print(f"SEED {seed} {status}", flush=True)
     print(totals)
+    if args.reduce:
+        auto_reduce.reduce_fuzz_failures(
+            args.kept, Path(args.out) / "fail", args.reduce_dir, std="gnu11",
+            compiler=args.compiler, clang=args.clang, tool=args.reduce_tool,
+            time_limit=args.reduce_time_limit)
     return 1 if set(totals) - {"agreement", "invalid"} else 0
 
 

@@ -433,6 +433,36 @@ class CommandLineTests(unittest.TestCase):
                                 "-fsyntax-only", str(self.output)], capture_output=True)
         self.assertEqual(check.returncode, 0, check.stderr)
 
+    def test_check_reports_interesting_or_not_and_writes_nothing(self):
+        self.assertEqual(self.main("--mode", "cmd", "--cmd", "grep -q quoted {}", "--check"), 0)
+        self.assertEqual(self.main("--mode", "cmd", "--cmd", "grep -q absent {}", "--check"), 1)
+        self.assertFalse(self.output.exists())
+
+    def test_backend_own_does_not_apply_to_bad_ir(self):
+        with self.assertRaises(SystemExit):
+            self.main("--mode", "bad-ir", "--backend", "own")
+
+    @unittest.skipUnless(shutil.which(os.environ.get("CLANG", "clang")), "needs clang")
+    def test_miscompile_with_the_own_backend_and_separate_opt_levels(self):
+        # The stand-in builds an executable directly when given --backend=own
+        # --link; it differs from Clang only where the source tests OURS.
+        clang = os.environ.get("CLANG", "clang")
+        fake = write_script(self.dir, "owncc", f'''\
+            import subprocess, sys
+            args = sys.argv[1:]
+            assert "--backend=own" in args and "--link" in args, args
+            out = args[args.index("-o") + 1]
+            src = [a for a in args if a.endswith(".c")][0]
+            sys.exit(subprocess.run([{clang!r}, "-w", "-DOURS=1", src, "-o", out, "-lm"]).returncode)
+            ''')
+        self.input.write_text("int putchar(int);\nint main(void) {\n#ifdef OURS\n"
+                              "    putchar('x');\n#endif\n    return 0;\n}\n")
+        args = ("--mode", "miscompile", "--compiler", str(fake), "--no-ub-check", "--passes",
+                "lines", "--backend", "own", "--opt", "O2", "--ref-opt", "O0")
+        self.assertEqual(self.main(*args, "--check"), 0)
+        self.assertEqual(self.main(*args), 0)
+        self.assertIn("#ifdef OURS", self.output.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

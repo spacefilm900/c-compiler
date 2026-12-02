@@ -55,6 +55,14 @@ cannot be started; a missing compiler is reported before reducing. Every
 candidate's result is cached by its SHA-256, so nothing is tested twice.
 `--max-tests` caps the work.
 
+`--check` tests the input once, writes nothing, and exits 0 when it is
+interesting and 1 when it is not. `--backend own` builds candidates with the
+own back end (`--backend=own --link`) in the `ice`, `crash`, `reject` and
+`miscompile` modes. `--opt O2` and `--ref-opt` set the optimisation level of
+Clang's link of our IR and of its reference (`miscompile`, `bad-ir`).
+`tools/auto_reduce.py` uses these to run this predicate under C-Vise and to
+reduce the failures of the fuzzers; see `docs/FUZZING.md`.
+
 ## Demo
 
 `demo/run_demo.sh` builds the compiler at `0cab101` (before pull request

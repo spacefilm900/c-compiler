@@ -33,6 +33,13 @@ SQLite file wastes time and often fixes a symptom.
    A preprocessed file (`build/hcc -E big.c -o big.i`, then rename to `.c`)
    often shrinks further. Modes and flags are in
    [tools/reduce/README.md](../tools/reduce/README.md).
+
+   For a failure a fuzzer or Csmith run just found, rerun that run with
+   `--reduce`, or run `python3 tools/auto_reduce.py big.c --mode MODE`
+   on the saved file: it uses C-Vise when installed and `reduce.py`
+   otherwise, with the same Clang-as-oracle test (see
+   [FUZZING.md](FUZZING.md)). The result is a candidate, not a proof:
+   confirm it still shows the original symptom before you rely on it.
 3. **Locate the phase.** Walk the stage dumps forwards, as in
    [DEBUGGING.md](DEBUGGING.md), and stop at the first dump that is
    wrong:
@@ -104,7 +111,7 @@ python3 harness/run_dump_tests.py
 ```
 
 If the bug was an ICE, a crash, or a reducer change, also run
-`python3 -m unittest tools/reduce/test_reduce.py`. If a language claim
+`python3 -m unittest tools/reduce/test_reduce.py tools/test_auto_reduce.py`. If a language claim
 in the docs changed, also run `python3 tools/check_docs.py`. If output
 must stay identical, say so and show an identity check (for example the
 in-tree comparison used for that work). If the change can affect
