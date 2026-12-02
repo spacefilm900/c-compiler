@@ -59,6 +59,11 @@ The [coding standards](CODING_STANDARDS.md) record these rules in one
 place, and the soft guidelines for file and function size (those are not
 CI gates).
 
+Agents should also read [AGENTS.md](AGENTS.md) and
+[docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md), which record how this
+project uses systematic debugging, test-first fixes, and verification
+before claiming a change is done.
+
 ## Reporting a bug
 
 Include the smallest C program that shows the problem, the exact command

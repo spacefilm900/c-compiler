@@ -4,7 +4,8 @@ How to take a bug from a failing program to a fix with a regression test.
 The tools are the stage dumps (`--dump-*`), the reducer
 (`tools/reduce/reduce.py`) and the existing test harnesses. Clang and GCC
 are used only as black-box oracles: compare their *output* with ours,
-never their source.
+never their source. A short agent-oriented recipe, including the gates to
+run before claiming a fix is done, is in [AGENT_WORKFLOW.md](AGENT_WORKFLOW.md).
 
 ## 1. Reproduce and classify
 
@@ -121,8 +122,9 @@ without the positions.
 
 ## 4. Fix it, with a regression test
 
-Write the fix from N1570, the LLVM LangRef and the ABI documents. Then add
-the reduced program as a test where it belongs:
+Add the reduced program as a test where it belongs, run that test, and
+confirm it fails for the expected reason. Only then write the fix, from
+N1570, the LLVM LangRef and the ABI documents:
 
 - Wrong code, runtime behaviour: `tests/NNN_name.c` (next free number),
   which `harness/run_tests.py` builds with this compiler and with Clang and
@@ -132,8 +134,8 @@ the reduced program as a test where it belongs:
 - A dump format change: update the golden files with
   `python3 harness/run_dump_tests.py --update` and review the diff.
 
-Check that the test fails without the fix and passes with it, then run the
-usual checks:
+The test must have failed without the fix and passed with it. Then run the
+usual checks (and quote their output; see [AGENT_WORKFLOW.md](AGENT_WORKFLOW.md)):
 
 ```sh
 cargo fmt --all -- --check
