@@ -59,7 +59,10 @@ this compiler's programs are built with `hcc --backend=own --link` (and
 its side of each tests/xabi pair with `--backend=own -c`) instead of IR
 plus Clang, and are compared with the Clang oracle as above. The known
 failures default to harness/own_backend_known_failures.txt: what the own
-back end does not handle yet at its current milestone.
+back end does not handle yet at its current milestone. `--own-opt O1`
+(with --backend own) builds at -O1, which runs the back end's
+optimisations (constant folding and dead-code removal); the default is
+-O0.
 
 Env: CC_UNDER_TEST, CLANG (default "clang"), TIMEOUT (seconds, default 10),
 KNOWN_FAILURES (optional file of test labels, one per line, '#' comments:
@@ -67,7 +70,7 @@ those tests may fail without failing the run; the macOS job uses
 harness/macos_known_failures.txt).
 Exit status 0 only if every test not listed as a known failure passes.
 """
-import os, re, shutil, subprocess, sys, tempfile
+import argparse, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -75,6 +78,8 @@ sys.path.insert(0, str(ROOT / "harness"))
 from target_arch import arch_of, clang_triple  # noqa: E402
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 OWN_BACKEND = False
+# `--own-opt`: the -O level of the own back end's builds.
+OWN_OPT = "O0"
 OWN_KNOWN_FAILURES = ROOT / "harness" / "own_backend_known_failures.txt"
 CLANG = os.environ.get("CLANG", "clang")
 TIMEOUT = float(os.environ.get("TIMEOUT", "10"))
@@ -178,7 +183,7 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
                     + err.decode(errors="replace").strip()[:300])
         extra_lls.append(str(ell))
     if OWN_BACKEND:
-        rc, _, err = run(ours + ["--backend=own", "--link", str(src),
+        rc, _, err = run(ours + ["--backend=own", f"-{OWN_OPT}", "--link", str(src),
                                  *map(str, extra_srcs), "-o", str(a)] + extras)
         if rc != 0:
             # Show the error, not the warnings (and caret lines) before it.
@@ -250,7 +255,7 @@ def test_cross(def_src, use_src, tmp):
     def compile_ours(src, ll):
         if OWN_BACKEND:
             # An object file; Clang links it like the .ll below.
-            return run([str(COMPILER), "--backend=own", "-c", str(src), "-o", str(ll)])
+            return run([str(COMPILER), "--backend=own", f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
         return run([str(COMPILER), str(src), "-o", str(ll)])
 
     def clang_obj(src, obj):
@@ -360,13 +365,15 @@ def test_ucn_constraints(tmp):
 
 
 def main():
-    global OWN_BACKEND
-    args = sys.argv[1:]
-    if args in (["--backend", "own"], ["--backend=own"]):
-        OWN_BACKEND = True
-    elif args not in ([], ["--backend", "llvm"], ["--backend=llvm"]):
-        print(f"usage: {sys.argv[0]} [--backend llvm|own]", file=sys.stderr)
-        return 2
+    global OWN_BACKEND, OWN_OPT
+    ap = argparse.ArgumentParser(usage=f"{sys.argv[0]} [--backend llvm|own [--own-opt O0|O1]]")
+    ap.add_argument("--backend", choices=["llvm", "own"], default="llvm")
+    ap.add_argument("--own-opt", choices=["O0", "O1"], default=None)
+    args = ap.parse_args()
+    OWN_BACKEND = args.backend == "own"
+    if args.own_opt and not OWN_BACKEND:
+        ap.error("--own-opt needs --backend own")
+    OWN_OPT = args.own_opt or "O0"
     tests = sorted((ROOT / "tests").glob("*.c"))
     hosted = sorted((ROOT / "tests" / "hosted").glob("*.c"))
     posix_root = ROOT / "tests" / "posix"

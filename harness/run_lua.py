@@ -54,7 +54,7 @@ alone (both configurations) and every comparison matched.
 
 `--backend own` builds every object of ours with hcc's own back end
 (`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
-IR; the default level is then -O0 only.
+IR, at -O0 (the default) or -O1, which runs its optimisations.
 
 Env: CC_UNDER_TEST, CLANG, LUA_ROOT (default tests/external/lua).
 """
@@ -172,7 +172,7 @@ def clang_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dic
 def ours_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dict:
     ll = obj.with_suffix(".ll")
     if OWN_BACKEND:
-        cmd = [str(COMPILER), f"-std={std}", "--backend=own", "-c", *flags, str(src), "-o", str(obj)]
+        cmd = [str(COMPILER), f"-std={std}", "--backend=own", f"-{opt}", "-c", *flags, str(src), "-o", str(obj)]
     else:
         cmd = [str(COMPILER), f"-std={std}", *flags, str(src), "-o", str(ll)]
     rc, err, front = run(cmd, 300)
@@ -508,7 +508,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
         f" `{' '.join(DEFINES)}`, linked with `{' '.join(LIBS)}`, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
-        f"- Back end: {'hcc --backend=own (no optimisation levels)' if own else 'hcc IR compiled by Clang'}",
+        f"- Back end: {'hcc --backend=own (O1 folds constants and removes dead code)' if own else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}; test-suite runs at once: {payload.get('run_jobs', 1)}",
         "",
         f"| | {head} |",
@@ -605,7 +605,7 @@ def main() -> int:
         "--backend",
         choices=["llvm", "own"],
         default="llvm",
-        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; default level O0 only)",
+        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; levels O0 and O1, default O0 only)",
     )
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument(
@@ -641,8 +641,8 @@ def main() -> int:
 
     global OWN_BACKEND
     OWN_BACKEND = args.backend == "own"
-    if OWN_BACKEND and any(opt != "O0" for opt in args.opt or []):
-        ap.error("--backend own has no optimisation levels; use --opt O0 or no --opt")
+    if OWN_BACKEND and any(opt not in ("O0", "O1") for opt in args.opt or []):
+        ap.error("--backend own has levels O0 and O1 only; use --opt O0, --opt O1 or no --opt")
     suites = args.suite or [s[0] for s in SUITES]
     results = []
     for opt in args.opt or (["O0"] if OWN_BACKEND else ["O0", "O2"]):
