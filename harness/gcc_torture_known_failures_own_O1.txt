@@ -1,0 +1,6 @@
+# Adjusts the --backend own list for `--own-opt O1` (run_gcc_torture.py
+# applies it after gcc_torture_known_failures_own.txt). These tests call an
+# undefined function on a path that constant folding and dead-code removal
+# delete, so they link only when those optimisations run.
+-20030330-1.c the own back end's constant folding deletes the call to the undefined link_error
+-medce-1.c the own back end's dead-code removal deletes the call to the undefined link_error

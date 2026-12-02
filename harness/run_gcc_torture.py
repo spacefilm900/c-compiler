@@ -41,7 +41,9 @@ result the same way, for what the macOS SDK and C library change.
 test the back end rejects with its "not supported yet (milestone Mx)"
 error is counted as deferred, not failed; every other result is judged
 against the same list, adjusted by harness/gcc_torture_known_failures_own.txt
-for failures that come from the LLVM path itself.
+for failures that come from the LLVM path itself. `--own-opt O1` builds
+at -O1, with the own back end's optimisations, and then also applies
+harness/gcc_torture_known_failures_own_O1.txt.
 
 Env: CC_UNDER_TEST, CLANG, TORTURE_ROOT, TORTURE_JOBS, TORTURE_RUN_TIMEOUT.
 """
@@ -322,6 +324,8 @@ def main() -> int:
             apply_target_overlay(known, overlay)
         if own:
             apply_target_overlay(known, "own")
+            if own_opt == "O1":
+                apply_target_overlay(known, "own_O1")
     if arch != "x86_64":
         print(f"target {triple}")
     results: list[tuple[str, str, str]] = []

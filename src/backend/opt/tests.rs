@@ -315,3 +315,19 @@ fn the_passes_report_whether_they_changed_anything() {
     assert!(!constfold::run(&mut m.funcs[0]));
     assert!(!dce::run(&mut m.funcs[0], &HashSet::new()));
 }
+
+#[test]
+fn a_jump_to_the_next_block_is_left_out_with_dce() {
+    let ir = format!(
+        "{HEAD}define i32 @f(i32 %x) {{\nentry:\n  br label %next\nnext:\n  \
+         %c = icmp eq i32 %x, 0\n  br i1 %c, label %far, label %near\nnear:\n  \
+         ret i32 1\nfar:\n  ret i32 2\n}}\n"
+    );
+    let o0 = super::super::compile_with(&ir, Passes::NONE).unwrap();
+    assert!(o0.contains("jmp .LBB0_1\n.LBB0_1:"), "{o0}");
+    assert!(o0.contains("jmp .LBB0_2\n.LBB0_2:"), "{o0}");
+    let o1 = super::super::compile_with(&ir, Passes::ALL).unwrap();
+    assert!(!o1.contains("jmp .LBB0_1"), "{o1}");
+    assert!(!o1.contains("jmp .LBB0_2"), "{o1}");
+    assert!(o1.contains("jne .LBB0_3"), "{o1}");
+}

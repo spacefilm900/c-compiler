@@ -99,7 +99,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 changed |= dce::run(func, &keep);
                 check(func, "dead-code removal")?;
             }
-            if !changed || !(passes.constfold && passes.dce) {
+            if !(changed && passes.constfold && passes.dce) {
                 break;
             }
         }

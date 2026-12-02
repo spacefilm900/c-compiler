@@ -463,6 +463,44 @@ mod driver {
         parse_args(&argv).unwrap_or_else(|e| panic!("{args:?}: {e}"));
     }
 
+    fn passes(args: &[&str]) -> crate::backend::opt::Passes {
+        let mut argv = vec!["hcc".to_string()];
+        argv.extend(args.iter().map(|a| a.to_string()));
+        parse_args(&argv)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+            .own_passes
+    }
+
+    #[test]
+    fn own_backend_levels_choose_the_passes() {
+        use crate::backend::opt::Passes;
+        let s = ["--backend=own", "-S", "a.c", "-o", "a.s"];
+        assert_eq!(passes(&s), Passes::NONE);
+        assert_eq!(passes(&[&s[..], &["-O0"]].concat()), Passes::NONE);
+        for level in ["-O", "-O1", "-O2", "-O3", "-Os", "-Oz"] {
+            assert_eq!(passes(&[&s[..], &[level]].concat()), Passes::ALL, "{level}");
+        }
+        // The last level wins, and --own-passes overrides the level.
+        assert_eq!(passes(&[&s[..], &["-O2", "-O0"]].concat()), Passes::NONE);
+        assert_eq!(
+            passes(&[&s[..], &["-O0", "--own-passes=constfold"]].concat()),
+            Passes {
+                constfold: true,
+                dce: false
+            }
+        );
+        assert_eq!(
+            passes(&[&s[..], &["-O2", "--own-passes=none"]].concat()),
+            Passes::NONE
+        );
+        ok(&["--backend=own", "-O1", "-c", "a.c", "-o", "a.o"]);
+        ok(&["--backend=own", "-O1", "--link", "a.c", "-o", "prog"]);
+        assert!(err(&["--own-passes=dce", "a.c", "-o", "a.ll"]).contains("needs --backend=own"));
+        assert!(err(&[&s[..], &["--own-passes=inline"]].concat()).contains("unknown"));
+        // The LLVM path still takes -O only with --link.
+        assert!(err(&["-O1", "a.c", "-o", "a.ll"]).contains("needs --link"));
+    }
+
     #[test]
     fn own_backend_options() {
         ok(&["--backend=own", "-S", "a.c", "-o", "a.s"]);

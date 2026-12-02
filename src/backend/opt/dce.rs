@@ -9,6 +9,10 @@
 //! atomic accesses, fences, dynamic `alloca`s, and integer divisions that
 //! might trap (by a divisor that is not a known constant, or by -1 when
 //! signed).
+//!
+//! With this pass on, code generation also leaves out the `jmp` at the end
+//! of a block whose target is the block emitted next ([`super::super::isel`],
+//! `ModuleInfo::fall_through`): that jump is dead too.
 
 use std::collections::HashSet;
 

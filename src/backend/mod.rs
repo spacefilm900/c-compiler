@@ -54,7 +54,7 @@ pub fn compile_with(ir: &str, passes: opt::Passes) -> Result<String, String> {
     let mut module = reader::read_module(ir)?;
     verify::verify_module(&module)?;
     opt::run(&mut module, passes)?;
-    emit::module(&module)
+    emit::module(&module, passes.dce)
 }
 
 #[cfg(test)]

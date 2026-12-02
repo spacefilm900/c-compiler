@@ -165,6 +165,9 @@ pub struct ModuleInfo {
     /// The assembler label of each block whose address is taken
     /// (`blockaddress(@func, %label)`), by function and block name.
     pub block_labels: HashMap<(String, String), String>,
+    /// Leave out a `jmp` to the block that follows (with dead-code
+    /// removal, `-O1`); at `-O0` every block ends in its own jump.
+    pub fall_through: bool,
 }
 
 /// Assembly-safe spelling of a symbol, or an error. A name with other
@@ -202,6 +205,8 @@ pub(super) struct Gen<'a> {
     pub(super) va: Option<(u64, u64, i64)>,
     /// The next number for a local label inside an instruction pattern.
     pub(super) labels: u32,
+    /// The block emitted after the current one, when there is one.
+    pub(super) next_block: Option<BlockId>,
     pub(super) out: String,
 }
 
@@ -216,11 +221,13 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         prefix: format!(".LBB{index}_"),
         va: None,
         labels: 0,
+        next_block: None,
         out: String::new(),
     };
     gen.prologue()?;
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
+        gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
         // Each phi takes the value its predecessor left in its incoming slot.
         for inst in &block.insts {
             if let (Op::Phi { ty, .. }, Some(def)) = (&inst.op, inst.def) {
@@ -992,6 +999,9 @@ impl Gen<'_> {
     }
 
     fn jump(&mut self, to: BlockId) {
+        if self.info.fall_through && self.next_block == Some(to) {
+            return;
+        }
         let label = format!("{}{}", self.prefix, to.0);
         self.ins(&format!("jmp {label}"));
     }
