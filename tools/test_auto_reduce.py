@@ -16,6 +16,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import textwrap
 import unittest
 from pathlib import Path
@@ -92,6 +93,12 @@ class ModeMappingTests(unittest.TestCase):
         self.assertEqual(f("candidate-crash-or-ice", 3), ("ice", None))
         self.assertEqual(f("candidate-crash-or-ice", 101, "thread 'main' panicked at src/a.rs:1:2"),
                          ("crash", "panicked at src/a.rs"))
+        self.assertEqual(auto_reduce.mode_from_status(
+            "candidate-crash-or-ice", 0, "error: cannot lower instruction", link_code=-11),
+            ("link-crash", "cannot lower instruction"))
+        self.assertEqual(auto_reduce.mode_from_status(
+            "candidate-crash-or-ice", 0, "", link_code=0, run_code=-11),
+            ("run-crash", None))
         for skipped in ("agreement", "candidate-timeout", "invalid-program", "reference-crash"):
             self.assertIsNone(f(skipped), skipped)
 
@@ -209,6 +216,98 @@ class ReduceTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIsNone(auto_reduce.reduce_failure(
                 self.src, self.dir / "r", "x", "cmd", cmd="grep -q absent {}"))
+
+    def test_single_token_flags_use_equals_form(self):
+        args = auto_reduce.reduce_py_args(
+            "miscompile", backend="llvm", opt="O2", ref_opt=None, std="gnu11",
+            compiler="hcc", clang="clang", flags="-O2 -I inc", clang_flags="-DNAME=1",
+            message=None, timeout=10.0, cmd=None, ub_check=True)
+        self.assertIn("--flags=-O2 -I inc", args)
+        self.assertIn("--clang-flags=-DNAME=1", args)
+        self.assertNotIn("--flags", args)
+        self.assertNotIn("--clang-flags", args)
+
+    def test_source_directory_is_kept_on_the_include_path(self):
+        added = auto_reduce.with_source_include("", Path("/tmp/src"))
+        self.assertEqual(added, "-I/tmp/src")
+        self.assertEqual(auto_reduce.with_source_include("-I/tmp/src -O2", Path("/tmp/src")),
+                         "-I/tmp/src -O2")
+        self.assertTrue(auto_reduce.with_source_include("-DFOO=1", Path("/tmp/src")).startswith("-I/tmp/src "))
+
+    def test_fallback_output_is_safe_when_the_input_is_named_out_c(self):
+        src = self.dir / "out.c"
+        src.write_text(SAMPLE)
+        output = self.dir / "small.c"
+        self.src = src
+        status, text = self.run_tool("--mode", "cmd", "--cmd", "grep -q needle {}", "-o", str(output))
+        self.assertEqual(status, 0, text)
+        self.assertIn("needle", output.read_text())
+
+    def test_time_limit_kills_orphaned_candidate_sessions(self):
+        started = self.dir / "started"
+        marker = self.dir / "survivor"
+        # A reducer-like supervisor starts a candidate in a new session, then
+        # sleeps. The time limit must kill that session too, not only the
+        # supervisor (Python's subprocess timeout would leave it running).
+        script = (
+            "import subprocess, time\n"
+            "subprocess.Popen(['bash', '-c', "
+            f"'touch {started}; (sleep 3; touch {marker}) & wait'], "
+            "start_new_session=True)\n"
+            "time.sleep(5)\n"
+        )
+        _code, _out, _err, timed_out = auto_reduce._run_with_time_limit(
+            [sys.executable, "-c", script], cwd=None, time_limit=0.5)
+        self.assertTrue(timed_out)
+        time.sleep(3.2)
+        self.assertTrue(started.exists(), "the candidate must have started, or the kill is untested")
+        self.assertFalse(marker.exists(), "a child in its own session must not outlive the time limit")
+
+    @unittest.skipUnless(shutil.which(os.environ.get("CLANG", "clang")), "needs clang")
+    def test_sibling_header_is_found_after_the_source_is_copied(self):
+        (self.dir / "local.h").write_text("int marker_from_header(void);\n")
+        self.src.write_text('#include "local.h"\nint marker_from_header(void) { return 0; }\n')
+        fake = write_executable(self.dir / "fakecc", textwrap.dedent(f"""\
+            #!{sys.executable}
+            import sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            incs = []
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a.startswith("-I") and len(a) > 2:
+                    incs.append(a[2:])
+                elif a == "-I" and i + 1 < len(args):
+                    i += 1
+                    incs.append(args[i])
+                i += 1
+            src = [a for a in args if a.endswith(".c")][0]
+            found = (Path(src).parent / "local.h").is_file() or any(
+                (Path(d) / "local.h").is_file() for d in incs)
+            sys.exit(3 if found else 1)
+            """))
+        dest = self.dir / "r"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            result = auto_reduce.reduce_failure(
+                self.src, dest, "hdr", "ice", compiler=str(fake),
+                clang=os.environ.get("CLANG", "clang"), std="gnu11")
+        self.assertIsNotNone(result)
+        self.assertTrue((dest / "hdr.reduced.c").is_file())
+
+    @unittest.skipUnless(shutil.which(os.environ.get("CLANG", "clang")), "needs clang")
+    def test_cvise_fallback_keeps_preprocessed_source(self):
+        (self.dir / "local.h").write_text("#define NEEDLE 1\n")
+        self.src.write_text('#include "local.h"\nint main(void) { return NEEDLE; }\n')
+        fake = write_executable(self.dir / "cvise", FAKE_CVISE.format(python=sys.executable, fail="--fail"))
+        output = self.dir / "small.c"
+        with mock.patch.dict(os.environ, {"CVISE": str(fake)}):
+            status, text = self.run_tool(
+                "--mode", "cmd", "--cmd", "grep -q 'return 1' {}",
+                "--preprocess", "-o", str(output))
+        self.assertEqual(status, 0, text)
+        self.assertNotIn('#include "local.h"', output.read_text())
+        self.assertIn("return 1", output.read_text())
 
 
 if __name__ == "__main__":

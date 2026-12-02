@@ -25,6 +25,12 @@ A candidate is interesting when a predicate holds. Built-in predicates
               status 3); with --message, its stderr contains that text
   crash       this compiler panics (exit 101) or is killed by a signal;
               --message filters stderr as for ice
+  link-crash  this compiler writes IR; Clang's link of that IR (-lm, the
+              same command as the Csmith campaign) dies from a signal or
+              a panic; --message filters that stderr
+  run-crash   Clang compiles and runs the file to completion; this
+              compiler's build (IR linked by Clang, or --backend own)
+              runs and dies from a signal
   miscompile  Clang compiles and runs the file; this compiler compiles it,
               Clang links the IR, and the program's exit status or stdout
               differs from Clang's. The reference must compile without the
@@ -45,14 +51,14 @@ A candidate is interesting when a predicate holds. Built-in predicates
               otherwise the path is appended. The path is also in
               $REDUCE_FILE
 
---clang-valid adds a condition to ice, crash and cmd: Clang must accept the
-candidate as well, so the result stays a valid C program.
+--clang-valid adds a condition to ice, crash, link-crash, run-crash and cmd:
+Clang must accept the candidate as well, so the result stays a valid C program.
 
 --backend own builds the candidate with the own back end (`--backend=own
 --link`, PLAN.md step 18) instead of IR plus Clang, in the ice, crash,
-reject and miscompile modes; bad-ir is about LLVM IR and needs the default
---backend llvm. --opt O2 makes Clang's link of our IR, and its reference (unless --ref-opt
-says otherwise), use -O2 (miscompile and bad-ir). --check tests the input once, writes nothing,
+reject, miscompile and run-crash modes; bad-ir and link-crash are about
+LLVM IR and need the default --backend llvm. --opt O2 makes Clang's link of our IR, and its reference (unless --ref-opt
+says otherwise), use -O2 (miscompile, bad-ir, link-crash and run-crash). --check tests the input once, writes nothing,
 and exits 0 when it is interesting, 1 when it is not: that is the
 interestingness test tools/auto_reduce.py hands to C-Vise.
 
@@ -494,6 +500,22 @@ def kill_group(proc):
     proc.wait()
 
 
+def _pdeathsig_kill():
+    """In a child process: die if the parent is gone (Linux). Combined with
+    auto_reduce.py killing a reducer, this stops a candidate that started
+    its own session from running on after the reducer is stopped."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        # PR_SET_PDEATHSIG = 1
+        if libc.prctl(1, signal.SIGKILL) != 0:
+            return
+        if os.getppid() == 1:
+            os._exit(1)
+    except (OSError, AttributeError):
+        return
+
+
 # A sanitizer that finds an error exits with this status (set through the
 # documented ASAN_OPTIONS and UBSAN_OPTIONS `exitcode` option), and prints
 # one of these markers on stderr.
@@ -617,7 +639,8 @@ class Runner:
         pipes, so memory stays bounded, and their sizes are checked while
         the command runs. The command gets its own process group, which is
         killed when it stops for any of these reasons, so no descendant
-        outlives it."""
+        outlives it. On Linux it also asks to be killed if this reducer
+        dies, so a parent that is stopped mid-run does not leave it behind."""
         out_path = Path(self.scratch) / "stdout.txt"
         err_path = Path(self.scratch) / "stderr.txt"
         with open(out_path, "wb") as out_file, open(err_path, "wb") as err_file:
@@ -640,8 +663,10 @@ class Runner:
 
     def limit_files(self):
         """Runs in the command's process before exec: the soft
-        RLIMIT_FSIZE from file_size_limit (the hard limit is unchanged)."""
+        RLIMIT_FSIZE from file_size_limit (the hard limit is unchanged),
+        and on Linux a request to die if this reducer has already exited."""
         resource.setrlimit(resource.RLIMIT_FSIZE, self.file_limits)
+        _pdeathsig_kill()
 
     def wait_within_limits(self, proc, files):
         """The exit status of `proc`, or None once it passes --timeout or
@@ -715,6 +740,48 @@ class Runner:
         # already None.)
         crashed = status is not None and (status < 0 or status == 101)
         return crashed and self.message_in(err) and self.valid_for_clang(path)
+
+    def _status_is_signal_or_panic(self, status, err):
+        if status is not None and status < 0:
+            return True
+        if status == 101 or b"panicked at" in err.lower():
+            return True
+        return False
+
+    def mode_link_crash(self, path):
+        """The compile succeeded; linking the IR (the same command the
+        Csmith campaign uses) died from a signal or a panic."""
+        status, err, out = self.build_ours(path)
+        if status != 0:
+            return False
+        exe = path.with_suffix(".ours")
+        status, _, err = self.run([self.clang, self.opt, "-w", str(out), "-o", str(exe), "-lm"])
+        return (self._status_is_signal_or_panic(status, err) and self.message_in(err)
+                and self.valid_for_clang(path))
+
+    def mode_run_crash(self, path):
+        """Clang builds and runs the file to completion; this compiler's
+        build (IR linked by Clang, or --backend own) runs and dies from a
+        signal. That matches a campaign candidate-crash-or-ice at run time."""
+        ref = path.with_suffix(".ref")
+        status, _, _ = self.run([self.clang, f"-std={self.std}", self.ref_opt, *self.include,
+                                 *self.clang_flags, str(path), "-o", str(ref), "-lm"])
+        if status != 0:
+            return False
+        if self.program_result(ref) is None:
+            return False
+        status, _, out = self.build_ours(path)
+        if status != 0:
+            return False
+        exe = out
+        if self.backend != "own":
+            exe = path.with_suffix(".ours")
+            status, _, _ = self.run([self.clang, self.opt, "-w", str(out), "-o", str(exe), "-lm"])
+            if status != 0:
+                return False
+        status, _, err = self.run([str(exe)])
+        return (status is not None and status < 0 and self.message_in(err)
+                and self.valid_for_clang(path))
 
     def mode_reject(self, path):
         status, err, _ = self.build_ours(path)
@@ -792,7 +859,8 @@ def parse_args(argv):
     parser.add_argument("-o", "--output", help="where to write the result "
                         "(default INPUT.reduced.c)")
     parser.add_argument("--mode", required=True,
-                        choices=["ice", "crash", "miscompile", "reject", "accept", "bad-ir", "cmd"])
+                        choices=["ice", "crash", "link-crash", "run-crash", "miscompile",
+                                 "reject", "accept", "bad-ir", "cmd"])
     parser.add_argument("--message", help="text the relevant stderr must contain")
     parser.add_argument("--cmd", help="for --mode cmd: shell command, exit 0 = interesting")
     parser.add_argument("--compiler", default=str(ROOT / "build" / "hcc"),
@@ -825,7 +893,7 @@ def parse_args(argv):
     parser.add_argument("--check", action="store_true",
                         help="test the input once and exit 0 (interesting) or 1; no reduction")
     parser.add_argument("--clang-valid", action="store_true",
-                        help="ice, crash, cmd: Clang must accept every candidate too")
+                        help="ice, crash, link-crash, run-crash, cmd: Clang must accept every candidate too")
     parser.add_argument("--passes", default="lines,decls,blocks,tokens",
                         help="comma-separated passes, in order (default all four)")
     parser.add_argument("--max-rounds", type=int, default=20)
@@ -834,7 +902,7 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.mode == "cmd" and not args.cmd:
         parser.error("--mode cmd needs --cmd")
-    if args.backend == "own" and args.mode in ("bad-ir", "accept", "cmd"):
+    if args.backend == "own" and args.mode in ("bad-ir", "link-crash", "accept", "cmd"):
         parser.error(f"--backend own does not apply to --mode {args.mode}")
     passes = [name.strip() for name in args.passes.split(",") if name.strip()]
     unknown = [name for name in passes if name not in ("lines", "decls", "blocks", "tokens")]

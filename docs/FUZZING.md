@@ -154,10 +154,12 @@ modes follow the classifier of the runner that found the failure:
 | wrong result | `miscompile` | Clang (the oracle) compiles the file and a sanitizer build of it (`-fsanitize=address,undefined`) reports nothing; this compiler's build differs from Clang's in exit status or standard output |
 | internal error | `ice` | exit status 3, with the same diagnostic text |
 | panic or signal | `crash` | exit 101 or a signal, with the same panic source file |
+| crash while linking IR | `link-crash` | this compiler writes IR; Clang's link of it dies from a signal or a panic |
+| crash when the program is run | `run-crash` | Clang's build runs to completion; this compiler's build runs and dies from a signal |
 | valid C rejected | `reject` | this compiler says `error:` with the same wording, and Clang accepts the file |
 | bad IR | `bad-ir` | this compiler's IR is rejected by Clang with the same wording |
 
-The `reject`, `ice`, `crash` and `bad-ir` modes also check the diagnostic
+The `reject`, `ice`, `crash`, `link-crash`, `run-crash` and `bad-ir` modes also check the diagnostic
 text of the original failure (up to its first quote or digit, or the Rust
 file of the panic), so a reduction cannot slide into a different bug. A
 `miscompile` reduction can still end on a different wrong-code bug; check the

@@ -42,6 +42,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -52,7 +53,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REDUCE_PY = ROOT / "tools" / "reduce" / "reduce.py"
-MODES = ("miscompile", "ice", "crash", "reject", "bad-ir", "accept", "cmd")
+MODES = ("miscompile", "ice", "crash", "link-crash", "run-crash", "reject", "bad-ir", "accept", "cmd")
 CVISE_TIME_LIMIT = 900.0
 
 
@@ -97,7 +98,7 @@ def count_lines(text: str) -> int:
 
 # --- Mapping from a runner's failure record to a reducer mode ---------------
 
-MESSAGE_MODES = ("reject", "ice", "crash", "bad-ir")
+MESSAGE_MODES = ("reject", "ice", "crash", "link-crash", "run-crash", "bad-ir")
 
 
 def derive_message(text: str) -> str | None:
@@ -146,9 +147,13 @@ def mode_from_detail(detail: str) -> tuple[str, str | None] | None:
 
 
 def mode_from_status(status: str, build_code: object = None,
-                     stderr: str = "") -> tuple[str, str | None] | None:
+                     stderr: str = "", *, link_code: object = None,
+                     run_code: object = None) -> tuple[str, str | None] | None:
     """The same for a status of tools/csmith_campaign.py; `stderr` is that of
-    the failing step (the build, or for bad-ir Clang's link)."""
+    the failing step (the build, Clang's link, or the run). A
+    candidate-crash-or-ice result is a compile-time ice/crash when the
+    build failed, `link-crash` when the build succeeded and the link died,
+    and `run-crash` when the linked program died."""
     if status == "candidate-wrong-output":
         return "miscompile", None
     if status == "candidate-bad-ir":
@@ -156,7 +161,11 @@ def mode_from_status(status: str, build_code: object = None,
     if status == "candidate-rejects-valid-gnu-c":
         return _with_message("reject", stderr)
     if status == "candidate-crash-or-ice":
-        return _with_message("ice" if build_code == 3 else "crash", stderr)
+        if build_code != 0 and build_code is not None:
+            return _with_message("ice" if build_code == 3 else "crash", stderr)
+        if link_code not in (0, None):
+            return _with_message("link-crash", stderr)
+        return _with_message("run-crash", stderr)
     return None
 
 
@@ -185,14 +194,16 @@ def reduce_py_args(mode: str, *, backend: str, opt: str, ref_opt: str | None, st
             "--compiler", compiler, "--clang", clang, "--timeout", str(timeout)]
     if ref_opt:
         args += ["--ref-opt", ref_opt]
+    # Equals form so a value that starts with '-' (for example -O2) is not
+    # itself parsed as an option.
     if flags:
-        args += ["--flags", flags]
+        args += [f"--flags={flags}"]
     if clang_flags:
-        args += ["--clang-flags", clang_flags]
+        args += [f"--clang-flags={clang_flags}"]
     if message:
-        args += ["--message", message]
+        args += [f"--message={message}"]
     if cmd:
-        args += ["--cmd", cmd]
+        args += [f"--cmd={cmd}"]
     if not ub_check:
         args.append("--no-ub-check")
     return args
@@ -203,6 +214,87 @@ def is_interesting(path: Path, base: list[str]) -> bool:
     proc = subprocess.run([sys.executable, str(REDUCE_PY), str(path), "--check", "-q", *base],
                           capture_output=True, text=True)
     return proc.returncode == 0
+
+
+def with_source_include(flags: str, directory: Path) -> str:
+    """Prepend `-I<directory>` so a source copied into a work directory
+    still finds headers that lived beside the original file."""
+    flag = f"-I{directory}"
+    parts = shlex.split(flags or "")
+    if flag in parts or str(directory) in parts:
+        return flags or ""
+    return f"{flag} {flags}".strip() if flags else flag
+
+
+def _descendant_pids(root: int) -> list[int]:
+    """PIDs of processes whose parent chain leads to `root`, via /proc.
+    Includes children that called setsid (that does not change the parent)."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return []
+    by_parent: dict[int, list[int]] = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text()
+            close = text.rfind(")")
+            ppid = int(text[close + 2:].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        by_parent.setdefault(ppid, []).append(int(entry.name))
+    found: list[int] = []
+    stack = list(by_parent.get(root, []))
+    while stack:
+        pid = stack.pop()
+        found.append(pid)
+        stack.extend(by_parent.get(pid, []))
+    return found
+
+
+def _kill_one(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill `proc`, its process group, and descendants that started a new
+    session (so a looping candidate cannot outlive a timed-out reducer)."""
+    for pid in reversed(_descendant_pids(proc.pid)):
+        _kill_one(pid)
+    _kill_one(proc.pid)
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_with_time_limit(cmd: list[str], *, cwd: Path | str | None,
+                         time_limit: float) -> tuple[int | None, str, str, bool]:
+    """Run `cmd`; on a time limit, kill the tree. Returns
+    (returncode, stdout, stderr, timed_out)."""
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=time_limit)
+        return proc.returncode, stdout, stderr, False
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        stdout, stderr = proc.communicate()
+        return proc.returncode, stdout or "", stderr or "", True
 
 
 def write_test_script(directory: Path, name: str, base: list[str]) -> Path:
@@ -227,27 +319,25 @@ def run_cvise(work_file: Path, base: list[str], jobs: int, timeout: float,
     cmd = [find_cvise() or "cvise", "--n", str(jobs), "--tidy", "--shaddap",
            "--skip-interestingness-test-check", "--timeout", str(max(30, int(timeout * 4))),
            "--no-timing", str(script), work_file.name]
-    try:
-        proc = subprocess.run(cmd, cwd=work_file.parent, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=time_limit)
-    except subprocess.TimeoutExpired:
+    code, stdout, stderr, timed_out = _run_with_time_limit(
+        cmd, cwd=work_file.parent, time_limit=time_limit)
+    if timed_out:
         return f"cvise stopped after {time_limit:.0f} s; partial result kept"
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
-        return f"cvise exited {proc.returncode}: {' | '.join(tail)}"
+    if code != 0:
+        tail = (stderr or stdout).strip().splitlines()[-3:]
+        return f"cvise exited {code}: {' | '.join(tail)}"
     return ""
 
 
 def run_reduce_py(source: Path, output: Path, base: list[str], time_limit: float,
                   quiet: bool) -> str:
     cmd = [sys.executable, str(REDUCE_PY), str(source), "-o", str(output), "-q", *base]
-    try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=time_limit)
-    except subprocess.TimeoutExpired:
+    code, stdout, stderr, timed_out = _run_with_time_limit(
+        cmd, cwd=None, time_limit=time_limit)
+    if timed_out:
         return f"reduce.py stopped after {time_limit:.0f} s"
-    if proc.returncode != 0 or not output.is_file():
-        return f"reduce.py exited {proc.returncode}: {proc.stderr.strip()[-300:]}"
+    if code != 0 or not output.is_file():
+        return f"reduce.py exited {code}: {(stderr or stdout).strip()[-300:]}"
     return ""
 
 
@@ -274,6 +364,8 @@ def auto_reduce(source: Path, output: Path, mode: str, *, backend: str = "llvm",
     compiler = compiler or os.environ.get("CC_UNDER_TEST", str(ROOT / "build" / "hcc"))
     clang = clang or os.environ.get("CLANG", "clang")
     source, output = Path(source).resolve(), Path(output).resolve()
+    flags = with_source_include(flags, source.parent)
+    clang_flags = with_source_include(clang_flags, source.parent)
     base = reduce_py_args(mode, backend=backend, opt=opt, ref_opt=ref_opt, std=std,
                           compiler=str(Path(compiler).resolve()) if os.sep in compiler else compiler,
                           clang=clang, flags=flags, clang_flags=clang_flags, message=message,
@@ -288,6 +380,7 @@ def auto_reduce(source: Path, output: Path, mode: str, *, backend: str = "llvm",
                 raise RuntimeError("clang -E failed on the input")
         else:
             work.write_text(text, errors="surrogateescape")
+        prepared = work.read_text(errors="surrogateescape")
         if not is_interesting(work, base):
             raise ValueError(
                 f"{source.name}: not interesting for --mode {mode} --backend {backend} "
@@ -304,8 +397,10 @@ def auto_reduce(source: Path, output: Path, mode: str, *, backend: str = "llvm",
         if used == "reduce":
             if chosen == "cvise":
                 note = (note + "; " if note else "") + "fell back to tools/reduce/reduce.py"
-                work.write_text(text, errors="surrogateescape")
-            tmp_out = Path(tmp) / "out.c"
+                work.write_text(prepared, errors="surrogateescape")
+            fallback_dir = Path(tmp) / "fallback"
+            fallback_dir.mkdir()
+            tmp_out = fallback_dir / "out.c"
             problem = run_reduce_py(work, tmp_out, base, time_limit, quiet)
             if problem:
                 raise RuntimeError(problem)

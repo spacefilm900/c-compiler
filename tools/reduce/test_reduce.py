@@ -463,6 +463,53 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.main(*args), 0)
         self.assertIn("#ifdef OURS", self.output.read_text())
 
+    def test_link_crash_mode_keeps_the_trigger(self):
+        fake = write_script(self.dir, "fakecc", '''\
+            import sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            out = args[args.index("-o") + 1]
+            src = [a for a in args if a.endswith(".c")][0]
+            text = open(src).read()
+            Path(out).write_text("; TRIGGER\\n" if "table[i]" in text else "; ok\\n")
+            ''')
+        clang = write_script(self.dir, "fakeclang", '''\
+            import os, signal, sys
+            from pathlib import Path
+            for arg in sys.argv[1:]:
+                if arg.endswith(".ll") and "TRIGGER" in Path(arg).read_text():
+                    os.kill(os.getpid(), signal.SIGSEGV)
+            sys.exit(0)
+            ''')
+        self.assertEqual(self.main("--mode", "link-crash", "--compiler", str(fake),
+                                   "--clang", str(clang)), 0)
+        self.assertIn("table[i]", self.output.read_text().replace(" ", ""))
+
+    @unittest.skipUnless(shutil.which(os.environ.get("CLANG", "clang")), "needs clang")
+    def test_run_crash_mode_with_the_own_backend(self):
+        clang = os.environ.get("CLANG", "clang")
+        fake = write_script(self.dir, "owncc", '''\
+            import os, stat, sys
+            args = sys.argv[1:]
+            assert "--backend=own" in args and "--link" in args, args
+            out = args[args.index("-o") + 1]
+            src = [a for a in args if a.endswith(".c")][0]
+            text = open(src).read()
+            with open(out, "w") as f:
+                f.write("#!/bin/sh\\n")
+                f.write("kill -SEGV $$\\n" if "table[i]" in text else "exit 0\\n")
+            os.chmod(out, os.stat(out).st_mode | stat.S_IEXEC)
+            ''')
+        # SAMPLE is valid C, so Clang's run completes; our stand-in crashes
+        # only when table[i] remains.
+        self.assertEqual(self.main("--mode", "run-crash", "--compiler", str(fake),
+                                   "--backend", "own", "--passes", "lines"), 0)
+        self.assertIn("table[i]", self.output.read_text().replace(" ", ""))
+
+    def test_backend_own_does_not_apply_to_link_crash(self):
+        with self.assertRaises(SystemExit):
+            self.main("--mode", "link-crash", "--backend", "own")
+
 
 if __name__ == "__main__":
     unittest.main()

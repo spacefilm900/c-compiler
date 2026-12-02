@@ -389,14 +389,25 @@ def maybe_reduce(
     status: str,
     cand_build: dict[str, Any] | None,
     cand_link: dict[str, Any] | None,
+    cand_run: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """With --reduce, shrink the program of a candidate failure to
     work/reduced.c (and reduced.json beside it) with tools/auto_reduce.py.
     Returns the record that goes into result.json, or None."""
     build_code = cand_build.get("code") if cand_build else None
-    step = cand_link if status == "candidate-bad-ir" else cand_build
+    link_code = cand_link.get("code") if cand_link else None
+    if status == "candidate-bad-ir":
+        step = cand_link
+    elif status == "candidate-crash-or-ice" and build_code == 0:
+        step = cand_run if link_code in (0, None) else cand_link
+    else:
+        step = cand_build
     picked = auto_reduce.mode_from_status(
-        status, build_code, str(step.get("stderr", "")) if step else ""
+        status,
+        build_code,
+        str(step.get("stderr", "")) if step else "",
+        link_code=link_code,
+        run_code=cand_run.get("code") if cand_run else None,
     )
     if picked is None:
         return None
@@ -515,7 +526,7 @@ def run_one_opt(
         },
     }
     if cfg.reduce:
-        rec["reduced"] = maybe_reduce(cfg, source, work, opt, status, cand_build, cand_link)
+        rec["reduced"] = maybe_reduce(cfg, source, work, opt, status, cand_build, cand_link, cand_run)
     write_json(work / "result.json", rec)
     if not cfg.keep_binaries:
         for path in (gcc_exe, clang_exe, cand_exe):
