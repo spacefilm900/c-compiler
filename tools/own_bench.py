@@ -58,15 +58,16 @@ def run(cmd: list[str], cwd: Path | None = None, timeout: float = 300) -> tuple[
         return 124, "timeout"
 
 
-def cpu_run(exe: Path, timeout: float = 120) -> tuple[float, int, str]:
-    """CPU seconds (user + system), exit status and standard output."""
+def cpu_run(exe: Path, timeout: float = 120) -> tuple[float, int | None, str]:
+    """CPU seconds (user + system), exit status (None after a timeout) and
+    standard output."""
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     try:
         p = subprocess.run([str(exe)], capture_output=True, text=True, errors="replace",
                            timeout=timeout, stdin=subprocess.DEVNULL)
         code, out = p.returncode, p.stdout
     except subprocess.TimeoutExpired:
-        code, out = 124, ""
+        code, out = None, ""
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     secs = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
     return secs, code, out
@@ -122,21 +123,34 @@ def speed(work: Path, levels: list[str], repeat: int) -> list[dict]:
             code, err = run([str(COMPILER), "--backend=own", f"-{level}", "--link", *flags,
                              str(src), "-o", str(exe), "-lm"])
             builds[f"own-{level}"] = exe if code == 0 else err
-        row = {"program": label, "seconds": {}, "match": {}}
+        row = {"program": label, "seconds": {}, "match": {}, "reference": "ok"}
         ref = None
         for name, exe in builds.items():
             if not isinstance(exe, Path):
                 row["seconds"][name] = None
                 row["match"][name] = f"build failed: {exe[-300:]}"
+                if name == "clang-O0":
+                    row["reference"] = "build failed"
                 continue
             times, result = [], None
             for _ in range(repeat):
                 secs, code, out = cpu_run(exe)
+                if code is None:
+                    result = None
+                    break
                 times.append(secs)
                 result = (code, out)
+            if result is None:
+                # A run that did not finish has no time and matches nothing.
+                row["seconds"][name] = None
+                row["match"][name] = "timeout"
+                if name == "clang-O0":
+                    row["reference"] = "timeout"
+                continue
             if name == "clang-O0":
                 ref = result
             row["seconds"][name] = statistics.median(times)
+            # Without a reference there is nothing to compare with: None.
             row["match"][name] = result == ref if ref is not None else None
         rows.append(row)
     return rows
@@ -171,7 +185,10 @@ def markdown(result: dict) -> str:
         for c in cols:
             secs = row["seconds"].get(c)
             ok = row["match"].get(c)
-            cells.append("failed" if secs is None else f"{secs:.3f}" + ("" if ok in (True, None) else " (differs)"))
+            if secs is None:
+                cells.append("timeout" if ok == "timeout" else "failed")
+            else:
+                cells.append(f"{secs:.3f}" + ("" if ok in (True, None) else " (differs)"))
         lines.append(f"| {row['program']} | " + " | ".join(cells) + " |")
     size = result["size"]
     base = size["text_bytes"][levels[0]]
@@ -194,7 +211,8 @@ def main() -> int:
     levels = args.level or ["O0", "O1"]
     if not COMPILER.is_file():
         sys.exit(f"compiler not found: {COMPILER}")
-    work = args.work or Path(tempfile.mkdtemp(prefix="own-bench-"))
+    # Absolute, because Csmith runs with the work directory as its own.
+    work = (args.work or Path(tempfile.mkdtemp(prefix="own-bench-"))).resolve()
     work.mkdir(parents=True, exist_ok=True)
     try:
         result = {"levels": levels, "repeat": args.repeat,
@@ -206,11 +224,15 @@ def main() -> int:
     if args.json:
         args.json.write_text(json.dumps(result, indent=2) + "\n")
     print(markdown(result), end="")
-    bad = [r["program"] for r in result["speed"] if any(m is not True for k, m in r["match"].items() if k.startswith("own"))]
+    no_ref = [r["program"] for r in result["speed"] if r["reference"] != "ok"]
+    bad = [r["program"] for r in result["speed"] if r["reference"] == "ok"
+           and any(m is not True for k, m in r["match"].items() if k.startswith("own"))]
+    if no_ref:
+        print("no Clang -O0 reference (build failed or timed out): " + ", ".join(no_ref), file=sys.stderr)
     if bad:
-        print("own back end builds that fail or differ from Clang -O0: " + ", ".join(bad), file=sys.stderr)
-        return 1
-    return 0
+        print("own back end builds that fail, time out or differ from Clang -O0: " + ", ".join(bad),
+              file=sys.stderr)
+    return 1 if bad or no_ref else 0
 
 
 if __name__ == "__main__":

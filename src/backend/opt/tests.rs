@@ -55,6 +55,12 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(Passes::parse("constfold,dce"), Ok(Passes::ALL));
     assert!(Passes::parse("inline").unwrap_err().contains("unknown"));
+    for mixed in ["none,dce", "all,dce", "dce,none", "constfold,all"] {
+        assert!(
+            Passes::parse(mixed).unwrap_err().contains("stands alone"),
+            "{mixed}"
+        );
+    }
 }
 
 #[test]
@@ -272,6 +278,23 @@ fn a_block_whose_address_is_taken_survives() {
          define i32 @f() {\nentry:\n  ret i32 0\nthere:\n  ret i32 1\n}\n",
     );
     assert!(text.contains("there:"), "{text}");
+}
+
+#[test]
+fn a_kept_block_keeps_the_definitions_it_uses() {
+    // `taken` is reached by no path, but its address is taken; it uses a
+    // value from `dead`, which must stay too, so code generation still
+    // finds the value's slot.
+    let ir = format!(
+        "{HEAD}@tab = global ptr blockaddress(@f, %taken)\n\
+         define i32 @f(i32 %x) {{\nentry:\n  ret i32 0\ndead:\n  %v = add i32 %x, 1\n  \
+         br label %taken\ntaken:\n  ret i32 %v\ngone:\n  ret i32 3\n}}\n"
+    );
+    let mut m = read_module(&ir).unwrap();
+    run(&mut m, Passes::ALL).unwrap();
+    let names: Vec<&str> = m.funcs[0].blocks.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["entry", "dead", "taken"]);
+    super::super::compile_with(&ir, Passes::ALL).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]

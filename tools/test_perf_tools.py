@@ -134,9 +134,6 @@ class PerfGuardPhaseTest(unittest.TestCase):
         self.assertEqual((best["lex"], best["preprocess"], best["sema"]), (0.34, 0.40, 0.15))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class OwnBenchTest(unittest.TestCase):
     def test_text_size_reads_the_section_headers(self) -> None:
@@ -167,3 +164,21 @@ class OwnBenchTest(unittest.TestCase):
         text = own_bench.markdown(result)
         self.assertIn("| harness/x.c | 2.000 | 1.000 (differs) | 0.500 | failed |", text)
         self.assertIn("O0 1,000, O1 800 (-20.0%)", text)
+        result["speed"][0]["seconds"]["own-O1"] = None
+        result["speed"][0]["match"]["own-O1"] = "timeout"
+        self.assertIn("| harness/x.c | 2.000 | timeout | 0.500 | failed |", own_bench.markdown(result))
+
+    def test_a_run_that_times_out_has_no_status(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("needs a POSIX shell")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "slow"
+            script.write_text("#!/bin/sh\nsleep 5\n")
+            script.chmod(0o755)
+            _, code, out = own_bench.cpu_run(script, timeout=0.2)
+            self.assertIsNone(code)
+            self.assertEqual(out, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

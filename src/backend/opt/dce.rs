@@ -1,9 +1,9 @@
 //! Dead-code removal (docs/BACKEND_DESIGN.md, section 11, item 2).
 //!
-//! Blocks that no path from the entry reaches are deleted (a block whose
-//! address is taken with GNU `&&label` is kept, with what it reaches, so
-//! its label still exists), and the phis of the remaining blocks drop the
-//! edges from them. Then every instruction whose result is unused and
+//! Blocks that no path from the entry reaches are deleted, and the phis
+//! of the remaining blocks drop the edges from them. A block whose address
+//! is taken with GNU `&&label` is kept, so its label still exists, with
+//! what it reaches and the blocks that define the values it uses. Then every instruction whose result is unused and
 //! which has no side effect is deleted, repeatedly, so a whole chain of
 //! dead computations goes. Side effects are stores, calls, `volatile` and
 //! atomic accesses, fences, dynamic `alloca`s, and integer divisions that
@@ -36,11 +36,50 @@ fn remove_unreachable(func: &mut Function, keep: &HashSet<String>) -> bool {
             stack.push(BlockId(i as u32));
         }
     }
-    while let Some(b) = stack.pop() {
-        if std::mem::replace(&mut live[b.0 as usize], true) {
-            continue;
+    flood(func, &mut live, stack);
+    // A kept block that no path from the entry reaches may use values
+    // defined in other unreachable blocks; keep those too (and what they
+    // reach), until every use in a kept block has its definition.
+    let mut def_block = vec![None; func.vreg_types.len()];
+    for (i, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(d) = inst.def {
+                def_block[d.0 as usize] = Some(i);
+            }
         }
-        stack.extend(func.blocks[b.0 as usize].term.successors());
+    }
+    loop {
+        let mut missing = Vec::new();
+        for (i, block) in func.blocks.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
+            let mut vals: Vec<&Val> = term_uses(&block.term);
+            for inst in &block.insts {
+                match &inst.op {
+                    Op::Phi { incoming, .. } => vals.extend(
+                        incoming
+                            .iter()
+                            .filter(|(_, from)| live[from.0 as usize])
+                            .map(|(v, _)| v),
+                    ),
+                    op => vals.extend(op_uses(op)),
+                }
+            }
+            for val in vals {
+                if let Val::Reg(r) = val {
+                    if let Some(d) = def_block[r.0 as usize] {
+                        if !live[d] {
+                            missing.push(BlockId(d as u32));
+                        }
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        flood(func, &mut live, missing);
     }
     if live.iter().all(|&l| l) {
         return false;
@@ -82,6 +121,16 @@ fn remove_unreachable(func: &mut Function, keep: &HashSet<String>) -> bool {
         func.blocks.push(block);
     }
     true
+}
+
+/// Mark `stack` and every block reachable from it live.
+fn flood(func: &Function, live: &mut [bool], mut stack: Vec<BlockId>) {
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut live[b.0 as usize], true) {
+            continue;
+        }
+        stack.extend(func.blocks[b.0 as usize].term.successors());
+    }
 }
 
 /// Whether deleting `op` when its result is unused changes nothing the

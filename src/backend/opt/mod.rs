@@ -17,7 +17,7 @@
 pub mod constfold;
 pub mod dce;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::bir::*;
 use super::verify::verify_function;
@@ -53,11 +53,19 @@ impl Passes {
     /// Parse `--own-passes=LIST`: `none`, `all`, or a comma-separated list
     /// of pass names.
     pub fn parse(list: &str) -> Result<Passes, String> {
+        match list {
+            "none" => return Ok(Passes::NONE),
+            "all" => return Ok(Passes::ALL),
+            _ => {}
+        }
         let mut passes = Passes::NONE;
         for name in list.split(',') {
             match name {
-                "none" => {}
-                "all" => passes = Passes::ALL,
+                "none" | "all" => {
+                    return Err(format!(
+                        "'{name}' stands alone in --own-passes; it cannot be part of a list"
+                    ))
+                }
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
                 _ => {
@@ -76,16 +84,18 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     if passes == Passes::NONE {
         return Ok(());
     }
-    let taken = address_taken_blocks(module);
+    // Only dead-code removal deletes blocks, so only it needs the labels.
+    let taken = if passes.dce {
+        address_taken_blocks(module)
+    } else {
+        HashMap::new()
+    };
+    let none = HashSet::new();
     for func in &mut module.funcs {
         if func.is_declaration() {
             continue;
         }
-        let keep: HashSet<String> = taken
-            .iter()
-            .filter(|(f, _)| *f == func.name)
-            .map(|(_, b)| b.clone())
-            .collect();
+        let keep = taken.get(&func.name).unwrap_or(&none);
         // Removing blocks can leave a phi with one incoming value, which
         // folding then replaces; a few rounds reach a fixed point in
         // practice, and the bound keeps a pathological function cheap.
@@ -96,7 +106,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 check(func, "constant folding")?;
             }
             if passes.dce {
-                changed |= dce::run(func, &keep);
+                changed |= dce::run(func, keep);
                 check(func, "dead-code removal")?;
             }
             if !(changed && passes.constfold && passes.dce) {
@@ -111,14 +121,17 @@ fn check(func: &Function, pass: &str) -> Result<(), String> {
     verify_function(func).map_err(|e| format!("@{}: after {pass}: {e}", func.name))
 }
 
-/// Every `(function, block)` whose address is taken (GNU `&&label`) in
-/// code or in initialized data. Such a block keeps its label even when no
-/// path reaches it.
-fn address_taken_blocks(module: &Module) -> HashSet<(String, String)> {
-    let mut out = HashSet::new();
+/// The blocks whose address is taken (GNU `&&label`) in code or in
+/// initialized data anywhere in the module, by function. Such a block
+/// keeps its label even when no path reaches it.
+fn address_taken_blocks(module: &Module) -> HashMap<String, HashSet<String>> {
+    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut add = |f: &str, b: &str| {
+        out.entry(f.to_string()).or_default().insert(b.to_string());
+    };
     let mut note = |val: &Val| {
         if let Val::BlockAddr(f, b) = val {
-            out.insert((f.clone(), b.clone()));
+            add(f, b);
         }
     };
     for func in &module.funcs {
@@ -136,7 +149,7 @@ fn address_taken_blocks(module: &Module) -> HashSet<(String, String)> {
     for global in &module.globals {
         for reloc in global.init.iter().flat_map(|d| &d.relocs) {
             if let RelocTarget::Block(f, b) = &reloc.target {
-                out.insert((f.clone(), b.clone()));
+                out.entry(f.clone()).or_default().insert(b.clone());
             }
         }
     }
