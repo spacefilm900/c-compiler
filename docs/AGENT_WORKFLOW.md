@@ -30,8 +30,11 @@ SQLite file wastes time and often fixes a symptom.
    python3 tools/reduce/reduce.py big.c --mode miscompile -o small.c
    ```
 
-   A preprocessed file (`build/hcc -E big.c -o big.i`, then rename to `.c`)
-   often shrinks further. Modes and flags are in
+   If the mismatch is in a later phase, a preprocessed file
+   (`build/hcc -E big.c -o big.i`, then rename to `.c`) often shrinks
+   further. If the mismatch is in the preprocessor itself, reduce the
+   original source instead: preprocessing with hcc can expand the bug
+   away, so both compilers then see the same text. Modes and flags are in
    [tools/reduce/README.md](../tools/reduce/README.md).
 3. **Locate the phase.** Walk the stage dumps forwards, as in
    [DEBUGGING.md](DEBUGGING.md), and stop at the first dump that is
@@ -125,13 +128,17 @@ failing the `44073c7` regression; quote both readings.
 ### Documentation only
 
 ```sh
+make
 python3 tools/check_docs.py
 ```
 
-Pull-request CI skips the full `ci.yml` suite for a change that touches
-only Markdown, `docs/` or `LICENSE`; the documentation-claims job still
-runs. Do not take a skipped compiler suite as evidence that the compiler
-was tested.
+`tools/check_docs.py` runs `build/hcc`, so `make` is required on a fresh
+checkout. Pull-request CI skips the full `ci.yml` suite for a change
+that touches only Markdown or `docs/`; the documentation-claims job
+still runs for those paths. A change that touches only `LICENSE` runs
+neither `ci.yml` nor the documentation-claims job, so check the claims
+locally. Do not take a skipped compiler suite as evidence that the
+compiler was tested.
 
 ### All pull requests
 
