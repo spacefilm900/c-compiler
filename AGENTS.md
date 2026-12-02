@@ -16,9 +16,14 @@ exact gates to run before claiming a change is done — are in
 
 Write compiler code only from C11 (N1570), the LLVM Language Reference,
 the platform ABI documents, and, for GNU extensions, the public GCC
-manual. Do not read, copy or adapt the source of Clang, GCC, LLVM, any
-other C compiler, reducer or C library, and do not paste compiler code
-produced by an AI assistant. Clang and GCC may be run as black boxes.
+manual. On the `own-backend` branch, the extra references approved in
+PLAN.md step 18 also apply, and only for that back end: the Intel and
+AMD architecture manuals, the GNU assembler manual, the System V gABI
+and Drepper's TLS note, and the named papers on linear-scan register
+allocation, SSA construction and dominators. Do not read, copy or adapt
+the source of Clang, GCC, LLVM, any other C compiler, assembler, linker,
+reducer or C library, and do not paste compiler code produced by an AI
+assistant. Clang and GCC may be run as black boxes.
 
 ## Systematic debugging
 

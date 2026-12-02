@@ -30,7 +30,7 @@ SQLite file wastes time and often fixes a symptom.
    python3 tools/reduce/reduce.py big.c --mode miscompile -o small.c
    ```
 
-   A preprocessed file (`hcc -E big.c -o big.i`, then rename to `.c`)
+   A preprocessed file (`build/hcc -E big.c -o big.i`, then rename to `.c`)
    often shrinks further. Modes and flags are in
    [tools/reduce/README.md](../tools/reduce/README.md).
 3. **Locate the phase.** Walk the stage dumps forwards, as in
