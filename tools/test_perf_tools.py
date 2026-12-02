@@ -168,6 +168,28 @@ class OwnBenchTest(unittest.TestCase):
         result["speed"][0]["match"]["own-O1"] = "timeout"
         self.assertIn("| harness/x.c | 2.000 | timeout | 0.500 | failed |", own_bench.markdown(result))
 
+    def test_speed_rotates_the_build_order_and_keeps_it(self) -> None:
+        calls = []
+
+        def fake_run(cmd, cwd=None, timeout=300):
+            return 0, ""
+
+        def fake_cpu(exe, timeout=120):
+            calls.append(exe.name)
+            return 1.0 if "own" in exe.name else 0.5, 0, "same"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(own_bench, "programs", lambda w: [("t/x.c", Path("x.c"), [])]), \
+                mock.patch.object(own_bench, "run", fake_run), \
+                mock.patch.object(own_bench, "cpu_run", fake_cpu):
+            rows = own_bench.speed(Path(tmp), ["O0", "O1"], 4)
+        row = rows[0]
+        self.assertEqual([o[0] for o in row["order"]], ["clang-O0", "clang-O2", "own-O0", "own-O1"])
+        self.assertEqual(len(calls), 16)
+        self.assertEqual(row["samples"]["own-O1"], [1.0] * 4)
+        self.assertEqual(row["seconds"]["clang-O0"], 0.5)
+        self.assertTrue(all(row["match"][k] is True for k in row["match"]))
+
     def test_a_run_that_times_out_has_no_status(self) -> None:
         if sys.platform == "win32":
             self.skipTest("needs a POSIX shell")

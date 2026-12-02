@@ -7,7 +7,8 @@ plus a few Csmith programs. This tool builds each of them with
 `hcc --backend=own` at every level asked for (default -O0 and -O1) and
 with Clang at -O0 and -O2 (reported, not gated), checks that every build
 prints what Clang's -O0 build prints, and reports the median CPU time of
-`--repeat` runs. Lua and SQLite times come from harness/run_lua.py and
+`--repeat` runs, rotating the build order from one run to the next
+(the JSON keeps each order and every sample). Lua and SQLite times come from harness/run_lua.py and
 harness/run_sqlite.py, which run their own workloads.
 
 It also reports code size: the total size of the `.text` sections of
@@ -123,35 +124,45 @@ def speed(work: Path, levels: list[str], repeat: int) -> list[dict]:
             code, err = run([str(COMPILER), "--backend=own", f"-{level}", "--link", *flags,
                              str(src), "-o", str(exe), "-lm"])
             builds[f"own-{level}"] = exe if code == 0 else err
-        row = {"program": label, "seconds": {}, "match": {}, "reference": "ok"}
-        ref = None
+        row = {"program": label, "seconds": {}, "match": {}, "reference": "ok",
+               "order": [], "samples": {}}
+        results: dict[str, tuple[int, str] | None] = {}
+        runnable = []
         for name, exe in builds.items():
-            if not isinstance(exe, Path):
+            if isinstance(exe, Path):
+                runnable.append(name)
+                row["samples"][name] = []
+            else:
                 row["seconds"][name] = None
                 row["match"][name] = f"build failed: {exe[-300:]}"
                 if name == "clang-O0":
                     row["reference"] = "build failed"
-                continue
-            times, result = [], None
-            for _ in range(repeat):
-                secs, code, out = cpu_run(exe)
+        # The sample is the outer loop and the build order rotates from one
+        # sample to the next, so no build always runs first (coldest) or
+        # after the same neighbour; the order is kept with the timings.
+        for sample in range(repeat):
+            k = sample % len(runnable) if runnable else 0
+            order = [n for n in runnable[k:] + runnable[:k] if results.get(n, ()) is not None]
+            row["order"].append(order)
+            for name in order:
+                secs, code, out = cpu_run(builds[name])
                 if code is None:
-                    result = None
-                    break
-                times.append(secs)
-                result = (code, out)
-            if result is None:
+                    results[name] = None
+                    continue
+                row["samples"][name].append(secs)
+                results[name] = (code, out)
+        ref = results.get("clang-O0")
+        if "clang-O0" in runnable and ref is None:
+            row["reference"] = "timeout"
+        for name in runnable:
+            if results.get(name) is None:
                 # A run that did not finish has no time and matches nothing.
                 row["seconds"][name] = None
                 row["match"][name] = "timeout"
-                if name == "clang-O0":
-                    row["reference"] = "timeout"
                 continue
-            if name == "clang-O0":
-                ref = result
-            row["seconds"][name] = statistics.median(times)
+            row["seconds"][name] = statistics.median(row["samples"][name])
             # Without a reference there is nothing to compare with: None.
-            row["match"][name] = result == ref if ref is not None else None
+            row["match"][name] = results[name] == ref if ref is not None else None
         rows.append(row)
     return rows
 
