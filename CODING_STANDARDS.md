@@ -40,7 +40,9 @@ defaults. Clippy warnings are treated as errors.
 **Write a failing test first.** Every bug fix starts with a test that
 fails without the fix (a regression test): a unit test, a program under
 `tests/` compared with Clang, or both
-([CONTRIBUTING.md](CONTRIBUTING.md)).
+([CONTRIBUTING.md](CONTRIBUTING.md)). A failure found by fuzzing or
+Csmith is reduced first, and that reduced program becomes the failing
+test ([docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md)).
 
 **STATUS and changelog.** Keep [STATUS.md](STATUS.md) current when
 behaviour changes, and add a line to the "Unreleased" section of

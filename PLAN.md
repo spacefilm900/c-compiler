@@ -64,6 +64,7 @@ The owner approved this revised order on 2026-11-12, and on 2026-11-13, after th
 - Every change must pass existing tests.
 - Bot maintains a living status document (`STATUS.md`).
 - Frequent small commits.
+- Agent practices (systematic debugging, test-first fixes, and verification before claims) are in `AGENTS.md` and `docs/AGENT_WORKFLOW.md`.
 
 ### 5. Milestones
 
