@@ -1,4 +1,4 @@
-"""Unit tests for tools/bench_compile.py, tools/perf_guard.py and tools/perf_scorecard.py."""
+"""Unit tests for tools/bench_compile.py, tools/perf_guard.py, tools/perf_scorecard.py and tools/own_bench.py."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench_compile  # noqa: E402
+import own_bench  # noqa: E402
 import perf_guard  # noqa: E402
 import perf_scorecard  # noqa: E402
 
@@ -135,3 +136,34 @@ class PerfGuardPhaseTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnBenchTest(unittest.TestCase):
+    def test_text_size_reads_the_section_headers(self) -> None:
+        cc = shutil.which("cc")
+        if not cc or sys.platform != "linux":
+            self.skipTest("needs cc on Linux")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "a.c"
+            src.write_text("int f(int x) { return x + 1; }\n"
+                           "__attribute__((section(\".text.hot\"))) int g(void) { return 2; }\n")
+            obj = Path(tmp) / "a.o"
+            import subprocess
+            subprocess.run([cc, "-O0", "-c", str(src), "-o", str(obj)], check=True)
+            size = own_bench.text_size(obj)
+            self.assertGreater(size, 8)
+            (Path(tmp) / "b").write_bytes(b"not elf")
+            with self.assertRaises(ValueError):
+                own_bench.text_size(Path(tmp) / "b")
+
+    def test_markdown_shows_each_level_and_the_size_change(self) -> None:
+        result = {
+            "levels": ["O0", "O1"],
+            "size": {"files": 2, "skipped": [], "text_bytes": {"O0": 1000, "O1": 800}},
+            "speed": [{"program": "harness/x.c",
+                       "seconds": {"own-O0": 2.0, "own-O1": 1.0, "clang-O0": 0.5, "clang-O2": None},
+                       "match": {"own-O0": True, "own-O1": False, "clang-O0": True, "clang-O2": "build failed"}}],
+        }
+        text = own_bench.markdown(result)
+        self.assertIn("| harness/x.c | 2.000 | 1.000 (differs) | 0.500 | failed |", text)
+        self.assertIn("O0 1,000, O1 800 (-20.0%)", text)

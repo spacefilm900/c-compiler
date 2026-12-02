@@ -243,6 +243,11 @@ def main():
             if status not in ("agreement", "invalid"):
                 print(f"SEED {seed} {status}", flush=True)
     print(totals)
+    if args.count and not totals.get("agreement"):
+        # Every program discarded usually means Clang cannot build with
+        # -fsanitize=undefined here, so nothing was compared.
+        print("no program was compared (is -fsanitize=undefined available?)", file=sys.stderr)
+        return 1
     return 1 if set(totals) - {"agreement", "invalid"} else 0
 
 

@@ -160,6 +160,21 @@ class CommandConstructionTests(unittest.TestCase):
         self.assertNotIn("-O2", link)
         self.assertNotIn("--backend=own", camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11"))
 
+    def test_own_o1_builds_at_o1_and_is_its_own_backend(self) -> None:
+        cand = camp.candidate_compile_cmd("cc", "s.c", "s.o", "/inc", "gnu11", "own-O1")
+        self.assertIn("--backend=own", cand)
+        self.assertIn("-O1", cand)
+        self.assertIn("-c", cand)
+        self.assertNotIn("-O1", camp.candidate_compile_cmd("cc", "s.c", "s.o", "/inc", "gnu11", "own"))
+        link = camp.candidate_link_cmd("clang", "s.o", "cand.exe", "O2", "own-O1")
+        self.assertNotIn("-O2", link)
+        self.assertIsNone(camp.parse_args(["--backend", "own-O1"]).opts)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            camp.claim_backend(out, "own")
+            with self.assertRaises(SystemExit):
+                camp.claim_backend(out, "own-O1")
+
     def test_results_of_another_backend_are_neither_reused_nor_counted(self) -> None:
         import json
         with tempfile.TemporaryDirectory() as tmp:
