@@ -14,7 +14,9 @@ evaluates the expression a third time, written with its literals inside
 `main`, which the front end turns into IR operations on constants for the
 own back end's constant folding to compute. The candidate is then built
 with `hcc --backend=own --link` at -O0 (no folding: the instructions
-compute it) and at -O1 (folded at compile time).
+compute it) and at -O1 (folded at compile time). A program this
+compiler's front end rejects is counted as `frontend-rejects` and not
+compared (the LLVM-path run reports those).
 
 Usage: python3 tools/constfold_fuzz.py --count 2000 --jobs 4 --out DIR
                                        [--backend llvm|own]
@@ -194,7 +196,13 @@ def one(seed, args):
 
 
 def own_builds(seed, work, args, ref):
-    """Build t.c with the own back end at -O0 and -O1 and compare."""
+    """Build t.c with the own back end at -O0 and -O1 and compare. A
+    program the front end itself rejects (an initializer Clang accepts
+    but this compiler finds undefined, say) is the LLVM-path fuzzer's
+    concern, not the back end's: it counts as `frontend-rejects`."""
+    code, _, _ = run([args.compiler, "t.c", "-o", "t.ll"], work)
+    if code == 1:
+        return "frontend-rejects"
     for opt in ("-O0", "-O1"):
         code, _, err = run([args.compiler, "--backend=own", opt, "--link", "t.c", "-o", "c", "-lm"], work)
         if code != 0:
@@ -240,7 +248,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for seed, status in pool.map(lambda s: one(s, args), seeds):
             totals[status] = totals.get(status, 0) + 1
-            if status not in ("agreement", "invalid"):
+            if status not in ("agreement", "invalid", "frontend-rejects"):
                 print(f"SEED {seed} {status}", flush=True)
     print(totals)
     if args.count and not totals.get("agreement"):
@@ -248,7 +256,8 @@ def main():
         # -fsanitize=undefined here, so nothing was compared.
         print("no program was compared (is -fsanitize=undefined available?)", file=sys.stderr)
         return 1
-    return 1 if set(totals) - {"agreement", "invalid"} else 0
+    fine = {"agreement", "invalid"} | ({"frontend-rejects"} if args.backend == "own" else set())
+    return 1 if set(totals) - fine else 0
 
 
 if __name__ == "__main__":
