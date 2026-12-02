@@ -30,9 +30,11 @@ SQLite file wastes time and often fixes a symptom.
    python3 tools/reduce/reduce.py big.c --mode miscompile -o small.c
    ```
 
-   If the mismatch is in a later phase, a preprocessed file
-   (`build/hcc -E big.c -o big.i`, then rename to `.c`) often shrinks
-   further. If the mismatch is in the preprocessor itself, reduce the
+   If the mismatch is in a later phase, a preprocessed file often
+   shrinks further. Pass the same `-I` and `-D` flags the original build
+   used, so headers are found and the program does not change
+   (`build/hcc -E -I include -DNAME=1 big.c -o big.i`, then rename to
+   `.c`). If the mismatch is in the preprocessor itself, reduce the
    original source instead: preprocessing with hcc can expand the bug
    away, so both compilers then see the same text. Modes and flags are in
    [tools/reduce/README.md](../tools/reduce/README.md).
