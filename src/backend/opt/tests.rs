@@ -436,6 +436,15 @@ fn mem2reg_leaves_what_it_cannot_promote() {
              %r = load i32, ptr %p\n  ret i32 %r\n}\n",
         ),
         (
+            "a phi would be needed where an indirectbr goes",
+            "@t = global [2 x ptr] [ptr blockaddress(@f, %a), ptr blockaddress(@f, %b)]\n\
+             define i32 @f(i32 %n) {\nentry:\n  %v = alloca i32, align 4\n  store i32 0, ptr %v\n  \
+             br label %a\na:\n  %x = load i32, ptr %v\n  %y = add i32 %x, 1\n  store i32 %y, ptr %v\n  \
+             %c = icmp slt i32 %y, %n\n  %i = zext i1 %c to i64\n  \
+             %p = getelementptr [2 x ptr], ptr @t, i64 0, i64 %i\n  %d = load ptr, ptr %p\n  \
+             indirectbr ptr %d, [label %a, label %b]\nb:\n  %r = load i32, ptr %v\n  ret i32 %r\n}\n",
+        ),
+        (
             "setjmp",
             "declare i32 @setjmp(ptr)\ndefine i32 @f(ptr %b) {\nentry:\n  %v = alloca i32, align 4\n  \
              store i32 1, ptr %v\n  %s = call i32 @setjmp(ptr %b)\n  %r = load i32, ptr %v\n  ret i32 %r\n}\n",

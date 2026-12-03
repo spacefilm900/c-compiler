@@ -149,30 +149,52 @@ pub fn run(func: &mut Function) -> bool {
             }
         }
     }
-    // Place phis: (block, variable) -> the phi's register.
-    let mut phis: HashMap<(usize, usize), VReg> = HashMap::new();
+    // Place phis: the blocks of each variable's phis. A variable that
+    // would need a phi in a block an `indirectbr` reaches stays in memory:
+    // the copies for such phis run before the jump for every possible
+    // destination (as in a computed-goto interpreter loop, whose every
+    // handler would get one), which costs far more than the memory.
+    let computed_target: Vec<bool> = (0..n)
+        .map(|b| {
+            preds[b]
+                .iter()
+                .any(|p| matches!(func.blocks[p.0 as usize].term, Term::IndirectBr { .. }))
+        })
+        .collect();
     let mut new_phis: Vec<Vec<(usize, VReg)>> = vec![Vec::new(); n];
-    for (v, (_, var)) in vars.iter().enumerate() {
+    for (v, (alloca, var)) in vars.iter().enumerate() {
         let mut work: Vec<usize> = (0..n).filter(|&b| stores[v][b] && reachable(b)).collect();
         let mut queued = vec![false; n];
+        let mut placed = vec![false; n];
+        let mut blocks = Vec::new();
         for &b in &work {
             queued[b] = true;
         }
         while let Some(b) = work.pop() {
             for &f in &frontier[b] {
-                if phis.contains_key(&(f, v)) || !live_in[v][f] {
+                if placed[f] || !live_in[v][f] {
                     continue;
                 }
-                let reg = VReg(func.vreg_types.len() as u32);
-                func.vreg_types.push(var.ty.clone());
-                phis.insert((f, v), reg);
-                new_phis[f].push((v, reg));
+                placed[f] = true;
+                blocks.push(f);
                 if !queued[f] {
                     queued[f] = true;
                     work.push(f);
                 }
             }
         }
+        if blocks.iter().any(|&f| computed_target[f]) {
+            index.remove(alloca);
+            continue;
+        }
+        for f in blocks {
+            let reg = VReg(func.vreg_types.len() as u32);
+            func.vreg_types.push(var.ty.clone());
+            new_phis[f].push((v, reg));
+        }
+    }
+    if index.is_empty() {
+        return false;
     }
     // Rename along the dominator tree, depth first.
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
