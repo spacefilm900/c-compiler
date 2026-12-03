@@ -44,7 +44,7 @@ impl Bits {
         self.0[i / 64] |= 1 << (i % 64);
     }
     fn get(&self, i: usize) -> bool {
-        self.0[i / 64] >> (i % 64) & 1 == 1
+        (self.0[i / 64] >> (i % 64)) & 1 == 1
     }
     /// `self |= other`; returns whether `self` changed.
     fn union(&mut self, other: &Bits) -> bool {
@@ -59,7 +59,7 @@ impl Bits {
     fn ones(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(w, &word)| {
             (0..64)
-                .filter(move |bit| word >> bit & 1 == 1)
+                .filter(move |bit| (word >> bit) & 1 == 1)
                 .map(move |bit| w * 64 + bit)
         })
     }
@@ -81,7 +81,10 @@ pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
         return Vec::new();
     }
     let index = |val: &Val| match val {
-        Val::Reg(r) => dense.get(r.0 as usize).copied().filter(|&d| d != usize::MAX),
+        Val::Reg(r) => dense
+            .get(r.0 as usize)
+            .copied()
+            .filter(|&d| d != usize::MAX),
         _ => None,
     };
     let nb = func.blocks.len();

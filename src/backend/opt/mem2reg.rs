@@ -176,8 +176,8 @@ pub fn run(func: &mut Function) -> bool {
     }
     // Rename along the dominator tree, depth first.
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for b in 1..n {
-        if let Some(d) = idom[b] {
+    for (b, d) in idom.iter().enumerate().skip(1) {
+        if let Some(d) = d {
             children[d.0 as usize].push(b);
         }
     }

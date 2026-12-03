@@ -158,6 +158,7 @@ pub fn plan(
             let align = if is_aggregate(ty) { 8 } else { size.min(16) };
             let no_slot = homed(def) || (alloc.is_some() && is_fixed_alloca(&inst.op, index));
             if no_slot {
+                // In a register, or addressed directly.
             } else if local[def.0 as usize] {
                 shared.push((index, def, size, align));
             } else {

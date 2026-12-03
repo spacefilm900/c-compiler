@@ -54,7 +54,10 @@ fn levels_and_pass_lists() {
             ..Passes::NONE
         })
     );
-    assert_eq!(Passes::parse("mem2reg,constfold,dce,regalloc"), Ok(Passes::ALL));
+    assert_eq!(
+        Passes::parse("mem2reg,constfold,dce,regalloc"),
+        Ok(Passes::ALL)
+    );
     assert!(Passes::parse("inline").unwrap_err().contains("unknown"));
     for mixed in ["none,dce", "all,dce", "dce,none", "constfold,all"] {
         assert!(

@@ -91,6 +91,19 @@ pub fn allocate(func: &Function) -> Alloc {
             }
         }
     }
+    // The phis of a block an `indirectbr` reaches are copied before the
+    // jump, whichever destination it takes, so they stay in memory.
+    for block in &func.blocks {
+        if let Term::IndirectBr { dests, .. } = &block.term {
+            for to in dests {
+                for inst in &func.blocks[to.0 as usize].insts {
+                    if let (Op::Phi { .. }, Some(def)) = (&inst.op, inst.def) {
+                        candidate[def.0 as usize] = false;
+                    }
+                }
+            }
+        }
+    }
     let intervals = liveness::intervals(func, &candidate);
     linear::scan(n, intervals, &POOL)
 }

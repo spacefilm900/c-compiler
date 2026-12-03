@@ -11,8 +11,8 @@
 //! there, since an instruction may write its result before it has read
 //! every operand.
 
-use super::liveness::Interval;
 use super::super::isel::Reg;
+use super::liveness::Interval;
 use super::Alloc;
 
 /// Allocate `intervals` (sorted by start) for a function with `n` virtual

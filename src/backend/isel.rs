@@ -240,7 +240,12 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
     };
     let mut gen = Gen {
         func,
-        frame: plan(func, &layout, &info.thread_locals, info.regalloc.then_some(&alloc))?,
+        frame: plan(
+            func,
+            &layout,
+            &info.thread_locals,
+            info.regalloc.then_some(&alloc),
+        )?,
         alloc,
         info,
         layout,
@@ -1040,15 +1045,18 @@ impl Gen<'_> {
     }
 
     /// Copy the values the phis of `targets` take on the edges from
-    /// `from`: into their incoming slots, or for a phi with a home, into
-    /// that register. All the copies run before the terminator, whichever
-    /// edge it takes; a phi with a home is live at the end of each
+    /// `from` into their incoming slots, before the terminator, whichever
+    /// edge it takes. For the phis with a home, return the register moves
+    /// each edge needs: those run on the edge itself, after the branch
+    /// ([`Gen::term`]), since the old value of a phi may still be needed
+    /// on another edge. A phi with a home is live at the end of each
     /// predecessor ([`super::regalloc::liveness`]), so its register holds
     /// nothing else there.
-    fn edges(&mut self, from: BlockId, targets: &[BlockId]) -> Result<(), String> {
+    fn edges(&mut self, from: BlockId, targets: &[BlockId]) -> Result<Vec<EdgeMoves>, String> {
         let mut copies = Vec::new();
-        let mut moves: Vec<(Reg, Ty, Val)> = Vec::new();
+        let mut out = Vec::new();
         for to in targets {
+            let mut moves: Vec<(Reg, Ty, Val)> = Vec::new();
             let block = &self.func.blocks[to.0 as usize];
             for inst in &block.insts {
                 if let (Op::Phi { ty, incoming }, Some(def)) = (&inst.op, inst.def) {
@@ -1063,13 +1071,76 @@ impl Gen<'_> {
                     }
                 }
             }
+            if !moves.is_empty() {
+                out.push((*to, moves));
+            }
         }
         // The slot copies read their sources before any register changes.
         for (ty, val, slot) in copies {
             self.load_any(&ty, &val)?;
             self.store_any(&ty, slot)?;
         }
-        self.parallel_move(moves)
+        Ok(out)
+    }
+
+    /// The label a branch to `to` jumps to: the block's own, or for an
+    /// edge with register moves, a new label whose code (emitted by
+    /// [`Gen::trampolines`]) makes them and then jumps to the block.
+    fn target(
+        &mut self,
+        to: BlockId,
+        moves: &[EdgeMoves],
+        tramps: &mut Vec<(String, BlockId)>,
+    ) -> String {
+        if !moves.iter().any(|(t, _)| *t == to) {
+            return format!("{}{}", self.prefix, to.0);
+        }
+        if let Some((label, _)) = tramps.iter().find(|(_, t)| *t == to) {
+            return label.clone();
+        }
+        let label = self.label();
+        tramps.push((label.clone(), to));
+        label
+    }
+
+    /// Make the register moves of the edge to `to` (if any) and jump
+    /// there. With `tramps` to follow, the jump cannot fall through.
+    fn goto(
+        &mut self,
+        to: BlockId,
+        moves: &[EdgeMoves],
+        tramps: &[(String, BlockId)],
+    ) -> Result<(), String> {
+        if let Some((_, list)) = moves.iter().find(|(t, _)| *t == to) {
+            self.parallel_move(list.clone())?;
+        }
+        if tramps.is_empty() {
+            self.jump(to);
+        } else {
+            self.ins(&format!("jmp {}{}", self.prefix, to.0));
+        }
+        Ok(())
+    }
+
+    /// Emit the code of the edge labels [`Gen::target`] handed out.
+    fn trampolines(
+        &mut self,
+        moves: &[EdgeMoves],
+        tramps: Vec<(String, BlockId)>,
+    ) -> Result<(), String> {
+        let count = tramps.len();
+        for (i, (label, to)) in tramps.into_iter().enumerate() {
+            self.line(&format!("{label}:"));
+            if let Some((_, list)) = moves.iter().find(|(t, _)| *t == to) {
+                self.parallel_move(list.clone())?;
+            }
+            if i + 1 == count {
+                self.jump(to);
+            } else {
+                self.ins(&format!("jmp {}{}", self.prefix, to.0));
+            }
+        }
+        Ok(())
     }
 
     /// Set each register to its value as if all at once: register sources
@@ -1142,7 +1213,8 @@ impl Gen<'_> {
         let mut targets = term.successors();
         targets.sort();
         targets.dedup();
-        self.edges(here, &targets)?;
+        let moves = self.edges(here, &targets)?;
+        let mut tramps = Vec::new();
         match term {
             Term::Ret(value) => {
                 self.ret(value.as_ref())?;
@@ -1150,13 +1222,17 @@ impl Gen<'_> {
                 self.ins("leave");
                 self.ins("ret");
             }
-            Term::Br(to) => self.jump(*to),
+            Term::Br(to) => self.goto(*to, &moves, &tramps)?,
             Term::CondBr(cond, then_to, else_to) => {
                 self.load(&Ty::Int(1), cond, Reg::Ax)?;
                 self.ins("testb $1, %al");
-                let label = format!("{}{}", self.prefix, then_to.0);
-                self.ins(&format!("jne {label}"));
-                self.jump(*else_to);
+                if then_to == else_to {
+                    self.goto(*else_to, &moves, &tramps)?;
+                } else {
+                    let label = self.target(*then_to, &moves, &mut tramps);
+                    self.ins(&format!("jne {label}"));
+                    self.goto(*else_to, &moves, &tramps)?;
+                }
             }
             Term::Switch {
                 ty,
@@ -1171,11 +1247,11 @@ impl Gen<'_> {
                     self.ins("cmpq %rcx, %rax");
                     self.ins(&format!("jne {next}"));
                     self.ins("cmpq %r8, %rdx");
-                    let label = format!("{}{}", self.prefix, to.0);
+                    let label = self.target(*to, &moves, &mut tramps);
                     self.ins(&format!("je {label}"));
                     self.line(&format!("{next}:"));
                 }
-                self.jump(*default);
+                self.goto(*default, &moves, &tramps)?;
             }
             Term::Switch {
                 ty,
@@ -1196,21 +1272,28 @@ impl Gen<'_> {
                         self.ins(&format!("movabsq ${imm}, %rcx"));
                         self.ins("cmpq %rcx, %rax");
                     }
-                    let label = format!("{}{}", self.prefix, to.0);
+                    let label = self.target(*to, &moves, &mut tramps);
                     self.ins(&format!("je {label}"));
                 }
-                self.jump(*default);
+                self.goto(*default, &moves, &tramps)?;
             }
             Term::IndirectBr { addr, .. } => {
-                // The phi copies for every destination are already made.
+                // The phi copies for every destination are already made
+                // (the phis of an `indirectbr` target have no home).
+                if !moves.is_empty() {
+                    return Err("internal error: register moves on an indirectbr edge".into());
+                }
                 self.load(&Ty::Ptr, addr, Reg::Ax)?;
                 self.ins("jmp *%rax");
             }
             Term::Unreachable => self.ins("ud2"),
         }
-        Ok(())
+        self.trampolines(&moves, tramps)
     }
 }
+
+/// The register moves the phis with homes need on the edge to a block.
+type EdgeMoves = (BlockId, Vec<(Reg, Ty, Val)>);
 
 /// The `setcc` / `jcc` condition for an `icmp` predicate.
 pub(super) fn condition(pred: &str) -> Result<&'static str, String> {
