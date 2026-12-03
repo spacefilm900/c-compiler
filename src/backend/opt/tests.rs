@@ -361,3 +361,87 @@ fn a_jump_to_the_next_block_is_left_out_with_dce() {
     assert!(!o1.contains("jmp .LBB0_2"), "{o1}");
     assert!(o1.contains("jne .LBB0_3"), "{o1}");
 }
+
+fn promoted(body: &str) -> String {
+    after(
+        body,
+        Passes {
+            mem2reg: true,
+            ..Passes::NONE
+        },
+    )
+}
+
+#[test]
+fn mem2reg_promotes_locals_with_phis_where_paths_meet() {
+    // if/else assigning a local: one phi at the join, no memory left.
+    let text = promoted(
+        "define i32 @f(i32 %x) {\nentry:\n  %v = alloca i32, align 4\n  \
+         store i32 1, ptr %v\n  %c = icmp sgt i32 %x, 0\n  br i1 %c, label %a, label %b\n\
+         a:\n  store i32 %x, ptr %v\n  br label %j\nb:\n  br label %j\n\
+         j:\n  %r = load i32, ptr %v\n  ret i32 %r\n}\n",
+    );
+    for gone in ["alloca", "load", "store"] {
+        assert!(!text.contains(gone), "{gone} in\n{text}");
+    }
+    assert!(text.contains("phi i32"), "{text}");
+    assert_eq!(text.matches("phi ").count(), 1, "{text}");
+    // A loop counter: one phi in the header; the value after the loop is
+    // that phi.
+    let text = promoted(
+        "define i32 @g(i32 %n) {\nentry:\n  %i = alloca i32, align 4\n  store i32 0, ptr %i\n  \
+         br label %h\nh:\n  %v = load i32, ptr %i\n  %c = icmp slt i32 %v, %n\n  \
+         br i1 %c, label %b, label %d\nb:\n  %w = add i32 %v, 1\n  store i32 %w, ptr %i\n  br label %h\n\
+         d:\n  %r = load i32, ptr %i\n  ret i32 %r\n}\n",
+    );
+    assert_eq!(text.matches("phi i32").count(), 1, "{text}");
+    assert!(!text.contains("alloca"), "{text}");
+}
+
+#[test]
+fn mem2reg_prunes_dead_phis_and_reads_undef_before_a_store() {
+    // The variable is stored in both arms but never read after the join:
+    // no phi (pruned SSA). A load before any store reads undef.
+    let text = promoted(
+        "define i32 @f(i1 %c) {\nentry:\n  %v = alloca i32, align 4\n  %u = load i32, ptr %v\n  \
+         br i1 %c, label %a, label %b\na:\n  store i32 1, ptr %v\n  br label %j\n\
+         b:\n  store i32 2, ptr %v\n  br label %j\nj:\n  ret i32 %u\n}\n",
+    );
+    assert!(!text.contains("phi"), "{text}");
+    assert!(text.contains("ret i32 undef"), "{text}");
+}
+
+#[test]
+fn mem2reg_leaves_what_it_cannot_promote() {
+    for (why, body) in [
+        (
+            "address escapes",
+            "declare void @h(ptr)\ndefine i32 @f() {\nentry:\n  %v = alloca i32, align 4\n  \
+             store i32 1, ptr %v\n  call void @h(ptr %v)\n  %r = load i32, ptr %v\n  ret i32 %r\n}\n",
+        ),
+        (
+            "volatile",
+            "define i32 @f() {\nentry:\n  %v = alloca i32, align 4\n  \
+             store volatile i32 1, ptr %v\n  %r = load i32, ptr %v\n  ret i32 %r\n}\n",
+        ),
+        (
+            "two types",
+            "define i32 @f() {\nentry:\n  %v = alloca i32, align 4\n  \
+             store float 1.0, ptr %v\n  %r = load i32, ptr %v\n  ret i32 %r\n}\n",
+        ),
+        (
+            "an array",
+            "define i32 @f() {\nentry:\n  %v = alloca [2 x i32], align 4\n  \
+             %p = getelementptr inbounds [2 x i32], ptr %v, i64 0, i64 1\n  store i32 1, ptr %p\n  \
+             %r = load i32, ptr %p\n  ret i32 %r\n}\n",
+        ),
+        (
+            "setjmp",
+            "declare i32 @setjmp(ptr)\ndefine i32 @f(ptr %b) {\nentry:\n  %v = alloca i32, align 4\n  \
+             store i32 1, ptr %v\n  %s = call i32 @setjmp(ptr %b)\n  %r = load i32, ptr %v\n  ret i32 %r\n}\n",
+        ),
+    ] {
+        let text = promoted(body);
+        assert!(text.contains("alloca"), "{why}:\n{text}");
+    }
+}

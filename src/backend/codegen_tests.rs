@@ -804,3 +804,44 @@ fn tls_aliases_and_sections_mixing_code_or_tls() {
         "{err}"
     );
 }
+
+#[test]
+fn registers_at_o1() {
+    use super::{compile_with, opt::Passes};
+    let o1 = |body: &str| {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    // hcc's -O0 style: parameters stored to allocas and loaded back. At
+    // -O1 the sum is computed from registers with no memory access but
+    // the saves of the callee-saved registers used.
+    let text = o1("define i32 @add(i32 %a, i32 %b) {\nentry:\n  %pa = alloca i32, align 4\n  \
+         %pb = alloca i32, align 4\n  store i32 %a, ptr %pa\n  store i32 %b, ptr %pb\n  \
+         %x = load i32, ptr %pa\n  %y = load i32, ptr %pb\n  %s = add i32 %x, %y\n  ret i32 %s\n}\n");
+    assert!(text.contains("movl %edi, %ebx\n"), "{text}");
+    assert!(text.contains("addl %ecx, %eax\n"), "{text}");
+    let memory = text
+        .lines()
+        .filter(|l| l.contains("(%rbp)") && !l.contains("%rbx") && !l.contains("%r1"))
+        .count();
+    assert_eq!(memory, 0, "{text}");
+    assert!(
+        text.contains("movq %rbx, -8(%rbp)") && text.contains("movq -8(%rbp), %rbx\n"),
+        "{text}"
+    );
+    // A fixed alloca that stays in memory is addressed directly.
+    let text = o1(
+        "declare void @h(ptr)\ndefine void @f() {\nentry:\n  %v = alloca i32, align 4\n  \
+         call void @h(ptr %v)\n  ret void\n}\n",
+    );
+    assert!(
+        text.contains("leaq -16(%rbp), %rdi") || text.contains("(%rbp), %rdi"),
+        "{text}"
+    );
+    // A loop: the back edge's phi copy runs after the branch, on the edge
+    // itself, through a label of its own.
+    let text = o1("define i32 @g(i32 %n) {\nentry:\n  br label %h\n\
+         h:\n  %i = phi i32 [ 0, %entry ], [ %j, %h ]\n  %j = add i32 %i, 1\n  \
+         %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\nd:\n  ret i32 %i\n}\n");
+    assert!(text.contains("jne .LBB0_x1\n"), "{text}");
+    assert!(text.contains(".LBB0_x1:\n\tmovq "), "{text}");
+}
