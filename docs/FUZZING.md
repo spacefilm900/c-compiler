@@ -120,6 +120,71 @@ pattern, and the bytes after storing every member.
 
     python3 tools/layout_fuzz.py --count 5000 --out /tmp/layout [--gnu]
 
+## Shrinking failures automatically (`--reduce`)
+
+`harness/run_csmith.py`, `tools/csmith_campaign.py`, `tools/constfold_fuzz.py`
+and `tools/layout_fuzz.py` take an optional `--reduce`. When a run records a
+new unexpected failure (a wrong result, an internal error or panic, a
+rejection of valid C, or IR that Clang rejects), the runner shrinks the
+program with `tools/auto_reduce.py` and saves the result next to the
+failure. The failure itself is reported and counted exactly as without the
+flag, and the exit status does not change. Where the result goes:
+
+| Runner | Reduced program |
+| --- | --- |
+| `harness/run_csmith.py --reduce` | `build/reduced/csmith-SEED.reduced.c` (`--reduce-dir`), with the original `csmith-SEED.c` and a `.reduced.json` record |
+| `tools/csmith_campaign.py --reduce` | `OUT/SEED/OPT/reduced.c` and `reduced.json`, and a `reduced` entry in `result.json` |
+| `tools/constfold_fuzz.py`, `tools/layout_fuzz.py` with `--reduce` | `OUT/reduced/SEED.reduced.c`, after the run, from `OUT/fail/SEED.c` |
+
+`build/` is git-ignored. Reduction is for local runs and takes minutes per
+failure; CI never runs it (CI runs only the quick plumbing tests,
+`tools/test_auto_reduce.py`, which need no C-Vise).
+
+The reducer is C-Vise (`apt install cvise`) when it is on `PATH` (or named by
+`$CVISE`), and the in-tree `tools/reduce/reduce.py` otherwise or when C-Vise
+fails. `--reduce-tool cvise|reduce` forces one; `--reduce-time-limit SECONDS`
+(default 900) bounds a reduction. C-Vise keeps what it has by then, and so
+does the in-tree reducer: `reduce.py --time-limit` writes the best result
+so far and exits, with auto_reduce's process-tree kill only as a backstop.
+C-Vise is a black box here: it is run as a program, its source is not read.
+
+Both reducers use the same interestingness test, `reduce.py --check`, whose
+modes follow the classifier of the runner that found the failure:
+
+| Failure | `reduce.py` mode | Interesting when |
+| --- | --- | --- |
+| wrong result | `miscompile` | Clang (the oracle) compiles the file and a sanitizer build of it (`-fsanitize=address,undefined`) reports nothing; this compiler's build differs from Clang's in exit status or standard output |
+| internal error | `ice` | exit status 3, with the same diagnostic text |
+| panic or signal | `crash` | exit 101 or a signal, with the same panic source file |
+| crash while linking IR | `link-crash` | this compiler writes IR; Clang's link of it dies from a signal or a panic |
+| crash when the program is run | `run-crash` | Clang's build runs to completion; this compiler's build runs and dies from a signal |
+| valid C rejected | `reject` | this compiler says `error:` with the same wording, and Clang accepts the file |
+| bad IR | `bad-ir` | this compiler's IR is rejected by Clang with the same wording |
+
+The `reject`, `ice`, `crash`, `link-crash`, `run-crash` and `bad-ir` modes also check the diagnostic
+text of the original failure (up to its first quote or digit, or the Rust
+file of the panic), so a reduction cannot slide into a different bug. A
+`miscompile` reduction can still end on a different wrong-code bug; check the
+result against the original symptom.
+
+The own back end (`--backend own`, on the `own-backend` branch) works in the
+same way: `python3 tools/auto_reduce.py failing.c --mode miscompile --backend
+own` builds each candidate with `--backend=own --link` instead of IR plus
+Clang. `harness/run_csmith.py --reduce` passes its `--backend` option on, so
+once `main` is merged into `own-backend` its Csmith failures reduce the same
+way. `tools/abi_fuzz.py` (two-file cases) and the cargo-fuzz targets are not
+covered; use `reduce.py --mode cmd` with your own predicate for them.
+
+You can also run it on any saved failure:
+
+    python3 tools/auto_reduce.py failing.c --mode miscompile --std gnu11 \
+        --flags '-I tests/external/csmith/src/runtime' \
+        --clang-flags '-I tests/external/csmith/src/runtime' -o small.c
+
+Exit status 2 means the failure did not reproduce with those options (the
+check is run first). `--preprocess` reduces Clang's `-E` output, so the
+result has no `#include` of its own.
+
 ## Results
 
 See `reports/hardening/README.md`.

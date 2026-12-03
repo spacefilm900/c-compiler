@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,16 +16,36 @@ import abi_fuzz  # noqa: E402
 
 def alive(pid: int) -> bool:
     """True while pid runs. A zombie (exited, not yet reaped by whoever
-    adopted it) counts as exited."""
+    adopted it) counts as exited, and so does a process whose /proc entry
+    vanishes while we look: that is a process being torn down or reaped."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        pass  # exists, but belongs to someone else
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        # Without procfs, the kill probe above decides. With it, the entry
+        # vanished, so the process is gone.
+        return not Path("/proc/self").exists()
     except OSError:
-        return True
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+        return True  # no /proc here (or unreadable): the kill probe said it exists
+    return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+
+
+def wait_until_dead(pid: int, deadline: float = 10.0) -> bool:
+    """Poll until pid is gone; True if it went away within the deadline.
+    SIGKILL is delivered asynchronously, so a single check right after the
+    kill can still see the process running."""
+    end = time.monotonic() + deadline
+    while True:
+        if not alive(pid):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.02)
 
 
 def kill_quietly(pid: int) -> None:
@@ -48,11 +69,7 @@ class RunTimeout(unittest.TestCase):
                 self.assertIn(b"timed out", err)
                 self.assertLess(time.monotonic() - started, 10)
                 pid = int(pidfile.read_text())
-                for _ in range(50):
-                    if not alive(pid):
-                        break
-                    time.sleep(0.1)
-                self.assertFalse(alive(pid), "the descendant outlived the timeout")
+                self.assertTrue(wait_until_dead(pid), "the descendant outlived the timeout")
             finally:
                 if pidfile.exists() and pidfile.read_text().strip():
                     kill_quietly(int(pidfile.read_text()))
@@ -113,6 +130,46 @@ class IntOnly(unittest.TestCase):
         finally:
             abi_fuzz.OPTIONS.clear()
             abi_fuzz.OPTIONS.update(saved)
+
+
+class AliveHelper(unittest.TestCase):
+    def test_this_process_is_alive(self):
+        self.assertTrue(alive(os.getpid()))
+
+    def test_a_missing_pid_is_dead(self):
+        self.assertFalse(alive(2**22))
+
+    def test_vanished_proc_entry_is_dead_when_procfs_is_mounted(self):
+        # kill(0) succeeds for our own pid; the stat file is missing, but
+        # /proc/self is still there, so this is a process being torn down.
+        class FakePath:
+            def __init__(self, path):
+                self.path = str(path)
+
+            def read_text(self, *args, **kwargs):
+                raise FileNotFoundError
+
+            def exists(self):
+                return self.path == "/proc/self"
+
+        with mock.patch(f"{__name__}.Path", FakePath):
+            self.assertFalse(alive(os.getpid()))
+
+    def test_without_procfs_the_kill_probe_decides(self):
+        class FakePath:
+            def __init__(self, path):
+                self.path = str(path)
+
+            def read_text(self, *args, **kwargs):
+                raise FileNotFoundError
+
+            def exists(self):
+                return False
+
+        with mock.patch(f"{__name__}.Path", FakePath):
+            self.assertTrue(alive(os.getpid()))
+            self.assertFalse(alive(2**22))
+
 
 if __name__ == "__main__":
     unittest.main()

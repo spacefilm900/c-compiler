@@ -33,6 +33,12 @@ ends as far as an --out directory is concerned.
 Shards use different `--seed-start` / `--count` values and the same
 `--out`. Re-running a range skips seeds that already have a complete
 result. `--summarize DIR` rebuilds SUMMARY.json from the seed tree.
+
+`--reduce` shrinks every candidate-wrong-output, candidate-crash-or-ice,
+candidate-rejects-valid-gnu-c and candidate-bad-ir result as it is found:
+the minimal program is OUT/<seed>/<opt>/reduced.c, with reduced.json beside
+it and a "reduced" entry in result.json (tools/auto_reduce.py: C-Vise if
+installed, else tools/reduce/reduce.py; Clang is the oracle).
 """
 
 from __future__ import annotations
@@ -42,13 +48,17 @@ import hashlib
 import json
 import os
 import resource
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import auto_reduce  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -276,6 +286,9 @@ class CampaignConfig:
     )
     keep_binaries: bool = True
     backend: str = "llvm"
+    reduce: bool = False
+    reduce_tool: str = "auto"
+    reduce_time_limit: float = 900.0
 
 
 def _limit_program(cpu: int) -> None:
@@ -387,6 +400,69 @@ def generate_source(cfg: CampaignConfig, seed: int, seed_dir: Path) -> dict[str,
     return gen
 
 
+def maybe_reduce(
+    cfg: CampaignConfig,
+    source: Path,
+    work: Path,
+    opt: str,
+    status: str,
+    cand_build: dict[str, Any] | None,
+    cand_link: dict[str, Any] | None,
+    cand_run: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """With --reduce, shrink the program of a candidate failure to
+    work/reduced.c (and reduced.json beside it) with tools/auto_reduce.py.
+    Returns the record that goes into result.json, or None."""
+    build_code = cand_build.get("code") if cand_build else None
+    link_code = cand_link.get("code") if cand_link else None
+    if status == "candidate-bad-ir":
+        step = cand_link
+    elif status == "candidate-crash-or-ice" and build_code == 0:
+        step = cand_run if link_code in (0, None) else cand_link
+    else:
+        step = cand_build
+    picked = auto_reduce.mode_from_status(
+        status,
+        build_code,
+        str(step.get("stderr", "")) if step else "",
+        link_code=link_code,
+        run_code=cand_run.get("code") if cand_run else None,
+    )
+    if picked is None:
+        return None
+    mode, message = picked
+    include = f"-I {shlex.quote(cfg.csmith_include)}" if cfg.csmith_include else ""
+    own = cfg.backend.startswith("own")
+    # `own-O1` builds the candidate at -O1; the level goes to our compiler
+    # only (Clang's reference keeps `opt`).
+    flags = (include + " -O1").strip() if cfg.backend == "own-O1" else include
+    result = auto_reduce.reduce_failure(
+        source,
+        work,
+        "candidate",
+        mode,
+        backend="own" if own else "llvm",
+        opt=opt.lstrip("-"),
+        std="c11" if cfg.mode == "strict" else "gnu11",
+        compiler=cfg.compiler,
+        clang=cfg.clang,
+        flags=flags,
+        clang_flags=include,
+        message=message,
+        tool=cfg.reduce_tool,
+        time_limit=cfg.reduce_time_limit,
+    )
+    if result is None:
+        return None
+    final = work / "reduced.c"
+    shutil.move(result.output, final)
+    Path(result.output).with_suffix(".json").unlink(missing_ok=True)
+    info = asdict(result)
+    info["output"] = str(final)
+    write_json(work / "reduced.json", info)
+    return info
+
+
 def run_one_opt(
     cfg: CampaignConfig, seed: int, seed_dir: Path, opt: str
 ) -> dict[str, Any]:
@@ -474,6 +550,8 @@ def run_one_opt(
             },
         },
     }
+    if cfg.reduce:
+        rec["reduced"] = maybe_reduce(cfg, source, work, opt, status, cand_build, cand_link, cand_run)
     write_json(work / "result.json", rec)
     if not cfg.keep_binaries:
         for path in (gcc_exe, clang_exe, cand_exe):
@@ -729,6 +807,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--gcc", default="gcc")
     p.add_argument("--clang", default="clang")
     p.add_argument("--csmith-include", default=str(DEFAULT_INCLUDE))
+    auto_reduce.add_reduce_options(p, with_dir=False)
     p.add_argument("--seed-start", type=int, default=1)
     p.add_argument("--count", type=int, default=100)
     p.add_argument(
@@ -807,6 +886,9 @@ def main(argv: list[str] | None = None) -> int:
         csmith_options=csmith_options,
         keep_binaries=not args.discard_binaries,
         backend=args.backend,
+        reduce=args.reduce,
+        reduce_tool=args.reduce_tool,
+        reduce_time_limit=args.reduce_time_limit,
     )
     summary = run_campaign(cfg)
     print(
