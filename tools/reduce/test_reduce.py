@@ -369,6 +369,10 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.main("--mode", "ice", "--compiler", missing), 2)
         self.assertEqual(self.main("--mode", "accept", "--compiler", sys.executable,
                                    "--clang", missing), 2)
+        self.assertEqual(self.main("--mode", "link-crash", "--compiler", sys.executable,
+                                   "--clang", missing), 2)
+        self.assertEqual(self.main("--mode", "run-crash", "--compiler", sys.executable,
+                                   "--clang", missing), 2)
 
     @unittest.skipUnless(shutil.which(os.environ.get("CLANG", "clang")), "needs clang")
     def test_a_sanitizer_report_rejects_the_candidate(self):
@@ -534,6 +538,23 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.main("--mode", "run-crash", "--compiler", str(fake),
                                    "--backend", "own", "--passes", "lines"), 0)
         self.assertIn("table[i]", self.output.read_text().replace(" ", ""))
+
+    def test_run_crash_rejects_a_reference_that_dies_from_a_signal(self):
+        # Both the reference and our build die from SIGSEGV: that is a
+        # crashing program, not a compiler run-time crash.
+        crashing = '''\
+            import os, stat, sys
+            args = sys.argv[1:]
+            out = args[args.index("-o") + 1]
+            with open(out, "w") as f:
+                f.write("#!/bin/sh\\nkill -SEGV $$\\n")
+            os.chmod(out, os.stat(out).st_mode | stat.S_IEXEC)
+            '''
+        fake = write_script(self.dir, "owncc", crashing)
+        clang = write_script(self.dir, "fakeclang", crashing)
+        self.assertEqual(self.main("--mode", "run-crash", "--compiler", str(fake),
+                                   "--clang", str(clang), "--backend", "own"), 2)
+        self.assertFalse(self.output.exists())
 
     def test_backend_own_does_not_apply_to_link_crash(self):
         with self.assertRaises(SystemExit):

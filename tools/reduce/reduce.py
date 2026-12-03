@@ -800,7 +800,12 @@ class Runner:
                                  *self.clang_flags, str(path), "-o", str(ref), "-lm"])
         if status != 0:
             return False
-        if self.program_result(ref) is None:
+        # A reference that dies from a signal is a crashing program, not a
+        # completed run. program_result returns a tuple for that case, so a
+        # None check alone would still treat it as interesting if our build
+        # also dies from a signal. A normal nonzero exit is fine.
+        expected = self.program_result(ref)
+        if expected is None or expected[0] < 0:
             return False
         status, _, out = self.build_ours(path)
         if status != 0:
@@ -957,7 +962,8 @@ def missing_tools(args):
     needed = []
     if args.mode != "cmd":
         needed.append(args.compiler)
-    if args.mode in ("miscompile", "reject", "accept", "bad-ir") or args.clang_valid:
+    if args.mode in ("miscompile", "reject", "accept", "bad-ir",
+                     "link-crash", "run-crash") or args.clang_valid:
         needed.append(args.clang)
     return [tool for tool in needed if not (shutil.which(tool) or (
         Path(tool).is_file() and os.access(tool, os.X_OK)))]
