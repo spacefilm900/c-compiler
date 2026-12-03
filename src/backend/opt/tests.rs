@@ -50,10 +50,11 @@ fn levels_and_pass_lists() {
         Passes::parse("dce"),
         Ok(Passes {
             constfold: false,
-            dce: true
+            dce: true,
+            ..Passes::NONE
         })
     );
-    assert_eq!(Passes::parse("constfold,dce"), Ok(Passes::ALL));
+    assert_eq!(Passes::parse("mem2reg,constfold,dce,regalloc"), Ok(Passes::ALL));
     assert!(Passes::parse("inline").unwrap_err().contains("unknown"));
     for mixed in ["none,dce", "all,dce", "dce,none", "constfold,all"] {
         assert!(
@@ -255,6 +256,7 @@ fn unused_pure_instructions_go_and_side_effects_stay() {
         Passes {
             constfold: false,
             dce: true,
+            ..Passes::NONE
         },
     );
     for gone in ["alloca", " add ", " mul ", "sdiv i32 %r1, 4", "load i32,"] {
@@ -306,6 +308,7 @@ fn each_pass_can_run_alone() {
         Passes {
             constfold: true,
             dce: false,
+            ..Passes::NONE
         },
     );
     assert!(fold_only.contains("ret i32 3"), "{fold_only}");
@@ -315,6 +318,7 @@ fn each_pass_can_run_alone() {
         Passes {
             constfold: false,
             dce: true,
+            ..Passes::NONE
         },
     );
     assert!(dce_only.contains("add i32 1, 2"), "{dce_only}");

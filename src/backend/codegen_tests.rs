@@ -486,7 +486,8 @@ mod driver {
             passes(&[&s[..], &["-O0", "--own-passes=constfold"]].concat()),
             Passes {
                 constfold: true,
-                dce: false
+                dce: false,
+                ..Passes::NONE
             }
         );
         assert_eq!(
