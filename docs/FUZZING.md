@@ -170,9 +170,11 @@ result against the original symptom.
 The own back end (`--backend own`, on the `own-backend` branch) works in the
 same way: `python3 tools/auto_reduce.py failing.c --mode miscompile --backend
 own` builds each candidate with `--backend=own --link` instead of IR plus
-Clang. `harness/run_csmith.py --reduce` passes its `--backend` option on, so
-once `main` is merged into `own-backend` its Csmith failures reduce the same
-way. `tools/abi_fuzz.py` (two-file cases) and the cargo-fuzz targets are not
+Clang. `harness/run_csmith.py --reduce` and `tools/csmith_campaign.py` pass
+`--backend own` on, and `-O1` to the own back end when that was the level that
+failed, so their Csmith failures reduce the same way. Check a reduction of an
+`-O1` failure at `-O0` too: if it still fails there, the bug is older than M8's
+register work. `tools/abi_fuzz.py` (two-file cases) and the cargo-fuzz targets are not
 covered; use `reduce.py --mode cmd` with your own predicate for them.
 
 You can also run it on any saved failure:

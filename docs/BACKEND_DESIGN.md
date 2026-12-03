@@ -197,6 +197,13 @@ add:
 
 The baseline output for the same function stores both arguments to the stack, reloads them, adds, stores and reloads the result: sixteen instructions. Both versions were written by hand as illustrations and checked with the GNU assembler and a test program (`add(40, 2)` prints 42).
 
+**M8 as built.** The code is `src/backend/opt/mem2reg.rs`, `src/backend/regalloc/` (liveness and linear scan) and `src/backend/edges.rs` (phi moves). Where it differs from the sketch above:
+- Promotion follows Cytron et al. in pruned form: `phi`s go only where the variable is live on entry, using Cooper, Harvey and Kennedy's dominators and frontiers. A load that no store reaches reads `undef`.
+- Allocation is Poletto and Sarkar's linear scan over `%rbx` and `%r12`-`%r15` only, one interval per value. Because no instruction pattern uses those registers and every callee preserves them, a call needs no saves. `%rax`, `%rcx`, `%rdx` and the argument registers stay scratch, so a spilled value or an unpromoted one works as at `-O0`. A `float` or `double` lives in a general register and moves to `%xmm` with `movd`/`movq` when used.
+- A `phi` with a register is written on the edge, after the branch, as one parallel move (`%rax` breaks cycles). Writing it at the end of the predecessor loses a value the other successor still needs (the lost-copy problem, gcc torture `ieee/20001122-1.c`).
+- A variable that would need a `phi` in a block an `indirectbr` can reach stays in memory. Without this rule, Lua's computed-goto interpreter loop was six times slower at `-O1` than at `-O0`.
+- Not done: spilling around calls with caller-saved registers, live-range splitting, coalescing, and register-to-register moves that skip identity copies. Allocating more registers (the caller-saved ones) is the obvious next step if speed matters.
+
 ## 12. Assembler syntax, linking and the driver flag
 
 - **Syntax.** AT&T syntax for the GNU assembler (`as`, from GNU Binutils): `op source, destination`, registers prefixed `%`, immediates `$`, size suffixes on instructions. Local labels use the `.L` prefix so they do not become symbols. Each function is introduced by `.text`, `.globl` (unless internal), `.p2align 4`, `.type f, @function`, and closed by `.size f, .-f`.
