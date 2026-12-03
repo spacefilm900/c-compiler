@@ -838,10 +838,18 @@ fn registers_at_o1() {
         "{text}"
     );
     // A loop: the back edge's phi copy runs after the branch, on the edge
-    // itself, through a label of its own.
+    // itself.
     let text = o1("define i32 @g(i32 %n) {\nentry:\n  br label %h\n\
          h:\n  %i = phi i32 [ 0, %entry ], [ %j, %h ]\n  %j = add i32 %i, 1\n  \
          %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\nd:\n  ret i32 %i\n}\n");
+    assert!(text.contains("je .LBB0_2\n\tmovq "), "{text}");
+    assert!(text.contains("\tjmp .LBB0_1\n"), "{text}");
+    // With moves on both edges, the taken edge gets a label of its own.
+    let text = o1("define i32 @k(i32 %n) {\nentry:\n  %z = icmp eq i32 %n, 0\n  \
+         br i1 %z, label %d, label %h\n\
+         h:\n  %i = phi i32 [ 0, %entry ], [ %j, %h ]\n  %j = add i32 %i, 1\n  \
+         %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\n\
+         d:\n  %r = phi i32 [ 0, %entry ], [ %j, %h ]\n  ret i32 %r\n}\n");
     assert!(text.contains("jne .LBB0_x1\n"), "{text}");
     assert!(text.contains(".LBB0_x1:\n\tmovq "), "{text}");
 }

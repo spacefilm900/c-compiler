@@ -1226,8 +1226,14 @@ impl Gen<'_> {
             Term::CondBr(cond, then_to, else_to) => {
                 self.load(&Ty::Int(1), cond, Reg::Ax)?;
                 self.ins("testb $1, %al");
+                let has = |to: &BlockId| moves.iter().any(|(t, _)| t == to);
                 if then_to == else_to {
                     self.goto(*else_to, &moves, &tramps)?;
+                } else if has(then_to) && !has(else_to) {
+                    // Branch away on false and make the moves inline: a
+                    // loop's back edge then costs one jump.
+                    self.ins(&format!("je {}{}", self.prefix, else_to.0));
+                    self.goto(*then_to, &moves, &tramps)?;
                 } else {
                     let label = self.target(*then_to, &moves, &mut tramps);
                     self.ins(&format!("jne {label}"));
