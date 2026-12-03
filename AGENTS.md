@@ -41,8 +41,9 @@ fail for the expected reason, then write the fix. That test is usually a
 program `tests/NNN_*.c` (next free number) that
 `python3 harness/run_tests.py` compares with Clang, or a unit test beside
 the code. A failure found by Csmith, YARPGen, cargo-fuzz or a large
-program is reduced first with `tools/reduce/reduce.py`; the reduced
-program then becomes that failing test. Docs-only work, comments, and
+program is reduced first with `tools/reduce/reduce.py` (or by `--reduce` on
+the fuzzer or `tools/auto_reduce.py`, which uses C-Vise when installed); the
+reduced program then becomes that failing test. Docs-only work, comments, and
 refactors that must keep output byte-identical do not need a new failing
 test, but they do need the verification gates below.
 

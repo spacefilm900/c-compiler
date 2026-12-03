@@ -17,6 +17,8 @@ python3 tools/reduce/reduce.py INPUT.c --mode MODE [options] [-o OUT.c]
 |---|---|
 | `ice` | this compiler exits with status 3 (internal compiler error); `--message` must appear in its stderr |
 | `crash` | this compiler panics (exit 101) or dies from a signal; `--message` filters stderr |
+| `link-crash` | this compiler writes IR; Clang's link of that IR (`-lm`, the same command as the Csmith campaign) dies from a signal or a panic; `--message` filters that stderr |
+| `run-crash` | Clang builds and runs the program to completion; this compiler's build (IR linked by Clang, or `--backend own`) runs and dies from a signal |
 | `miscompile` | Clang builds and runs the program, this compiler's build (IR linked by Clang) gives a different exit status or stdout. The reference must have none of the warnings in `UB_WARNINGS` and must give the same result under `-fsanitize=address,undefined` (Clang, or GCC if Clang has no sanitizer runtime; `--ub-cc`, `--no-ub-check`). The sanitized run is rejected when a sanitizer reports anything: its exit status is set to 86 through `ASAN_OPTIONS` / `UBSAN_OPTIONS`, and its stderr is searched for sanitizer reports |
 | `reject` | this compiler reports an error (exit 1) and Clang accepts the file (`-fsyntax-only`, plus `-pedantic-errors` for `-std=c11`); `--message` filters our stderr |
 | `accept` | this compiler accepts the file and Clang rejects it; `--message` filters Clang's stderr |
@@ -26,7 +28,7 @@ python3 tools/reduce/reduce.py INPUT.c --mode MODE [options] [-o OUT.c]
 Commands in `cmd` mode run in a scratch directory, so give a script by absolute path. An exported variable keeps a path with spaces in one word: `export CHECK="$PWD/check.sh"`, then `--cmd '"$CHECK" {}'`.
 
 `--clang-valid` additionally requires Clang to accept every candidate in
-the `ice`, `crash` and `cmd` modes, so the result stays valid C.
+the `ice`, `crash`, `link-crash`, `run-crash` and `cmd` modes, so the result stays valid C.
 `--std gnu11` selects GNU C for both compilers; `--flags` and
 `--clang-flags` pass more options; the input's directory is on the include
 path of both.
@@ -53,7 +55,19 @@ the process group is killed as soon as one passes the limit. A candidate
 that times out or passes a limit is not interesting, and so is one whose command
 cannot be started; a missing compiler is reported before reducing. Every
 candidate's result is cached by its SHA-256, so nothing is tested twice.
-`--max-tests` caps the work.
+`--max-tests` caps the work. `--time-limit` stops the reduction at that
+deadline and writes the best result so far (exit 0). `tools/auto_reduce.py`
+passes a limit a little under its own `--time-limit`, and keeps a wrapper
+kill only as a backstop, so a timeout still keeps a partial result (as
+C-Vise does).
+
+`--check` tests the input once, writes nothing, and exits 0 when it is
+interesting and 1 when it is not. `--backend own` builds candidates with the
+own back end (`--backend=own --link`) in the `ice`, `crash`, `reject`,
+`miscompile` and `run-crash` modes. `--opt O2` and `--ref-opt` set the optimisation level of
+Clang's link of our IR and of its reference (`miscompile`, `bad-ir`, `link-crash`, `run-crash`).
+`tools/auto_reduce.py` uses these to run this predicate under C-Vise and to
+reduce the failures of the fuzzers; see `docs/FUZZING.md`.
 
 ## Demo
 

@@ -17,6 +17,14 @@ harness/csmith_known_failures.txt lists seeds that still fail, with a
 reason category. An unlisted failure fails the run. A listed seed that
 passes fails the run. A compiler panic fails the run even when listed.
 
+`--reduce` shrinks each new unexpected failure (a mismatch, a rejection, an
+internal error or panic, IR that Clang rejects) to a minimal program in
+build/reduced/ (`--reduce-dir`), with C-Vise when installed and
+tools/reduce/reduce.py otherwise (tools/auto_reduce.py). The interestingness
+test is the classifier above, plus a sanitizer build of the reference, so
+the reduction stays valid C. It is for local runs, not CI, and does not
+change the exit status.
+
 Env: CC_UNDER_TEST, CLANG, CSMITH, CSMITH_INCLUDE, CSMITH_RUN_TIMEOUT.
 """
 
@@ -25,6 +33,7 @@ from __future__ import annotations
 import argparse
 import os
 import resource
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -231,6 +240,28 @@ def one_seed(seed: str, work: Path) -> tuple[str, str]:
     return "pass", ""
 
 
+def maybe_reduce(args, auto_reduce, reduce_dir: Path, backend: str, work: Path, seed: str,
+                 detail: str) -> None:
+    """With --reduce, shrink the failing program of `seed` (work/<seed>.c) to
+    reduce_dir/csmith-<seed>.reduced.c, keeping the original beside it."""
+    if not args.reduce:
+        return
+    picked = auto_reduce.mode_from_detail(detail)
+    if picked is None:
+        print(f"REDUCE {seed}: nothing to reduce for this kind of failure", flush=True)
+        return
+    mode, message = picked
+    src = work / f"{seed}.c"
+    reduce_dir.mkdir(parents=True, exist_ok=True)
+    kept = reduce_dir / f"csmith-{seed}.c"
+    kept.write_bytes(src.read_bytes())
+    include = f"-I {shlex.quote(str(INCLUDE))}"
+    auto_reduce.reduce_failure(
+        kept, reduce_dir, f"csmith-{seed}", mode, backend=backend, std="gnu11",
+        compiler=str(COMPILER), clang=CLANG, flags=include, clang_flags=include,
+        message=message, tool=args.reduce_tool, time_limit=args.reduce_time_limit)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run a fixed Csmith differential batch.")
     parser.add_argument(
@@ -244,6 +275,10 @@ def main() -> int:
         type=Path,
         help="write failing seeds as a known-failure list and exit 0",
     )
+    sys.path.insert(0, str(ROOT / "tools"))
+    import auto_reduce
+
+    auto_reduce.add_reduce_options(parser, "build/reduced")
     args = parser.parse_args()
     if not COMPILER.is_file():
         sys.exit(f"compiler not found: {COMPILER}")
@@ -254,6 +289,8 @@ def main() -> int:
 
     seeds = [str(n) for n in range(1, args.count + 1)] if args.count else load_seeds(SEEDS_PATH)
     known = {} if args.record else load_known(KNOWN_PATH)
+    reduce_dir = ROOT / args.reduce_dir if args.reduce_dir and not args.reduce_dir.is_absolute() else args.reduce_dir
+    backend = getattr(args, "backend", "llvm")
     passed = 0
     known_fail = 0
     problems: list[str] = []
@@ -272,6 +309,7 @@ def main() -> int:
             elif status == "panic":
                 problems.append(f"panic {seed}: {detail}")
                 print(f"PANIC {seed}: {detail}")
+                maybe_reduce(args, auto_reduce, reduce_dir, backend, work, seed, detail)
             elif seed in known:
                 known_fail += 1
                 print(f"KNOWN {seed} {known[seed]}")
@@ -281,6 +319,7 @@ def main() -> int:
             else:
                 problems.append(f"fail {seed} {reason}: {detail}")
                 print(f"FAIL {seed} {reason}: {detail}")
+                maybe_reduce(args, auto_reduce, reduce_dir, backend, work, seed, detail)
 
     if args.record:
         lines = [

@@ -25,6 +25,12 @@ A candidate is interesting when a predicate holds. Built-in predicates
               status 3); with --message, its stderr contains that text
   crash       this compiler panics (exit 101) or is killed by a signal;
               --message filters stderr as for ice
+  link-crash  this compiler writes IR; Clang's link of that IR (-lm, the
+              same command as the Csmith campaign) dies from a signal or
+              a panic; --message filters that stderr
+  run-crash   Clang compiles and runs the file to completion; this
+              compiler's build (IR linked by Clang, or --backend own)
+              runs and dies from a signal
   miscompile  Clang compiles and runs the file; this compiler compiles it,
               Clang links the IR, and the program's exit status or stdout
               differs from Clang's. The reference must compile without the
@@ -45,15 +51,26 @@ A candidate is interesting when a predicate holds. Built-in predicates
               otherwise the path is appended. The path is also in
               $REDUCE_FILE
 
---clang-valid adds a condition to ice, crash and cmd: Clang must accept the
-candidate as well, so the result stays a valid C program.
+--clang-valid adds a condition to ice, crash, link-crash, run-crash and cmd:
+Clang must accept the candidate as well, so the result stays a valid C program.
+
+--backend own builds the candidate with the own back end (`--backend=own
+--link`, PLAN.md step 18) instead of IR plus Clang, in the ice, crash,
+reject, miscompile and run-crash modes; bad-ir and link-crash are about
+LLVM IR and need the default --backend llvm. --opt O2 makes Clang's link of our IR, and its reference (unless --ref-opt
+says otherwise), use -O2 (miscompile, bad-ir, link-crash and run-crash). --check tests the input once, writes nothing,
+and exits 0 when it is interesting, 1 when it is not: that is the
+interestingness test tools/auto_reduce.py hands to C-Vise.
 
 Every command has a time limit (--timeout), runs in its own process group
 (killed with all its descendants when the time is up), and may write at
 most --output-limit bytes to stdout or stderr and files of at most
 --file-limit bytes (lowered to the inherited hard `ulimit -f` if that is
 smaller); a candidate that exceeds any of these is not interesting. Results are cached by the SHA-256 of the candidate text,
-so no candidate is tested twice. The input file is never modified; the
+so no candidate is tested twice. --max-tests caps how many candidates are
+tested. --time-limit stops the reduction at that deadline and writes the
+best result so far (exit 0), so a wrapper can bound a run without
+discarding progress. The input file is never modified; the
 result goes to -o (default INPUT.reduced.c).
 
 Usage:
@@ -63,7 +80,8 @@ Usage:
   python3 tools/reduce/reduce.py INPUT.c --mode cmd --cmd '"$CHECK" {}'
 Exit status: 0 when a result was written, 2 when the input itself is not
 interesting, on a usage error, when a needed compiler is missing, or when
-the inherited file-size limit is below --output-limit.
+the inherited file-size limit is below --output-limit. With --check: 0
+interesting, 1 not interesting, 2 as above.
 """
 import argparse
 import hashlib
@@ -371,19 +389,34 @@ def inner_units(tokens, open_index, close_index, pairs):
 class Reducer:
     """Applies the passes to `text` with `predicate(text) -> bool`."""
 
-    def __init__(self, predicate, log=None, max_tests=None):
+    def __init__(self, predicate, log=None, max_tests=None, time_limit=None):
         self.predicate = predicate
         self.cache = {}
         self.tests = 0
         self.hits = 0
         self.log = log or (lambda message: None)
         self.max_tests = max_tests
+        self.time_limit = time_limit
+        self.deadline = None
+        self.timed_out = False
+
+    def past_deadline(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            if not self.timed_out:
+                self.timed_out = True
+                self.log("stopped at --time-limit; writing the best result so far")
+            return True
+        return False
 
     def interesting(self, text):
         key = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
         if key in self.cache:
             self.hits += 1
             return self.cache[key]
+        # The first test is the original input and always runs, even if the
+        # deadline is already 0, so a timed-out run can still write it.
+        if self.tests > 0 and self.past_deadline():
+            return False
         if self.max_tests is not None and self.tests >= self.max_tests:
             return False
         self.tests += 1
@@ -392,16 +425,22 @@ class Reducer:
         return result
 
     def reduce(self, text, passes=("lines", "decls", "blocks", "tokens"), max_rounds=20):
+        if self.time_limit is not None:
+            self.deadline = time.monotonic() + self.time_limit
         if not self.interesting(text):
             raise ValueError("the input is not interesting")
         for round_number in range(1, max_rounds + 1):
+            if self.past_deadline():
+                break
             before = text
             for name in passes:
+                if self.past_deadline():
+                    break
                 size = len(text)
                 text = getattr(self, "pass_" + name)(text)
                 self.log(f"round {round_number} {name}: {size} -> {len(text)} bytes, "
                          f"{count_lines(text)} lines, {self.tests} tests")
-            if text == before:
+            if text == before or self.timed_out:
                 break
         return text
 
@@ -483,6 +522,28 @@ def kill_group(proc):
     except (ProcessLookupError, PermissionError):
         pass
     proc.wait()
+
+
+def _pdeathsig_kill(parent_pid):
+    """In a child process: die if the parent is gone (Linux). Combined with
+    auto_reduce.py killing a reducer, this stops a candidate that started
+    its own session from running on after the reducer is stopped.
+
+    `parent_pid` is the reducer's PID, captured before the fork. Comparing
+    getppid() to 1 would be wrong if this reducer itself is PID 1 (a
+    container without an init, or a PID namespace): every child would see
+    ppid 1 while the reducer is still alive, and exit immediately.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        # PR_SET_PDEATHSIG = 1
+        if libc.prctl(1, signal.SIGKILL) != 0:
+            return
+        if os.getppid() != parent_pid:
+            os._exit(1)
+    except (OSError, AttributeError):
+        return
 
 
 # A sanitizer that finds an error exits with this status (set through the
@@ -569,9 +630,14 @@ class Runner:
         self.clang_valid = args.clang_valid
         self.cmd = args.cmd
         self.mode = args.mode
+        self.backend = args.backend
+        self.opt = "-" + args.opt
+        self.ref_opt = "-" + (args.ref_opt or args.opt)
         self.include = [f"-I{Path(args.input).resolve().parent}"]
         self.scratch = tempfile.mkdtemp(prefix="reduce-")
         self.count = 0
+        # Captured before any fork, for _pdeathsig_kill in limit_files.
+        self.pid = os.getpid()
 
     def pick_ub_cc(self, log):
         """Choose the sanitizer compiler: --ub-cc, or the first of Clang and
@@ -605,7 +671,8 @@ class Runner:
         pipes, so memory stays bounded, and their sizes are checked while
         the command runs. The command gets its own process group, which is
         killed when it stops for any of these reasons, so no descendant
-        outlives it."""
+        outlives it. On Linux it also asks to be killed if this reducer
+        dies, so a parent that is stopped mid-run does not leave it behind."""
         out_path = Path(self.scratch) / "stdout.txt"
         err_path = Path(self.scratch) / "stderr.txt"
         with open(out_path, "wb") as out_file, open(err_path, "wb") as err_file:
@@ -628,8 +695,10 @@ class Runner:
 
     def limit_files(self):
         """Runs in the command's process before exec: the soft
-        RLIMIT_FSIZE from file_size_limit (the hard limit is unchanged)."""
+        RLIMIT_FSIZE from file_size_limit (the hard limit is unchanged),
+        and on Linux a request to die if this reducer has already exited."""
         resource.setrlimit(resource.RLIMIT_FSIZE, self.file_limits)
+        _pdeathsig_kill(self.pid)
 
     def wait_within_limits(self, proc, files):
         """The exit status of `proc`, or None once it passes --timeout or
@@ -661,6 +730,17 @@ class Runner:
         return self.run([self.compiler, f"-std={self.std}", *self.include, *self.flags,
                          str(path), *extra])
 
+    def build_ours(self, path, suffix=".ll"):
+        """Build `path` with this compiler: (status, stderr, output path). The
+        output is LLVM IR by default, or an executable with --backend own."""
+        if self.backend == "own":
+            exe = path.with_suffix(".own")
+            status, _, err = self.ours(path, "--backend=own", "--link", "-o", str(exe))
+            return status, err, exe
+        out = path.with_suffix(suffix)
+        status, _, err = self.ours(path, "-o", str(out))
+        return status, err, out
+
     def clang_syntax(self, path, pedantic):
         argv = [self.clang, f"-std={self.std}", "-fsyntax-only", *self.include,
                 *self.clang_flags, str(path)]
@@ -683,18 +763,65 @@ class Runner:
         return not self.clang_valid or self.clang_syntax(path, pedantic=False)[0] == 0
 
     def mode_ice(self, path):
-        status, _, err = self.ours(path, "-o", str(path.with_suffix(".ll")))
+        status, err, _ = self.build_ours(path)
         return status == 3 and self.message_in(err) and self.valid_for_clang(path)
 
     def mode_crash(self, path):
-        status, _, err = self.ours(path, "-o", str(path.with_suffix(".ll")))
+        status, err, _ = self.build_ours(path)
         # A signal or a Rust panic (101). (SIGXFSZ, from --file-limit, is
         # already None.)
         crashed = status is not None and (status < 0 or status == 101)
         return crashed and self.message_in(err) and self.valid_for_clang(path)
 
+    def _status_is_signal_or_panic(self, status, err):
+        if status is not None and status < 0:
+            return True
+        if status == 101 or b"panicked at" in err.lower():
+            return True
+        return False
+
+    def mode_link_crash(self, path):
+        """The compile succeeded; linking the IR (the same command the
+        Csmith campaign uses) died from a signal or a panic."""
+        status, err, out = self.build_ours(path)
+        if status != 0:
+            return False
+        exe = path.with_suffix(".ours")
+        status, _, err = self.run([self.clang, self.opt, "-w", str(out), "-o", str(exe), "-lm"])
+        return (self._status_is_signal_or_panic(status, err) and self.message_in(err)
+                and self.valid_for_clang(path))
+
+    def mode_run_crash(self, path):
+        """Clang builds and runs the file to completion; this compiler's
+        build (IR linked by Clang, or --backend own) runs and dies from a
+        signal. That matches a campaign candidate-crash-or-ice at run time."""
+        ref = path.with_suffix(".ref")
+        status, _, _ = self.run([self.clang, f"-std={self.std}", self.ref_opt, *self.include,
+                                 *self.clang_flags, str(path), "-o", str(ref), "-lm"])
+        if status != 0:
+            return False
+        # A reference that dies from a signal is a crashing program, not a
+        # completed run. program_result returns a tuple for that case, so a
+        # None check alone would still treat it as interesting if our build
+        # also dies from a signal. A normal nonzero exit is fine.
+        expected = self.program_result(ref)
+        if expected is None or expected[0] < 0:
+            return False
+        status, _, out = self.build_ours(path)
+        if status != 0:
+            return False
+        exe = out
+        if self.backend != "own":
+            exe = path.with_suffix(".ours")
+            status, _, _ = self.run([self.clang, self.opt, "-w", str(out), "-o", str(exe), "-lm"])
+            if status != 0:
+                return False
+        status, _, err = self.run([str(exe)])
+        return (status is not None and status < 0 and self.message_in(err)
+                and self.valid_for_clang(path))
+
     def mode_reject(self, path):
-        status, _, err = self.ours(path, "-o", str(path.with_suffix(".ll")))
+        status, err, _ = self.build_ours(path)
         if status != 1 or not self.message_in(err):
             return False
         return self.clang_syntax(path, pedantic=True)[0] == 0
@@ -711,7 +838,7 @@ class Runner:
         status, _, _ = self.ours(path, "-o", str(ll))
         if status != 0:
             return False
-        status, _, err = self.run([self.clang, "-c", "-w", str(ll), "-o",
+        status, _, err = self.run([self.clang, self.opt, "-c", "-w", str(ll), "-o",
                                    str(path.with_suffix(".o"))])
         return status not in (0, None) and self.message_in(err)
 
@@ -721,8 +848,9 @@ class Runner:
 
     def mode_miscompile(self, path):
         ref = path.with_suffix(".ref")
-        status, _, _ = self.run([self.clang, f"-std={self.std}", "-O0", *self.include,
-                                 *self.clang_flags, *UB_WARNINGS, str(path), "-o", str(ref)])
+        status, _, _ = self.run([self.clang, f"-std={self.std}", self.ref_opt, *self.include,
+                                 *self.clang_flags, *UB_WARNINGS, str(path), "-o", str(ref),
+                                 "-lm"])
         if status != 0:
             return False
         expected = self.program_result(ref)
@@ -733,7 +861,7 @@ class Runner:
             status, _, _ = self.run([self.ub_cc, f"-std={self.std}", "-O0", "-g",
                                      "-fsanitize=address,undefined",
                                      "-fno-sanitize-recover=all", *self.include,
-                                     *self.clang_flags, str(path), "-o", str(checked)])
+                                     *self.clang_flags, str(path), "-o", str(checked), "-lm"])
             if status != 0:
                 return False
             status, out, err = self.run([str(checked)], env=dict(os.environ, **SANITIZER_ENV))
@@ -742,14 +870,14 @@ class Runner:
                 return False
             if (status, out) != expected:
                 return False
-        ll = path.with_suffix(".ll")
-        status, _, _ = self.ours(path, "-o", str(ll))
+        status, _, exe = self.build_ours(path)
         if status != 0:
             return False
-        exe = path.with_suffix(".ours")
-        status, _, _ = self.run([self.clang, "-w", str(ll), "-o", str(exe), "-lm"])
-        if status != 0:
-            return False
+        if self.backend != "own":
+            ll, exe = exe, path.with_suffix(".ours")
+            status, _, _ = self.run([self.clang, self.opt, "-w", str(ll), "-o", str(exe), "-lm"])
+            if status != 0:
+                return False
         actual = self.program_result(exe)
         return actual is not None and actual != expected
 
@@ -768,7 +896,8 @@ def parse_args(argv):
     parser.add_argument("-o", "--output", help="where to write the result "
                         "(default INPUT.reduced.c)")
     parser.add_argument("--mode", required=True,
-                        choices=["ice", "crash", "miscompile", "reject", "accept", "bad-ir", "cmd"])
+                        choices=["ice", "crash", "link-crash", "run-crash", "miscompile",
+                                 "reject", "accept", "bad-ir", "cmd"])
     parser.add_argument("--message", help="text the relevant stderr must contain")
     parser.add_argument("--cmd", help="for --mode cmd: shell command, exit 0 = interesting")
     parser.add_argument("--compiler", default=str(ROOT / "build" / "hcc"),
@@ -789,16 +918,31 @@ def parse_args(argv):
     parser.add_argument("--ub-cc", default="auto",
                         help="miscompile: compiler for the sanitizer build (default: Clang, "
                         "else GCC)")
+    parser.add_argument("--backend", default="llvm", choices=["llvm", "own"],
+                        help="how this compiler builds a candidate: LLVM IR linked by Clang "
+                        "(default) or the own back end (--backend=own --link)")
+    parser.add_argument("--opt", default="O0", choices=["O0", "O2"],
+                        help="miscompile, bad-ir: optimisation level of Clang's reference and "
+                        "of its link of our IR (default O0)")
+    parser.add_argument("--ref-opt", choices=["O0", "O2"],
+                        help="miscompile: optimisation level of Clang's reference "
+                        "(default: the same as --opt)")
+    parser.add_argument("--check", action="store_true",
+                        help="test the input once and exit 0 (interesting) or 1; no reduction")
     parser.add_argument("--clang-valid", action="store_true",
-                        help="ice, crash, cmd: Clang must accept every candidate too")
+                        help="ice, crash, link-crash, run-crash, cmd: Clang must accept every candidate too")
     parser.add_argument("--passes", default="lines,decls,blocks,tokens",
                         help="comma-separated passes, in order (default all four)")
     parser.add_argument("--max-rounds", type=int, default=20)
     parser.add_argument("--max-tests", type=int, help="stop testing after this many")
+    parser.add_argument("--time-limit", type=float,
+                        help="stop after this many seconds and write the best result so far")
     parser.add_argument("-q", "--quiet", action="store_true")
     args = parser.parse_args(argv)
     if args.mode == "cmd" and not args.cmd:
         parser.error("--mode cmd needs --cmd")
+    if args.backend == "own" and args.mode in ("bad-ir", "link-crash", "accept", "cmd"):
+        parser.error(f"--backend own does not apply to --mode {args.mode}")
     passes = [name.strip() for name in args.passes.split(",") if name.strip()]
     unknown = [name for name in passes if name not in ("lines", "decls", "blocks", "tokens")]
     if unknown:
@@ -808,6 +952,8 @@ def parse_args(argv):
         # RLIMIT_FSIZE must fit in a signed 64-bit rlim_t.
         if not 1 <= getattr(args, name) <= MAX_LIMIT:
             parser.error(f"--{name.replace('_', '-')} must be between 1 and {MAX_LIMIT}")
+    if args.time_limit is not None and args.time_limit < 0:
+        parser.error("--time-limit must be zero or greater")
     return args
 
 
@@ -816,7 +962,8 @@ def missing_tools(args):
     needed = []
     if args.mode != "cmd":
         needed.append(args.compiler)
-    if args.mode in ("miscompile", "reject", "accept", "bad-ir") or args.clang_valid:
+    if args.mode in ("miscompile", "reject", "accept", "bad-ir",
+                     "link-crash", "run-crash") or args.clang_valid:
         needed.append(args.clang)
     return [tool for tool in needed if not (shutil.which(tool) or (
         Path(tool).is_file() and os.access(tool, os.X_OK)))]
@@ -838,7 +985,14 @@ def main(argv=None):
     except LimitError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
-    reducer = Reducer(runner, log=log, max_tests=args.max_tests)
+    if args.check:
+        try:
+            runner.pick_ub_cc(log)
+            return 0 if runner(text) else 1
+        finally:
+            runner.close()
+    reducer = Reducer(runner, log=log, max_tests=args.max_tests,
+                      time_limit=args.time_limit)
     started = time.monotonic()
     try:
         runner.pick_ub_cc(log)
@@ -849,10 +1003,11 @@ def main(argv=None):
     finally:
         runner.close()
     output.write_text(result, errors="surrogateescape")
+    limit_note = "; stopped at time limit" if reducer.timed_out else ""
     print(f"{source}: {count_lines(text)} lines, {len(text)} bytes -> "
           f"{count_lines(result)} lines, {len(result)} bytes in {output} "
           f"({reducer.tests} tests, {reducer.hits} cache hits, "
-          f"{time.monotonic() - started:.1f} s)")
+          f"{time.monotonic() - started:.1f} s{limit_note})")
     return 0
 
 

@@ -65,6 +65,7 @@ The owner approved this revised order on 2026-11-12, and on 2026-11-13, after th
 - Bot maintains a living status document (`STATUS.md`).
 - Frequent small commits.
 - Agent practices (systematic debugging, test-first fixes, and verification before claims) are in `AGENTS.md` and `docs/AGENT_WORKFLOW.md`.
+- The fuzzers and `harness/run_csmith.py` can shrink a new failure on their own with `--reduce` (`tools/auto_reduce.py`: C-Vise if installed, else `tools/reduce/reduce.py`); see `docs/FUZZING.md`.
 
 ### 5. Milestones
 
