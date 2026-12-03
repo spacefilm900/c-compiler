@@ -4,7 +4,8 @@ How to take a bug from a failing program to a fix with a regression test.
 The tools are the stage dumps (`--dump-*`), the reducer
 (`tools/reduce/reduce.py`) and the existing test harnesses. Clang and GCC
 are used only as black-box oracles: compare their *output* with ours,
-never their source.
+never their source. A short agent-oriented recipe, including the gates to
+run before claiming a fix is done, is in [AGENT_WORKFLOW.md](AGENT_WORKFLOW.md).
 
 ## 1. Reproduce and classify
 
@@ -36,6 +37,13 @@ another target, and `--clang-valid` with `ice`, `crash` or `cmd` to keep the
 result valid C. A preprocessed file (`compiler -E big.c -o big.i`, renamed
 to `.c`) reduces better than one with many `#include`s, because the
 reducer can then remove unused header declarations too.
+A fuzzer or Csmith run can do this for you: `--reduce` on
+`harness/run_csmith.py`, `tools/csmith_campaign.py`, `tools/constfold_fuzz.py`
+and `tools/layout_fuzz.py` shrinks each new failure with `tools/auto_reduce.py`
+(C-Vise if installed, otherwise `reduce.py`), and
+`python3 tools/auto_reduce.py big.c --mode miscompile -o small.c` does it
+for a saved file; see [FUZZING.md](FUZZING.md). Check that the result still
+shows the original symptom.
 `tools/reduce/README.md` lists every mode and option. A typical result is
 under 20 lines: the demo turns a 118-line program into 14 lines.
 
@@ -121,8 +129,9 @@ without the positions.
 
 ## 4. Fix it, with a regression test
 
-Write the fix from N1570, the LLVM LangRef and the ABI documents. Then add
-the reduced program as a test where it belongs:
+Add the reduced program as a test where it belongs, run that test, and
+confirm it fails for the expected reason. Only then write the fix, from
+N1570, the LLVM LangRef and the ABI documents:
 
 - Wrong code, runtime behaviour: `tests/NNN_name.c` (next free number),
   which `harness/run_tests.py` builds with this compiler and with Clang and
@@ -132,8 +141,8 @@ the reduced program as a test where it belongs:
 - A dump format change: update the golden files with
   `python3 harness/run_dump_tests.py --update` and review the diff.
 
-Check that the test fails without the fix and passes with it, then run the
-usual checks:
+The test must have failed without the fix and passed with it. Then run the
+usual checks (and quote their output; see [AGENT_WORKFLOW.md](AGENT_WORKFLOW.md)):
 
 ```sh
 cargo fmt --all -- --check
@@ -141,7 +150,7 @@ cargo clippy --offline --all-targets -- -D warnings
 cargo test --offline --lib
 make && python3 harness/run_tests.py
 python3 harness/run_dump_tests.py
-python3 -m unittest tools/reduce/test_reduce.py
+python3 -m unittest tools/reduce/test_reduce.py tools/test_auto_reduce.py
 ```
 
 CI runs these plus WACC, GCC torture, Csmith, DOOM, Lua, SQLite and

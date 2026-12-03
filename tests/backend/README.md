@@ -28,3 +28,9 @@ no headers), so they need no string constants or global variables.
 - `m5_tls_def.c` and `m5_tls_use.c`: milestone M5 (thread-local variables
   across units and threads, an atomic counter, a structure aligned to 32
   bytes passed by value), linked the four ways with `-pthread`.
+- `m8_registers.c`: milestone M8 (register promotion and linear scan at
+  `-O1`: a loop variable whose old value is used after the loop, values
+  swapped and rotated by edge copies, more live values than registers,
+  values live across calls, stack parameters of mixed classes, narrow
+  integers in registers, an address-taken local, a `switch` feeding a
+  `phi`, and `setjmp`).

@@ -190,6 +190,9 @@ impl Gen<'_> {
             let size = self.frame.size;
             self.ins(&format!("subq ${size}, %rsp"));
         }
+        for (reg, at) in self.frame.saved.clone() {
+            self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+        }
         let func = self.func;
         let assigned = assign(func.params.iter().map(|p| (&p.ty, &p.attrs)))?;
         if let Some(save) = self.frame.reg_save {
@@ -215,6 +218,10 @@ impl Gen<'_> {
             ));
         }
         for (param, place) in func.params.iter().zip(assigned.places) {
+            if self.home(param.reg).is_some() {
+                self.param_home(param, place)?;
+                continue;
+            }
             let slot = self.slot(param.reg)?;
             match place {
                 Place::Reg(reg) => {
@@ -292,13 +299,42 @@ impl Gen<'_> {
         Ok(out)
     }
 
+    /// Move a parameter that has a home register into it.
+    fn param_home(&mut self, param: &Param, place: Place) -> Result<(), String> {
+        match place {
+            Place::Reg(reg) => {
+                let (bytes, is_bool) = width(&param.ty)?;
+                if is_bool {
+                    // A caller may pass a sign-extended true (0xff).
+                    self.ins(&format!("andb $1, {}", reg.name(1)));
+                }
+                self.store_def(param.reg, reg, bytes);
+            }
+            Place::Xmm(n) => self.store_xmm(Some(param.reg), &param.ty, n)?,
+            Place::Stack(at) => {
+                self.ins(&format!("movq {}(%rbp), %rax", INCOMING + at as i64));
+                if param.ty == Ty::Int(1) {
+                    self.ins("andb $1, %al");
+                }
+                self.store_def(param.reg, Reg::Ax, 8);
+            }
+            Place::Memory(at, _) => {
+                self.ins(&format!("leaq {}(%rbp), %rax", INCOMING + at as i64));
+                self.store_def(param.reg, Reg::Ax, 8);
+            }
+            Place::Pair(..) | Place::Stack16(_) => {
+                return Err("internal error: a 16-byte parameter in a register".into())
+            }
+        }
+        Ok(())
+    }
+
     /// Put the return value in place before `leave; ret`.
     pub(super) fn ret(&mut self, value: Option<&(Ty, Val)>) -> Result<(), String> {
         let Some((ty, val)) = value else {
             // A function with an `sret` parameter returns its address.
             if let Some(param) = self.func.params.iter().find(|p| p.attrs.sret.is_some()) {
-                let slot = self.slot(param.reg)?;
-                self.ins(&format!("movq {slot}(%rbp), %rax"));
+                self.load(&Ty::Ptr, &Val::Reg(param.reg), Reg::Ax)?;
             }
             return Ok(());
         };

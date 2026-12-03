@@ -94,7 +94,7 @@ fn rewrite(val: &mut Val, subst: &HashMap<VReg, Val>) {
     }
 }
 
-fn rewrite_op(op: &mut Op, subst: &HashMap<VReg, Val>) {
+pub(super) fn rewrite_op(op: &mut Op, subst: &HashMap<VReg, Val>) {
     if subst.is_empty() {
         return;
     }
@@ -151,7 +151,7 @@ fn rewrite_op(op: &mut Op, subst: &HashMap<VReg, Val>) {
     }
 }
 
-fn rewrite_term(term: &mut Term, subst: &HashMap<VReg, Val>) {
+pub(super) fn rewrite_term(term: &mut Term, subst: &HashMap<VReg, Val>) {
     match term {
         Term::Ret(Some((_, v))) | Term::CondBr(v, ..) => rewrite(v, subst),
         Term::Switch { val, .. } => rewrite(val, subst),

@@ -486,7 +486,8 @@ mod driver {
             passes(&[&s[..], &["-O0", "--own-passes=constfold"]].concat()),
             Passes {
                 constfold: true,
-                dce: false
+                dce: false,
+                ..Passes::NONE
             }
         );
         assert_eq!(
@@ -802,4 +803,92 @@ fn tls_aliases_and_sections_mixing_code_or_tls() {
         err.contains("section 's' holds both thread-local and other variables"),
         "{err}"
     );
+}
+
+#[test]
+fn registers_at_o1() {
+    use super::{compile_with, opt::Passes};
+    let o1 = |body: &str| {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    // hcc's -O0 style: parameters stored to allocas and loaded back. At
+    // -O1 the sum is computed from registers with no memory access but
+    // the saves of the callee-saved registers used.
+    let text = o1("define i32 @add(i32 %a, i32 %b) {\nentry:\n  %pa = alloca i32, align 4\n  \
+         %pb = alloca i32, align 4\n  store i32 %a, ptr %pa\n  store i32 %b, ptr %pb\n  \
+         %x = load i32, ptr %pa\n  %y = load i32, ptr %pb\n  %s = add i32 %x, %y\n  ret i32 %s\n}\n");
+    assert!(text.contains("movl %edi, %ebx\n"), "{text}");
+    assert!(text.contains("addl %ecx, %eax\n"), "{text}");
+    // Only the identified callee-saved save and restore; a temporary
+    // reload such as `movq -32(%rbp), %r12` must still be counted.
+    let permitted = [
+        "movq %rbx, -8(%rbp)",
+        "movq %r12, -16(%rbp)",
+        "movq %r13, -24(%rbp)",
+        "movq -8(%rbp), %rbx",
+        "movq -16(%rbp), %r12",
+        "movq -24(%rbp), %r13",
+    ];
+    let memory = text
+        .lines()
+        .filter(|l| l.contains("(%rbp)") && !permitted.iter().any(|p| l.trim() == *p))
+        .count();
+    assert_eq!(memory, 0, "{text}");
+    assert!(
+        text.contains("movq %rbx, -8(%rbp)") && text.contains("movq -8(%rbp), %rbx\n"),
+        "{text}"
+    );
+    // A fixed alloca that stays in memory is addressed directly.
+    let text = o1(
+        "declare void @h(ptr)\ndefine void @f() {\nentry:\n  %v = alloca i32, align 4\n  \
+         call void @h(ptr %v)\n  ret void\n}\n",
+    );
+    assert!(
+        text.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("leaq ") && t.ends_with("(%rbp), %rdi")
+        }),
+        "{text}"
+    );
+    // An sret pointer must still be in %rax after a later value is loaded
+    // (the IR is `ret void`, but Gen::ret reads the pointer).
+    let text = o1(
+        "@g = global i64 7\n         declare void @fill(ptr)\n         define void @f(ptr sret([16 x i8]) %out) {\nentry:\n           call void @fill(ptr %out)\n  %v = load volatile i64, ptr @g\n  ret void\n}\n",
+    );
+    let call_at = text.find("\tcall ").expect("call");
+    let leave_at = text.find("\tleave\n").expect("leave");
+    let mid = &text[call_at..leave_at];
+    assert!(
+        mid.contains("g@GOTPCREL(%rip)") || mid.contains("g(%rip)"),
+        "load of @g missing:{text}"
+    );
+    // The pointer arrives in %rdi and is kept in %rbx across the call.
+    // The last move into %rax must copy that home, not the load of @g.
+    assert!(text.contains("movq %rdi, %rbx\n"), "{text}");
+    let returned = mid
+        .lines()
+        .rev()
+        .find(|l| l.trim().ends_with(", %rax"))
+        .expect("move into %rax");
+    assert!(
+        returned.contains("%rbx"),
+        "sret return reused the loaded value:{text}"
+    );
+    // A loop: the back edge's phi copy runs after the branch, on the edge
+    // itself.
+    let text = o1("define i32 @g(i32 %n) {\nentry:\n  br label %h\n\
+         h:\n  %i = phi i32 [ 0, %entry ], [ %j, %h ]\n  %j = add i32 %i, 1\n  \
+         %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\nd:\n  ret i32 %i\n}\n");
+    assert!(text.contains("je .LBB0_2\n\tmovq "), "{text}");
+    assert!(text.contains("\tjmp .LBB0_1\n"), "{text}");
+    // With moves on both edges, the taken edge gets a label of its own.
+    let text = o1(
+        "define i32 @k(i32 %n) {\nentry:\n  %z = icmp eq i32 %n, 0\n  \
+         br i1 %z, label %d, label %h\n\
+         h:\n  %i = phi i32 [ 0, %entry ], [ %j, %h ]\n  %j = add i32 %i, 1\n  \
+         %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\n\
+         d:\n  %r = phi i32 [ 0, %entry ], [ %j, %h ]\n  ret i32 %r\n}\n",
+    );
+    assert!(text.contains("jne .LBB0_x1\n"), "{text}");
+    assert!(text.contains(".LBB0_x1:\n\tmovq "), "{text}");
 }

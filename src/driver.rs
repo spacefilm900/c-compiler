@@ -94,10 +94,12 @@ Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
                   (else cc). Experimental: anything the back end does
                   not handle is an error naming what is missing
   -O0             (the default) spill-everything code, no optimisation;
-                  -O1 and above fold constants and remove dead code
+                  -O1 and above keep variables and values in registers,
+                  fold constants and remove dead code
   --own-passes=LIST
                   run exactly these optimisations whatever the -O level:
-                  constfold, dce, all or none, comma-separated
+                  mem2reg, constfold, dce, regalloc, all or none,
+                  comma-separated
   --roundtrip-ir  pass the IR through the own back end's reader and
                   printer before writing or linking it (x86_64-linux-gnu
                   only; a test of the reader)

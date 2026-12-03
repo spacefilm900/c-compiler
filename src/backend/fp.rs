@@ -77,6 +77,14 @@ impl Gen<'_> {
             return Err("an SSE operation on a non-SSE type".into());
         }
         match val {
+            Val::Reg(v) if self.home(*v).is_some() => {
+                let home = self.home(*v).expect("checked");
+                if *ty == Ty::F32 {
+                    self.ins(&format!("movd {}, %xmm{n}", home.name(4)));
+                } else {
+                    self.ins(&format!("movq {}, %xmm{n}", home.name(8)));
+                }
+            }
             Val::Reg(v) => {
                 let slot = self.slot(*v)?;
                 let op = if *ty == Ty::F32 { "movss" } else { "movsd" };
@@ -92,6 +100,14 @@ impl Gen<'_> {
 
     /// Store `%xmm{n}` as the value of `def`.
     pub(super) fn store_xmm(&mut self, def: Option<VReg>, ty: &Ty, n: u32) -> Result<(), String> {
+        if let Some(home) = def.and_then(|d| self.home(d)) {
+            if *ty == Ty::F32 {
+                self.ins(&format!("movd %xmm{n}, {}", home.name(4)));
+            } else {
+                self.ins(&format!("movq %xmm{n}, {}", home.name(8)));
+            }
+            return Ok(());
+        }
         if let Some(slot) = def.and_then(|d| self.slot(d).ok()) {
             let op = if *ty == Ty::F32 { "movss" } else { "movsd" };
             self.ins(&format!("{op} %xmm{n}, {slot}(%rbp)"));
@@ -109,7 +125,7 @@ impl Gen<'_> {
             _ => return Err("an x87 load of a non-floating type".into()),
         };
         let addr = match val {
-            Val::Reg(v) => self.slot(*v)?,
+            Val::Reg(v) if self.home(*v).is_none() => self.slot(*v)?,
             _ => {
                 let at = self.scratch()? + 16 * half;
                 if *ty == Ty::F80 {
@@ -137,6 +153,15 @@ impl Gen<'_> {
             Ty::F80 => "t",
             _ => return Err("an x87 store of a non-floating type".into()),
         };
+        if let Some(home) = def.and_then(|d| self.home(d)) {
+            // Through the scratch area: x87 stores only to memory.
+            let at = self.scratch()?;
+            self.ins(&format!("fstp{suffix} {at}(%rbp)"));
+            let bytes = move_width(ty)?;
+            let s = super::isel::suffix(bytes);
+            self.ins(&format!("mov{s} {at}(%rbp), {}", home.name(bytes)));
+            return Ok(());
+        }
         match def.and_then(|d| self.slot(d).ok()) {
             Some(slot) => self.ins(&format!("fstp{suffix} {slot}(%rbp)")),
             None => self.ins("fstp %st(0)"),

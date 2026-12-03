@@ -22,6 +22,11 @@
 //! addresses, atomics and the remaining intrinsics in [`super::stack`],
 //! [`super::atomic`] and [`super::intrin`] (M5), and `indirectbr` here.
 //! Anything else is an error naming the construct, never a guess.
+//!
+//! At `-O1` (milestone M8) some values have a home register instead of a
+//! slot ([`super::regalloc`]): the same patterns then read the operand
+//! with a register move and write the result with one, and the phi copies
+//! of such values run on the edges ([`super::edges`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -29,6 +34,7 @@ use std::fmt::Write;
 use super::bir::*;
 use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
+use super::regalloc::{allocate, Alloc};
 use super::verify::{op_uses, term_uses};
 
 /// Registers for the first six integer arguments (psABI 3.2.3).
@@ -45,6 +51,12 @@ pub enum Reg {
     R9,
     R10,
     R11,
+    // Callee-saved: only ever homes of values ([`super::regalloc`]).
+    Bx,
+    R12,
+    R13,
+    R14,
+    R15,
 }
 
 impl Reg {
@@ -60,6 +72,11 @@ impl Reg {
             Reg::R9 => ["%r9b", "%r9w", "%r9d", "%r9"],
             Reg::R10 => ["%r10b", "%r10w", "%r10d", "%r10"],
             Reg::R11 => ["%r11b", "%r11w", "%r11d", "%r11"],
+            Reg::Bx => ["%bl", "%bx", "%ebx", "%rbx"],
+            Reg::R12 => ["%r12b", "%r12w", "%r12d", "%r12"],
+            Reg::R13 => ["%r13b", "%r13w", "%r13d", "%r13"],
+            Reg::R14 => ["%r14b", "%r14w", "%r14d", "%r14"],
+            Reg::R15 => ["%r15b", "%r15w", "%r15d", "%r15"],
         };
         match bytes {
             1 => names[0],
@@ -168,6 +185,9 @@ pub struct ModuleInfo {
     /// Leave out a `jmp` to the block that follows (with dead-code
     /// removal, `-O1`); at `-O0` every block ends in its own jump.
     pub fall_through: bool,
+    /// Keep values in registers chosen by linear scan
+    /// ([`super::regalloc`], `-O1`); at `-O0` every value has a slot.
+    pub regalloc: bool,
 }
 
 /// Assembly-safe spelling of a symbol, or an error. A name with other
@@ -196,6 +216,8 @@ pub fn symbol(name: &str) -> Result<String, String> {
 pub(super) struct Gen<'a> {
     pub(super) func: &'a Function,
     pub(super) frame: Frame,
+    /// Values kept in registers (none at `-O0`).
+    pub(super) alloc: Alloc,
     pub(super) info: &'a ModuleInfo,
     pub(super) layout: Layout<'a>,
     /// Assembler label prefix for this function's blocks.
@@ -213,9 +235,23 @@ pub(super) struct Gen<'a> {
 /// The body of one function, from its label to its last instruction.
 pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<String, String> {
     let layout = Layout::new(&info.types);
+    let alloc = if info.regalloc {
+        allocate(func)
+    } else {
+        Alloc {
+            home: vec![None; func.vreg_types.len()],
+            used: Vec::new(),
+        }
+    };
     let mut gen = Gen {
         func,
-        frame: plan(func, &layout, &info.thread_locals)?,
+        frame: plan(
+            func,
+            &layout,
+            &info.thread_locals,
+            info.regalloc.then_some(&alloc),
+        )?,
+        alloc,
         info,
         layout,
         prefix: format!(".LBB{index}_"),
@@ -228,11 +264,15 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
-        // Each phi takes the value its predecessor left in its incoming slot.
+        // Each phi takes the value its predecessor left in its incoming
+        // slot; one with a home already has it there.
         for inst in &block.insts {
             if let (Op::Phi { ty, .. }, Some(def)) = (&inst.op, inst.def) {
                 if is_aggregate(ty) {
                     return Err("a phi of an aggregate value is not supported".into());
+                }
+                if gen.alloc.home(def).is_some() {
+                    continue;
                 }
                 let from = gen.frame.phi_in[&def];
                 gen.copy_slot(ty, from, gen.slot(def)?)?;
@@ -259,7 +299,16 @@ impl Gen<'_> {
     }
 
     pub(super) fn slot(&self, reg: VReg) -> Result<i64, String> {
+        if self.alloc.home(reg).is_some() {
+            // Every pattern that reaches here must handle homes first.
+            return Err(format!("internal error: {reg} is in a register"));
+        }
         self.frame.slot[reg.0 as usize].ok_or_else(|| format!("{reg} has no slot"))
+    }
+
+    /// The register `reg` lives in, if it has one.
+    pub(super) fn home(&self, reg: VReg) -> Option<Reg> {
+        self.alloc.home(reg)
     }
 
     /// Load `val` (of type `ty`) into all 64 bits of `reg`; only the low
@@ -272,8 +321,16 @@ impl Gen<'_> {
         let r = reg.name(8);
         match val {
             Val::Reg(v) => {
-                let slot = self.slot(*v)?;
-                self.ins(&format!("movq {slot}(%rbp), {r}"));
+                if let Some(home) = self.home(*v) {
+                    if home != reg {
+                        self.ins(&format!("movq {}, {r}", home.name(8)));
+                    }
+                } else if let Some(at) = self.frame.fixed.get(v) {
+                    self.ins(&format!("leaq {at}(%rbp), {r}"));
+                } else {
+                    let slot = self.slot(*v)?;
+                    self.ins(&format!("movq {slot}(%rbp), {r}"));
+                }
             }
             Val::Int(bits) => {
                 let value = signed_imm(*bits, bytes);
@@ -387,6 +444,10 @@ impl Gen<'_> {
 
     /// Store `%rax` (and `%rdx`) as the value of `def`, if it has a slot.
     pub(super) fn store_def_any(&mut self, def: Option<VReg>, ty: &Ty) -> Result<(), String> {
+        if let Some(def) = def.filter(|d| self.home(*d).is_some()) {
+            self.store_def(def, Reg::Ax, move_width(ty)?);
+            return Ok(());
+        }
         if let Some(slot) = def.and_then(|d| self.slot(d).ok()) {
             self.store_any(ty, slot)?;
         }
@@ -427,7 +488,19 @@ impl Gen<'_> {
     }
 
     pub(super) fn store_def(&mut self, def: VReg, reg: Reg, bytes: u32) {
-        if let Ok(slot) = self.slot(def) {
+        if let Some(home) = self.home(def) {
+            // The bytes above the value's width are unspecified, as in a
+            // slot; a 32-bit move clears them, which is as good.
+            if home != reg {
+                let b = bytes.min(8);
+                self.ins(&format!(
+                    "mov{} {}, {}",
+                    suffix(b),
+                    reg.name(b),
+                    home.name(b)
+                ));
+            }
+        } else if let Ok(slot) = self.slot(def) {
             self.ins(&format!(
                 "mov{} {}, {slot}(%rbp)",
                 suffix(bytes),
@@ -976,29 +1049,7 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// Copy the values `to`'s phis take on the edge from `from` into their
-    /// incoming slots.
-    fn edge(&mut self, from: BlockId, to: BlockId) -> Result<(), String> {
-        let block = &self.func.blocks[to.0 as usize];
-        let mut copies = Vec::new();
-        for inst in &block.insts {
-            if let (Op::Phi { ty, incoming }, Some(def)) = (&inst.op, inst.def) {
-                let val = incoming
-                    .iter()
-                    .find(|(_, b)| *b == from)
-                    .map(|(v, _)| v.clone())
-                    .ok_or("a phi without a value for an edge")?;
-                copies.push((ty.clone(), val, self.frame.phi_in[&def]));
-            }
-        }
-        for (ty, val, slot) in copies {
-            self.load_any(&ty, &val)?;
-            self.store_any(&ty, slot)?;
-        }
-        Ok(())
-    }
-
-    fn jump(&mut self, to: BlockId) {
+    pub(super) fn jump(&mut self, to: BlockId) {
         if self.info.fall_through && self.next_block == Some(to) {
             return;
         }
@@ -1019,22 +1070,32 @@ impl Gen<'_> {
         let mut targets = term.successors();
         targets.sort();
         targets.dedup();
-        for to in &targets {
-            self.edge(here, *to)?;
-        }
+        let moves = self.edges(here, &targets)?;
+        let mut tramps = Vec::new();
         match term {
             Term::Ret(value) => {
                 self.ret(value.as_ref())?;
+                self.restore_saved();
                 self.ins("leave");
                 self.ins("ret");
             }
-            Term::Br(to) => self.jump(*to),
+            Term::Br(to) => self.goto(*to, &moves, &tramps)?,
             Term::CondBr(cond, then_to, else_to) => {
                 self.load(&Ty::Int(1), cond, Reg::Ax)?;
                 self.ins("testb $1, %al");
-                let label = format!("{}{}", self.prefix, then_to.0);
-                self.ins(&format!("jne {label}"));
-                self.jump(*else_to);
+                let has = |to: &BlockId| moves.iter().any(|(t, _)| t == to);
+                if then_to == else_to {
+                    self.goto(*else_to, &moves, &tramps)?;
+                } else if has(then_to) && !has(else_to) {
+                    // Branch away on false and make the moves inline: a
+                    // loop's back edge then costs one jump.
+                    self.ins(&format!("je {}{}", self.prefix, else_to.0));
+                    self.goto(*then_to, &moves, &tramps)?;
+                } else {
+                    let label = self.target(*then_to, &moves, &mut tramps);
+                    self.ins(&format!("jne {label}"));
+                    self.goto(*else_to, &moves, &tramps)?;
+                }
             }
             Term::Switch {
                 ty,
@@ -1049,11 +1110,11 @@ impl Gen<'_> {
                     self.ins("cmpq %rcx, %rax");
                     self.ins(&format!("jne {next}"));
                     self.ins("cmpq %r8, %rdx");
-                    let label = format!("{}{}", self.prefix, to.0);
+                    let label = self.target(*to, &moves, &mut tramps);
                     self.ins(&format!("je {label}"));
                     self.line(&format!("{next}:"));
                 }
-                self.jump(*default);
+                self.goto(*default, &moves, &tramps)?;
             }
             Term::Switch {
                 ty,
@@ -1074,19 +1135,23 @@ impl Gen<'_> {
                         self.ins(&format!("movabsq ${imm}, %rcx"));
                         self.ins("cmpq %rcx, %rax");
                     }
-                    let label = format!("{}{}", self.prefix, to.0);
+                    let label = self.target(*to, &moves, &mut tramps);
                     self.ins(&format!("je {label}"));
                 }
-                self.jump(*default);
+                self.goto(*default, &moves, &tramps)?;
             }
             Term::IndirectBr { addr, .. } => {
-                // The phi copies for every destination are already made.
+                // The phi copies for every destination are already made
+                // (the phis of an `indirectbr` target have no home).
+                if !moves.is_empty() {
+                    return Err("internal error: register moves on an indirectbr edge".into());
+                }
                 self.load(&Ty::Ptr, addr, Reg::Ax)?;
                 self.ins("jmp *%rax");
             }
             Term::Unreachable => self.ins("ud2"),
         }
-        Ok(())
+        self.trampolines(&moves, tramps)
     }
 }
 

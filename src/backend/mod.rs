@@ -20,6 +20,7 @@ pub mod atomic;
 pub mod bir;
 pub mod call;
 pub mod data;
+pub mod edges;
 pub mod emit;
 pub mod fp;
 pub mod frame;
@@ -31,6 +32,7 @@ pub mod opt;
 pub mod printer;
 pub mod reader;
 mod reader_func;
+pub mod regalloc;
 pub mod stack;
 pub mod verify;
 pub mod wide;
@@ -54,7 +56,7 @@ pub fn compile_with(ir: &str, passes: opt::Passes) -> Result<String, String> {
     let mut module = reader::read_module(ir)?;
     verify::verify_module(&module)?;
     opt::run(&mut module, passes)?;
-    emit::module(&module, passes.dce)
+    emit::module(&module, passes)
 }
 
 #[cfg(test)]

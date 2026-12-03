@@ -34,6 +34,10 @@ impl Gen<'_> {
         if !align.max(1).is_power_of_two() {
             return Err(format!("an alloca aligned to {align} bytes"));
         }
+        if self.frame.fixed.contains_key(&def) {
+            // Operands compute the address where they use it.
+            return Ok(());
+        }
         if let (Some(&at), None) = (self.frame.alloca.get(&def), count) {
             if align > MAX_ALIGN {
                 // The area has `align - 16` spare bytes; round up into it.

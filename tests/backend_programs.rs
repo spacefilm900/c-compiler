@@ -305,6 +305,11 @@ fn m5_threads_runtime() {
 }
 
 #[test]
+fn m8_registers() {
+    check_units_with(&["m8_registers.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m1_arith() {
     check_program("m1_arith.c");
 }
