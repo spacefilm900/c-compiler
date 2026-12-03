@@ -25,9 +25,10 @@ A candidate is interesting when a predicate holds. Built-in predicates
               status 3); with --message, its stderr contains that text
   crash       this compiler panics (exit 101) or is killed by a signal;
               --message filters stderr as for ice
-  link-crash  this compiler writes IR; Clang's link of that IR (-lm, the
-              same command as the Csmith campaign) dies from a signal or
-              a panic; --message filters that stderr
+  link-crash  this compiler writes IR, or an object with --backend own;
+              Clang's link of that output (-lm, the same command as the
+              Csmith campaign) dies from a signal or a panic; --message
+              filters that stderr
   run-crash   Clang compiles and runs the file to completion; this
               compiler's build (IR linked by Clang, or --backend own)
               runs and dies from a signal
@@ -45,7 +46,9 @@ A candidate is interesting when a predicate holds. Built-in predicates
   accept      this compiler accepts the file and Clang rejects it;
               --message filters Clang's stderr
   bad-ir      this compiler accepts the file and writes IR that Clang (the
-              LLVM backend) rejects; --message filters Clang's stderr
+              LLVM backend) rejects, or, with --backend own, an object
+              that Clang fails to link with an error (not a signal);
+              --message filters Clang's stderr
   cmd         --cmd COMMAND exits 0. COMMAND runs in a shell in a scratch
               directory; `{}` in it is replaced by the candidate's path,
               otherwise the path is appended. The path is also in
@@ -56,9 +59,11 @@ Clang must accept the candidate as well, so the result stays a valid C program.
 
 --backend own builds the candidate with the own back end (`--backend=own
 --link`, PLAN.md step 18) instead of IR plus Clang, in the ice, crash,
-reject, miscompile and run-crash modes; bad-ir and link-crash are about
-LLVM IR and need the default --backend llvm. --opt O2 makes Clang's link of our IR, and its reference (unless --ref-opt
-says otherwise), use -O2 (miscompile, bad-ir, link-crash and run-crash). --check tests the input once, writes nothing,
+reject, miscompile and run-crash modes. For bad-ir and link-crash it
+writes an object (`--backend=own -c`) and Clang links that object, as
+the Csmith campaign does. --opt O1 or O2 is passed to the own back end
+as well, and makes Clang's link of our IR, and its reference (unless --ref-opt
+says otherwise), use that level (miscompile, bad-ir, link-crash and run-crash). --check tests the input once, writes nothing,
 and exits 0 when it is interesting, 1 when it is not: that is the
 interestingness test tools/auto_reduce.py hands to C-Vise.
 
@@ -70,7 +75,9 @@ smaller); a candidate that exceeds any of these is not interesting. Results are 
 so no candidate is tested twice. --max-tests caps how many candidates are
 tested. --time-limit stops the reduction at that deadline and writes the
 best result so far (exit 0), so a wrapper can bound a run without
-discarding progress. The input file is never modified; the
+discarding progress. Each accepted candidate is written as it is found,
+so a wrapper that kills the process still keeps that partial result.
+The input file is never modified; the
 result goes to -o (default INPUT.reduced.c).
 
 Usage:
@@ -389,7 +396,8 @@ def inner_units(tokens, open_index, close_index, pairs):
 class Reducer:
     """Applies the passes to `text` with `predicate(text) -> bool`."""
 
-    def __init__(self, predicate, log=None, max_tests=None, time_limit=None):
+    def __init__(self, predicate, log=None, max_tests=None, time_limit=None,
+                 checkpoint=None):
         self.predicate = predicate
         self.cache = {}
         self.tests = 0
@@ -399,6 +407,9 @@ class Reducer:
         self.time_limit = time_limit
         self.deadline = None
         self.timed_out = False
+        self.checkpoint = checkpoint
+        self._best_len = None
+        self._predicate_timeout = getattr(predicate, "timeout", None)
 
     def past_deadline(self):
         if self.deadline is not None and time.monotonic() >= self.deadline:
@@ -419,10 +430,32 @@ class Reducer:
             return False
         if self.max_tests is not None and self.tests >= self.max_tests:
             return False
+        self._limit_predicate()
         self.tests += 1
         result = bool(self.predicate(text))
         self.cache[key] = result
+        if result:
+            self._save(text)
         return result
+
+    def _limit_predicate(self):
+        """Give a Runner only the time left until --time-limit, so a
+        predicate cannot run past the deadline and get the process killed
+        before the result is written."""
+        if self.deadline is None or self._predicate_timeout is None:
+            return
+        remain = self.deadline - time.monotonic()
+        if self.tests == 0:
+            return
+        self.predicate.timeout = min(self._predicate_timeout, max(0.01, remain))
+
+    def _save(self, text):
+        if self.checkpoint is None:
+            return
+        if self._best_len is not None and len(text) > self._best_len:
+            return
+        self._best_len = len(text)
+        self.checkpoint(text)
 
     def reduce(self, text, passes=("lines", "decls", "blocks", "tokens"), max_rounds=20):
         if self.time_limit is not None:
@@ -730,12 +763,26 @@ class Runner:
         return self.run([self.compiler, f"-std={self.std}", *self.include, *self.flags,
                          str(path), *extra])
 
+    def own_opt(self):
+        """The own back end's -O flag, or nothing at -O0 (the default)."""
+        return [] if self.opt == "-O0" else [self.opt]
+
+    def build_own_object(self, path):
+        """Compile `path` to an object with the own back end, as the
+        Csmith campaign does: (status, stderr, object path)."""
+        obj = path.with_suffix(".o")
+        status, _, err = self.ours(
+            path, "--backend=own", *self.own_opt(), "-c", "-o", str(obj))
+        return status, err, obj
+
     def build_ours(self, path, suffix=".ll"):
         """Build `path` with this compiler: (status, stderr, output path). The
         output is LLVM IR by default, or an executable with --backend own."""
         if self.backend == "own":
             exe = path.with_suffix(".own")
-            status, _, err = self.ours(path, "--backend=own", "--link", "-o", str(exe))
+            extra = ["--backend=own", *self.own_opt(), "--link", "-o", str(exe),
+                     "-lm"]
+            status, _, err = self.ours(path, *extra)
             return status, err, exe
         out = path.with_suffix(suffix)
         status, _, err = self.ours(path, "-o", str(out))
@@ -781,13 +828,23 @@ class Runner:
         return False
 
     def mode_link_crash(self, path):
-        """The compile succeeded; linking the IR (the same command the
-        Csmith campaign uses) died from a signal or a panic."""
-        status, err, out = self.build_ours(path)
-        if status != 0:
-            return False
-        exe = path.with_suffix(".ours")
-        status, _, err = self.run([self.clang, self.opt, "-w", str(out), "-o", str(exe), "-lm"])
+        """The compile succeeded; linking the IR, or the own-backend
+        object (the same command the Csmith campaign uses), died from a
+        signal or a panic."""
+        if self.backend == "own":
+            status, _, obj = self.build_own_object(path)
+            if status != 0:
+                return False
+            exe = path.with_suffix(".ours")
+            status, _, err = self.run(
+                [self.clang, "-w", str(obj), "-o", str(exe), "-lm"])
+        else:
+            status, err, out = self.build_ours(path)
+            if status != 0:
+                return False
+            exe = path.with_suffix(".ours")
+            status, _, err = self.run(
+                [self.clang, self.opt, "-w", str(out), "-o", str(exe), "-lm"])
         return (self._status_is_signal_or_panic(status, err) and self.message_in(err)
                 and self.valid_for_clang(path))
 
@@ -834,6 +891,18 @@ class Runner:
         return status not in (0, None) and self.message_in(err)
 
     def mode_bad_ir(self, path):
+        if self.backend == "own":
+            # The campaign records a non-signal failure to link an
+            # own-backend object as candidate-bad-ir.
+            status, _, obj = self.build_own_object(path)
+            if status != 0:
+                return False
+            exe = path.with_suffix(".ours")
+            status, _, err = self.run(
+                [self.clang, "-w", str(obj), "-o", str(exe), "-lm"])
+            return (status not in (0, None)
+                    and not self._status_is_signal_or_panic(status, err)
+                    and self.message_in(err))
         ll = path.with_suffix(".ll")
         status, _, _ = self.ours(path, "-o", str(ll))
         if status != 0:
@@ -921,10 +990,10 @@ def parse_args(argv):
     parser.add_argument("--backend", default="llvm", choices=["llvm", "own"],
                         help="how this compiler builds a candidate: LLVM IR linked by Clang "
                         "(default) or the own back end (--backend=own --link)")
-    parser.add_argument("--opt", default="O0", choices=["O0", "O2"],
+    parser.add_argument("--opt", default="O0", choices=["O0", "O1", "O2"],
                         help="miscompile, bad-ir: optimisation level of Clang's reference and "
                         "of its link of our IR (default O0)")
-    parser.add_argument("--ref-opt", choices=["O0", "O2"],
+    parser.add_argument("--ref-opt", choices=["O0", "O1", "O2"],
                         help="miscompile: optimisation level of Clang's reference "
                         "(default: the same as --opt)")
     parser.add_argument("--check", action="store_true",
@@ -941,7 +1010,7 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.mode == "cmd" and not args.cmd:
         parser.error("--mode cmd needs --cmd")
-    if args.backend == "own" and args.mode in ("bad-ir", "link-crash", "accept", "cmd"):
+    if args.backend == "own" and args.mode in ("accept", "cmd"):
         parser.error(f"--backend own does not apply to --mode {args.mode}")
     passes = [name.strip() for name in args.passes.split(",") if name.strip()]
     unknown = [name for name in passes if name not in ("lines", "decls", "blocks", "tokens")]
@@ -991,8 +1060,12 @@ def main(argv=None):
             return 0 if runner(text) else 1
         finally:
             runner.close()
+    def checkpoint(current):
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(current, errors="surrogateescape")
+
     reducer = Reducer(runner, log=log, max_tests=args.max_tests,
-                      time_limit=args.time_limit)
+                      time_limit=args.time_limit, checkpoint=checkpoint)
     started = time.monotonic()
     try:
         runner.pick_ub_cc(log)

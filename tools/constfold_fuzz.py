@@ -263,7 +263,7 @@ def main():
         auto_reduce.reduce_fuzz_failures(
             args.kept, Path(args.out) / "fail", args.reduce_dir, std="gnu11",
             compiler=args.compiler, clang=args.clang, tool=args.reduce_tool,
-            time_limit=args.reduce_time_limit)
+            time_limit=args.reduce_time_limit, backend=args.backend)
     if args.count and not totals.get("agreement"):
         # Every program discarded usually means Clang cannot build with
         # -fsanitize=undefined here, so nothing was compared.

@@ -22,8 +22,11 @@ SQLite file wastes time and often fixes a symptom.
    [DEBUGGING.md](DEBUGGING.md) to choose a reducer mode (`miscompile`,
    `bad-ir`, `reject`, `accept`, `ice`, `crash`).
 2. **Reduce.** Shrink the program with the in-tree reducer, which treats
-   Clang as a black-box oracle and, in `miscompile` mode, rejects
-   undefined behaviour:
+   Clang as a black-box oracle. In `miscompile` mode it checks selected
+   warnings and sanitizer results; it does not rule out all undefined
+   behaviour. If no sanitizer compiler is available, it continues
+   without that check. A reduced program can therefore still have
+   undefined behaviour, so check the result yourself:
 
    ```sh
    make

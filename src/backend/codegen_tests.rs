@@ -819,9 +819,19 @@ fn registers_at_o1() {
          %x = load i32, ptr %pa\n  %y = load i32, ptr %pb\n  %s = add i32 %x, %y\n  ret i32 %s\n}\n");
     assert!(text.contains("movl %edi, %ebx\n"), "{text}");
     assert!(text.contains("addl %ecx, %eax\n"), "{text}");
+    // Only the identified callee-saved save and restore; a temporary
+    // reload such as `movq -32(%rbp), %r12` must still be counted.
+    let permitted = [
+        "movq %rbx, -8(%rbp)",
+        "movq %r12, -16(%rbp)",
+        "movq %r13, -24(%rbp)",
+        "movq -8(%rbp), %rbx",
+        "movq -16(%rbp), %r12",
+        "movq -24(%rbp), %r13",
+    ];
     let memory = text
         .lines()
-        .filter(|l| l.contains("(%rbp)") && !l.contains("%rbx") && !l.contains("%r1"))
+        .filter(|l| l.contains("(%rbp)") && !permitted.iter().any(|p| l.trim() == *p))
         .count();
     assert_eq!(memory, 0, "{text}");
     assert!(
@@ -834,8 +844,35 @@ fn registers_at_o1() {
          call void @h(ptr %v)\n  ret void\n}\n",
     );
     assert!(
-        text.contains("leaq -16(%rbp), %rdi") || text.contains("(%rbp), %rdi"),
+        text.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("leaq ") && t.ends_with("(%rbp), %rdi")
+        }),
         "{text}"
+    );
+    // An sret pointer must still be in %rax after a later value is loaded
+    // (the IR is `ret void`, but Gen::ret reads the pointer).
+    let text = o1(
+        "@g = global i64 7\n         declare void @fill(ptr)\n         define void @f(ptr sret([16 x i8]) %out) {\nentry:\n           call void @fill(ptr %out)\n  %v = load volatile i64, ptr @g\n  ret void\n}\n",
+    );
+    let call_at = text.find("\tcall ").expect("call");
+    let leave_at = text.find("\tleave\n").expect("leave");
+    let mid = &text[call_at..leave_at];
+    assert!(
+        mid.contains("g@GOTPCREL(%rip)") || mid.contains("g(%rip)"),
+        "load of @g missing:{text}"
+    );
+    // The pointer arrives in %rdi and is kept in %rbx across the call.
+    // The last move into %rax must copy that home, not the load of @g.
+    assert!(text.contains("movq %rdi, %rbx\n"), "{text}");
+    let returned = mid
+        .lines()
+        .rev()
+        .find(|l| l.trim().ends_with(", %rax"))
+        .expect("move into %rax");
+    assert!(
+        returned.contains("%rbx"),
+        "sret return reused the loaded value:{text}"
     );
     // A loop: the back edge's phi copy runs after the branch, on the edge
     // itself.

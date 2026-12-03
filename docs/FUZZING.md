@@ -155,7 +155,7 @@ modes follow the classifier of the runner that found the failure:
 | --- | --- | --- |
 | wrong result | `miscompile` | Clang (the oracle) compiles the file and a sanitizer build of it (`-fsanitize=address,undefined`) reports nothing; this compiler's build differs from Clang's in exit status or standard output |
 | internal error | `ice` | exit status 3, with the same diagnostic text |
-| panic or signal | `crash` | exit 101 or a signal, with the same panic source file |
+| panic or signal | `crash` | exit 101 or a signal, with the same panic source file in the diagnostic (two panics can share a file, so this does not by itself identify the same bug) |
 | crash while linking IR | `link-crash` | this compiler writes IR; Clang's link of it dies from a signal or a panic |
 | crash when the program is run | `run-crash` | Clang's build runs to completion; this compiler's build runs and dies from a signal |
 | valid C rejected | `reject` | this compiler says `error:` with the same wording, and Clang accepts the file |
@@ -163,9 +163,10 @@ modes follow the classifier of the runner that found the failure:
 
 The `reject`, `ice`, `crash`, `link-crash`, `run-crash` and `bad-ir` modes also check the diagnostic
 text of the original failure (up to its first quote or digit, or the Rust
-file of the panic), so a reduction cannot slide into a different bug. A
-`miscompile` reduction can still end on a different wrong-code bug; check the
-result against the original symptom.
+file of the panic). That keeps many reductions on the same bug, but it is
+not a guarantee: two panics can occur in the same source file, and the
+`crash` predicate accepts either one. For every mode, check the reduced
+program against the original symptom.
 
 The own back end (`--backend own`, on the `own-backend` branch) works in the
 same way: `python3 tools/auto_reduce.py failing.c --mode miscompile --backend
@@ -183,9 +184,11 @@ You can also run it on any saved failure:
         --flags '-I tests/external/csmith/src/runtime' \
         --clang-flags '-I tests/external/csmith/src/runtime' -o small.c
 
-Exit status 2 means the failure did not reproduce with those options (the
-check is run first). `--preprocess` reduces Clang's `-E` output, so the
-result has no `#include` of its own.
+Exit status 2 means the interestingness check did not succeed: usually the
+failure did not reproduce with those options (the check is run first), but
+it can also mean a needed tool was missing, for example Clang for
+`link-crash` or `run-crash`. Check the message on stderr. `--preprocess`
+reduces Clang's `-E` output, so the result has no `#include` of its own.
 
 ## Results
 

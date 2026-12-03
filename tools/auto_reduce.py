@@ -193,7 +193,12 @@ def mode_from_fuzz_reason(why: str) -> tuple[str, str | None, str] | None:
     head = why.split(":", 1)[0].split()
     if not head:
         return None
-    opt = "O2" if "-O2" in head else "O0"
+    if "-O2" in head:
+        opt = "O2"
+    elif "-O1" in head:
+        opt = "O1"
+    else:
+        opt = "O0"
     kinds = {"rejects": "reject", "crash": "crash", "bad-ir": "bad-ir", "wrong": "miscompile"}
     if head[0] not in kinds:
         return None
@@ -235,10 +240,12 @@ def is_interesting(path: Path, base: list[str]) -> bool:
 
 def with_source_include(flags: str, directory: Path) -> str:
     """Prepend `-I<directory>` so a source copied into a work directory
-    still finds headers that lived beside the original file."""
-    flag = f"-I{directory}"
+    still finds headers that lived beside the original file. The directory
+    is shell-quoted so a path with spaces stays one argument."""
+    raw = f"-I{directory}"
+    flag = "-I" + shlex.quote(str(directory))
     parts = shlex.split(flags or "")
-    if flag in parts or str(directory) in parts:
+    if raw in parts or flag in parts or str(directory) in parts:
         return flags or ""
     return f"{flag} {flags}".strip() if flags else flag
 
@@ -320,10 +327,13 @@ def write_test_script(directory: Path, name: str, base: list[str]) -> Path:
     candidate is still interesting."""
     script = directory / "interesting.sh"
     quoted = " ".join(shlex.quote(item) for item in base)
+    # Quote the candidate as a path relative to the work directory, so a
+    # name with `$`, backticks or spaces is not expanded by the shell.
+    candidate = shlex.quote("./" + name)
     script.write_text(
         "#!/bin/sh\n"
         f'exec {shlex.quote(sys.executable)} {shlex.quote(str(REDUCE_PY))} '
-        f'"$(pwd)/{name}" --check -q {quoted}\n')
+        f"{candidate} --check -q {quoted}\n")
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     return script
 
@@ -336,8 +346,11 @@ def run_cvise(work_file: Path, base: list[str], jobs: int, timeout: float,
     cmd = [find_cvise() or "cvise", "--n", str(jobs), "--tidy", "--shaddap",
            "--skip-interestingness-test-check", "--timeout", str(max(30, int(timeout * 4))),
            "--no-timing", str(script), work_file.name]
-    code, stdout, stderr, timed_out = _run_with_time_limit(
-        cmd, cwd=work_file.parent, time_limit=time_limit)
+    try:
+        code, stdout, stderr, timed_out = _run_with_time_limit(
+            cmd, cwd=work_file.parent, time_limit=time_limit)
+    except OSError as err:
+        return f"cvise could not start: {err}"
     if timed_out:
         return f"cvise stopped after {time_limit:.0f} s; partial result kept"
     if code != 0:
@@ -356,6 +369,10 @@ def run_reduce_py(source: Path, output: Path, base: list[str], time_limit: float
     code, stdout, stderr, timed_out = _run_with_time_limit(
         cmd, cwd=None, time_limit=time_limit)
     if timed_out:
+        # reduce.py checkpoints each accepted candidate to `output`, so a
+        # kill during a still-running predicate can still keep progress.
+        if output.is_file() and output.stat().st_size > 0:
+            return ""
         return f"reduce.py stopped after {time_limit:g} s"
     if code != 0 or not output.is_file():
         return f"reduce.py exited {code}: {(stderr or stdout).strip()[-300:]}"
@@ -454,7 +471,8 @@ def reduce_failure(source: Path, dest_dir: Path, name: str, mode: str, **kwargs)
 
 def reduce_fuzz_failures(kept: list[tuple[object, str]], fail_dir: Path, reduce_dir: Path | None,
                          *, std: str, compiler: str, clang: str, tool: str = "auto",
-                         time_limit: float = CVISE_TIME_LIMIT, ref_opt: str = "O0") -> int:
+                         time_limit: float = CVISE_TIME_LIMIT, ref_opt: str = "O0",
+                         backend: str = "llvm") -> int:
     """Reduce what tools/layout_fuzz.py or tools/constfold_fuzz.py kept:
     `kept` is a list of (seed, reason line), the programs are
     fail_dir/<seed>.c, and the results go to reduce_dir (default
@@ -467,7 +485,8 @@ def reduce_fuzz_failures(kept: list[tuple[object, str]], fail_dir: Path, reduce_
             continue
         mode, message, opt = picked
         result = reduce_failure(Path(fail_dir) / f"{seed}.c", reduce_dir, str(seed), mode,
-                                opt=opt, ref_opt=ref_opt, std=std, compiler=compiler, clang=clang,
+                                backend=backend, opt=opt, ref_opt=ref_opt, std=std,
+                                compiler=compiler, clang=clang,
                                 message=message, tool=tool, time_limit=time_limit)
         done += result is not None
     return done
@@ -497,8 +516,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("-o", "--output", type=Path, help="default INPUT.reduced.c")
     p.add_argument("--mode", required=True, choices=MODES)
     p.add_argument("--backend", choices=("llvm", "own"), default="llvm")
-    p.add_argument("--opt", choices=("O0", "O2"), default="O0")
-    p.add_argument("--ref-opt", choices=("O0", "O2"), help="Clang reference level (default: --opt)")
+    p.add_argument("--opt", choices=("O0", "O1", "O2"), default="O0")
+    p.add_argument("--ref-opt", choices=("O0", "O1", "O2"), help="Clang reference level (default: --opt)")
     p.add_argument("--std", choices=("c11", "gnu11"), default="gnu11")
     p.add_argument("--compiler", help="this compiler (default $CC_UNDER_TEST or build/hcc)")
     p.add_argument("--clang", help="the oracle (default $CLANG or clang)")

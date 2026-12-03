@@ -471,9 +471,11 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.main("--mode", "cmd", "--cmd", "grep -q absent {}", "--check"), 1)
         self.assertFalse(self.output.exists())
 
-    def test_backend_own_does_not_apply_to_bad_ir(self):
+    def test_backend_own_does_not_apply_to_accept_or_cmd(self):
         with self.assertRaises(SystemExit):
-            self.main("--mode", "bad-ir", "--backend", "own")
+            self.main("--mode", "accept", "--backend", "own")
+        with self.assertRaises(SystemExit):
+            self.main("--mode", "cmd", "--cmd", "true", "--backend", "own")
 
     @unittest.skipUnless(shutil.which(os.environ.get("CLANG", "clang")), "needs clang")
     def test_miscompile_with_the_own_backend_and_separate_opt_levels(self):
@@ -556,9 +558,61 @@ class CommandLineTests(unittest.TestCase):
                                    "--clang", str(clang), "--backend", "own"), 2)
         self.assertFalse(self.output.exists())
 
-    def test_backend_own_does_not_apply_to_link_crash(self):
-        with self.assertRaises(SystemExit):
-            self.main("--mode", "link-crash", "--backend", "own")
+    def test_link_crash_mode_with_the_own_backend(self):
+        # The stand-in compiles to an object (`-c`); Clang's link of that
+        # object dies from a signal only when the trigger remains. `-lm`
+        # must follow the object path.
+        fake = write_script(self.dir, "owncc", '''\
+            import sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            assert "--backend=own" in args and "-c" in args, args
+            out = args[args.index("-o") + 1]
+            src = [a for a in args if a.endswith(".c")][0]
+            text = open(src).read()
+            Path(out).write_text("TRIGGER\\n" if "table[i]" in text else "ok\\n")
+            ''')
+        clang = write_script(self.dir, "fakeclang", '''\
+            import os, signal, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            objs = [a for a in args if a.endswith(".o")]
+            assert objs and "-lm" in args, args
+            assert args.index("-lm") > args.index(objs[0]), args
+            if "TRIGGER" in Path(objs[0]).read_text():
+                os.kill(os.getpid(), signal.SIGSEGV)
+            sys.exit(0)
+            ''')
+        self.assertEqual(self.main("--mode", "link-crash", "--compiler", str(fake),
+                                   "--clang", str(clang), "--backend", "own"), 0)
+        self.assertIn("table[i]", self.output.read_text().replace(" ", ""))
+
+    def test_bad_ir_mode_with_the_own_backend(self):
+        fake = write_script(self.dir, "owncc", '''\
+            import sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            assert "--backend=own" in args and "-c" in args, args
+            out = args[args.index("-o") + 1]
+            src = [a for a in args if a.endswith(".c")][0]
+            text = open(src).read()
+            Path(out).write_text("TRIGGER\\n" if "table[i]" in text else "ok\\n")
+            ''')
+        clang = write_script(self.dir, "fakeclang", '''\
+            import sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            objs = [a for a in args if a.endswith(".o")]
+            assert objs and "-lm" in args, args
+            if "TRIGGER" in Path(objs[0]).read_text():
+                sys.stderr.write("error: bad relocation\\n")
+                sys.exit(1)
+            sys.exit(0)
+            ''')
+        self.assertEqual(self.main("--mode", "bad-ir", "--compiler", str(fake),
+                                   "--clang", str(clang), "--backend", "own",
+                                   "--message", "bad relocation"), 0)
+        self.assertIn("table[i]", self.output.read_text().replace(" ", ""))
 
 
 

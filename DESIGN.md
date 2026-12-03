@@ -18,7 +18,7 @@ Approved by the owner on 2026-11-09 (pull request 1).
 
 The compiler writes textual LLVM IR. `PLAN.md` also allows building IR through the LLVM libraries; the implementation, the CLI in `BOT.md`, and the driver write text. The contract is `build/hcc INPUT.c -o OUTPUT.ll` (and `-E` for preprocessed text). Success exits 0. Failure exits non-zero, prints one diagnostic to stderr, and does not create the output file.
 
-LLVM (`clang`, and optionally `opt` / `llc`) optimizes that IR and generates native code. LLVM is the default and only back end on `main`. `PLAN.md` step 18, the final phase of the forward plan, adds an experimental back end of our own for x86-64 Linux, alongside LLVM and not replacing it, on the separate `own-backend` branch; its design is [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md), approved by the owner on 2026-11-29. The module uses opaque pointers (LLVM 15+), and a 128-bit argument must never be split between a register and the stack (LLVM 18+), so Clang/LLVM must be 18 or newer.
+LLVM (`clang`, and optionally `opt` / `llc`) optimizes that IR and generates native code. LLVM is the default and only back end on `main`. `PLAN.md` step 18 adds an experimental back end of our own for x86-64 Linux, alongside LLVM and not replacing it, on the separate `own-backend` branch; its design is [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md), approved by the owner on 2026-11-29. Step 20, the remaining GNU extensions, follows that experiment. The module uses opaque pointers (LLVM 15+), and a 128-bit argument must never be split between a register and the stack (LLVM 18+), so Clang/LLVM must be 18 or newer.
 
 Approved by the owner on 2026-11-09 (pull request 1).
 
@@ -111,7 +111,7 @@ The first version of this rule was "follow the gcc and clang majority". With onl
 
 Six targets are supported: x86-64 Linux (System V AMD64), arm64 Linux (AAPCS64), arm64 and x86-64 macOS (Apple's arm64 rules and System V), and x64 Windows with the MinGW-w64 or MSVC headers (the Windows x64 convention). They were added in that order after x86-64 Linux: macOS on Apple Silicon first, because it is the owner's own device (reordered on 2026-11-12), then Linux on Arm, macOS on Intel and Windows x64. A pointer is 64 bits on every target.
 
-The plan is in `PLAN.md`: the C11 work, the GNU-compatibility layer, the big programs (DOOM, Lua, SQLite, QuickJS, zlib), the platforms, hardening, Release 1.0 (step 15), the rebuild specification (step 16) and further performance tuning (step 17) are done, and the experimental own back end (step 18, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md)) is the final phase. C23, WebAssembly and RISC-V may come later.
+The plan is in `PLAN.md`: the C11 work, the GNU-compatibility layer, the big programs (DOOM, Lua, SQLite, QuickJS, zlib), the platforms, hardening, Release 1.0 (step 15), the rebuild specification (step 16) and further performance tuning (step 17) are done, and the experimental own back end (step 18, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md)) follows, and then the remaining GNU extensions (step 20). C23, WebAssembly and RISC-V may come later.
 
 ## After 1.0
 

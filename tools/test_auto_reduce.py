@@ -12,6 +12,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
@@ -110,6 +111,9 @@ class ModeMappingTests(unittest.TestCase):
         self.assertEqual(f("bad-ir -O2: error"), ("bad-ir", None, "O2"))
         self.assertEqual(f("wrong -O2: want 'a' got 'b'"), ("miscompile", None, "O2"))
         self.assertEqual(f("wrong -O0:\n--- clang\n1\n--- hcc\n2"), ("miscompile", None, "O0"))
+        self.assertEqual(f("wrong -O1: want 'a' got 'b'"), ("miscompile", None, "O1"))
+        self.assertEqual(f("crash -O1: panicked at src/backend/x.rs"),
+                         ("crash", "panicked at src/backend/x.rs", "O1"))
         self.assertIsNone(f("something else"))
 
 
@@ -233,6 +237,8 @@ class ReduceTests(unittest.TestCase):
         self.assertEqual(auto_reduce.with_source_include("-I/tmp/src -O2", Path("/tmp/src")),
                          "-I/tmp/src -O2")
         self.assertTrue(auto_reduce.with_source_include("-DFOO=1", Path("/tmp/src")).startswith("-I/tmp/src "))
+        spaced = auto_reduce.with_source_include("", Path("/tmp/my project"))
+        self.assertEqual(shlex.split(spaced), ["-I/tmp/my project"])
 
     def test_fallback_output_is_safe_when_the_input_is_named_out_c(self):
         src = self.dir / "out.c"
@@ -350,6 +356,26 @@ class ReduceTests(unittest.TestCase):
         self.assertTrue(output.is_file())
         self.assertIn("needle", output.read_text())
         self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_test_script_quotes_the_candidate_filename(self):
+        script = auto_reduce.write_test_script(
+            self.dir, "case$1.c", ["--mode", "cmd", "--cmd", "true"])
+        text = script.read_text()
+        self.assertIn(shlex.quote("./case$1.c"), text)
+        self.assertNotIn("$(pwd)/case$1.c", text)
+
+    def test_falls_back_when_cvise_cannot_start(self):
+        # An executable wrapper whose interpreter is missing: discovery
+        # succeeds, but starting it raises OSError.
+        fake = self.dir / "cvise"
+        fake.write_text("#!/no/such/interpreter\n")
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        output = self.dir / "small.c"
+        with mock.patch.dict(os.environ, {"CVISE": str(fake)}):
+            status, text = self.run_tool(
+                "--mode", "cmd", "--cmd", "grep -q needle {}", "-o", str(output))
+        self.assertEqual(status, 0, text)
+        self.assertIn("needle", output.read_text())
 
 
 if __name__ == "__main__":

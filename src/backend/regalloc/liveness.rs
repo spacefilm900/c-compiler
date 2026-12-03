@@ -167,6 +167,19 @@ pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
                 cover(d, bottom[b], &mut lo, &mut hi);
             }
         }
+        // `ret void` has no operand in the IR, but a function with an
+        // `sret` parameter still reads that pointer in the epilogue
+        // (`Gen::ret`) to put the result-buffer address in `%rax`.
+        if matches!(block.term, Term::Ret(None)) {
+            if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
+                if let Some(d) = index(&Val::Reg(param.reg)) {
+                    if !kill[b].get(d) {
+                        gen[b].set(d);
+                    }
+                    cover(d, bottom[b], &mut lo, &mut hi);
+                }
+            }
+        }
     }
     // Backward data flow to a fixed point, last block first.
     let succs: Vec<Vec<usize>> = func

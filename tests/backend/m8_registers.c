@@ -123,7 +123,23 @@ static jmp_buf_t env;
 static void jump_back(int v) { longjmp(&env, v); }
 int with_setjmp(void) {
     volatile int count = 0;
-    int r = setjmp(&env);
+    int r;
+    /* C11 7.13.1.1: setjmp may be the entire controlling expression of
+       a selection statement. An initializer is not a permitted context. */
+    switch (setjmp(&env)) {
+    case 0:
+        r = 0;
+        break;
+    case 1:
+        r = 1;
+        break;
+    case 2:
+        r = 2;
+        break;
+    default:
+        r = 3;
+        break;
+    }
     count++;
     if (r < 3)
         jump_back(r + 1);

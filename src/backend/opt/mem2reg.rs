@@ -206,8 +206,15 @@ pub fn run(func: &mut Function) -> bool {
     let mut subst: HashMap<VReg, Val> = HashMap::new();
     // The incoming value of each new phi for each predecessor.
     let mut incoming: HashMap<VReg, Vec<(Val, BlockId)>> = HashMap::new();
-    let mut stack: Vec<(usize, Vec<Val>)> = vec![(0, vec![Val::Undef; nv])];
-    while let Some((b, mut cur)) = stack.pop() {
+    // Walk the dominator tree. After renaming a block, one snapshot of
+    // its state is kept for the remaining children, and restored before
+    // each of them, so peak memory follows the tree depth rather than a
+    // block's child count (a large `switch` can have many children).
+    let mut pending: Vec<(usize, usize, Vec<Val>)> = Vec::new();
+    let mut cur_block = 0usize;
+    let mut cur = vec![Val::Undef; nv];
+    'walk: loop {
+        let b = cur_block;
         for &(v, reg) in &new_phis[b] {
             cur[v] = Val::Reg(reg);
         }
@@ -240,8 +247,22 @@ pub fn run(func: &mut Function) -> bool {
                 }
             }
         }
-        for &c in children[b].iter().rev() {
-            stack.push((c, cur.clone()));
+        if children[b].is_empty() {
+            loop {
+                let Some((parent, next, after)) = pending.pop() else {
+                    break 'walk;
+                };
+                if next < children[parent].len() {
+                    cur.clone_from(&after);
+                    cur_block = children[parent][next];
+                    pending.push((parent, next + 1, after));
+                    continue 'walk;
+                }
+            }
+        } else {
+            let after = cur.clone();
+            cur_block = children[b][0];
+            pending.push((b, 1, after));
         }
     }
     // Loads in unreachable blocks read nothing defined.

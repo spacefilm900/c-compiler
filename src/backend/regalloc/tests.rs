@@ -102,3 +102,35 @@ fn what_stays_in_memory() {
     );
     assert!(allocate(&f).home.iter().all(Option::is_none));
 }
+
+#[test]
+fn an_sret_pointer_stays_live_through_ret_void() {
+    // Gen::ret reads the sret parameter to put its address in %rax, even
+    // though the IR is `ret void`. After the last IR use (the call), a
+    // later value must not reuse the pointer's register.
+    let f = func(
+        "@g = global i64 7\n\
+         declare void @fill(ptr)\n\
+         define void @f(ptr sret([16 x i8]) %out) {\nentry:\n  \
+         call void @fill(ptr %out)\n  %v = load volatile i64, ptr @g\n  ret void\n}\n",
+    );
+    let candidate: Vec<bool> = f.vreg_types.iter().map(super::fits_register).collect();
+    let list = intervals(&f, &candidate);
+    let get = |r: u32| *list.iter().find(|i| i.reg == VReg(r)).expect("interval");
+    // Positions: param 0; entry top 1, call 2, load 3, ret 4.
+    // %out is vreg 0; %v is vreg 1.
+    let out = get(0);
+    let v = get(1);
+    assert_eq!(
+        (out.start, out.end),
+        (0, 4),
+        "%out must stay live through ret void"
+    );
+    assert_eq!((v.start, v.end), (3, 3));
+    let a = allocate(&f);
+    assert_ne!(
+        a.home[0], a.home[1],
+        "the load must not reuse the sret pointer's register"
+    );
+    assert!(a.home[0].is_some() && a.home[1].is_some(), "{:?}", a.home);
+}
