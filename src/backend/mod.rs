@@ -20,6 +20,7 @@ pub mod atomic;
 pub mod bir;
 pub mod call;
 pub mod data;
+pub mod edges;
 pub mod emit;
 pub mod fp;
 pub mod frame;

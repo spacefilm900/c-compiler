@@ -1,0 +1,173 @@
+//! Phi copies on control-flow edges, with values in registers
+//! (milestone M8, docs/BACKEND_DESIGN.md section 6).
+//!
+//! A `phi` without a home has an incoming slot that every predecessor
+//! writes before its terminator, and the phi copies it to its own slot at
+//! the top of its block (the spill-everything scheme). A `phi` with a home
+//! register is written on the edge itself, after the branch: the moves of
+//! one edge form a parallel move, made in an order that reads every
+//! register before it is overwritten, with `%rax` breaking a cycle (the
+//! "swap" problem). They cannot run before the branch, since the phi's
+//! old value may still be needed on another edge (the "lost copy"
+//! problem). A conditional branch or `switch` reaches an edge with moves
+//! through a label of its own whose code makes them and jumps on.
+
+use super::bir::*;
+use super::isel::{Gen, Reg};
+
+/// The register moves the phis with homes need on the edge to a block.
+pub(super) type EdgeMoves = (BlockId, Vec<(Reg, Ty, Val)>);
+
+impl Gen<'_> {
+    /// Copy the values the phis of `targets` take on the edges from
+    /// `from` into their incoming slots, before the terminator, whichever
+    /// edge it takes. For the phis with a home, return the register moves
+    /// each edge needs: those run on the edge itself, after the branch
+    /// ([`Gen::term`]), since the old value of a phi may still be needed
+    /// on another edge. A phi with a home is live at the end of each
+    /// predecessor ([`super::regalloc::liveness`]), so its register holds
+    /// nothing else there.
+    pub(super) fn edges(
+        &mut self,
+        from: BlockId,
+        targets: &[BlockId],
+    ) -> Result<Vec<EdgeMoves>, String> {
+        let mut copies = Vec::new();
+        let mut out = Vec::new();
+        for to in targets {
+            let mut moves: Vec<(Reg, Ty, Val)> = Vec::new();
+            let block = &self.func.blocks[to.0 as usize];
+            for inst in &block.insts {
+                if let (Op::Phi { ty, incoming }, Some(def)) = (&inst.op, inst.def) {
+                    let val = incoming
+                        .iter()
+                        .find(|(_, b)| *b == from)
+                        .map(|(v, _)| v.clone())
+                        .ok_or("a phi without a value for an edge")?;
+                    match self.home(def) {
+                        Some(home) => moves.push((home, ty.clone(), val)),
+                        None => copies.push((ty.clone(), val, self.frame.phi_in[&def])),
+                    }
+                }
+            }
+            if !moves.is_empty() {
+                out.push((*to, moves));
+            }
+        }
+        // The slot copies read their sources before any register changes.
+        for (ty, val, slot) in copies {
+            self.load_any(&ty, &val)?;
+            self.store_any(&ty, slot)?;
+        }
+        Ok(out)
+    }
+
+    /// The label a branch to `to` jumps to: the block's own, or for an
+    /// edge with register moves, a new label whose code (emitted by
+    /// [`Gen::trampolines`]) makes them and then jumps to the block.
+    pub(super) fn target(
+        &mut self,
+        to: BlockId,
+        moves: &[EdgeMoves],
+        tramps: &mut Vec<(String, BlockId)>,
+    ) -> String {
+        if !moves.iter().any(|(t, _)| *t == to) {
+            return format!("{}{}", self.prefix, to.0);
+        }
+        if let Some((label, _)) = tramps.iter().find(|(_, t)| *t == to) {
+            return label.clone();
+        }
+        let label = self.label();
+        tramps.push((label.clone(), to));
+        label
+    }
+
+    /// Make the register moves of the edge to `to` (if any) and jump
+    /// there. With `tramps` to follow, the jump cannot fall through.
+    pub(super) fn goto(
+        &mut self,
+        to: BlockId,
+        moves: &[EdgeMoves],
+        tramps: &[(String, BlockId)],
+    ) -> Result<(), String> {
+        if let Some((_, list)) = moves.iter().find(|(t, _)| *t == to) {
+            self.parallel_move(list.clone())?;
+        }
+        if tramps.is_empty() {
+            self.jump(to);
+        } else {
+            self.ins(&format!("jmp {}{}", self.prefix, to.0));
+        }
+        Ok(())
+    }
+
+    /// Emit the code of the edge labels [`Gen::target`] handed out.
+    pub(super) fn trampolines(
+        &mut self,
+        moves: &[EdgeMoves],
+        tramps: Vec<(String, BlockId)>,
+    ) -> Result<(), String> {
+        let count = tramps.len();
+        for (i, (label, to)) in tramps.into_iter().enumerate() {
+            self.line(&format!("{label}:"));
+            if let Some((_, list)) = moves.iter().find(|(t, _)| *t == to) {
+                self.parallel_move(list.clone())?;
+            }
+            if i + 1 == count {
+                self.jump(to);
+            } else {
+                self.ins(&format!("jmp {}{}", self.prefix, to.0));
+            }
+        }
+        Ok(())
+    }
+
+    /// Set each register to its value as if all at once: register sources
+    /// are read before any is overwritten, using `%rax` to break a cycle;
+    /// other sources (slots, constants) are loaded last.
+    pub(super) fn parallel_move(&mut self, moves: Vec<(Reg, Ty, Val)>) -> Result<(), String> {
+        let mut regs: Vec<(Reg, Reg)> = Vec::new();
+        let mut rest = Vec::new();
+        for (dst, ty, val) in moves {
+            match val {
+                Val::Reg(v) if self.home(v).is_some() => {
+                    let src = self.home(v).expect("checked");
+                    if src != dst {
+                        regs.push((dst, src));
+                    }
+                }
+                _ => rest.push((dst, ty, val)),
+            }
+        }
+        while !regs.is_empty() {
+            let ready = regs
+                .iter()
+                .position(|(dst, _)| !regs.iter().any(|(_, src)| src == dst));
+            match ready {
+                Some(i) => {
+                    let (dst, src) = regs.remove(i);
+                    self.ins(&format!("movq {}, {}", src.name(8), dst.name(8)));
+                }
+                None => {
+                    // Every move is in a cycle: free the first one's source.
+                    let src = regs[0].1;
+                    self.ins(&format!("movq {}, %rax", src.name(8)));
+                    for m in regs.iter_mut().filter(|(_, s)| *s == src) {
+                        m.1 = Reg::Ax;
+                    }
+                }
+            }
+        }
+        for (dst, ty, val) in rest {
+            self.load(&ty, &val, dst)?;
+        }
+        Ok(())
+    }
+
+    /// Restore the callee-saved registers the prologue saved.
+    pub(super) fn restore_saved(&mut self) {
+        for (reg, at) in self.frame.saved.clone() {
+            self.ins(&format!("movq {at}(%rbp), {}", reg.name(8)));
+        }
+    }
+}
