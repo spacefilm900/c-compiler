@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,7 +27,9 @@ def alive(pid: int) -> bool:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
     except (FileNotFoundError, ProcessLookupError):
-        return False
+        # Without procfs, the kill probe above decides. With it, the entry
+        # vanished, so the process is gone.
+        return not Path("/proc/self").exists()
     except OSError:
         return True  # no /proc here (or unreadable): the kill probe said it exists
     return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
@@ -100,6 +103,46 @@ class RunTimeout(unittest.TestCase):
 
     def test_pairs_are_deterministic(self):
         self.assertEqual(abi_fuzz.make_pair(7), abi_fuzz.make_pair(7))
+
+
+
+class AliveHelper(unittest.TestCase):
+    def test_this_process_is_alive(self):
+        self.assertTrue(alive(os.getpid()))
+
+    def test_a_missing_pid_is_dead(self):
+        self.assertFalse(alive(2**22))
+
+    def test_vanished_proc_entry_is_dead_when_procfs_is_mounted(self):
+        # kill(0) succeeds for our own pid; the stat file is missing, but
+        # /proc/self is still there, so this is a process being torn down.
+        class FakePath:
+            def __init__(self, path):
+                self.path = str(path)
+
+            def read_text(self, *args, **kwargs):
+                raise FileNotFoundError
+
+            def exists(self):
+                return self.path == "/proc/self"
+
+        with mock.patch(f"{__name__}.Path", FakePath):
+            self.assertFalse(alive(os.getpid()))
+
+    def test_without_procfs_the_kill_probe_decides(self):
+        class FakePath:
+            def __init__(self, path):
+                self.path = str(path)
+
+            def read_text(self, *args, **kwargs):
+                raise FileNotFoundError
+
+            def exists(self):
+                return False
+
+        with mock.patch(f"{__name__}.Path", FakePath):
+            self.assertTrue(alive(os.getpid()))
+            self.assertFalse(alive(2**22))
 
 
 if __name__ == "__main__":

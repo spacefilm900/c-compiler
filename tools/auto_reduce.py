@@ -55,6 +55,23 @@ ROOT = Path(__file__).resolve().parent.parent
 REDUCE_PY = ROOT / "tools" / "reduce" / "reduce.py"
 MODES = ("miscompile", "ice", "crash", "link-crash", "run-crash", "reject", "bad-ir", "accept", "cmd")
 CVISE_TIME_LIMIT = 900.0
+# Seconds the wrapper keeps in hand after reduce.py's own --time-limit, so
+# the in-tree reducer can write the best result and exit before the kill.
+REDUCE_PY_BACKSTOP_SLACK = 15.0
+
+
+def reduce_py_internal_limit(time_limit: float) -> float:
+    """The --time-limit handed to reduce.py: a little under the wrapper's
+    kill, so that kill is only a backstop."""
+    if time_limit <= 0:
+        return 0.0
+    if time_limit > 2 * REDUCE_PY_BACKSTOP_SLACK:
+        slack = REDUCE_PY_BACKSTOP_SLACK
+    else:
+        # At least 0.3 s when the budget allows, so process exit and the
+        # write of the result fit before the wrapper kill.
+        slack = min(time_limit * 0.5, max(0.3, time_limit * 0.2))
+    return max(0.0, time_limit - slack)
 
 
 @dataclass
@@ -331,11 +348,15 @@ def run_cvise(work_file: Path, base: list[str], jobs: int, timeout: float,
 
 def run_reduce_py(source: Path, output: Path, base: list[str], time_limit: float,
                   quiet: bool) -> str:
-    cmd = [sys.executable, str(REDUCE_PY), str(source), "-o", str(output), "-q", *base]
+    # --time-limit is slightly under the wrapper timeout so reduce.py can
+    # write the best result so far and exit 0; the wrapper kill is a backstop.
+    internal = reduce_py_internal_limit(time_limit)
+    cmd = [sys.executable, str(REDUCE_PY), str(source), "-o", str(output), "-q",
+           f"--time-limit={internal}", *base]
     code, stdout, stderr, timed_out = _run_with_time_limit(
         cmd, cwd=None, time_limit=time_limit)
     if timed_out:
-        return f"reduce.py stopped after {time_limit:.0f} s"
+        return f"reduce.py stopped after {time_limit:g} s"
     if code != 0 or not output.is_file():
         return f"reduce.py exited {code}: {(stderr or stdout).strip()[-300:]}"
     return ""

@@ -67,7 +67,10 @@ Every command has a time limit (--timeout), runs in its own process group
 most --output-limit bytes to stdout or stderr and files of at most
 --file-limit bytes (lowered to the inherited hard `ulimit -f` if that is
 smaller); a candidate that exceeds any of these is not interesting. Results are cached by the SHA-256 of the candidate text,
-so no candidate is tested twice. The input file is never modified; the
+so no candidate is tested twice. --max-tests caps how many candidates are
+tested. --time-limit stops the reduction at that deadline and writes the
+best result so far (exit 0), so a wrapper can bound a run without
+discarding progress. The input file is never modified; the
 result goes to -o (default INPUT.reduced.c).
 
 Usage:
@@ -386,19 +389,34 @@ def inner_units(tokens, open_index, close_index, pairs):
 class Reducer:
     """Applies the passes to `text` with `predicate(text) -> bool`."""
 
-    def __init__(self, predicate, log=None, max_tests=None):
+    def __init__(self, predicate, log=None, max_tests=None, time_limit=None):
         self.predicate = predicate
         self.cache = {}
         self.tests = 0
         self.hits = 0
         self.log = log or (lambda message: None)
         self.max_tests = max_tests
+        self.time_limit = time_limit
+        self.deadline = None
+        self.timed_out = False
+
+    def past_deadline(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            if not self.timed_out:
+                self.timed_out = True
+                self.log("stopped at --time-limit; writing the best result so far")
+            return True
+        return False
 
     def interesting(self, text):
         key = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
         if key in self.cache:
             self.hits += 1
             return self.cache[key]
+        # The first test is the original input and always runs, even if the
+        # deadline is already 0, so a timed-out run can still write it.
+        if self.tests > 0 and self.past_deadline():
+            return False
         if self.max_tests is not None and self.tests >= self.max_tests:
             return False
         self.tests += 1
@@ -407,16 +425,22 @@ class Reducer:
         return result
 
     def reduce(self, text, passes=("lines", "decls", "blocks", "tokens"), max_rounds=20):
+        if self.time_limit is not None:
+            self.deadline = time.monotonic() + self.time_limit
         if not self.interesting(text):
             raise ValueError("the input is not interesting")
         for round_number in range(1, max_rounds + 1):
+            if self.past_deadline():
+                break
             before = text
             for name in passes:
+                if self.past_deadline():
+                    break
                 size = len(text)
                 text = getattr(self, "pass_" + name)(text)
                 self.log(f"round {round_number} {name}: {size} -> {len(text)} bytes, "
                          f"{count_lines(text)} lines, {self.tests} tests")
-            if text == before:
+            if text == before or self.timed_out:
                 break
         return text
 
@@ -500,17 +524,23 @@ def kill_group(proc):
     proc.wait()
 
 
-def _pdeathsig_kill():
+def _pdeathsig_kill(parent_pid):
     """In a child process: die if the parent is gone (Linux). Combined with
     auto_reduce.py killing a reducer, this stops a candidate that started
-    its own session from running on after the reducer is stopped."""
+    its own session from running on after the reducer is stopped.
+
+    `parent_pid` is the reducer's PID, captured before the fork. Comparing
+    getppid() to 1 would be wrong if this reducer itself is PID 1 (a
+    container without an init, or a PID namespace): every child would see
+    ppid 1 while the reducer is still alive, and exit immediately.
+    """
     try:
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         # PR_SET_PDEATHSIG = 1
         if libc.prctl(1, signal.SIGKILL) != 0:
             return
-        if os.getppid() == 1:
+        if os.getppid() != parent_pid:
             os._exit(1)
     except (OSError, AttributeError):
         return
@@ -606,6 +636,8 @@ class Runner:
         self.include = [f"-I{Path(args.input).resolve().parent}"]
         self.scratch = tempfile.mkdtemp(prefix="reduce-")
         self.count = 0
+        # Captured before any fork, for _pdeathsig_kill in limit_files.
+        self.pid = os.getpid()
 
     def pick_ub_cc(self, log):
         """Choose the sanitizer compiler: --ub-cc, or the first of Clang and
@@ -666,7 +698,7 @@ class Runner:
         RLIMIT_FSIZE from file_size_limit (the hard limit is unchanged),
         and on Linux a request to die if this reducer has already exited."""
         resource.setrlimit(resource.RLIMIT_FSIZE, self.file_limits)
-        _pdeathsig_kill()
+        _pdeathsig_kill(self.pid)
 
     def wait_within_limits(self, proc, files):
         """The exit status of `proc`, or None once it passes --timeout or
@@ -898,6 +930,8 @@ def parse_args(argv):
                         help="comma-separated passes, in order (default all four)")
     parser.add_argument("--max-rounds", type=int, default=20)
     parser.add_argument("--max-tests", type=int, help="stop testing after this many")
+    parser.add_argument("--time-limit", type=float,
+                        help="stop after this many seconds and write the best result so far")
     parser.add_argument("-q", "--quiet", action="store_true")
     args = parser.parse_args(argv)
     if args.mode == "cmd" and not args.cmd:
@@ -913,6 +947,8 @@ def parse_args(argv):
         # RLIMIT_FSIZE must fit in a signed 64-bit rlim_t.
         if not 1 <= getattr(args, name) <= MAX_LIMIT:
             parser.error(f"--{name.replace('_', '-')} must be between 1 and {MAX_LIMIT}")
+    if args.time_limit is not None and args.time_limit < 0:
+        parser.error("--time-limit must be zero or greater")
     return args
 
 
@@ -949,7 +985,8 @@ def main(argv=None):
             return 0 if runner(text) else 1
         finally:
             runner.close()
-    reducer = Reducer(runner, log=log, max_tests=args.max_tests)
+    reducer = Reducer(runner, log=log, max_tests=args.max_tests,
+                      time_limit=args.time_limit)
     started = time.monotonic()
     try:
         runner.pick_ub_cc(log)
@@ -960,10 +997,11 @@ def main(argv=None):
     finally:
         runner.close()
     output.write_text(result, errors="surrogateescape")
+    limit_note = "; stopped at time limit" if reducer.timed_out else ""
     print(f"{source}: {count_lines(text)} lines, {len(text)} bytes -> "
           f"{count_lines(result)} lines, {len(result)} bytes in {output} "
           f"({reducer.tests} tests, {reducer.hits} cache hits, "
-          f"{time.monotonic() - started:.1f} s)")
+          f"{time.monotonic() - started:.1f} s{limit_note})")
     return 0
 
 

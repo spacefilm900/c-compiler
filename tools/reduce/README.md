@@ -55,7 +55,11 @@ the process group is killed as soon as one passes the limit. A candidate
 that times out or passes a limit is not interesting, and so is one whose command
 cannot be started; a missing compiler is reported before reducing. Every
 candidate's result is cached by its SHA-256, so nothing is tested twice.
-`--max-tests` caps the work.
+`--max-tests` caps the work. `--time-limit` stops the reduction at that
+deadline and writes the best result so far (exit 0). `tools/auto_reduce.py`
+passes a limit a little under its own `--time-limit`, and keeps a wrapper
+kill only as a backstop, so a timeout still keeps a partial result (as
+C-Vise does).
 
 `--check` tests the input once, writes nothing, and exits 0 when it is
 interesting and 1 when it is not. `--backend own` builds candidates with the

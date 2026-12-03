@@ -143,8 +143,10 @@ failure; CI never runs it (CI runs only the quick plumbing tests,
 The reducer is C-Vise (`apt install cvise`) when it is on `PATH` (or named by
 `$CVISE`), and the in-tree `tools/reduce/reduce.py` otherwise or when C-Vise
 fails. `--reduce-tool cvise|reduce` forces one; `--reduce-time-limit SECONDS`
-(default 900) bounds a reduction, and C-Vise keeps what it has by then. C-Vise
-is a black box here: it is run as a program, its source is not read.
+(default 900) bounds a reduction. C-Vise keeps what it has by then, and so
+does the in-tree reducer: `reduce.py --time-limit` writes the best result
+so far and exits, with auto_reduce's process-tree kill only as a backstop.
+C-Vise is a black box here: it is run as a program, its source is not read.
 
 Both reducers use the same interestingness test, `reduce.py --check`, whose
 modes follow the classifier of the runner that found the failure:

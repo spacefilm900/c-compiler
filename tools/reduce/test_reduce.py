@@ -199,6 +199,20 @@ class ReducerTests(unittest.TestCase):
         self.assertLessEqual(reducer.tests, 5)
         self.assertIn("main", result)
 
+    def test_time_limit_stops_and_keeps_the_best_result(self):
+        def predicate(text):
+            time.sleep(0.05)
+            return "main" in text
+
+        reducer = reduce.Reducer(predicate, time_limit=0.2)
+        result = reducer.reduce(SAMPLE, passes=("lines",), max_rounds=20)
+        self.assertIn("main", result)
+        self.assertTrue(reducer.timed_out)
+        # A full lines pass on SAMPLE would take more than 0.2 s at 0.05 s
+        # per test, so the deadline must have cut the work short.
+        self.assertGreater(reducer.tests, 1)
+        self.assertLess(reducer.tests, 40)
+
 
 class CommandLineTests(unittest.TestCase):
     def setUp(self):
@@ -236,6 +250,21 @@ class CommandLineTests(unittest.TestCase):
         # Each test ran until the timeout, not into an early shell error.
         self.assertGreaterEqual(time.monotonic() - started, 0.2)
         self.assertFalse(self.output.exists())
+
+    def test_time_limit_writes_the_best_result(self):
+        # Enough lines that a full reduction would exceed the deadline, and
+        # a slow interestingness test so the cap is reached mid-run.
+        bulky = "".join("int unused_%d(void) { return 0; }\n" % i for i in range(40))
+        bulky += "int main(void) { return 0; }\n"
+        self.input.write_text(bulky)
+        started = time.monotonic()
+        status = self.main("--mode", "cmd",
+                           "--cmd", "sleep 0.12; grep -q main {}",
+                           "--time-limit", "0.4", "--timeout", "2")
+        self.assertEqual(status, 0)
+        self.assertTrue(self.output.exists())
+        self.assertIn("main", self.output.read_text())
+        self.assertLess(time.monotonic() - started, 2.0)
 
     def test_ice_mode_with_a_stand_in_compiler(self):
         fake = write_script(self.dir, "fakecc", '''\
@@ -509,6 +538,61 @@ class CommandLineTests(unittest.TestCase):
     def test_backend_own_does_not_apply_to_link_crash(self):
         with self.assertRaises(SystemExit):
             self.main("--mode", "link-crash", "--backend", "own")
+
+
+
+class ParentDeathSignalTests(unittest.TestCase):
+    def test_runner_records_its_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "in.c"
+            source.write_text("int main(void) { return 0; }\n")
+            args = reduce.parse_args([str(source), "--mode", "cmd", "--cmd", "true"])
+            runner = reduce.Runner(args)
+            try:
+                self.assertEqual(runner.pid, os.getpid())
+            finally:
+                runner.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "prctl is Linux-only")
+    def test_pdeathsig_kill_leaves_the_child_when_the_parent_matches(self):
+        # The recorded parent is this helper's PID (the child's real parent).
+        # The child should install the signal and continue, then exit 0.
+        script = (
+            "import os, sys\n"
+            "sys.path.insert(0, %r)\n"
+            "import reduce\n"
+            "mine = os.getpid()\n"
+            "child = os.fork()\n"
+            "if child == 0:\n"
+            "    reduce._pdeathsig_kill(mine)\n"
+            "    os._exit(0)\n"
+            "pid, status = os.waitpid(child, 0)\n"
+            "raise SystemExit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)\n"
+            % (os.path.dirname(os.path.abspath(reduce.__file__)),)
+        )
+        completed = subprocess.run([sys.executable, "-c", script], check=False)
+        self.assertEqual(completed.returncode, 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "prctl is Linux-only")
+    def test_pdeathsig_kill_exits_when_the_recorded_parent_does_not_match(self):
+        # A mismatched parent PID is the same situation as the reducer
+        # having died between fork and prctl, including when the reducer
+        # itself is PID 1 (where getppid() == 1 would have been a false
+        # "still alive").
+        script = (
+            "import os, sys\n"
+            "sys.path.insert(0, %r)\n"
+            "import reduce\n"
+            "child = os.fork()\n"
+            "if child == 0:\n"
+            "    reduce._pdeathsig_kill(os.getppid() ^ 0x7FFFFFFF)\n"
+            "    os._exit(0)\n"
+            "pid, status = os.waitpid(child, 0)\n"
+            "raise SystemExit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)\n"
+            % (os.path.dirname(os.path.abspath(reduce.__file__)),)
+        )
+        completed = subprocess.run([sys.executable, "-c", script], check=False)
+        self.assertEqual(completed.returncode, 1)
 
 
 if __name__ == "__main__":

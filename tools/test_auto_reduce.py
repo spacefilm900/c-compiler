@@ -309,6 +309,48 @@ class ReduceTests(unittest.TestCase):
         self.assertNotIn('#include "local.h"', output.read_text())
         self.assertIn("return 1", output.read_text())
 
+    def test_run_reduce_py_forwards_an_internal_time_limit(self):
+        output = self.dir / "out.c"
+        output.write_text("kept\n")
+        captured = {}
+
+        def fake_run(cmd, *, cwd, time_limit):
+            captured["cmd"] = cmd
+            captured["time_limit"] = time_limit
+            return 0, "", "", False
+
+        with mock.patch.object(auto_reduce, "_run_with_time_limit", side_effect=fake_run):
+            problem = auto_reduce.run_reduce_py(
+                self.src, output, ["--mode", "cmd", "--cmd", "true"], 900.0, True)
+        self.assertEqual(problem, "")
+        self.assertEqual(captured["time_limit"], 900.0)
+        flags = [item for item in captured["cmd"] if str(item).startswith("--time-limit=")]
+        self.assertEqual(len(flags), 1)
+        internal = float(flags[0].split("=", 1)[1])
+        self.assertLess(internal, 900.0)
+        self.assertGreater(internal, 800.0)
+
+    def test_reduce_py_internal_limit_keeps_slack_on_short_budgets(self):
+        # A short wrapper budget still leaves a smaller internal deadline.
+        internal = auto_reduce.reduce_py_internal_limit(1.0)
+        self.assertLess(internal, 1.0)
+        self.assertGreater(internal, 0.0)
+
+    def test_time_limit_keeps_a_partial_reduce_py_result(self):
+        bulky = "".join("int unused_%d(void) { return 0; }\n" % i for i in range(40))
+        bulky += 'int main(void) { printf("needle\\n"); return 0; }\n'
+        self.src.write_text(bulky)
+        output = self.dir / "small.c"
+        started = time.monotonic()
+        status, text = self.run_tool(
+            "--mode", "cmd", "--cmd", "sleep 0.15; grep -q needle {}",
+            "--tool", "reduce", "--time-limit", "2", "--timeout", "2",
+            "-o", str(output))
+        self.assertEqual(status, 0, text)
+        self.assertTrue(output.is_file())
+        self.assertIn("needle", output.read_text())
+        self.assertLess(time.monotonic() - started, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
