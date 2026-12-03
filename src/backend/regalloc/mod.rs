@@ -1,0 +1,99 @@
+//! Register allocation for the own back end (docs/BACKEND_DESIGN.md,
+//! section 6).
+//!
+//! Two allocators exist. The spill-everything baseline is no allocator at
+//! all: every virtual register keeps its own stack slot ([`super::frame`])
+//! and instruction selection moves operands through fixed scratch
+//! registers. It is what `-O0` uses, and the reference the real allocator
+//! is checked against.
+//!
+//! With the `regalloc` pass on (`-O1`), [`allocate`] gives some virtual
+//! registers a *home*: a general-purpose register that holds the value for
+//! its whole life instead of a stack slot. Instruction selection still
+//! computes in the scratch registers, but reads an operand with a register
+//! move instead of a load and writes a result with a register move instead
+//! of a store. Which values get a home is decided by linear scan
+//! ([`linear`], Poletto and Sarkar, "Linear Scan Register Allocation",
+//! 1999) over the live intervals of [`liveness`].
+//!
+//! Homes are only the callee-saved registers `%rbx` and `%r12` to `%r15`
+//! (psABI 3.2.1, figure 3.4), which no instruction pattern uses and every
+//! function called preserves, so nothing needs saving around a call; the
+//! prologue saves those a function uses and the epilogue restores them.
+//! Inline `asm` that clobbers one already saves it around itself
+//! ([`super::intrin`]). The values that may have a home are integers of 1,
+//! 8, 16, 32 or 64 bits, pointers, `float` and `double` (moved to and from
+//! `%xmm` registers with `movd`/`movq`). A value that does not get a
+//! register is *spilled*: it keeps its stack slot, exactly as at `-O0`.
+//!
+//! A function that calls `setjmp` or a function like it gets no homes
+//! (see [`super::opt::mem2reg`]): `longjmp` restores callee-saved
+//! registers to their values at the `setjmp`.
+
+pub mod linear;
+pub mod liveness;
+
+use super::bir::*;
+use super::frame::MAX_ALIGN;
+use super::isel::Reg;
+use super::opt::mem2reg::calls_setjmp;
+
+/// The registers values may live in, in the order they are handed out.
+pub const POOL: [Reg; 5] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+
+/// Where values live, for one function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Alloc {
+    /// The home of each virtual register, `None` for one kept in its slot.
+    pub home: Vec<Option<Reg>>,
+    /// The callee-saved registers used, in [`POOL`] order.
+    pub used: Vec<Reg>,
+}
+
+impl Alloc {
+    pub fn home(&self, reg: VReg) -> Option<Reg> {
+        self.home.get(reg.0 as usize).copied().flatten()
+    }
+}
+
+/// Whether a value of this type may live in a general-purpose register.
+pub fn fits_register(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int(1 | 8 | 16 | 32 | 64) | Ty::Ptr | Ty::F32 | Ty::F64
+    )
+}
+
+/// Whether the `alloca` `op` in block `block` has a fixed place in the
+/// frame that operands can address directly (`leaq N(%rbp)`), so its
+/// address needs neither a slot nor a register.
+pub fn is_fixed_alloca(op: &Op, block: usize) -> bool {
+    matches!(op, Op::Alloca { count: None, align, .. }
+        if block == 0 && *align <= MAX_ALIGN && align.is_power_of_two())
+}
+
+/// Choose homes for the values of `func`.
+pub fn allocate(func: &Function) -> Alloc {
+    let n = func.vreg_types.len();
+    if func.blocks.is_empty() || calls_setjmp(func) {
+        return Alloc {
+            home: vec![None; n],
+            used: Vec::new(),
+        };
+    }
+    let mut candidate: Vec<bool> = func.vreg_types.iter().map(fits_register).collect();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(def) = inst.def {
+                if is_fixed_alloca(&inst.op, b) {
+                    candidate[def.0 as usize] = false;
+                }
+            }
+        }
+    }
+    let intervals = liveness::intervals(func, &candidate);
+    linear::scan(n, intervals, &POOL)
+}
+
+#[cfg(test)]
+mod tests;

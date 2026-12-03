@@ -5,10 +5,15 @@
 //! off on its own ([`Passes`]). At `-O0` none runs; at `-O1` and above
 //! every pass implemented so far runs, in this order:
 //!
-//! 1. [`constfold`]: operations on constants computed at compile time, and
+//! 1. [`mem2reg`]: local variables kept in SSA values instead of stack
+//!    memory (register promotion);
+//! 2. [`constfold`]: operations on constants computed at compile time, and
 //!    branches on constants turned into jumps;
-//! 2. [`dce`]: unused side-effect-free instructions and unreachable blocks
-//!    deleted.
+//! 3. [`dce`]: unused side-effect-free instructions and unreachable blocks
+//!    deleted;
+//! 4. `regalloc`: not a BIR pass, but a switch for code generation, which
+//!    then keeps values in registers chosen by linear scan
+//!    ([`super::regalloc`]) instead of a stack slot each.
 //!
 //! The verifier checks every function again after each pass, so a pass
 //! that breaks the SSA rules is an ordinary error naming the pass, not a
@@ -16,6 +21,7 @@
 
 pub mod constfold;
 pub mod dce;
+pub mod mem2reg;
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +33,8 @@ use super::verify::verify_function;
 pub struct Passes {
     pub constfold: bool,
     pub dce: bool,
+    pub mem2reg: bool,
+    pub regalloc: bool,
 }
 
 impl Passes {
@@ -34,11 +42,15 @@ impl Passes {
     pub const NONE: Passes = Passes {
         constfold: false,
         dce: false,
+        mem2reg: false,
+        regalloc: false,
     };
     /// Every pass implemented so far.
     pub const ALL: Passes = Passes {
         constfold: true,
         dce: true,
+        mem2reg: true,
+        regalloc: true,
     };
 
     /// The passes for an optimisation level (`-O0` is 0).
@@ -68,9 +80,11 @@ impl Passes {
                 }
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
+                "mem2reg" => passes.mem2reg = true,
+                "regalloc" => passes.regalloc = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use constfold, dce, all or none"
+                        "unknown own back end pass '{name}'; use mem2reg, constfold, dce, regalloc, all or none"
                     ))
                 }
             }
@@ -96,6 +110,9 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             continue;
         }
         let keep = taken.get(&func.name).unwrap_or(&none);
+        if passes.mem2reg && mem2reg::run(func) {
+            check(func, "register promotion")?;
+        }
         // Removing blocks can leave a phi with one incoming value, which
         // folding then replaces; a few rounds reach a fixed point in
         // practice, and the bound keeps a pathological function cheap.

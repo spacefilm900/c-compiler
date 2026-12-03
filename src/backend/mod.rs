@@ -30,6 +30,7 @@ mod lex;
 pub mod opt;
 pub mod printer;
 pub mod reader;
+pub mod regalloc;
 mod reader_func;
 pub mod stack;
 pub mod verify;
@@ -54,7 +55,7 @@ pub fn compile_with(ir: &str, passes: opt::Passes) -> Result<String, String> {
     let mut module = reader::read_module(ir)?;
     verify::verify_module(&module)?;
     opt::run(&mut module, passes)?;
-    emit::module(&module, passes.dce)
+    emit::module(&module, passes)
 }
 
 #[cfg(test)]

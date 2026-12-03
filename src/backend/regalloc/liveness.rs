@@ -1,0 +1,210 @@
+//! Live intervals for linear scan (docs/BACKEND_DESIGN.md, section 6).
+//!
+//! The blocks are numbered in the order they are emitted, and in each
+//! block its `phi`s share one position at the top, then each other
+//! instruction has its own, then the terminator. Parameters are defined at
+//! position 0, before the first block.
+//!
+//! Which values are live on entry to and exit from each block is the
+//! usual backward data-flow solution, iterated to a fixed point: a value
+//! is live on entry if the block reads it before defining it, or if it is
+//! live on exit and the block does not define it; it is live on exit if a
+//! successor has it live on entry or a successor's `phi` takes it on the
+//! edge from this block. A `phi` is defined at the top of its block, and
+//! also at the end of each predecessor, where code generation writes the
+//! copy on the edge ([`super::super::isel`]), so it never shares a
+//! register with a value still live there.
+//!
+//! A value's interval is the smallest range of positions covering its
+//! definition, its uses and every block boundary where it is live: one
+//! range per value, as Poletto and Sarkar's linear scan uses. It is
+//! longer than the value's real lifetime where the blocks of a loop are
+//! not contiguous, never shorter.
+
+use super::super::bir::*;
+use super::super::verify::{op_uses, predecessors, term_uses};
+
+/// One value's interval: `[start, end]` positions, both inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interval {
+    pub reg: VReg,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// A set of dense indices.
+#[derive(Clone)]
+struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(n: usize) -> Bits {
+        Bits(vec![0; n.div_ceil(64)])
+    }
+    fn set(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+    fn get(&self, i: usize) -> bool {
+        self.0[i / 64] >> (i % 64) & 1 == 1
+    }
+    /// `self |= other`; returns whether `self` changed.
+    fn union(&mut self, other: &Bits) -> bool {
+        let mut changed = false;
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            let new = *a | b;
+            changed |= new != *a;
+            *a = new;
+        }
+        changed
+    }
+    fn ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(w, &word)| {
+            (0..64)
+                .filter(move |bit| word >> bit & 1 == 1)
+                .map(move |bit| w * 64 + bit)
+        })
+    }
+}
+
+/// The intervals of the values `candidate` marks, sorted by start.
+pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
+    // Dense numbering of the candidates.
+    let mut dense = vec![usize::MAX; candidate.len()];
+    let mut regs = Vec::new();
+    for (r, &c) in candidate.iter().enumerate() {
+        if c {
+            dense[r] = regs.len();
+            regs.push(VReg(r as u32));
+        }
+    }
+    let m = regs.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let index = |val: &Val| match val {
+        Val::Reg(r) => dense.get(r.0 as usize).copied().filter(|&d| d != usize::MAX),
+        _ => None,
+    };
+    let nb = func.blocks.len();
+    let preds = predecessors(func);
+    // Positions, and the points each value must cover.
+    let mut lo = vec![u32::MAX; m];
+    let mut hi = vec![0u32; m];
+    let cover = |d: usize, pos: u32, lo: &mut [u32], hi: &mut [u32]| {
+        lo[d] = lo[d].min(pos);
+        hi[d] = hi[d].max(pos);
+    };
+    for param in &func.params {
+        if let Some(d) = index(&Val::Reg(param.reg)) {
+            cover(d, 0, &mut lo, &mut hi);
+        }
+    }
+    let mut top = vec![0u32; nb];
+    let mut bottom = vec![0u32; nb];
+    let mut pos = 1u32;
+    for (b, block) in func.blocks.iter().enumerate() {
+        top[b] = pos;
+        pos += 1;
+        for inst in &block.insts {
+            if !matches!(inst.op, Op::Phi { .. }) {
+                pos += 1;
+            }
+        }
+        bottom[b] = pos;
+        pos += 1;
+    }
+    // Local sets: read before defined (`gen`), defined (`kill`), and the
+    // values each block passes to its successors' phis.
+    let mut gen = vec![Bits::new(m); nb];
+    let mut kill = vec![Bits::new(m); nb];
+    let mut phi_out = vec![Bits::new(m); nb];
+    for (b, block) in func.blocks.iter().enumerate() {
+        let mut at = top[b];
+        for inst in &block.insts {
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, from) in incoming {
+                        if let Some(d) = index(val) {
+                            let p = from.0 as usize;
+                            if p < nb {
+                                phi_out[p].set(d);
+                                cover(d, bottom[p], &mut lo, &mut hi);
+                            }
+                        }
+                    }
+                    if let Some(d) = inst.def.and_then(|r| index(&Val::Reg(r))) {
+                        kill[b].set(d);
+                        cover(d, top[b], &mut lo, &mut hi);
+                        for p in &preds[b] {
+                            cover(d, bottom[p.0 as usize], &mut lo, &mut hi);
+                        }
+                    }
+                }
+                op => {
+                    at += 1;
+                    for val in op_uses(op) {
+                        if let Some(d) = index(val) {
+                            if !kill[b].get(d) {
+                                gen[b].set(d);
+                            }
+                            cover(d, at, &mut lo, &mut hi);
+                        }
+                    }
+                    if let Some(d) = inst.def.and_then(|r| index(&Val::Reg(r))) {
+                        kill[b].set(d);
+                        cover(d, at, &mut lo, &mut hi);
+                    }
+                }
+            }
+        }
+        for val in term_uses(&block.term) {
+            if let Some(d) = index(val) {
+                if !kill[b].get(d) {
+                    gen[b].set(d);
+                }
+                cover(d, bottom[b], &mut lo, &mut hi);
+            }
+        }
+    }
+    // Backward data flow to a fixed point, last block first.
+    let succs: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|b| b.term.successors().iter().map(|s| s.0 as usize).collect())
+        .collect();
+    let mut live_in = gen.clone();
+    let mut live_out = phi_out;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..nb).rev() {
+            let mut out = live_out[b].clone();
+            for &s in &succs[b] {
+                out.union(&live_in[s]);
+            }
+            let mut inn = out.clone();
+            for (w, k) in inn.0.iter_mut().zip(&kill[b].0) {
+                *w &= !k;
+            }
+            changed |= live_in[b].union(&inn);
+            live_out[b] = out;
+        }
+    }
+    for b in 0..nb {
+        for d in live_in[b].ones() {
+            cover(d, top[b], &mut lo, &mut hi);
+        }
+        for d in live_out[b].ones() {
+            cover(d, bottom[b], &mut lo, &mut hi);
+        }
+    }
+    let mut out: Vec<Interval> = (0..m)
+        .filter(|&d| lo[d] != u32::MAX)
+        .map(|d| Interval {
+            reg: regs[d],
+            start: lo[d],
+            end: hi[d],
+        })
+        .collect();
+    out.sort_by_key(|i| (i.start, i.reg));
+    out
+}

@@ -21,11 +21,19 @@
 //! block, has no area here: it is carved from the stack below `%rsp` each
 //! time it runs, so a loop gets fresh memory every iteration (LLVM
 //! Language Reference, `alloca`), and `leave` gives it all back.
+//!
+//! With register allocation (`-O1`, [`super::regalloc`]), a value with a
+//! home register has no slot, a fixed `alloca` aligned to at most 16
+//! bytes has none either (its address is `leaq N(%rbp)` wherever it is
+//! used), and each callee-saved register in use gets a slot the prologue
+//! saves it to.
 
 use std::collections::{HashMap, HashSet};
 
 use super::bir::*;
+use super::isel::Reg;
 use super::layout::{align_up, Layout};
+use super::regalloc::{is_fixed_alloca, Alloc};
 use super::verify::{op_uses, term_uses};
 
 /// Where each value of one function lives, as offsets from `%rbp`.
@@ -37,6 +45,11 @@ pub struct Frame {
     /// The memory of each fixed-size `alloca` in the entry block (with
     /// spare bytes below an over-aligned one).
     pub alloca: HashMap<VReg, i64>,
+    /// With register allocation: the `alloca`s whose address is computed
+    /// where it is used, with their offsets.
+    pub fixed: HashMap<VReg, i64>,
+    /// The callee-saved registers the prologue saves, and where.
+    pub saved: Vec<(Reg, i64)>,
     /// One slot per thread-local symbol the function uses, holding its
     /// address for the current thread, computed at the start of each
     /// instruction that needs it.
@@ -85,7 +98,9 @@ pub fn plan(
     func: &Function,
     layout: &Layout,
     thread_locals: &HashSet<String>,
+    alloc: Option<&Alloc>,
 ) -> Result<Frame, String> {
+    let homed = |reg: VReg| alloc.is_some_and(|a| a.home(reg).is_some());
     let mut used: u64 = 0;
     // `subq $N, %rsp` and every `N(%rbp)` take a signed 32-bit
     // displacement, so the frame must stay below 2 GiB.
@@ -108,12 +123,20 @@ pub fn plan(
         Ty::Int(256) => 32,
         _ => 8,
     };
+    let mut saved = Vec::new();
+    for reg in alloc.map(|a| a.used.as_slice()).unwrap_or_default() {
+        saved.push((*reg, take(8, 8)?));
+    }
     for param in &func.params {
+        if homed(param.reg) {
+            continue;
+        }
         let size = value_size(&param.ty);
         slot[param.reg.0 as usize] = Some(take(size, size.min(16))?);
     }
     let mut phi_in = HashMap::new();
     let mut alloca = HashMap::new();
+    let mut fixed = HashMap::new();
     for (index, block) in func.blocks.iter().enumerate() {
         for inst in &block.insts {
             let Some(def) = inst.def else { continue };
@@ -133,13 +156,15 @@ pub fn plan(
                 value_size(ty)
             };
             let align = if is_aggregate(ty) { 8 } else { size.min(16) };
-            if local[def.0 as usize] {
+            let no_slot = homed(def) || (alloc.is_some() && is_fixed_alloca(&inst.op, index));
+            if no_slot {
+            } else if local[def.0 as usize] {
                 shared.push((index, def, size, align));
             } else {
                 slot[def.0 as usize] = Some(take(size, align)?);
             }
             match &inst.op {
-                Op::Phi { ty, .. } => {
+                Op::Phi { ty, .. } if !homed(def) => {
                     phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
                 }
                 // Outside the entry block a fixed area would be shared by
@@ -159,6 +184,9 @@ pub fn plan(
                         take((*size).max(1), (*align).max(1))?
                     };
                     alloca.insert(def, at);
+                    if alloc.is_some() && is_fixed_alloca(&inst.op, index) {
+                        fixed.insert(def, at);
+                    }
                 }
                 _ => {}
             }
@@ -221,6 +249,8 @@ pub fn plan(
         slot,
         phi_in,
         alloca,
+        fixed,
+        saved,
         tls,
         reg_save,
         scratch,
