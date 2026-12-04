@@ -44,7 +44,7 @@ use std::fmt::Write;
 use super::bir::*;
 use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
-use super::regalloc::liveness::is_abi_call;
+use super::regalloc::liveness::{is_abi_call, number_positions};
 use super::regalloc::{allocate_with, Alloc, TEMP};
 use super::verify::{op_uses, term_and_edge_uses};
 
@@ -330,12 +330,16 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
     // a later block than a use of it, and emitting the use first would
     // miss the fold and also skip the lea.
     gen.prefold_ptrs();
-    let mut pos = 1u32;
+    let (tops, bottoms) = number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.block = BlockId(b as u32);
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
-        pos += 1; // phis share the top; TEMP homes are not live here
+        // Phis share tops[b]; instruction selection treats TEMP homes as
+        // not live there, so gen.pos starts at the first instruction
+        // position (tops[b] + 1), which is also the terminator of an
+        // empty block.
+        let mut pos = tops[b] + 1;
         gen.pos = pos;
         // Each phi takes the value its predecessor left in its incoming
         // slot; one with a home already has it there.
@@ -378,8 +382,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         // still live at the icmp (the previous position).
         gen.sync_holes(pos)?;
         gen.pos = pos;
+        debug_assert_eq!(pos, bottoms[b]);
+        gen.pos = bottoms[b];
         gen.term(BlockId(b as u32), &block.term)?;
-        pos += 1;
     }
     if info.regalloc {
         Ok(super::peephole::run(&gen.out))

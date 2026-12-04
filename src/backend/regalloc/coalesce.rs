@@ -232,13 +232,14 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
         let (a, b) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
         out.insert((a, b, pos));
     };
-    let mut pos = 1u32;
-    for block in &func.blocks {
-        pos += 1;
+    let (tops, _bottoms) = super::liveness::number_positions(func);
+    for (b, block) in func.blocks.iter().enumerate() {
+        let mut pos = tops[b];
         for inst in &block.insts {
             if matches!(inst.op, Op::Phi { .. }) {
                 continue;
             }
+            pos += 1;
             if let Some(def) = inst.def {
                 for val in op_uses(&inst.op) {
                     if let Val::Reg(v) = val {
@@ -246,9 +247,7 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
                     }
                 }
             }
-            pos += 1;
         }
-        pos += 1;
     }
     // Phi copies are not excluded: the dest is not marked live at the
     // predecessor bottom, so a simple loop phi and its increment do not
@@ -301,20 +300,7 @@ fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> {
         _ => None,
     };
     let nb = func.blocks.len();
-    let mut top = vec![0u32; nb];
-    let mut bottom = vec![0u32; nb];
-    let mut pos = 1u32;
-    for (b, block) in func.blocks.iter().enumerate() {
-        top[b] = pos;
-        pos += 1;
-        for inst in &block.insts {
-            if !matches!(inst.op, Op::Phi { .. }) {
-                pos += 1;
-            }
-        }
-        bottom[b] = pos;
-        pos += 1;
-    }
+    let (top, bottom) = super::liveness::number_positions(func);
     let mut gen = vec![Bits::new(n); nb];
     let mut kill = vec![Bits::new(n); nb];
     let mut phi_out = vec![Bits::new(n); nb];

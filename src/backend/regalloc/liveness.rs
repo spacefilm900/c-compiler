@@ -1,9 +1,15 @@
 //! Live intervals for linear scan (docs/BACKEND_DESIGN.md, section 6).
 //!
-//! The blocks are numbered in the order they are emitted, and in each
-//! block its `phi`s share one position at the top, then each other
-//! instruction has its own, then the terminator. Parameters are defined at
-//! position 0, before the first block.
+//! The blocks are numbered in reverse postorder (then any unreachable
+//! block, in index order), and in each block its `phi`s share one
+//! position at the top, then each other instruction has its own, then the
+//! terminator. Parameters are defined at position 0, before the first
+//! block. Numbering in `func.blocks` order is not enough: inlining can
+//! list a continuation before the inlined body, so a later executed use
+//! would otherwise have an earlier position than a definition that always
+//! precedes it, and a home would be reused too soon (Poletto and Sarkar,
+//! "Linear Scan Register Allocation", 1999, number instructions in a
+//! linearization of the CFG).
 //!
 //! Which values are live on entry to and exit from each block is the
 //! usual backward data-flow solution, iterated to a fixed point: a value
@@ -25,7 +31,9 @@ use std::collections::HashSet;
 
 use super::super::bir::*;
 use super::super::isel::is_pair;
-use super::super::verify::{op_uses, predecessors, term_and_edge_uses, term_uses};
+use super::super::verify::{
+    op_uses, predecessors, reverse_postorder, term_and_edge_uses, term_uses,
+};
 
 /// One value's interval: `[start, end]` positions, both inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +76,47 @@ impl Bits {
     }
 }
 
+/// Reverse postorder of the reachable blocks, then any unreachable
+/// blocks in index order. Live-interval positions follow this order.
+pub fn program_order(func: &Function) -> Vec<BlockId> {
+    if func.blocks.is_empty() {
+        return Vec::new();
+    }
+    let mut order = reverse_postorder(func);
+    let mut seen = vec![false; func.blocks.len()];
+    for &b in &order {
+        seen[b.0 as usize] = true;
+    }
+    for (i, is_seen) in seen.iter().enumerate() {
+        if !is_seen {
+            order.push(BlockId(i as u32));
+        }
+    }
+    order
+}
+
+/// `top[b]` is the shared phi position of block `b`, `bottom[b]` is its
+/// terminator, in the numbering [`intervals`] uses. Parameters are at 0.
+pub fn number_positions(func: &Function) -> (Vec<u32>, Vec<u32>) {
+    let nb = func.blocks.len();
+    let mut top = vec![0u32; nb];
+    let mut bottom = vec![0u32; nb];
+    let mut pos = 1u32;
+    for b in program_order(func) {
+        let b = b.0 as usize;
+        top[b] = pos;
+        pos += 1;
+        for inst in &func.blocks[b].insts {
+            if !matches!(inst.op, Op::Phi { .. }) {
+                pos += 1;
+            }
+        }
+        bottom[b] = pos;
+        pos += 1;
+    }
+    (top, bottom)
+}
+
 /// The intervals of the values `candidate` marks, sorted by start.
 pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
     // Dense numbering of the candidates.
@@ -104,20 +153,7 @@ pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
             cover(d, 0, &mut lo, &mut hi);
         }
     }
-    let mut top = vec![0u32; nb];
-    let mut bottom = vec![0u32; nb];
-    let mut pos = 1u32;
-    for (b, block) in func.blocks.iter().enumerate() {
-        top[b] = pos;
-        pos += 1;
-        for inst in &block.insts {
-            if !matches!(inst.op, Op::Phi { .. }) {
-                pos += 1;
-            }
-        }
-        bottom[b] = pos;
-        pos += 1;
-    }
+    let (top, bottom) = number_positions(func);
     // Local sets: read before defined (`gen`), defined (`kill`), and the
     // values each block passes to its successors' phis.
     let mut gen = vec![Bits::new(m); nb];
@@ -252,13 +288,14 @@ pub fn leaf_clobbers(
         Reg::Dx,
     ];
     let mut out = Vec::new();
-    let mut pos = 1u32;
+    let (tops, bottoms) = number_positions(func);
     for (bi, block) in func.blocks.iter().enumerate() {
-        pos += 1; // phis share the top
+        let mut pos = tops[bi];
         for inst in &block.insts {
             if matches!(inst.op, Op::Phi { .. }) {
                 continue;
             }
+            pos += 1;
             let mut regs = clobbers_of(&inst.op);
             // `__tls_get_addr` is a call, emitted at the start of an
             // instruction that names a thread-local symbol (stack.rs).
@@ -273,7 +310,6 @@ pub fn leaf_clobbers(
             if !regs.is_empty() {
                 out.push((pos, regs));
             }
-            pos += 1;
         }
         let mut term_regs = match &block.term {
             Term::Switch {
@@ -295,9 +331,8 @@ pub fn leaf_clobbers(
             }
         }
         if !term_regs.is_empty() {
-            out.push((pos, term_regs));
+            out.push((bottoms[bi], term_regs));
         }
-        pos += 1;
     }
     out
 }
@@ -351,19 +386,18 @@ fn is_mem_libcall(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> bool {
 /// Positions of ABI calls in the numbering [`intervals`] uses.
 pub fn call_positions(func: &Function) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut pos = 1u32;
-    for block in &func.blocks {
-        pos += 1; // phis share the top
+    let (tops, _bottoms) = number_positions(func);
+    for (b, block) in func.blocks.iter().enumerate() {
+        let mut pos = tops[b];
         for inst in &block.insts {
             if matches!(inst.op, Op::Phi { .. }) {
                 continue;
             }
+            pos += 1;
             if is_abi_call(&inst.op) {
                 out.push(pos);
             }
-            pos += 1;
         }
-        pos += 1; // terminator
     }
     out
 }
@@ -372,18 +406,14 @@ pub fn call_positions(func: &Function) -> Vec<u32> {
 /// numbering [`intervals`] uses.
 pub fn boundary_positions(func: &Function) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut pos = 1u32;
-    for block in &func.blocks {
-        pos += 1; // phis share the top
-        out.push(pos);
-        for inst in &block.insts {
-            if matches!(inst.op, Op::Phi { .. }) {
-                continue;
-            }
-            pos += 1;
-        }
-        out.push(pos); // terminator
-        pos += 1;
+    let (tops, bottoms) = number_positions(func);
+    for b in program_order(func) {
+        let b = b.0 as usize;
+        // The first instruction position (phis share `tops[b]`; instruction
+        // selection treats TEMP homes as not live there). The terminator
+        // is `bottoms[b]`. An empty block has both at the terminator.
+        out.push(tops[b] + 1);
+        out.push(bottoms[b]);
     }
     out
 }

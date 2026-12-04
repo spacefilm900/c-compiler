@@ -199,13 +199,14 @@ impl Gen<'_> {
     fn address_only_uses(&self, v: VReg) -> Option<Vec<u32>> {
         let is_v = |val: &Val| matches!(val, Val::Reg(r) if *r == v);
         let mut uses = Vec::new();
-        let mut pos = 1u32;
+        let (tops, _bottoms) = super::regalloc::liveness::number_positions(self.func);
         for (b, block) in self.func.blocks.iter().enumerate() {
-            pos += 1; // phis share the top
+            let mut pos = tops[b];
             for inst in &block.insts {
                 if matches!(inst.op, Op::Phi { .. }) {
                     continue;
                 }
+                pos += 1;
                 let as_addr = match &inst.op {
                     Op::Load { ptr, .. } if is_v(ptr) => true,
                     Op::Store {
@@ -229,7 +230,6 @@ impl Gen<'_> {
                 if as_addr {
                     uses.push(pos);
                 }
-                pos += 1;
             }
             if term_and_edge_uses(self.func, BlockId(b as u32), &block.term)
                 .iter()
@@ -238,7 +238,6 @@ impl Gen<'_> {
             {
                 return None;
             }
-            pos += 1;
         }
         Some(uses)
     }
