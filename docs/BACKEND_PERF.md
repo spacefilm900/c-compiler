@@ -1,26 +1,32 @@
-# Own back end, performance against LLVM (M9 and M10)
+# Own back end, performance against LLVM (M9 to M11)
 
 Milestone 9 of [BACKEND_DESIGN.md](BACKEND_DESIGN.md) asks for a true
 comparison of the own back end with hcc's LLVM path, after Lua, SQLite
-and DOOM have passed at `-O0` and `-O1`. Milestone 10 keeps that
-comparison and asks whether fuller register allocation at `-O1` narrows
-the gap. The correctness results are in [STATUS.md](../STATUS.md).
+and DOOM have passed at `-O0` and `-O1`. Milestone 10 asked whether
+fuller register allocation at `-O1` narrows the gap; milestone 11 asks
+the same after `float`, `double` and `<2 x float>` can live in `%xmm`
+registers. The correctness results are in [STATUS.md](../STATUS.md).
 
-Two quiet-box runs are recorded here, both on 4 December 2026
+Three quiet-box runs are recorded here, all on 4 December 2026
 (Europe/London), with the same method, the same Clang (Debian 19.1.7),
 and the same 8-CPU machine:
 
-- **M9** (before): 08:07–08:28, compiler `14265f9` (the M8 merge; later
+- **M9**: 08:07–08:28, compiler `14265f9` (the M8 merge; later
   `backend-m9` commits did not change code generation). 1-minute load
   0.53 at the start and 1.55 at the end.
-- **M10** (after): 10:46–11:09, compiler `705d9a3`. 1-minute load 0.89
-  at the start and 1.42 at the end. The 5- and 15-minute averages at
-  the start were still 2.17 and 2.54 from the gates that had just
-  finished, so absolute times on this run are a little higher even for
-  llvm and Clang. The ratios (own `-O1` over llvm `-O0` and llvm `-O2`)
-  are the fair comparison.
+- **M10**: 10:46–11:09, compiler `705d9a3`. 1-minute load 0.89 at the
+  start and 1.42 at the end. The 5- and 15-minute averages at the start
+  were still 2.17 and 2.54 from the gates that had just finished, so
+  absolute times on this run are a little higher even for llvm and
+  Clang. The ratios (own `-O1` over llvm `-O0` and llvm `-O2`) are the
+  fair comparison.
+- **M11** (after): 14:02–14:24, compiler `50f6fbd`. 1-minute load 0.45
+  at the start and 1.53 at the end. The 5- and 15-minute averages at
+  the start were still 2.81 and 3.49 from the gates that had just
+  finished, the same kind of leftover as on the M10 run. Ratios, not
+  absolute times, are the fair comparison with M10.
 
-Reproduce the M10 figures with:
+Reproduce the M11 figures with:
 
 ```
 python3 tools/own_big_bench.py --repeat 5 --jobs "$(nproc)" \
@@ -50,7 +56,7 @@ Each workload is run five times. The sample is the outer loop; the build
 order rotates from one sample to the next, as in `tools/own_bench.py`,
 so no build always runs first. Workloads run one at a time. The table
 reports the median wall time and the median CPU time (user + system).
-On both runs they agreed to a few milliseconds, so the box was
+On these runs they agreed to a few milliseconds, so the box was
 compute-bound.
 
 Compile times are the wall and CPU time of compiling every translation
@@ -129,7 +135,7 @@ own `-O1` was 1.45–2.44 times slower than llvm `-O0`, and 2.0–5.2 times
 slower than llvm `-O2`. Against its own spill-everything build it was
 4.4–8.6 times faster.
 
-## M10 results (after)
+## M10 results
 
 ### Compile time and `.text` size
 
@@ -188,7 +194,7 @@ CPU seconds (median):
 | sqlite (200,000-row script) | 6.645 | 1.298 | 0.590 | 0.291 | 0.288 |
 | doom/freedoom2/demo1 | 52.37 | 7.161 | 3.776 | 2.005 | 2.199 |
 
-## Before and after
+## M9 and M10
 
 Ratios of own `-O1` to llvm `-O0` and to llvm `-O2`, M9 then M10:
 
@@ -228,6 +234,114 @@ enabling it miscompiled existing tests; only second-chance unspill of
 a whole interval is on. Floats in `%xmm` are still later. llvm `-O2`
 still adds the rest of LLVM's optimiser (inlining and so on), which
 this back end does not attempt.
+
+Clang `-O2` on the C sources remains essentially the same speed as
+Clang `-O2` on hcc's IR, so hcc's IR is still not obviously weak once
+LLVM's `-O2` optimiser has run.
+
+## M11 results (after)
+
+### Compile time and `.text` size
+
+| Program | Measure | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 |
+|---|---|---:|---:|---:|---:|---:|
+| lua | compile wall (s) | 0.379 | 0.538 | 0.340 | 1.220 | 0.738 |
+| sqlite | compile wall (s) | 3.257 | 3.614 | 2.265 | 23.25 | 22.90 |
+| doom | compile wall (s) | 0.454 | 0.423 | 0.560 | 1.195 | 0.987 |
+| lua | compile CPU (s) | 1.656 | 1.809 | 1.961 | 5.048 | 4.380 |
+| sqlite | compile CPU (s) | 4.122 | 4.570 | 2.846 | 27.18 | 26.50 |
+| doom | compile CPU (s) | 2.856 | 2.637 | 3.850 | 7.839 | 6.386 |
+| lua | .text bytes | 1,213,448 | 476,790 | 317,760 | 196,312 | 191,265 |
+| sqlite | .text bytes | 7,239,174 | 3,272,061 | 1,886,723 | 1,461,289 | 1,467,355 |
+| doom | .text bytes | 1,231,800 | 611,438 | 348,706 | 248,854 | 247,695 |
+
+own `-O0` `.text` is the same size as in M9 and M10 on all three
+programs, which is what we expect if `-O0` is unchanged (the M11
+branch also compared `-O0` assembly with M10 on 185 C files: no
+differences). own `-O1` `.text` is almost unchanged from M10: Lua
+476,790 bytes (was 472,620), SQLite 3,272,061 (was 3,267,453), DOOM
+611,438 (was 611,486). Against llvm `-O0` that is still 1.50×, 1.73×
+and 1.75× (M10 was 1.49×, 1.73× and 1.75×). Compile time stays in the
+same band.
+
+### Run time
+
+Wall seconds, median of five interleaved runs. Ratios are own `-O1`
+divided by llvm `-O0` and by llvm `-O2` (smaller is faster).
+
+| Workload | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 | own-O1 / llvm-O0 | own-O1 / llvm-O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 35.20 | 4.338 | 2.439 | 0.883 | 1.040 | 1.78× | 4.91× |
+| lua/closures.lua | 1.729 | 0.346 | 0.243 | 0.167 | 0.182 | 1.42× | 2.07× |
+| lua/coroutines.lua | 1.589 | 0.257 | 0.143 | 0.077 | 0.076 | 1.80× | 3.33× |
+| lua/format.lua | 0.818 | 0.190 | 0.132 | 0.095 | 0.095 | 1.44× | 1.99× |
+| lua/gc.lua | 2.996 | 0.541 | 0.379 | 0.226 | 0.212 | 1.43× | 2.40× |
+| lua/math.lua | 31.51 | 3.894 | 2.313 | 0.987 | 0.991 | 1.68× | 3.95× |
+| lua/objects.lua | 4.985 | 0.783 | 0.436 | 0.175 | 0.200 | 1.80× | 4.48× |
+| lua/strings.lua | 0.752 | 0.131 | 0.086 | 0.058 | 0.046 | 1.53× | 2.24× |
+| lua/tables.lua | 60.59 | 8.205 | 3.976 | 1.598 | 1.522 | 2.06× | 5.13× |
+| sqlite (200,000-row script) | 6.028 | 1.220 | 0.554 | 0.258 | 0.260 | 2.20× | 4.73× |
+| doom/freedoom2/demo1 | 47.54 | 6.178 | 3.252 | 1.747 | 1.850 | 1.90× | 3.54× |
+
+CPU seconds (median):
+
+| Workload | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 35.19 | 4.338 | 2.438 | 0.882 | 1.039 |
+| lua/closures.lua | 1.728 | 0.346 | 0.243 | 0.167 | 0.181 |
+| lua/coroutines.lua | 1.588 | 0.257 | 0.142 | 0.077 | 0.076 |
+| lua/format.lua | 0.817 | 0.189 | 0.131 | 0.095 | 0.095 |
+| lua/gc.lua | 2.995 | 0.541 | 0.379 | 0.225 | 0.212 |
+| lua/math.lua | 31.49 | 3.893 | 2.312 | 0.987 | 0.991 |
+| lua/objects.lua | 4.985 | 0.783 | 0.436 | 0.174 | 0.200 |
+| lua/strings.lua | 0.751 | 0.131 | 0.085 | 0.058 | 0.046 |
+| lua/tables.lua | 60.59 | 8.204 | 3.973 | 1.598 | 1.522 |
+| sqlite (200,000-row script) | 5.994 | 1.208 | 0.537 | 0.243 | 0.249 |
+| doom/freedoom2/demo1 | 47.54 | 6.177 | 3.251 | 1.746 | 1.850 |
+
+## M10 and M11
+
+Ratios of own `-O1` to llvm `-O0` and to llvm `-O2`, M10 then M11:
+
+| Workload | vs llvm-O0 M10 | vs llvm-O0 M11 | vs llvm-O2 M10 | vs llvm-O2 M11 |
+|---|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.75× | 1.78× | 5.05× | 4.91× |
+| lua/closures.lua | 1.58× | 1.42× | 2.12× | 2.07× |
+| lua/coroutines.lua | 1.82× | 1.80× | 3.57× | 3.33× |
+| lua/format.lua | 1.41× | 1.44× | 1.96× | 1.99× |
+| lua/gc.lua | 1.47× | 1.43× | 2.52× | 2.40× |
+| lua/math.lua | 1.58× | 1.68× | 3.87× | 3.95× |
+| lua/objects.lua | 1.91× | 1.80× | 4.48× | 4.48× |
+| lua/strings.lua | 1.52× | 1.53× | 2.26× | 2.24× |
+| lua/tables.lua | 1.99× | 2.06× | 4.88× | 5.13× |
+| sqlite (200,000-row script) | 2.19× | 2.20× | 4.37× | 4.73× |
+| doom/freedoom2/demo1 | 1.90× | 1.90× | 3.57× | 3.54× |
+
+The range against llvm `-O0` is 1.42–2.20× (was 1.41–2.19× in M10),
+and against llvm `-O2` is 1.99–5.13× (was 1.96–5.05×). This is not a
+consistent speed win over M10. A few shorter Lua workloads improve
+(`closures.lua` 1.58× to 1.42× against llvm `-O0`; `objects.lua` 1.91×
+to 1.80×; `gc.lua` 1.47× to 1.43×; `coroutines.lua` 3.57× to 3.33×
+against llvm `-O2`). The heavier programs are flat or a little slower
+(`tables.lua` 1.99×/4.88× to 2.06×/5.13×, the SQLite script 2.19×/4.37×
+to 2.20×/4.73×, `math.lua` 1.58× to 1.68× against llvm `-O0`). The
+DOOM demo is unchanged against llvm `-O0` (1.90×) and essentially
+unchanged against llvm `-O2` (3.57× to 3.54×).
+
+Against its own spill-everything build, own `-O1` is 4.3–8.1 times
+faster (was 4.4–8.4× in M10). On the heavier programs that is 4.9–8.1×
+(SQLite 4.9×, `tables` 7.4×, DOOM 7.7×, `math` 8.1×, `benchmarks`
+8.1×).
+
+Putting floats in `%xmm` is first of all a correctness and code-shape
+change: values no longer bounce through a general register with
+`movd`/`movq`. The save and restore around ABI calls and runtime
+helpers (every XMM register is caller-saved) can add instructions, and
+Lua's `.text` grew by about 4 KiB. The run-time effect on these
+workloads is mixed and, on several of them, within the sort of
+run-to-run movement already seen between M9 and M10. It is not a jump
+toward llvm `-O0`. Instruction selection, CSE and inlining are still
+later (M12 and M13).
 
 Clang `-O2` on the C sources remains essentially the same speed as
 Clang `-O2` on hcc's IR, so hcc's IR is still not obviously weak once
