@@ -830,12 +830,21 @@ fn registers_at_o1() {
         !text.contains("pushq %rbx") && !text.contains("%rbx"),
         "{text}"
     );
-    // The result is in %rax/%eax at the return (the add writes it, or
-    // a move copies it there). `leave` alone is not evidence.
-    let before_leave = text.split("\tleave\n").next().expect("leave");
+    // The last instruction before `leave` must write the return
+    // register, so an earlier write to %rax plus an add into another
+    // register does not pass.
+    let last = text
+        .split("\tleave\n")
+        .next()
+        .expect("leave")
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.ends_with(':') && !l.starts_with('#') && !l.starts_with('.'))
+        .expect("an instruction before leave");
     assert!(
-        before_leave.contains(", %rax\n") || before_leave.contains(", %eax\n"),
-        "no write to the return register:{text}"
+        last.ends_with(", %eax") || last.ends_with(", %rax"),
+        "last instruction before leave is not a write to the return register: {last}\n{text}"
     );
     // A fixed alloca that stays in memory is addressed directly.
     let text = o1(
