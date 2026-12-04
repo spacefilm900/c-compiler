@@ -65,5 +65,29 @@ class Markdown(unittest.TestCase):
         self.assertIn("1,000", text)
 
 
+class SampleOk(unittest.TestCase):
+    def test_doom_counts_only_a_finished_demo(self):
+        item = {"kind": "doom"}
+        self.assertTrue(own_big_bench.sample_ok(item, {"rc": 0, "timed_out": False, "end": "demo end"}))
+        self.assertFalse(own_big_bench.sample_ok(item, {"rc": 0, "timed_out": False, "end": "frame cap"}))
+        self.assertFalse(own_big_bench.sample_ok(item, {"rc": 1, "timed_out": False, "end": "frame cap"}))
+        self.assertFalse(own_big_bench.sample_ok(item, {"rc": 0, "timed_out": True, "end": "demo end"}))
+
+    def test_lua_uses_the_exit_status(self):
+        item = {"kind": "lua"}
+        self.assertTrue(own_big_bench.sample_ok(item, {"rc": 0, "timed_out": False}))
+        self.assertFalse(own_big_bench.sample_ok(item, {"rc": 1, "timed_out": False}))
+
+
+class Repeat(unittest.TestCase):
+    def test_nonpositive_repeat_is_rejected_before_a_build(self):
+        from unittest import mock
+        with mock.patch.object(own_big_bench.sys, "argv",
+                               ["own_big_bench.py", "--repeat", "0", "--work", "/tmp/own-big-bench-x"]):
+            with self.assertRaises(SystemExit) as cm:
+                own_big_bench.main()
+        self.assertEqual(cm.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

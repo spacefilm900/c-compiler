@@ -92,8 +92,11 @@ class Scorecard(unittest.TestCase):
         own = run_doom.render_scorecard(payload, "t")
         self.assertIn("hcc --backend=own", own)
         self.assertIn("- Back end: hcc --backend=own", own)
+        self.assertIn("own back end writing each object", own)
+        self.assertNotIn("Clang turning", own)
         llvm = run_doom.render_scorecard(self.payload(demo("demo end", 50)), "t")
         self.assertIn("hcc IR compiled by Clang", llvm)
+        self.assertIn("Clang turning", llvm)
 
 
 class OwnBackend(unittest.TestCase):

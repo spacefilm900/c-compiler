@@ -467,9 +467,15 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         row("of which our frontend", lambda l: f"{l['ours_frontend_seconds']:.2f} s"),
         row("Run time, ours vs Clang", lambda l: ratio(l.get("ours_run_seconds", 0.0), l["clang_run_seconds"])),
         "",
-        "Compile time is the sum over all files of this compiler plus Clang turning",
-        "its IR into an object, against Clang compiling the C directly. Run time is",
-        "all the demo runs at that level, including hashing every frame.",
+        (
+            "Compile time is the sum over all files of this compiler's own back end "
+            "writing each object, against Clang compiling the C directly."
+            if meta.get("backend", "llvm") == "own"
+            else
+            "Compile time is the sum over all files of this compiler plus Clang turning "
+            "its IR into an object, against Clang compiling the C directly."
+        ),
+        "Run time is all the demo runs at that level, including hashing every frame.",
         "",
     ]
     lines += demo_table(levels)

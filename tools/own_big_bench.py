@@ -319,10 +319,28 @@ def run_workload(item: dict, exe: Path, scratch: Path, timeout: float) -> dict:
     timed = run_doom.TIMED.search(err)
     res["end"] = "demo end" if res["rc"] == 255 and timed else ("frame cap" if res["rc"] == 0 else None)
     res["gametics"] = int(timed.group(1)) if timed else None
-    # Treat a finished demo as success.
+    # A finished demo ends with status 255; treat that as success.
+    # A run stopped by the frame cap also exits 0, but is not a full demo.
     if res["end"] == "demo end":
         res["rc"] = 0
+    elif res["rc"] == 0:
+        res["rc"] = 1
     return res
+
+
+def sample_ok(item: dict, res: dict) -> bool:
+    """A timed sample is usable only if the program finished cleanly.
+
+    A DOOM timedemo counts only when `-timedemo` reached the end of the
+    demo (`end == "demo end"`). A run stopped by the frame cap has a
+    raw exit status of 0, but its time is not a full demo and must not
+    enter the median.
+    """
+    if res.get("timed_out") or res.get("rc") != 0:
+        return False
+    if item["kind"] == "doom":
+        return res.get("end") == "demo end"
+    return True
 
 
 def fmt_secs(x: float | None) -> str:
@@ -453,6 +471,8 @@ def main() -> int:
     ap.add_argument("--no-clang-oracle", action="store_true", help="do not build or time Clang -O2")
     ap.add_argument("--timeout", type=float, default=900, help="per-run timeout in seconds")
     args = ap.parse_args()
+    if args.repeat <= 0:
+        ap.error("--repeat must be at least 1")
     if not COMPILER.is_file():
         sys.exit(f"compiler not found: {COMPILER}")
     if not SQL_SCRIPT.is_file():
@@ -541,7 +561,7 @@ def main() -> int:
                 exe = Path(result["builds"][label][item["kind"]]["exe"])
                 scratch = work / "run" / label / item["name"].replace("/", "_")
                 res = run_workload(item, exe, scratch, args.timeout)
-                ok = not res["timed_out"] and res["rc"] == 0
+                ok = sample_ok(item, res)
                 row["samples"][label].append({
                     "wall": res["wall"] if ok else None,
                     "cpu": res["cpu"] if ok else None,

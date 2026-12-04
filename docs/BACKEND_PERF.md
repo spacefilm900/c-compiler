@@ -133,23 +133,31 @@ workloads (`format`, `closures`, `strings`) are closer to llvm `-O0`
 
 Two other comparisons put that in context.
 
-- Against its own spill-everything build, `-O1` is 4.6–8.6 times faster
+- Against its own spill-everything build, `-O1` is 4.4–8.6 times faster
+  across all timed workloads (`format.lua` 4.35× at the low end, `math`
+  8.6× at the high end). On the heavier programs the range is 4.6–8.6×
   (7.5× on `benchmarks`, 7.4× on `tables`, 8.6× on `math`, 6.6× on the
-  DOOM demo, 4.6× on the SQLite script). own `-O0` itself is 11–16 times
-  slower than llvm `-O0` (15.8× on `tables`, 14.8× on DOOM, 14.1× on
-  `benchmarks`, 11.3× on SQLite). That matches spill-everything: every
-  value goes to memory.
+  DOOM demo, 4.6× on the SQLite script). own `-O0` is 6.3–16 times
+  slower than llvm `-O0` across all workloads (`format.lua` 6.33× at the
+  low end, `tables` 15.8× at the high end); the heavier programs are
+  11–16× (15.8× on `tables`, 14.8× on DOOM, 14.1× on `benchmarks`,
+  11.3× on SQLite). That matches spill-everything: every value goes to
+  memory.
 - Clang `-O2` on the C sources is essentially the same speed as Clang
-  `-O2` on hcc's IR (sometimes a few percent slower). The frontend's IR
-  is not the gap; the own back end is.
+  `-O2` on hcc's IR (sometimes a few percent slower). That says hcc's
+  IR, once LLVM's optimiser at `-O2` has had a go, is not obviously
+  weaker than Clang's. It does not isolate the own back end: own `-O1`
+  also runs constfold, dce, mem2reg and register allocation, while
+  llvm `-O0` is Clang `-O0` on the same IR.
 
 Where the remaining time goes is only partly obvious. The larger gap
 against llvm `-O0` is on table-heavy, database and game code, not on
 `math.lua` (1.57×), so floating-point lowering is not the worst case.
-M8 already notes the likely causes for the rest: only the five
-callee-saved registers are used, so a value live across many calls
-competes for them, and there is no live-range splitting or move
-coalescing. llvm `-O2` then adds the rest of LLVM's optimiser (inlining
-and so on), which this back end does not attempt. `.text` being 1.6–1.9
-times the llvm `-O0` size is consistent with that limited allocator
-still spilling more than LLVM does.
+A plausible contributor, already noted in M8, is the limited allocator:
+only the five callee-saved registers are used, so a value live across
+many calls competes for them, and there is no live-range splitting or
+move coalescing. That is a hypothesis, not something this comparison
+measures separately. llvm `-O2` then adds the rest of LLVM's optimiser
+(inlining and so on), which this back end does not attempt. `.text`
+being 1.6–1.9 times the llvm `-O0` size is consistent with that
+allocator still spilling more than LLVM does, but it is not a proof.
