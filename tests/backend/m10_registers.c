@@ -45,6 +45,15 @@ long across(long n)
 /* A value that dies as a call argument may use a caller-saved register. */
 long dies_as_arg(long x, long y) { return noinline_id(x + y) + 3; }
 
+/* More values live across a call than the five callee-saved registers. */
+long many_across(long n)
+{
+    long a = n + 1, b = n + 2, c = n + 3, d = n + 4;
+    long e = n + 5, f = n + 6, g = n + 7, h = n + 8;
+    long t = noinline_id(a);
+    return a + b + c + d + e + f + g + h + t;
+}
+
 /* Phi and edge copies around a loop. */
 long rotate(long n)
 {
@@ -64,6 +73,7 @@ int main(void)
     printf("%ld\n", leaf_many(12345));
     printf("%ld\n", across(50));
     printf("%ld\n", dies_as_arg(10, 20));
+    printf("%ld\n", many_across(50));
     printf("%ld\n", rotate(20));
     return 0;
 }
