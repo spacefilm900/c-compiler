@@ -178,7 +178,7 @@ pub(super) fn odd_bits(ty: &Ty) -> Option<u32> {
 }
 
 /// The bytes a load or store of an integer or pointer type touches.
-fn mem_bytes(ty: &Ty) -> Result<u32, String> {
+pub(super) fn mem_bytes(ty: &Ty) -> Result<u32, String> {
     match (odd_bits(ty), ty) {
         (Some(bits), _) => Ok(bits / 8),
         (None, Ty::F80) => Ok(10),
@@ -274,6 +274,8 @@ pub(super) struct Gen<'a> {
     evict_def: Option<VReg>,
     /// Current emission position, matching [`super::regalloc::liveness`].
     pub(super) pos: u32,
+    /// The block being emitted.
+    pub(super) block: BlockId,
 }
 
 /// The body of one function, from its label to its last instruction.
@@ -316,11 +318,13 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         evict_pos: 0,
         evict_def: None,
         pos: 0,
+        block: BlockId(0),
     };
     gen.prologue()?;
     let mut pos = 1u32;
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
+        gen.block = BlockId(b as u32);
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
         pos += 1; // phis share the top; TEMP homes are not live here
         gen.pos = pos;
@@ -928,24 +932,12 @@ impl Gen<'_> {
             Op::ICmp { pred, ty, a, b } if *ty == Ty::Int(128) => self.wcmp(def, pred, a, b)?,
             Op::ICmp { pred, ty, a, b } if *ty == Ty::Int(256) => self.qcmp(def, pred, a, b)?,
             Op::ICmp { pred, ty, a, b } => {
-                let (bytes, is_bool) = width(ty)?;
-                self.load(ty, a, Reg::Ax)?;
-                self.load(ty, b, Reg::Cx)?;
-                let cc = condition(pred)?;
-                let signed = matches!(cc, "l" | "le" | "g" | "ge");
-                self.normalize(Reg::Ax, ty, signed);
-                self.normalize(Reg::Cx, ty, signed);
-                if is_bool && matches!(cc, "l" | "le" | "g" | "ge") {
-                    // A signed i1 is 0 or -1.
-                    self.ins("negb %al");
-                    self.ins("negb %cl");
+                // At -O1 an icmp that only feeds this block's condbr is
+                // emitted with the branch, so the flags are still live.
+                if def.is_some_and(|d| self.icmp_feeds_condbr(d, self.block)) {
+                    return Ok(());
                 }
-                let s = suffix(bytes);
-                self.ins(&format!(
-                    "cmp{s} {}, {}",
-                    Reg::Cx.name(bytes),
-                    Reg::Ax.name(bytes)
-                ));
+                let cc = self.emit_icmp_cmp(pred, ty, a, b)?;
                 self.ins(&format!("set{cc} %al"));
                 if let Some(def) = def {
                     self.store_def(def, Reg::Ax, 1);
@@ -982,8 +974,14 @@ impl Gen<'_> {
                 // every ordering is kept by its loads (Intel SDM vol. 3,
                 // 9.1.1 and 9.2.2).
                 move_width(ty)?;
-                self.load(&Ty::Ptr, ptr, Reg::Cx)?;
-                self.load_mem_any(ty)?;
+                if self.info.regalloc
+                    && atomic.is_none()
+                    && def.is_some_and(|d| self.xmm_home(d).is_some())
+                    && self.load_sse_home(def.unwrap(), ty, ptr)?
+                {
+                    return Ok(());
+                }
+                self.load_ptr(ty, ptr)?;
                 if *ty == Ty::Int(1) {
                     self.ins("andb $1, %al");
                 }
@@ -1000,9 +998,11 @@ impl Gen<'_> {
                     self.atomic_store(ty, val, ptr, *ordering)?;
                     return Ok(());
                 }
+                if self.info.regalloc && self.store_sse(ty, val, ptr)? {
+                    return Ok(());
+                }
                 self.load_any(ty, val)?;
-                self.load(&Ty::Ptr, ptr, Reg::Cx)?;
-                self.store_mem_any(ty)?;
+                self.store_ptr(ty, ptr)?;
             }
             Op::MemZero { ptr, size, .. } => {
                 // `rep stosb` stores %al to (%rdi), %rcx times; the direction
@@ -1293,19 +1293,42 @@ impl Gen<'_> {
             }
             Term::Br(to) => self.goto(*to, &moves, &tramps)?,
             Term::CondBr(cond, then_to, else_to) => {
-                self.load(&Ty::Int(1), cond, Reg::Ax)?;
-                self.ins("testb $1, %al");
+                let fused = if let Val::Reg(v) = cond {
+                    if self.icmp_feeds_condbr(*v, here) {
+                        let inst = self.func.blocks[here.0 as usize]
+                            .insts
+                            .iter()
+                            .rev()
+                            .find(|i| !matches!(i.op, Op::Phi { .. }))
+                            .expect("icmp_feeds_condbr");
+                        let Op::ICmp { pred, ty, a, b } = &inst.op else {
+                            unreachable!("icmp_feeds_condbr");
+                        };
+                        Some(self.emit_icmp_cmp(pred, ty, a, b)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let (if_true, if_false) = if let Some(cc) = fused {
+                    (cc, Self::invert_cc(cc))
+                } else {
+                    self.load(&Ty::Int(1), cond, Reg::Ax)?;
+                    self.ins("testb $1, %al");
+                    ("ne", "e")
+                };
                 let has = |to: &BlockId| moves.iter().any(|(t, _, _)| t == to);
                 if then_to == else_to {
                     self.goto(*else_to, &moves, &tramps)?;
                 } else if has(then_to) && !has(else_to) {
                     // Branch away on false and make the moves inline: a
                     // loop's back edge then costs one jump.
-                    self.ins(&format!("je {}{}", self.prefix, else_to.0));
+                    self.ins(&format!("j{if_false} {}{}", self.prefix, else_to.0));
                     self.goto(*then_to, &moves, &tramps)?;
                 } else {
                     let label = self.target(*then_to, &moves, &mut tramps);
-                    self.ins(&format!("jne {label}"));
+                    self.ins(&format!("j{if_true} {label}"));
                     self.goto(*else_to, &moves, &tramps)?;
                 }
             }
@@ -1364,6 +1387,38 @@ impl Gen<'_> {
             Term::Unreachable => self.ins("ud2"),
         }
         self.trampolines(&moves, tramps)
+    }
+}
+
+impl Gen<'_> {
+    /// Compare `a` and `b` of type `ty` and leave the flags of `a - b`.
+    /// Returns the `setcc` / `jcc` suffix for `pred`.
+    pub(super) fn emit_icmp_cmp(
+        &mut self,
+        pred: &str,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+    ) -> Result<&'static str, String> {
+        let (bytes, is_bool) = width(ty)?;
+        self.load(ty, a, Reg::Ax)?;
+        self.load(ty, b, Reg::Cx)?;
+        let cc = condition(pred)?;
+        let signed = matches!(cc, "l" | "le" | "g" | "ge");
+        self.normalize(Reg::Ax, ty, signed);
+        self.normalize(Reg::Cx, ty, signed);
+        if is_bool && signed {
+            // A signed i1 is 0 or -1.
+            self.ins("negb %al");
+            self.ins("negb %cl");
+        }
+        let s = suffix(bytes);
+        self.ins(&format!(
+            "cmp{s} {}, {}",
+            Reg::Cx.name(bytes),
+            Reg::Ax.name(bytes)
+        ));
+        Ok(cc)
     }
 }
 

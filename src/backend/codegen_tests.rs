@@ -900,7 +900,7 @@ fn registers_at_o1() {
     let text = o1("define i32 @g(i32 %n) {\nentry:\n  br label %h\n\
          h:\n  %i = phi i32 [ 0, %entry ], [ %j, %h ]\n  %j = add i32 %i, 1\n  \
          %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\nd:\n  ret i32 %i\n}\n");
-    assert!(text.contains("je .LBB0_2\n\tmovq "), "{text}");
+    assert!(text.contains("jge .LBB0_2\n\tmovq "), "{text}");
     assert!(text.contains("\tjmp .LBB0_1\n"), "{text}");
     // With moves on both edges, the taken edge gets a label of its own.
     let text = o1(
@@ -910,6 +910,52 @@ fn registers_at_o1() {
          %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\n\
          d:\n  %r = phi i32 [ 0, %entry ], [ %j, %h ]\n  ret i32 %r\n}\n",
     );
-    assert!(text.contains("jne .LBB0_x1\n"), "{text}");
+    assert!(text.contains("je .LBB0_x1\n"), "{text}");
     assert!(text.contains(".LBB0_x1:\n\tmovq "), "{text}");
+}
+
+#[test]
+fn instruction_selection_at_o1() {
+    use super::{compile, compile_with, opt::Passes};
+    let o1 = |body: &str| {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let o0 = |body: &str| compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
+
+    // Compare-and-branch fusion: cmp plus jcc, no setcc or test of the i1.
+    let cmp_ir = "define i32 @lt(i32 %a, i32 %b) {\nentry:\n  %c = icmp slt i32 %a, %b\n  br i1 %c, label %t, label %e\nt:\n  ret i32 1\ne:\n  ret i32 0\n}\n";
+    let text = o1(cmp_ir);
+    assert!(
+        text.contains("cmpl ") && (text.contains("\tjl ") || text.contains("\tjge ")),
+        "fused compare-and-branch missing in\n{text}"
+    );
+    assert!(
+        !text.contains("setl ") && !text.contains("testb $1,"),
+        "unfused setcc/test still present in\n{text}"
+    );
+    // -O0 keeps the setcc form, so the two levels are not mixed.
+    let text0 = o0(cmp_ir);
+    assert!(
+        text0.contains("setl ") && text0.contains("testb $1,"),
+        "{text0}"
+    );
+
+    // A load from a pointer in a register uses that register as the base.
+    let load_ir = "define i32 @ld(ptr %p) {\nentry:\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n";
+    let text = o1(load_ir);
+    assert!(
+        text.lines()
+            .any(|l| l.contains("movl ") && l.contains("), %eax")),
+        "folded load missing in\n{text}"
+    );
+
+    // A float add at -O1 writes an xmm home, not only the %xmm0 / %xmm1 scratches.
+    let fadd_ir = "define double @fadd(double %a, double %b) {\nentry:\n  %s = fadd double %a, %b\n  ret double %s\n}\n";
+    let text = o1(fadd_ir);
+    assert!(text.contains("addsd "), "addsd missing in\n{text}");
+    let text0 = o0(fadd_ir);
+    assert!(
+        text0.contains("addsd %xmm1, %xmm0"),
+        "-O0 should still use the scratch form\n{text0}"
+    );
 }
