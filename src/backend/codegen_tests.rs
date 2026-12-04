@@ -971,4 +971,48 @@ fn instruction_selection_at_o1() {
         text0.contains("addsd %xmm1, %xmm0"),
         "-O0 should still use the scratch form\n{text0}"
     );
+
+    // A fused pointer compare against the address of a global must
+    // not copy the first operand into the second (pr69691.c: the GEP
+    // result had a TEMP home, evicted at the delayed icmp, then
+    // treated as still in %rax at the branch).
+    let end_ir = concat!(
+        "@r = global [7 x i64] zeroinitializer\n",
+        "@r2 = global ptr @r\n",
+        "define i32 @past() {\n",
+        "entry:\n",
+        "  %p = load ptr, ptr @r2\n",
+        "  %e = getelementptr [7 x i64], ptr @r, i64 1\n",
+        "  %c = icmp eq ptr %p, %e\n",
+        "  br i1 %c, label %t, label %f\n",
+        "t:\n",
+        "  ret i32 1\n",
+        "f:\n",
+        "  ret i32 0\n",
+        "}\n",
+    );
+    let text = o1(end_ir);
+    let cmp = text
+        .lines()
+        .find(|l| l.contains("cmpq "))
+        .unwrap_or("");
+    let parts: Vec<&str> = cmp
+        .trim()
+        .strip_prefix("cmpq ")
+        .unwrap_or("")
+        .split(", ")
+        .collect();
+    assert!(
+        parts.len() == 2 && parts[0] != parts[1],
+        "fused pointer compare uses the same operand twice:\n{cmp}\nin\n{text}"
+    );
+    // The always-equal form was: movq %reg, %rax; movq %rax, %rcx; cmpq %rcx, %rax.
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let bad = lines.windows(3).any(|w| {
+        w[0].starts_with("movq %")
+            && w[0].ends_with(", %rax")
+            && w[1] == "movq %rax, %rcx"
+            && w[2] == "cmpq %rcx, %rax"
+    });
+    assert!(!bad, "TEMP home reused for both icmp operands in\n{text}");
 }

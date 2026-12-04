@@ -350,7 +350,14 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
             if !matches!(inst.op, Op::Phi { .. }) {
                 gen.sync_holes(pos)?;
                 gen.pos = pos;
-                let evict = !is_abi_call(&inst.op);
+                // A fused icmp is emitted with the condbr, so evicting
+                // here would save a TEMP home and then drop it in
+                // restore_temps (the value dies at this position). The
+                // terminator evicts at this position instead.
+                let delayed = inst
+                    .def
+                    .is_some_and(|d| gen.icmp_feeds_condbr(d, gen.block));
+                let evict = !delayed && !is_abi_call(&inst.op);
                 if evict {
                     gen.evict_temps(pos, inst.def)?;
                 }
@@ -361,7 +368,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 pos += 1;
             }
         }
-        // Terminators may use `%rax`; TEMP homes are not live here.
+        // Terminators may use `%rax`. TEMP homes are not live at a
+        // block boundary, except a fused icmp's operands, which are
+        // still live at the icmp (the previous position).
         gen.sync_holes(pos)?;
         gen.pos = pos;
         gen.term(BlockId(b as u32), &block.term)?;
@@ -1317,10 +1326,24 @@ impl Gen<'_> {
                             .rev()
                             .find(|i| !matches!(i.op, Op::Phi { .. }))
                             .expect("icmp_feeds_condbr");
-                        let Op::ICmp { pred, ty, a, b } = &inst.op else {
-                            unreachable!("icmp_feeds_condbr");
+                        let (pred, ty, a, b) = match &inst.op {
+                            Op::ICmp { pred, ty, a, b } => {
+                                (*pred, ty.clone(), a.clone(), b.clone())
+                            }
+                            _ => unreachable!("icmp_feeds_condbr"),
                         };
-                        Some(self.emit_icmp_cmp(pred, ty, a, b)?)
+                        // The operands are live at the icmp, one
+                        // position before this terminator. Evict any
+                        // TEMP homes there so load() reads the evac
+                        // slots; the compare runs here so the flags
+                        // last until the jcc.
+                        let icmp_pos = self.pos - 1;
+                        self.evict_temps(icmp_pos, None)?;
+                        let saved = self.pos;
+                        self.pos = icmp_pos;
+                        let cc = self.emit_icmp_cmp(pred, &ty, &a, &b)?;
+                        self.pos = saved;
+                        Some(cc)
                     } else {
                         None
                     }

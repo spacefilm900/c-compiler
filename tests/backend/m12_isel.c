@@ -19,7 +19,22 @@ double fsum(double *p, int n) {
     return s;
 }
 
+
+/* The own-O1 fused compare of a reloaded pointer against the end of
+   a global array (as in GCC torture pr69691.c). A TEMP home of one
+   operand must not be evicted at the delayed icmp and then reused
+   for both sides of the cmp at the branch. */
+struct S { char a[10]; struct S *b[31]; };
+struct S r[7], *r2 = r;
+
+__attribute__((noinline)) int past_end(void) {
+    struct S *p = r2 + 1;
+    r2 = p;
+    return r2 == &r[7];
+}
+
 int main(void) {
+
     int a[4];
     double d[4];
     a[0] = 10;
@@ -37,5 +52,9 @@ int main(void) {
     printf("%d\n", load_off(a));
     printf("%.2f\n", fadd(1.5, 2.25));
     printf("%.2f\n", fsum(d, 4));
+    r2 = r;
+    printf("%d\n", past_end());
+    r2 = &r[6];
+    printf("%d\n", past_end());
     return 0;
 }
