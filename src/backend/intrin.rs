@@ -17,9 +17,11 @@
 //! need nothing; a clobbered callee-saved register (`%rbx`, `%r12` to
 //! `%r15`, psABI 3.2.1) is saved around the statement. A clobbered
 //! `%rbp` or `%rsp`, under any of its names, is rejected, since the frame
-//! is addressed through them, and so is a clobber of an XMM register
-//! (those may be homes at `-O1` and are not saved around the statement).
-//! A clobber that names no register, `cc` or `memory` is also rejected.
+//! is addressed through them. A clobber of an XMM register is rejected
+//! only when this function has an SSE home, because those homes are not
+//! saved around the statement; at `-O0` there are none, so the clobber is
+//! accepted. A clobber that names no register, `cc` or `memory` is also
+//! rejected.
 
 use super::bir::*;
 use super::isel::{width, Gen, Reg};
@@ -74,7 +76,7 @@ impl Gen<'_> {
             if matches!(
                 reg,
                 "rbp" | "ebp" | "bp" | "bpl" | "rsp" | "esp" | "sp" | "spl"
-            ) || reg.starts_with("xmm")
+            ) || (reg.starts_with("xmm") && self.alloc.xmm_home.iter().any(Option::is_some))
             {
                 return Err(format!("inline asm that clobbers %{reg}"));
             }
