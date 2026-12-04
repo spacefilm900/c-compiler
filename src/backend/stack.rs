@@ -156,7 +156,9 @@ impl Gen<'_> {
             self.ins(&format!("leaq {sym}@tlsgd(%rip), %rdi"));
             self.ins(".value 0x6666");
             self.ins("rex64");
+            let xmm = self.save_xmm_homes();
             self.ins("call __tls_get_addr@PLT");
+            self.restore_xmm_homes(&xmm, None);
             self.ins(&format!("movq %rax, {slot}(%rbp)"));
         }
         Ok(())

@@ -315,6 +315,11 @@ fn m10_registers() {
 }
 
 #[test]
+fn m11_xmm() {
+    check_units_with(&["m11_xmm.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m10_overflow() {
     check_units_with(&["m10_overflow.c"], "gnu11", &[]);
 }

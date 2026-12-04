@@ -96,7 +96,9 @@ impl Gen<'_> {
                 self.ins("movq %rdx, %rsi");
                 self.ins("movq %r8, %rdx");
                 self.ins("movq %r9, %rcx");
+                let xmm = self.save_xmm_homes();
                 self.ins(&format!("call {name}@PLT"));
+                self.restore_xmm_homes(&xmm, None);
             }
             _ => return Err("a floating operation on i128".into()),
         }

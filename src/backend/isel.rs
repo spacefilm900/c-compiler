@@ -51,6 +51,21 @@ use super::verify::{op_uses, term_and_edge_uses};
 /// Registers for the first six integer arguments (psABI 3.2.3).
 pub(super) const ARG_REGS: [Reg; 6] = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
 
+/// An SSE register, `%xmm0` to `%xmm15`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+pub struct Xmm(pub u8);
+
+impl Xmm {
+    /// `%xmm0` through `%xmm15`.
+    pub fn name(self) -> &'static str {
+        const NAMES: [&str; 16] = [
+            "%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7", "%xmm8",
+            "%xmm9", "%xmm10", "%xmm11", "%xmm12", "%xmm13", "%xmm14", "%xmm15",
+        ];
+        NAMES[self.0 as usize]
+    }
+}
+
 /// Temporary registers instruction selection may overwrite. `%r10` and
 /// `%r11` are never homes. `%rax`, `%rcx` and `%rdx` may be homes at
 /// `-O1`; a live home there is evicted to a frame slot for the duration
@@ -274,6 +289,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
             call_saves: Vec::new(),
             intervals: Vec::new(),
             holes: Vec::new(),
+            xmm_home: vec![None; func.vreg_types.len()],
+            xmm_saved: Vec::new(),
+            xmm_call_saves: Vec::new(),
         }
     };
     let mut gen = Gen {
@@ -313,7 +331,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 if is_aggregate(ty) {
                     return Err("a phi of an aggregate value is not supported".into());
                 }
-                if gen.alloc.home(def).is_some() {
+                if gen.alloc.home(def).is_some() || gen.alloc.xmm_home(def).is_some() {
                     continue;
                 }
                 let from = gen.frame.phi_in[&def];
@@ -355,16 +373,42 @@ impl Gen<'_> {
     }
 
     pub(super) fn slot(&self, reg: VReg) -> Result<i64, String> {
-        if self.home(reg).is_some() {
+        if self.home(reg).is_some() || self.xmm_home(reg).is_some() {
             // Every pattern that reaches here must handle homes first.
             return Err(format!("internal error: {reg} is in a register"));
         }
         self.frame.slot[reg.0 as usize].ok_or_else(|| format!("{reg} has no slot"))
     }
 
-    /// The register `reg` lives in, if it has one.
+    /// The general-purpose register `reg` lives in, if it has one.
     pub(super) fn home(&self, reg: VReg) -> Option<Reg> {
         self.alloc.home_at(reg, self.pos)
+    }
+
+    /// The SSE register `reg` lives in, if it has one.
+    pub(super) fn xmm_home(&self, reg: VReg) -> Option<Xmm> {
+        self.alloc.xmm_home(reg)
+    }
+
+    /// Save every SSE home to its frame slot. Used around a runtime
+    /// helper that is not an ABI call in [`Alloc::xmm_call_saves`].
+    pub(super) fn save_xmm_homes(&mut self) -> Vec<(Xmm, i64)> {
+        let mut slots = Vec::new();
+        for &(reg, at) in &self.frame.xmm_saved.clone() {
+            self.ins(&format!("movaps {}, {at}(%rbp)", reg.name()));
+            slots.push((reg, at));
+        }
+        slots
+    }
+
+    /// Restore SSE homes saved by [`Gen::save_xmm_homes`], except `keep`.
+    pub(super) fn restore_xmm_homes(&mut self, slots: &[(Xmm, i64)], keep: Option<Xmm>) {
+        for &(reg, at) in slots {
+            if keep == Some(reg) {
+                continue;
+            }
+            self.ins(&format!("movaps {at}(%rbp), {}", reg.name()));
+        }
     }
 
     /// Save [`TEMP`] homes that are live at `pos` so the standing
@@ -488,6 +532,8 @@ impl Gen<'_> {
                     if home != reg {
                         self.ins(&format!("movq {}, {r}", home.name(8)));
                     }
+                } else if let Some(xmm) = self.xmm_home(*v) {
+                    self.ins(&format!("movq {}, {r}", xmm.name()));
                 } else if let Some(at) = self.frame.fixed.get(v) {
                     self.ins(&format!("leaq {at}(%rbp), {r}"));
                 } else {
@@ -611,6 +657,11 @@ impl Gen<'_> {
             self.store_def(def, Reg::Ax, move_width(ty)?);
             return Ok(());
         }
+        if let Some(def) = def.filter(|d| self.xmm_home(*d).is_some()) {
+            let n = self.xmm_home(def).expect("checked").0 as u32;
+            self.ins(&format!("movq %rax, %xmm{n}"));
+            return Ok(());
+        }
         if let Some(slot) = def.and_then(|d| self.slot(d).ok()) {
             self.store_any(ty, slot)?;
         }
@@ -662,6 +713,12 @@ impl Gen<'_> {
                     reg.name(b),
                     home.name(b)
                 ));
+            }
+        } else if let Some(xmm) = self.xmm_home(def) {
+            if bytes <= 4 {
+                self.ins(&format!("movd {}, {}", reg.name(4), xmm.name()));
+            } else {
+                self.ins(&format!("movq {}, {}", reg.name(8), xmm.name()));
             }
         } else if let Ok(slot) = self.slot(def) {
             self.ins(&format!(
@@ -1238,7 +1295,7 @@ impl Gen<'_> {
             Term::CondBr(cond, then_to, else_to) => {
                 self.load(&Ty::Int(1), cond, Reg::Ax)?;
                 self.ins("testb $1, %al");
-                let has = |to: &BlockId| moves.iter().any(|(t, _)| t == to);
+                let has = |to: &BlockId| moves.iter().any(|(t, _, _)| t == to);
                 if then_to == else_to {
                     self.goto(*else_to, &moves, &tramps)?;
                 } else if has(then_to) && !has(else_to) {
