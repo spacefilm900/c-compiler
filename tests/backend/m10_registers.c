@@ -4,6 +4,10 @@
    compiler. */
 int printf(const char *, ...);
 
+/* Two integer parameters, neither live across a call: the same shape
+   as the assembly check in codegen_tests::registers_at_o1. */
+int add(int a, int b) { return a + b; }
+
 /* Six incoming integer arguments, all live together at entry. */
 long six(char a, short b, int c, long d, unsigned char e, unsigned short f)
 {
@@ -69,6 +73,7 @@ long rotate(long n)
 
 int main(void)
 {
+    printf("%d\n", add(2, 3));
     printf("%ld\n", six(-3, -20, 7, 9, 250, 65000));
     printf("%ld\n", leaf_many(12345));
     printf("%ld\n", across(50));

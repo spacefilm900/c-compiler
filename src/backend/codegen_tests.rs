@@ -832,7 +832,8 @@ fn registers_at_o1() {
     );
     // The last instruction before `leave` must write the return
     // register, so an earlier write to %rax plus an add into another
-    // register does not pass.
+    // register does not pass. The returned sum itself is checked by
+    // tests/backend/m10_registers.c (`add(2, 3)`).
     let last = text
         .split("\tleave\n")
         .next()
