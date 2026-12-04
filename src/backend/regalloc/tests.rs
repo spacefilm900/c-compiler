@@ -196,3 +196,52 @@ fn six_arguments_do_not_steal_each_others_incoming_registers() {
         }
     }
 }
+
+#[test]
+fn values_live_across_a_call_may_use_leaf_homes_once_csrs_are_full() {
+    // Eight values defined before a call and used after it: five fill the
+    // callee-saved set, the rest may live in a leaf home and be saved
+    // around the call.
+    let f = func(
+        "declare i64 @id(i64)\n         define i64 @f(i64 %n) {\nentry:\n           %a = add i64 %n, 1\n  %b = add i64 %n, 2\n  %c = add i64 %n, 3\n           %d = add i64 %n, 4\n  %e = add i64 %n, 5\n  %f = add i64 %n, 6\n           %g = add i64 %n, 7\n  %h = add i64 %n, 8\n           %t = call i64 @id(i64 %a)\n           %s1 = add i64 %a, %b\n  %s2 = add i64 %c, %d\n  %s3 = add i64 %e, %f\n           %s4 = add i64 %g, %h\n  %s5 = add i64 %s1, %s2\n  %s6 = add i64 %s3, %s4\n           %r = add i64 %s5, %s6\n  %out = add i64 %r, %t\n  ret i64 %out\n}\n",
+    );
+    let a = allocate(&f);
+    // %n is vreg 0; %a..%h are 1..8.
+    let crossing: Vec<_> = (1..=8).filter_map(|i| a.home[i]).collect();
+    assert_eq!(
+        crossing.len(),
+        8,
+        "all eight should have a home: {:?}",
+        a.home
+    );
+    assert_eq!(
+        a.used.len(),
+        5,
+        "all five callee-saved in use: {:?}",
+        a.used
+    );
+    let leaf: Vec<_> = crossing
+        .iter()
+        .copied()
+        .filter(|r| LEAF.contains(r))
+        .collect();
+    assert!(
+        !leaf.is_empty(),
+        "some crossing value should have a leaf home: {crossing:?}"
+    );
+    for r in &leaf {
+        assert!(
+            a.leaf_saved.contains(r),
+            "{r:?} should have a save slot, leaf_saved={:?}",
+            a.leaf_saved
+        );
+    }
+    assert_eq!(a.call_saves.len(), 1);
+    for r in &leaf {
+        assert!(
+            a.call_saves[0].contains(r),
+            "call should save {r:?}: {:?}",
+            a.call_saves
+        );
+    }
+}

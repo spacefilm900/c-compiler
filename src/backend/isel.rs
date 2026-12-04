@@ -243,6 +243,11 @@ pub(super) struct Gen<'a> {
     /// The block emitted after the current one, when there is one.
     pub(super) next_block: Option<BlockId>,
     pub(super) out: String,
+    /// Index into [`Alloc::call_saves`] for the next ABI call.
+    pub(super) call_i: usize,
+    /// Homes saved around the current ABI call, read from these slots
+    /// until they are restored.
+    pub(super) evac: HashMap<VReg, i64>,
 }
 
 /// The body of one function, from its label to its last instruction.
@@ -254,6 +259,8 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         Alloc {
             home: vec![None; func.vreg_types.len()],
             used: Vec::new(),
+            leaf_saved: Vec::new(),
+            call_saves: Vec::new(),
         }
     };
     let mut gen = Gen {
@@ -272,6 +279,8 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         labels: 0,
         next_block: None,
         out: String::new(),
+        call_i: 0,
+        evac: HashMap::new(),
     };
     gen.prologue()?;
     for (b, block) in func.blocks.iter().enumerate() {
@@ -334,7 +343,9 @@ impl Gen<'_> {
         let r = reg.name(8);
         match val {
             Val::Reg(v) => {
-                if let Some(home) = self.home(*v) {
+                if let Some(at) = self.evac.get(v) {
+                    self.ins(&format!("movq {at}(%rbp), {r}"));
+                } else if let Some(home) = self.home(*v) {
                     if home != reg {
                         self.ins(&format!("movq {}, {r}", home.name(8)));
                     }

@@ -18,15 +18,16 @@
 //!
 //! Homes at milestone M8 were only the callee-saved registers `%rbx` and
 //! `%r12` to `%r15` (psABI 3.2.1, figure 3.4). Milestone M10 also gives
-//! a home in the caller-saved `%rdi`, `%rsi`, `%r8` or `%r9` to a value
-//! whose interval does not cross a call and does not overlap an
-//! instruction-selection pattern that writes that register. `%rax`,
-//! `%rcx`, `%rdx`, `%r10` and `%r11` stay scratches. A value live across
-//! a call still prefers a callee-saved register, which the prologue
-//! saves and the epilogue restores; caller-saved homes need no prologue
-//! save. Instruction patterns that write a leaf home, including a use of a
+//! a home in the caller-saved `%rdi`, `%rsi`, `%r8` or `%r9`. A value
+//! live across a call still prefers a callee-saved register, which the
+//! prologue saves and the epilogue restores. If the callee-saved set is
+//! full, such a value may live in a leaf home and is saved to a frame
+//! slot around each ABI call it crosses. Instruction-selection patterns
+//! that write a leaf home (other than ABI calls), including a use of a
 //! thread-local symbol (`__tls_get_addr` in `%rdi`), are recorded in
-//! [`liveness::leaf_clobbers`].
+//! [`liveness::leaf_clobbers`]; an interval that overlaps one must not
+//! use that register. `%rax`, `%rcx`, `%rdx`, `%r10` and `%r11` stay
+//! scratches.
 //! Inline `asm` that clobbers one already saves it around itself
 //! ([`super::intrin`]). The values that may have a home are integers of 1,
 //! 8, 16, 32 or 64 bits, pointers, `float` and `double` (moved to and from
@@ -51,11 +52,11 @@ use super::opt::mem2reg::calls_setjmp;
 /// handed out and saved in the prologue.
 pub const POOL: [Reg; 5] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
 
-/// Caller-saved registers that may be homes of values not live across a
-/// call, in the order they are preferred (so a later crossing value still
-/// has the callee-saved set free). Instruction selection does not use
-/// these as standing scratches; a few patterns write them, listed in
-/// [`liveness::leaf_clobbers`].
+/// Caller-saved registers that may be homes. Values not live across a
+/// call prefer these first; values that are still prefer [`POOL`], and
+/// take a leaf home only when the callee-saved set is full. Instruction
+/// selection does not use these as standing scratches; a few patterns
+/// write them, listed in [`liveness::leaf_clobbers`].
 pub const LEAF: [Reg; 4] = [Reg::Di, Reg::Si, Reg::R8, Reg::R9];
 
 /// Where values live, for one function.
@@ -65,6 +66,12 @@ pub struct Alloc {
     pub home: Vec<Option<Reg>>,
     /// The callee-saved registers used, in [`POOL`] order.
     pub used: Vec<Reg>,
+    /// Caller-saved homes that are live across at least one ABI call, in
+    /// [`LEAF`] order. Each has a frame slot used around those calls.
+    pub leaf_saved: Vec<Reg>,
+    /// For each ABI call in emission order, the [`leaf_saved`] registers
+    /// live across that call.
+    pub call_saves: Vec<Vec<Reg>>,
 }
 
 impl Alloc {
@@ -102,6 +109,8 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
         return Alloc {
             home: vec![None; n],
             used: Vec::new(),
+            leaf_saved: Vec::new(),
+            call_saves: Vec::new(),
         };
     }
     let mut candidate: Vec<bool> = func.vreg_types.iter().map(fits_register).collect();
@@ -129,9 +138,11 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     }
     let intervals = liveness::intervals(func, &candidate);
     let clobbers = liveness::leaf_clobbers(func, thread_locals);
+    let calls = liveness::call_positions(func);
     let incoming = incoming_args(func);
     let work = intervals
-        .into_iter()
+        .iter()
+        .copied()
         .map(|iv| {
             let mut blocked = liveness::clobbered_in(iv.start, iv.end, &clobbers);
             // At entry the first integer and pointer arguments already sit
@@ -146,15 +157,47 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                     }
                 }
             }
+            let leaf = LEAF.iter().copied().filter(|r| !blocked.contains(r));
             let mut allow = Vec::new();
-            if !liveness::covers_call(iv.start, iv.end, &clobbers) {
-                allow.extend(LEAF.iter().copied().filter(|r| !blocked.contains(r)));
+            if liveness::covers_call(iv.start, iv.end, &calls) {
+                // Prefer callee-saved for values live across a call.
+                allow.extend(POOL.iter().copied());
+                allow.extend(leaf);
+            } else {
+                allow.extend(leaf);
+                allow.extend(POOL.iter().copied());
             }
-            allow.extend(POOL.iter().copied());
             (iv, allow)
         })
         .collect();
-    linear::scan_in(n, work, &POOL)
+    let mut a = linear::scan_in(n, work, &POOL);
+    fill_call_saves(&mut a, &intervals, &calls);
+    a
+}
+
+/// Record, for each ABI call, the leaf homes live across it.
+fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32]) {
+    let mut saved: Vec<Reg> = Vec::new();
+    a.call_saves = calls
+        .iter()
+        .map(|&pos| {
+            let mut regs = Vec::new();
+            for iv in intervals {
+                if iv.start < pos && iv.end > pos {
+                    if let Some(r) = a.home(iv.reg) {
+                        if LEAF.contains(&r) && !regs.contains(&r) {
+                            regs.push(r);
+                            if !saved.contains(&r) {
+                                saved.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            regs
+        })
+        .collect();
+    a.leaf_saved = LEAF.iter().copied().filter(|r| saved.contains(r)).collect();
 }
 
 /// The integer and pointer arguments that arrive in registers, in psABI

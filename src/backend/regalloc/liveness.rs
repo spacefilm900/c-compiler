@@ -292,9 +292,75 @@ fn uses_tls<'a>(vals: impl IntoIterator<Item = &'a Val>, tls: &HashSet<String>) 
         .any(|v| matches!(v, Val::Sym(name, _) if tls.contains(name)))
 }
 
+/// Whether this operation becomes an ABI call (the callee may clobber
+/// every caller-saved register). Non-volatile `llvm.memcpy` and its
+/// relatives are included: they are emitted as `call memcpy@PLT`.
+/// Inline `asm`, other `llvm.*` intrinsics, and volatile memory
+/// operations are not: they either use their own save, or write a known
+/// subset of the leaf homes recorded in [`leaf_clobbers`].
+pub fn is_abi_call(op: &Op) -> bool {
+    match op {
+        Op::Call {
+            callee: Callee::Asm { .. },
+            ..
+        } => false,
+        Op::Call {
+            callee: Callee::Direct(name),
+            args,
+            ..
+        } => {
+            if let Some(rest) = name.strip_prefix("llvm.") {
+                is_mem_libcall(rest, args)
+            } else {
+                true
+            }
+        }
+        Op::Call { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_mem_libcall(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> bool {
+    matches!(
+        name,
+        "memcpy.p0.p0.i64"
+            | "memcpy.p0.p0.i32"
+            | "memmove.p0.p0.i64"
+            | "memmove.p0.p0.i32"
+            | "memset.p0.i64"
+            | "memset.p0.i32"
+    ) && args.len() == 4
+        && args[3].2 == Val::Int(0)
+}
+
+/// Positions of ABI calls in the numbering [`intervals`] uses.
+pub fn call_positions(func: &Function) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut pos = 1u32;
+    for block in &func.blocks {
+        pos += 1; // phis share the top
+        for inst in &block.insts {
+            if matches!(inst.op, Op::Phi { .. }) {
+                continue;
+            }
+            if is_abi_call(&inst.op) {
+                out.push(pos);
+            }
+            pos += 1;
+        }
+        pos += 1; // terminator
+    }
+    out
+}
+
 fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
     use super::super::isel::Reg;
     const LEAF: [Reg; 4] = [Reg::Di, Reg::Si, Reg::R8, Reg::R9];
+    // ABI calls are handled by save/restore around the call, not by
+    // refusing the register for the whole interval.
+    if is_abi_call(op) {
+        return Vec::new();
+    }
     fn i128(ty: &Ty) -> bool {
         matches!(ty, Ty::Int(128))
     }
@@ -326,18 +392,10 @@ fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
     }
 }
 
-/// Whether `[start, end]` is live across a call: defined before the call
-/// and still live after it.
-pub fn covers_call(start: u32, end: u32, clobbers: &[(u32, Vec<super::super::isel::Reg>)]) -> bool {
-    use super::super::isel::Reg;
-    clobbers.iter().any(|(pos, regs)| {
-        regs.contains(&Reg::Di)
-            && regs.contains(&Reg::Si)
-            && regs.contains(&Reg::R8)
-            && regs.contains(&Reg::R9)
-            && start < *pos
-            && end > *pos
-    })
+/// Whether `[start, end]` is live across an ABI call: defined before the
+/// call and still live after it.
+pub fn covers_call(start: u32, end: u32, calls: &[u32]) -> bool {
+    calls.iter().any(|&pos| start < pos && end > pos)
 }
 
 /// The leaf homes clobbered at some position inside `[start, end]`.

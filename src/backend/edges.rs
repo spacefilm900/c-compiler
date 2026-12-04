@@ -130,6 +130,7 @@ impl Gen<'_> {
         let mut rest = Vec::new();
         for (dst, ty, val) in moves {
             match val {
+                Val::Reg(v) if self.evac.contains_key(&v) => rest.push((dst, ty, val)),
                 Val::Reg(v) if self.home(v).is_some() => {
                     let src = self.home(v).expect("checked");
                     if src != dst {

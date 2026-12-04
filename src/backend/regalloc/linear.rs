@@ -81,7 +81,12 @@ pub fn scan_in(n: usize, work: Vec<(Interval, Vec<Reg>)>, used_order: &[Reg]) ->
         .copied()
         .filter(|r| live.contains(r))
         .collect();
-    Alloc { home, used }
+    Alloc {
+        home,
+        used,
+        leaf_saved: Vec::new(),
+        call_saves: Vec::new(),
+    }
 }
 
 fn take_free(free: &mut Vec<Reg>, allow: &[Reg]) -> Option<Reg> {

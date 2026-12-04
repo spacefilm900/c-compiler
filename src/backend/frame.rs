@@ -25,8 +25,9 @@
 //! With register allocation (`-O1`, [`super::regalloc`]), a value with a
 //! home register has no slot, a fixed `alloca` aligned to at most 16
 //! bytes has none either (its address is `leaq N(%rbp)` wherever it is
-//! used), and each callee-saved register in use gets a slot the prologue
-//! saves it to.
+//! used), each callee-saved register in use gets a slot the prologue
+//! saves it to, and each caller-saved home live across a call gets a
+//! slot used around those calls.
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,6 +51,9 @@ pub struct Frame {
     pub fixed: HashMap<VReg, i64>,
     /// The callee-saved registers the prologue saves, and where.
     pub saved: Vec<(Reg, i64)>,
+    /// Caller-saved homes live across a call, and the slot used to save
+    /// them around that call.
+    pub leaf_saved: Vec<(Reg, i64)>,
     /// One slot per thread-local symbol the function uses, holding its
     /// address for the current thread, computed at the start of each
     /// instruction that needs it.
@@ -126,6 +130,10 @@ pub fn plan(
     let mut saved = Vec::new();
     for reg in alloc.map(|a| a.used.as_slice()).unwrap_or_default() {
         saved.push((*reg, take(8, 8)?));
+    }
+    let mut leaf_saved = Vec::new();
+    for reg in alloc.map(|a| a.leaf_saved.as_slice()).unwrap_or_default() {
+        leaf_saved.push((*reg, take(8, 8)?));
     }
     for param in &func.params {
         if homed(param.reg) {
@@ -252,6 +260,7 @@ pub fn plan(
         alloca,
         fixed,
         saved,
+        leaf_saved,
         tls,
         reg_save,
         scratch,

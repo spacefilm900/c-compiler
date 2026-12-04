@@ -77,6 +77,11 @@ impl Gen<'_> {
             return Err("an SSE operation on a non-SSE type".into());
         }
         match val {
+            Val::Reg(v) if self.evac.contains_key(v) => {
+                let at = self.evac[v];
+                let op = if *ty == Ty::F32 { "movss" } else { "movsd" };
+                self.ins(&format!("{op} {at}(%rbp), %xmm{n}"));
+            }
             Val::Reg(v) if self.home(*v).is_some() => {
                 let home = self.home(*v).expect("checked");
                 if *ty == Ty::F32 {

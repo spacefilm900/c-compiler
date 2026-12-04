@@ -454,6 +454,46 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Save caller-saved homes that are live across this ABI call.
+    /// Subsequent [`Gen::load`] of those values reads the save slot, not
+    /// the register, which argument setup may overwrite. Restore after
+    /// the call, while the result is still in the ABI return registers.
+    fn save_leaf_for_call(&mut self) -> Result<Vec<(Reg, i64)>, String> {
+        let Some(regs) = self.alloc.call_saves.get(self.call_i).cloned() else {
+            if !self.alloc.leaf_saved.is_empty() {
+                return Err("internal error: an ABI call has no save list".into());
+            }
+            return Ok(Vec::new());
+        };
+        self.call_i += 1;
+        let mut slots = Vec::new();
+        self.evac.clear();
+        for &reg in &regs {
+            let at = self
+                .frame
+                .leaf_saved
+                .iter()
+                .find(|(r, _)| *r == reg)
+                .map(|(_, at)| *at)
+                .ok_or_else(|| "internal error: a leaf home has no save slot".to_string())?;
+            self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+            slots.push((reg, at));
+            for (i, home) in self.alloc.home.iter().enumerate() {
+                if *home == Some(reg) {
+                    self.evac.insert(VReg(i as u32), at);
+                }
+            }
+        }
+        Ok(slots)
+    }
+
+    fn restore_leaf_for_call(&mut self, slots: &[(Reg, i64)]) {
+        for (reg, at) in slots {
+            self.ins(&format!("movq {at}(%rbp), {}", reg.name(8)));
+        }
+        self.evac.clear();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn call(
         &mut self,
@@ -481,6 +521,7 @@ impl Gen<'_> {
         }
         let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
         let places = assigned.places;
+        let leaf = self.save_leaf_for_call()?;
         let area = align_up(assigned.stack, 16);
         let realign = assigned.align > 16;
         if realign {
@@ -526,8 +567,21 @@ impl Gen<'_> {
                 self.xmm(ty, val, n)?;
             }
         }
+        // An indirect target in an argument register must be moved to
+        // the scratch %r10 before those registers are filled, or the
+        // load would read a just-written argument (apply() in
+        // tests/backend/m1_pointers.c).
+        let early_target = if let Callee::Indirect(Val::Reg(v)) = callee {
+            self.home(*v)
+                .is_some_and(|r| ARG_REGS.contains(&r) || r == Reg::Ax || r == Reg::Cx)
+        } else {
+            false
+        };
+        if let (Callee::Indirect(target), true) = (callee, early_target) {
+            self.load(&Ty::Ptr, target, Reg::R10)?;
+        }
         self.setup_gp_args(args, &places)?;
-        if let Callee::Indirect(target) = callee {
+        if let (Callee::Indirect(target), false) = (callee, early_target) {
             self.load(&Ty::Ptr, target, Reg::R10)?;
         }
         if sig.is_some_and(|s| s.variadic) {
@@ -551,6 +605,7 @@ impl Gen<'_> {
         } else if area > 0 {
             self.ins(&format!("addq ${area}, %rsp"));
         }
+        self.restore_leaf_for_call(&leaf);
         if *ret == Ty::Void {
             return Ok(());
         }
@@ -685,6 +740,7 @@ impl Gen<'_> {
                     // which may define `memcpy` itself: copy inline.
                     return self.volatile_mem(base, args);
                 }
+                let leaf = self.save_leaf_for_call()?;
                 let mem_places: Vec<Place> =
                     ARG_REGS.iter().take(3).copied().map(Place::Reg).collect();
                 self.setup_gp_args(&args[..3], &mem_places)?;
@@ -699,6 +755,7 @@ impl Gen<'_> {
                     }
                 }
                 self.ins(&format!("call {base}@PLT"));
+                self.restore_leaf_for_call(&leaf);
                 Ok(())
             }
             _ => self
