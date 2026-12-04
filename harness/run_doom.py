@@ -22,8 +22,10 @@ For each optimisation level the harness does three graded steps:
 
 1. Per-file: every translation unit is compiled by this compiler
    (-std=gnu11) to LLVM IR, and Clang turns that IR into an object at the
-   same level. Each file is recorded as ok, reject (a diagnostic), ice
-   (the compiler crashed), bad-ir (Clang refused the IR), or timeout.
+   same level. With `--backend own`, this compiler writes each object
+   itself (`--backend=own -c`) at -O0 or -O1. Each file is recorded as
+   ok, reject (a diagnostic), ice (the compiler crashed), bad-ir (Clang
+   refused the IR; LLVM path only), or timeout.
 2. Mixed: if some files failed, they are replaced by Clang-compiled
    objects so the rest can still be run and compared.
 3. Full: if every file compiled, the program is built from this
@@ -42,6 +44,10 @@ LEVEL:WAD/DEMO,WAD/DEMO or LEVEL:WAD (all its demos), for example
 
 Exit status is 0 only when every requested level built with this compiler
 alone and every frame hash of every demo matched the reference.
+
+`--backend own` builds every object of ours with hcc's own back end
+(`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
+IR. The own back end has levels -O0 and -O1 only; the default is -O0.
 
 Env: CC_UNDER_TEST, CLANG, DOOMGENERIC_ROOT, DOOM_WAD (one WAD instead of
 the two Freedoom WADs; a relative path is taken from the current directory).
@@ -82,6 +88,9 @@ BACKEND = ROOT / "harness" / "doom" / "dg_headless.c"
 ALLOCATOR = ROOT / "harness" / "doom" / "dg_alloc.c"
 DEFINES = ["-DNORMALUNIX", "-DLINUX", "-D_DEFAULT_SOURCE"]
 TIMED = re.compile(r"timed (\d+) gametics")
+# `--backend own`: hcc's own back end writes each object (`--backend=own
+# -c`) at -O0 or -O1. The default path still emits IR for Clang to compile.
+OWN_BACKEND = False
 
 
 def wad_demos(wad: Path) -> list[str]:
@@ -136,7 +145,11 @@ def clang_obj(src: Path, obj: Path, opt: str) -> dict:
 
 def ours_obj(src: Path, obj: Path, opt: str) -> dict:
     ll = obj.with_suffix(".ll")
-    cmd = [str(COMPILER), "-std=gnu11", *DEFINES, "-I", str(SRC), str(src), "-o", str(ll)]
+    if OWN_BACKEND:
+        cmd = [str(COMPILER), "-std=gnu11", "--backend=own", f"-{opt}", "-c",
+               *DEFINES, "-I", str(SRC), str(src), "-o", str(obj)]
+    else:
+        cmd = [str(COMPILER), "-std=gnu11", *DEFINES, "-I", str(SRC), str(src), "-o", str(ll)]
     rc, err, front = run(cmd, 300)
     result = {"file": src.name, "frontend_seconds": front, "backend_seconds": 0.0}
     if rc != 0:
@@ -148,6 +161,10 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
         else:
             status = "reject"
         result.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
+        return result
+    if OWN_BACKEND:
+        # The whole compile is hcc's; frontend_seconds covers it.
+        result.update(status="ok", stderr="")
         return result
     rc, err, back = run([CLANG, f"-{opt}", "-w", "-c", str(ll), "-o", str(obj)], 300)
     result["backend_seconds"] = back
@@ -391,6 +408,7 @@ def metadata() -> dict:
         "doomgeneric_pin": pin.read_text().strip() if pin.is_file() else "",
         "wads": [{"wad": w.name, "sha256": sha256(w)} for w in WADS],
         "clang": out([CLANG, "--version"]).splitlines()[0] if out([CLANG, "--version"]) else "",
+        "backend": "own" if OWN_BACKEND else "llvm",
     }
 
 
@@ -425,6 +443,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
             else f"- Some demos stopped at the frame cap of {payload['frames']}: prefix only, not a full demo"
         ),
         f"- Reference: {meta.get('clang', 'clang')}, `-std=gnu11`, same optimisation level",
+        f"- Back end: {'hcc --backend=own (-O1 keeps values in registers)' if meta.get('backend', 'llvm') == 'own' else 'hcc IR compiled by Clang'}",
         f"- Frame cap per demo: {payload['frames']}; translation units: {total}; compile jobs: {payload.get('jobs', '')};"
         f" demo runs at once: {payload.get('play_jobs', 1)}",
         "",
@@ -511,7 +530,7 @@ def parse_plan(specs: list[str] | None) -> list[tuple[str, list[tuple[Path, str]
     by_stem = {w.stem: w for w in WADS}
     every = [(w, d) for w in WADS for d in wad_demos(w)]
     plan = []
-    for spec in specs or ["O0", "O2"]:
+    for spec in specs or (["O0"] if OWN_BACKEND else ["O0", "O2"]):
         opt, _, rest = spec.partition(":")
         if opt not in ("O0", "O1", "O2", "O3"):
             raise SystemExit(f"bad --opt {spec!r}")
@@ -559,6 +578,12 @@ def main() -> int:
     ap.add_argument("--title", default="DOOM scorecard")
     ap.add_argument("--notes", type=Path, help="Markdown appended to the scorecard (defects)")
     ap.add_argument("--from-json", type=Path, help="render --scorecard from saved results; do not run")
+    ap.add_argument(
+        "--backend",
+        choices=["llvm", "own"],
+        default="llvm",
+        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; levels O0 and O1, default O0 only)",
+    )
     args = ap.parse_args()
     notes = args.notes.read_text() if args.notes else ""
 
@@ -578,6 +603,13 @@ def main() -> int:
     if not COMPILER.is_file():
         print(f"missing {COMPILER}. Run make first.", file=sys.stderr)
         return 2
+
+    global OWN_BACKEND
+    OWN_BACKEND = args.backend == "own"
+    if OWN_BACKEND and any(
+        (spec.partition(":")[0] not in ("O0", "O1")) for spec in (args.opt or [])
+    ):
+        ap.error("--backend own has levels O0 and O1 only; use --opt O0, --opt O1 or no --opt")
 
     files = sources()
     results = []
