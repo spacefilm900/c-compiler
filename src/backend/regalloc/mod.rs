@@ -30,7 +30,9 @@
 //! around an instruction that still computes in them; `%r10` and `%r11`
 //! stay dedicated temps. After colouring, [`coalesce`] gives copy-related
 //! values the same home when they do not interfere, so a phi, argument
-//! or return move can be dropped.
+//! or return move can be dropped. A spilled interval may then get a
+//! register in the parts of its range where one is free, living in its
+//! slot only in the remaining holes.
 //! Inline `asm` that clobbers one already saves it around itself
 //! ([`super::intrin`]). The values that may have a home are integers of 1,
 //! 8, 16, 32 or 64 bits, pointers, `float` and `double` (moved to and from
@@ -44,6 +46,7 @@
 pub mod coalesce;
 pub mod linear;
 pub mod liveness;
+pub mod split;
 
 use std::collections::HashSet;
 
@@ -95,6 +98,9 @@ pub struct Alloc {
     pub call_saves: Vec<Vec<Reg>>,
     /// Live intervals, for evicting [`TEMP`] homes around an instruction.
     pub intervals: Vec<liveness::Interval>,
+    /// Positions where a value with a home lives in its frame slot
+    /// (cheap live-range splitting).
+    pub holes: Vec<split::Hole>,
 }
 
 impl Alloc {
@@ -135,6 +141,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
             leaf_saved: Vec::new(),
             call_saves: Vec::new(),
             intervals: Vec::new(),
+            holes: Vec::new(),
         };
     }
     let mut candidate: Vec<bool> = func.vreg_types.iter().map(fits_register).collect();
@@ -225,6 +232,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     }
     let mut a = linear::scan_in(n, work, &POOL);
     coalesce::coalesce(func, &mut a, &allow_of);
+    split::split(&mut a, &intervals, &calls, &bounds, &allow_of);
     fill_call_saves(&mut a, &intervals, &calls);
     a.intervals = intervals;
     a
@@ -238,7 +246,7 @@ fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32
         .map(|&pos| {
             let mut regs = Vec::new();
             for iv in intervals {
-                if iv.start < pos && iv.end > pos {
+                if iv.start < pos && iv.end > pos && !a.in_hole(iv.reg, pos) {
                     if let Some(r) = a.home(iv.reg) {
                         if CALLER.contains(&r) && !regs.contains(&r) {
                             regs.push(r);

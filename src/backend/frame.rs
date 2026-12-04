@@ -104,7 +104,9 @@ pub fn plan(
     thread_locals: &HashSet<String>,
     alloc: Option<&Alloc>,
 ) -> Result<Frame, String> {
-    let homed = |reg: VReg| alloc.is_some_and(|a| a.home(reg).is_some());
+    let homed = |reg: VReg| {
+        alloc.is_some_and(|a| a.home(reg).is_some() && !a.holes.iter().any(|h| h.reg == reg))
+    };
     let mut used: u64 = 0;
     // `subq $N, %rsp` and every `N(%rbp)` take a signed 32-bit
     // displacement, so the frame must stay below 2 GiB.

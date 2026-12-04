@@ -254,6 +254,8 @@ pub(super) struct Gen<'a> {
     evicted: Vec<(Reg, i64)>,
     evict_pos: u32,
     evict_def: Option<VReg>,
+    /// Current emission position, matching [`super::regalloc::liveness`].
+    pub(super) pos: u32,
 }
 
 /// The body of one function, from its label to its last instruction.
@@ -268,6 +270,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
             leaf_saved: Vec::new(),
             call_saves: Vec::new(),
             intervals: Vec::new(),
+            holes: Vec::new(),
         }
     };
     let mut gen = Gen {
@@ -291,6 +294,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         evicted: Vec::new(),
         evict_pos: 0,
         evict_def: None,
+        pos: 0,
     };
     gen.prologue()?;
     let mut pos = 1u32;
@@ -298,8 +302,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
         pos += 1; // phis share the top; TEMP homes are not live here
-                  // Each phi takes the value its predecessor left in its incoming
-                  // slot; one with a home already has it there.
+        gen.pos = pos;
+        // Each phi takes the value its predecessor left in its incoming
+        // slot; one with a home already has it there.
         for inst in &block.insts {
             if let (Op::Phi { ty, .. }, Some(def)) = (&inst.op, inst.def) {
                 if is_aggregate(ty) {
@@ -314,6 +319,8 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         }
         for inst in &block.insts {
             if !matches!(inst.op, Op::Phi { .. }) {
+                gen.sync_holes(pos)?;
+                gen.pos = pos;
                 let evict = !is_abi_call(&inst.op);
                 if evict {
                     gen.evict_temps(pos, inst.def)?;
@@ -326,6 +333,8 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
             }
         }
         // Terminators may use `%rax`; TEMP homes are not live here.
+        gen.sync_holes(pos)?;
+        gen.pos = pos;
         gen.term(BlockId(b as u32), &block.term)?;
         pos += 1;
     }
@@ -343,7 +352,7 @@ impl Gen<'_> {
     }
 
     pub(super) fn slot(&self, reg: VReg) -> Result<i64, String> {
-        if self.alloc.home(reg).is_some() {
+        if self.home(reg).is_some() {
             // Every pattern that reaches here must handle homes first.
             return Err(format!("internal error: {reg} is in a register"));
         }
@@ -352,7 +361,7 @@ impl Gen<'_> {
 
     /// The register `reg` lives in, if it has one.
     pub(super) fn home(&self, reg: VReg) -> Option<Reg> {
-        self.alloc.home(reg)
+        self.alloc.home_at(reg, self.pos)
     }
 
     /// Save [`TEMP`] homes that are live at `pos` so the standing
@@ -365,7 +374,7 @@ impl Gen<'_> {
         let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
         for iv in &self.alloc.intervals {
             if iv.start < pos && iv.end >= pos {
-                if let Some(r) = self.alloc.home(iv.reg) {
+                if let Some(r) = self.alloc.home_at(iv.reg, pos) {
                     if TEMP.contains(&r) {
                         let at = self
                             .frame
@@ -395,7 +404,9 @@ impl Gen<'_> {
     /// instruction, unless this instruction just wrote that register.
     /// `after_ret` skips `%rax`, which holds the return value.
     fn restore_temps(&mut self, after_ret: bool) -> Result<(), String> {
-        let def_home = self.evict_def.and_then(|d| self.alloc.home(d));
+        let def_home = self
+            .evict_def
+            .and_then(|d| self.alloc.home_at(d, self.evict_pos));
         let evicted = self.evicted.clone();
         for (r, at) in evicted {
             if after_ret && r == Reg::Ax {
@@ -406,7 +417,7 @@ impl Gen<'_> {
             }
             let still = self.alloc.intervals.iter().any(|iv| {
                 self.evac.contains_key(&iv.reg)
-                    && self.alloc.home(iv.reg) == Some(r)
+                    && self.alloc.home_at(iv.reg, self.evict_pos) == Some(r)
                     && iv.end > self.evict_pos
             });
             if still {
@@ -415,6 +426,46 @@ impl Gen<'_> {
         }
         self.evac.clear();
         self.evicted.clear();
+        Ok(())
+    }
+
+    /// Spill or reload a split range whose hole begins or ends at `pos`.
+    fn sync_holes(&mut self, pos: u32) -> Result<(), String> {
+        if self.alloc.holes.is_empty() {
+            self.pos = pos;
+            return Ok(());
+        }
+        let prev = self.pos;
+        if prev == pos {
+            return Ok(());
+        }
+        // Leaving a hole (was None, now a home): reload. Entering a hole
+        // (had a home, now None): spill. The same register is used on
+        // both sides, so a hole is just a walk through the slot.
+        let regs: Vec<_> = self
+            .alloc
+            .holes
+            .iter()
+            .map(|h| h.reg)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        for v in regs {
+            let old = self.alloc.home_at(v, prev);
+            let new = self.alloc.home_at(v, pos);
+            if old == new {
+                continue;
+            }
+            let at = self.frame.slot[v.0 as usize]
+                .ok_or_else(|| format!("internal error: {v} has a hole but no slot"))?;
+            if let Some(r) = old {
+                self.ins(&format!("movq {}, {at}(%rbp)", r.name(8)));
+            }
+            if let Some(r) = new {
+                self.ins(&format!("movq {at}(%rbp), {}", r.name(8)));
+            }
+        }
+        self.pos = pos;
         Ok(())
     }
 

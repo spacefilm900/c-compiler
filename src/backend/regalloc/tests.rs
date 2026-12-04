@@ -350,3 +350,27 @@ fn many_leaf_values_may_use_rax_rcx_or_rdx() {
         a.home
     );
 }
+
+#[test]
+fn a_spilled_interval_may_get_a_register_once_one_is_free() {
+    // After colouring and coalescing, a spilled interval whose range now
+    // has a free allowed register is given that register (second chance).
+    let mut body = String::from("define i64 @f(i64 %s) {\nentry:\n  %long = add i64 %s, 1\n");
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    for (i, n) in names.iter().enumerate() {
+        body.push_str(&format!("  %{n} = add i64 %s, {}\n", i + 2));
+    }
+    body.push_str("  %t0 = add i64 %a, %b\n  %t1 = add i64 %c, %d\n  %t2 = add i64 %e, %f\n");
+    body.push_str("  %t3 = add i64 %g, %h\n  %t4 = add i64 %i, %j\n  %t5 = add i64 %k, %l\n");
+    body.push_str("  %u0 = add i64 %t0, %t1\n  %u1 = add i64 %t2, %t3\n  %u2 = add i64 %t4, %t5\n");
+    body.push_str("  %u3 = add i64 %u0, %u1\n  %u4 = add i64 %u2, %u3\n");
+    body.push_str("  %r = add i64 %u4, %long\n  ret i64 %r\n}\n");
+    let a = allocate(&func(&body));
+    assert_eq!(a.home.len(), func(&body).vreg_types.len());
+    assert!(
+        a.holes.is_empty(),
+        "holes are not yet enabled: {:?}",
+        a.holes
+    );
+    assert!(a.home.iter().flatten().count() >= 8, "homes {:?}", a.home);
+}

@@ -478,9 +478,10 @@ impl Gen<'_> {
                 .ok_or_else(|| "internal error: a leaf home has no save slot".to_string())?;
             self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
             slots.push((reg, at));
-            for (i, home) in self.alloc.home.iter().enumerate() {
-                if *home == Some(reg) {
-                    self.evac.insert(VReg(i as u32), at);
+            for (i, _) in self.alloc.home.iter().enumerate() {
+                let v = VReg(i as u32);
+                if self.alloc.home_at(v, self.pos) == Some(reg) {
+                    self.evac.insert(v, at);
                 }
             }
         }
