@@ -404,3 +404,23 @@ fn i128_icmp_does_not_clobber_a_live_flag() {
         );
     }
 }
+
+#[test]
+fn byval_does_not_steal_a_later_incoming_register() {
+    // `%e` is byval (no register); `%k` arrives in %rdi. A home for the
+    // byval pointer must not be %rdi, or the prologue overwrites %k.
+    let f = func(
+        "%E = type { [0 x i8] }\n\
+         define i32 @take(ptr byval(%E) %e, i32 %k) {\nentry:\n  \
+         %p = getelementptr [0 x i8], ptr %e, i64 0\n  %ignored = ptrtoint ptr %p to i64\n  \
+         ret i32 %k\n}\n",
+    );
+    let a = allocate(&f);
+    // %e is vreg 0, %k is vreg 1 (then %p, %ignored).
+    assert_ne!(
+        a.home[0],
+        Some(Reg::Di),
+        "%e must not sit in %k's incoming %rdi, homes={:?}",
+        a.home
+    );
+}

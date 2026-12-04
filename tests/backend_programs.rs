@@ -320,6 +320,11 @@ fn m10_overflow() {
 }
 
 #[test]
+fn m10_byval_incoming() {
+    check_units_with(&["m10_byval_incoming.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m1_arith() {
     check_program("m1_arith.c");
 }

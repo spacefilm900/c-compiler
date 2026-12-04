@@ -52,7 +52,7 @@ use std::collections::HashSet;
 
 use super::bir::*;
 use super::frame::MAX_ALIGN;
-use super::isel::{Reg, ARG_REGS};
+use super::isel::Reg;
 use super::opt::mem2reg::calls_setjmp;
 
 /// Callee-saved registers values may live in, in the order they are
@@ -279,24 +279,7 @@ fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32
 /// The integer and pointer arguments that arrive in registers, in psABI
 /// order, each with the register it occupies at entry.
 pub(super) fn incoming_args(func: &Function) -> Vec<(VReg, Reg)> {
-    let mut out = Vec::new();
-    let mut next = 0usize;
-    for p in &func.params {
-        if p.ty.is_float() {
-            continue;
-        }
-        if matches!(p.ty, Ty::Int(128)) {
-            next += 2;
-            continue;
-        }
-        if next < ARG_REGS.len() && fits_register(&p.ty) {
-            out.push((p.reg, ARG_REGS[next]));
-            next += 1;
-        } else if next < ARG_REGS.len() {
-            next += 1;
-        }
-    }
-    out
+    super::call::incoming_register_args(func)
 }
 
 #[cfg(test)]

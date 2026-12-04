@@ -174,6 +174,28 @@ enum RetReg {
 /// saved `%rbp` and the return address.
 const INCOMING: i64 = 16;
 
+/// The integer and pointer arguments that arrive in registers, each with
+/// the register it occupies at entry. A `byval` argument (including a
+/// GNU C empty struct) uses no register, so a later integer argument
+/// keeps the next register (tests/gnu/20_zero_size_records.c).
+pub(super) fn incoming_register_args(func: &Function) -> Vec<(VReg, Reg)> {
+    let Ok(assigned) = assign(func.params.iter().map(|p| (&p.ty, &p.attrs))) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (param, place) in func.params.iter().zip(assigned.places) {
+        match place {
+            Place::Reg(r) => out.push((param.reg, r)),
+            Place::Pair(lo, hi) => {
+                out.push((param.reg, lo));
+                out.push((param.reg, hi));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn sse_move(ty: &Ty) -> &'static str {
     if *ty == Ty::F32 {
         "movss"
@@ -232,13 +254,22 @@ impl Gen<'_> {
                 INCOMING + assigned.stack as i64,
             ));
         }
-        for (param, place) in func.params.iter().zip(assigned.places) {
+        // Copy register incoming arguments before a byval or stack
+        // parameter is written into a leaf home that is one of those
+        // registers (the argument still sitting there would be lost).
+        let params: Vec<(&Param, Place)> = func.params.iter().zip(assigned.places).collect();
+        let register_first = |place: &Place| matches!(place, Place::Reg(_) | Place::Pair(_, _));
+        for (param, place) in params
+            .iter()
+            .filter(|(_, p)| register_first(p))
+            .chain(params.iter().filter(|(_, p)| !register_first(p)))
+        {
             if self.home(param.reg).is_some() {
-                self.param_home(param, place)?;
+                self.param_home(param, *place)?;
                 continue;
             }
             let slot = self.slot(param.reg)?;
-            match place {
+            match *place {
                 Place::Reg(reg) => {
                     let (bytes, is_bool) = width(&param.ty)?;
                     if is_bool {
