@@ -17,7 +17,7 @@
 //! not cross a call may also use the caller-saved homes that
 //! instruction selection does not treat as standing scratches.
 
-use super::super::isel::Reg;
+use super::super::isel::{Reg, Xmm};
 use super::liveness::Interval;
 use super::Alloc;
 
@@ -90,10 +90,69 @@ pub fn scan_in(n: usize, work: Vec<(Interval, Vec<Reg>)>, used_order: &[Reg]) ->
         call_saves: Vec::new(),
         intervals: Vec::new(),
         holes: Vec::new(),
+        xmm_home: vec![None; n],
+        xmm_saved: Vec::new(),
+        xmm_call_saves: Vec::new(),
     }
 }
 
+/// Linear scan over SSE homes. Same algorithm as [`scan_in`], with a
+/// separate colour set so a float never takes a general-purpose register.
+pub fn scan_xmm(n: usize, work: Vec<(Interval, Vec<Xmm>)>) -> Vec<Option<Xmm>> {
+    let mut home: Vec<Option<Xmm>> = vec![None; n];
+    let mut free: Vec<Xmm> = Vec::new();
+    for (_, allow) in &work {
+        for &r in allow {
+            if !free.contains(&r) {
+                free.push(r);
+            }
+        }
+    }
+    let mut active: Vec<(Interval, Xmm)> = Vec::new();
+    for (current, allow) in work {
+        while let Some((first, reg)) = active.first().copied() {
+            if first.end >= current.start {
+                break;
+            }
+            active.remove(0);
+            free.push(reg);
+        }
+        let reg = if let Some(reg) = take_free_xmm(&mut free, &allow) {
+            reg
+        } else {
+            let victim = active
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, (_, r))| allow.contains(r));
+            match victim {
+                Some((i, (last, reg))) if last.end > current.end => {
+                    let reg = *reg;
+                    home[last.reg.0 as usize] = None;
+                    active.remove(i);
+                    reg
+                }
+                _ => continue,
+            }
+        };
+        home[current.reg.0 as usize] = Some(reg);
+        let at = active.partition_point(|(a, _)| a.end <= current.end);
+        active.insert(at, (current, reg));
+    }
+    home
+}
+
 fn take_free(free: &mut Vec<Reg>, allow: &[Reg]) -> Option<Reg> {
+    for &r in allow {
+        if let Some(i) = free.iter().position(|&x| x == r) {
+            free.remove(i);
+            return Some(r);
+        }
+    }
+    None
+}
+
+fn take_free_xmm(free: &mut Vec<Xmm>, allow: &[Xmm]) -> Option<Xmm> {
     for &r in allow {
         if let Some(i) = free.iter().position(|&x| x == r) {
             free.remove(i);

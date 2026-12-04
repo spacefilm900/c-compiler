@@ -13,10 +13,10 @@
 //! through a label of its own whose code makes them and jumps on.
 
 use super::bir::*;
-use super::isel::{Gen, Reg, SCRATCH};
+use super::isel::{Gen, Reg, Xmm, SCRATCH};
 
 /// The register moves the phis with homes need on the edge to a block.
-pub(super) type EdgeMoves = (BlockId, Vec<(Reg, Ty, Val)>);
+pub(super) type EdgeMoves = (BlockId, Vec<(Reg, Ty, Val)>, Vec<(Xmm, Ty, Val)>);
 
 impl Gen<'_> {
     /// Copy the values the phis of `targets` take on the edges from
@@ -36,6 +36,7 @@ impl Gen<'_> {
         let mut out = Vec::new();
         for to in targets {
             let mut moves: Vec<(Reg, Ty, Val)> = Vec::new();
+            let mut xmm_moves: Vec<(Xmm, Ty, Val)> = Vec::new();
             let block = &self.func.blocks[to.0 as usize];
             for inst in &block.insts {
                 if let (Op::Phi { ty, incoming }, Some(def)) = (&inst.op, inst.def) {
@@ -44,21 +45,25 @@ impl Gen<'_> {
                         .find(|(_, b)| *b == from)
                         .map(|(v, _)| v.clone())
                         .ok_or("a phi without a value for an edge")?;
-                    match self.home(def) {
-                        Some(home) => {
-                            // A coalesced incoming value already sits in
-                            // the phi's register; the move would be a no-op.
-                            let same = matches!(&val, Val::Reg(v) if self.home(*v) == Some(home));
-                            if !same {
-                                moves.push((home, ty.clone(), val));
-                            }
+                    if let Some(home) = self.home(def) {
+                        // A coalesced incoming value already sits in
+                        // the phi's register; the move would be a no-op.
+                        let same = matches!(&val, Val::Reg(v) if self.home(*v) == Some(home));
+                        if !same {
+                            moves.push((home, ty.clone(), val));
                         }
-                        None => copies.push((ty.clone(), val, self.frame.phi_in[&def])),
+                    } else if let Some(home) = self.xmm_home(def) {
+                        let same = matches!(&val, Val::Reg(v) if self.xmm_home(*v) == Some(home));
+                        if !same {
+                            xmm_moves.push((home, ty.clone(), val));
+                        }
+                    } else {
+                        copies.push((ty.clone(), val, self.frame.phi_in[&def]));
                     }
                 }
             }
-            if !moves.is_empty() {
-                out.push((*to, moves));
+            if !moves.is_empty() || !xmm_moves.is_empty() {
+                out.push((*to, moves, xmm_moves));
             }
         }
         // The slot copies read their sources before any register changes.
@@ -78,7 +83,7 @@ impl Gen<'_> {
         moves: &[EdgeMoves],
         tramps: &mut Vec<(String, BlockId)>,
     ) -> String {
-        if !moves.iter().any(|(t, _)| *t == to) {
+        if !moves.iter().any(|(t, _, _)| *t == to) {
             return format!("{}{}", self.prefix, to.0);
         }
         if let Some((label, _)) = tramps.iter().find(|(_, t)| *t == to) {
@@ -97,8 +102,9 @@ impl Gen<'_> {
         moves: &[EdgeMoves],
         tramps: &[(String, BlockId)],
     ) -> Result<(), String> {
-        if let Some((_, list)) = moves.iter().find(|(t, _)| *t == to) {
+        if let Some((_, list, xmm_list)) = moves.iter().find(|(t, _, _)| *t == to) {
             self.parallel_move(list.clone())?;
+            self.parallel_move_xmm(xmm_list.clone())?;
         }
         if tramps.is_empty() {
             self.jump(to);
@@ -117,8 +123,9 @@ impl Gen<'_> {
         let count = tramps.len();
         for (i, (label, to)) in tramps.into_iter().enumerate() {
             self.line(&format!("{label}:"));
-            if let Some((_, list)) = moves.iter().find(|(t, _)| *t == to) {
+            if let Some((_, list, xmm_list)) = moves.iter().find(|(t, _, _)| *t == to) {
                 self.parallel_move(list.clone())?;
+                self.parallel_move_xmm(xmm_list.clone())?;
             }
             if i + 1 == count {
                 self.jump(to);
@@ -169,6 +176,48 @@ impl Gen<'_> {
         }
         for (dst, ty, val) in rest {
             self.load(&ty, &val, dst)?;
+        }
+        Ok(())
+    }
+
+    /// Set each SSE register to its value as if all at once. `%xmm0`
+    /// breaks a cycle; it is never an allocated home.
+    pub(super) fn parallel_move_xmm(&mut self, moves: Vec<(Xmm, Ty, Val)>) -> Result<(), String> {
+        let mut regs: Vec<(Xmm, Xmm)> = Vec::new();
+        let mut rest = Vec::new();
+        for (dst, ty, val) in moves {
+            match val {
+                Val::Reg(v) if self.evac.contains_key(&v) => rest.push((dst, ty, val)),
+                Val::Reg(v) if self.xmm_home(v).is_some() => {
+                    let src = self.xmm_home(v).expect("checked");
+                    if src != dst {
+                        regs.push((dst, src));
+                    }
+                }
+                _ => rest.push((dst, ty, val)),
+            }
+        }
+        while !regs.is_empty() {
+            let ready = regs
+                .iter()
+                .position(|(dst, _)| !regs.iter().any(|(_, src)| src == dst));
+            match ready {
+                Some(i) => {
+                    let (dst, src) = regs.remove(i);
+                    self.ins(&format!("movaps {}, {}", src.name(), dst.name()));
+                }
+                None => {
+                    let src = regs[0].1;
+                    let tmp = Xmm(0);
+                    self.ins(&format!("movaps {}, {}", src.name(), tmp.name()));
+                    for m in regs.iter_mut().filter(|(_, s)| *s == src) {
+                        m.1 = tmp;
+                    }
+                }
+            }
+        }
+        for (dst, ty, val) in rest {
+            self.xmm(&ty, &val, u32::from(dst.0))?;
         }
         Ok(())
     }

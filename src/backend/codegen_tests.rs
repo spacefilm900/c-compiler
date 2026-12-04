@@ -755,7 +755,7 @@ fn review_fixes_for_m5_sections_used_and_volatile_copies() {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
     // Clobbers of the frame registers' byte names and unknown names are
-    // rejected; caller-saved ones are accepted.
+    // rejected; caller-saved ones, including XMM at `-O0`, are accepted.
     for (clobber, want) in [
         ("bpl", "inline asm that clobbers %bpl"),
         ("spl", "inline asm that clobbers %spl"),
@@ -767,6 +767,17 @@ fn review_fixes_for_m5_sections_used_and_volatile_copies() {
         assert!(err.contains(want), "{err}");
     }
     asm("define void @f() {\nentry:\n  call void asm sideeffect \"\", \"~{rax},~{r8d},~{xmm15},~{st(7)},~{cc}\"()\n  ret void\n}\n");
+    // At -O1 a function with an SSE home still rejects XMM clobbers,
+    // because those homes are not saved around the statement.
+    use super::{compile_with, opt::Passes};
+    let err = compile_with(
+        &format!(
+            "{HEAD}define double @f(double %a) {{\nentry:\n  call void asm sideeffect \"\", \"~{{xmm15}}\"()\n  ret double %a\n}}\n"
+        ),
+        Passes::ALL,
+    )
+    .expect_err("xmm clobber should be rejected when a value has an SSE home");
+    assert!(err.contains("inline asm that clobbers %xmm15"), "{err}");
 }
 
 #[test]

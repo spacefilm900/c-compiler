@@ -577,3 +577,108 @@ fn a_call_result_does_not_share_a_register_with_a_value_live_across_the_call() {
         );
     }
 }
+
+#[test]
+fn a_float_add_gets_an_xmm_home() {
+    let f = func(
+        "define float @add(float %a, float %b) {
+entry:
+  %s = fadd float %a, %b
+  ret float %s
+}
+",
+    );
+    let a = allocate(&f);
+    assert!(
+        a.home.iter().all(|h| h.is_none()),
+        "floats must not take a general-purpose home, homes={:?}",
+        a.home
+    );
+    for i in 0..3 {
+        assert!(
+            a.xmm_home[i].is_some(),
+            "%{i} should have an SSE home, xmm_home={:?}",
+            a.xmm_home
+        );
+        let x = a.xmm_home[i].unwrap();
+        assert!(
+            (2..=15).contains(&x.0),
+            "%{i} home %xmm{} is not in the pool",
+            x.0
+        );
+    }
+}
+
+#[test]
+fn a_float_live_across_a_call_is_saved() {
+    let f = func(
+        "declare float @g(float)
+         define float @cross(float %a) {
+entry:
+  %x = fadd float %a, 1.0
+  %y = call float @g(float %x)
+  %z = fadd float %x, %y
+  ret float %z
+}
+",
+    );
+    let a = allocate(&f);
+    // %x is vreg 1 (after %a).
+    assert!(
+        a.xmm_home[1].is_some(),
+        "%x should have an SSE home, xmm_home={:?}",
+        a.xmm_home
+    );
+    let home = a.xmm_home[1].unwrap();
+    assert_eq!(a.xmm_call_saves.len(), 1, "one ABI call");
+    assert!(
+        a.xmm_call_saves[0].contains(&home),
+        "%x in {home:?} should be saved around the call, saves={:?}, xmm_home={:?}",
+        a.xmm_call_saves,
+        a.xmm_home
+    );
+    assert!(
+        a.xmm_saved.contains(&home),
+        "{home:?} should have a frame slot, xmm_saved={:?}",
+        a.xmm_saved
+    );
+}
+
+#[test]
+fn a_vector_of_two_floats_gets_an_xmm_home() {
+    let f = func(
+        "define <2 x float> @add(<2 x float> %a, <2 x float> %b) {
+entry:
+  %s = fadd <2 x float> %a, %b
+  ret <2 x float> %s
+}
+",
+    );
+    let a = allocate(&f);
+    for i in 0..3 {
+        assert!(
+            a.xmm_home[i].is_some(),
+            "%{i} should have an SSE home, xmm_home={:?}",
+            a.xmm_home
+        );
+    }
+}
+
+#[test]
+fn x86_fp80_stays_in_memory() {
+    let f = func(
+        "define x86_fp80 @add(x86_fp80 %a, x86_fp80 %b) {
+entry:
+  %s = fadd x86_fp80 %a, %b
+  ret x86_fp80 %s
+}
+",
+    );
+    let a = allocate(&f);
+    assert!(
+        a.xmm_home.iter().all(|h| h.is_none()),
+        "x86_fp80 must stay in memory, xmm_home={:?}",
+        a.xmm_home
+    );
+    assert!(a.home.iter().all(|h| h.is_none()), "homes={:?}", a.home);
+}

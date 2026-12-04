@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::bir::*;
-use super::isel::Reg;
+use super::isel::{Reg, Xmm};
 use super::layout::{align_up, Layout};
 use super::regalloc::{is_fixed_alloca, Alloc};
 use super::verify::{op_uses, term_uses};
@@ -54,6 +54,8 @@ pub struct Frame {
     /// Caller-saved homes live across a call, and the slot used to save
     /// them around that call.
     pub leaf_saved: Vec<(Reg, i64)>,
+    /// SSE homes saved around ABI calls, and the slot used to save them.
+    pub xmm_saved: Vec<(Xmm, i64)>,
     /// One slot per thread-local symbol the function uses, holding its
     /// address for the current thread, computed at the start of each
     /// instruction that needs it.
@@ -105,7 +107,10 @@ pub fn plan(
     alloc: Option<&Alloc>,
 ) -> Result<Frame, String> {
     let homed = |reg: VReg| {
-        alloc.is_some_and(|a| a.home(reg).is_some() && !a.holes.iter().any(|h| h.reg == reg))
+        alloc.is_some_and(|a| {
+            (a.home(reg).is_some() || a.xmm_home(reg).is_some())
+                && !a.holes.iter().any(|h| h.reg == reg)
+        })
     };
     let mut used: u64 = 0;
     // `subq $N, %rsp` and every `N(%rbp)` take a signed 32-bit
@@ -136,6 +141,11 @@ pub fn plan(
     let mut leaf_saved = Vec::new();
     for reg in alloc.map(|a| a.leaf_saved.as_slice()).unwrap_or_default() {
         leaf_saved.push((*reg, take(8, 8)?));
+    }
+    let mut xmm_saved = Vec::new();
+    for reg in alloc.map(|a| a.xmm_saved.as_slice()).unwrap_or_default() {
+        // 16-byte slots, 16-byte aligned, so `movaps` is legal.
+        xmm_saved.push((*reg, take(16, 16)?));
     }
     for param in &func.params {
         if homed(param.reg) {
@@ -263,6 +273,7 @@ pub fn plan(
         fixed,
         saved,
         leaf_saved,
+        xmm_saved,
         tls,
         reg_save,
         scratch,

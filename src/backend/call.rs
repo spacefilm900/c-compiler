@@ -28,7 +28,7 @@
 
 use super::bir::*;
 use super::frame::is_aggregate;
-use super::isel::{is_pair, is_sse, symbol, width, Gen, Reg, ARG_REGS};
+use super::isel::{is_pair, is_sse, symbol, width, Gen, Reg, Xmm, ARG_REGS};
 use super::layout::align_up;
 
 /// Where an argument travels.
@@ -196,6 +196,54 @@ pub(super) fn incoming_register_args(func: &Function) -> Vec<(VReg, Reg)> {
     out
 }
 
+/// The SSE arguments that arrive in registers, each with the `%xmm`
+/// register it occupies at entry.
+pub(super) fn incoming_xmm_args(func: &Function) -> Vec<(VReg, Xmm)> {
+    let Ok(assigned) = assign(func.params.iter().map(|p| (&p.ty, &p.attrs))) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (param, place) in func.params.iter().zip(assigned.places) {
+        if let Place::Xmm(n) = place {
+            if n <= 15 {
+                out.push((param.reg, Xmm(n as u8)));
+            }
+        }
+    }
+    out
+}
+
+/// SSE call-argument values and the `%xmm` register each is passed in,
+/// used as colouring hints.
+pub(super) fn xmm_call_arg_regs(func: &Function) -> Vec<(VReg, Xmm)> {
+    let mut out = Vec::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let Op::Call { args, .. } = &inst.op else {
+                continue;
+            };
+            let Ok(assigned) = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs))) else {
+                continue;
+            };
+            for ((_, _, val), place) in args.iter().zip(assigned.places) {
+                if let (Val::Reg(v), Place::Xmm(n)) = (val, place) {
+                    if n <= 15 {
+                        out.push((*v, Xmm(n as u8)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Caller-saved homes saved around one ABI call, and the slots they
+/// were written to.
+struct CallerSaves {
+    gp: Vec<(Reg, i64)>,
+    xmm: Vec<(Xmm, i64)>,
+}
+
 fn sse_move(ty: &Ty) -> &'static str {
     if *ty == Ty::F32 {
         "movss"
@@ -259,8 +307,11 @@ impl Gen<'_> {
         // that register. With no homes (the -O0 path), keep the original
         // parameter order so the output stays unchanged.
         let params: Vec<(&Param, Place)> = func.params.iter().zip(assigned.places).collect();
-        let reorder = params.iter().any(|(p, _)| self.home(p.reg).is_some());
-        let register_first = |place: &Place| matches!(place, Place::Reg(_) | Place::Pair(_, _));
+        let reorder = params
+            .iter()
+            .any(|(p, _)| self.home(p.reg).is_some() || self.xmm_home(p.reg).is_some());
+        let register_first =
+            |place: &Place| matches!(place, Place::Reg(_) | Place::Pair(_, _) | Place::Xmm(_));
         let params: Vec<(&Param, Place)> = if reorder {
             params
                 .iter()
@@ -272,7 +323,7 @@ impl Gen<'_> {
             params
         };
         for (param, place) in &params {
-            if self.home(param.reg).is_some() {
+            if self.home(param.reg).is_some() || self.xmm_home(param.reg).is_some() {
                 self.param_home(param, *place)?;
                 continue;
             }
@@ -496,6 +547,65 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Evict SSE homes that argument fills will overwrite (every XMM
+    /// register is caller-saved; a dying argument may still be read
+    /// when a later argument is set up).
+    fn evac_xmm_setup(
+        &mut self,
+        places: &[Place],
+        args: &[(Ty, ArgAttrs, Val)],
+    ) -> Result<(), String> {
+        let mut clobbered: Vec<Xmm> = Vec::new();
+        for place in places {
+            if let Place::Xmm(n) = place {
+                let x = Xmm(*n as u8);
+                if *n <= 15 && !clobbered.contains(&x) {
+                    clobbered.push(x);
+                }
+            }
+        }
+        if clobbered.is_empty() {
+            return Ok(());
+        }
+        // Only evict argument values: they may die at the call (so they
+        // are not in the across-call save list) and still be read when
+        // a later argument is filled. Live-across values were already
+        // saved in [`Gen::save_leaf_for_call`].
+        let needed: Vec<VReg> = args
+            .iter()
+            .filter_map(|(_, _, val)| match val {
+                Val::Reg(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        let mut pending: Vec<(VReg, Xmm, i64)> = Vec::new();
+        for v in needed {
+            let Some(r) = self.alloc.xmm_home(v) else {
+                continue;
+            };
+            if !clobbered.contains(&r) || self.evac.contains_key(&v) {
+                continue;
+            }
+            let at = self
+                .frame
+                .xmm_saved
+                .iter()
+                .find(|(reg, _)| *reg == r)
+                .map(|(_, at)| *at)
+                .ok_or_else(|| "internal error: an SSE home has no evac slot".to_string())?;
+            pending.push((v, r, at));
+        }
+        let mut stored: Vec<Xmm> = Vec::new();
+        for (v, r, at) in pending {
+            if !stored.contains(&r) && !self.evac.values().any(|&s| s == at) {
+                self.ins(&format!("movaps {}, {at}(%rbp)", r.name()));
+                stored.push(r);
+            }
+            self.evac.insert(v, at);
+        }
+        Ok(())
+    }
+
     fn setup_gp_args(
         &mut self,
         args: &[(Ty, ArgAttrs, Val)],
@@ -548,17 +658,22 @@ impl Gen<'_> {
     /// Subsequent [`Gen::load`] of those values reads the save slot, not
     /// the register, which argument setup may overwrite. Restore after
     /// the call, while the result is still in the ABI return registers.
-    fn save_leaf_for_call(&mut self) -> Result<Vec<(Reg, i64)>, String> {
-        let Some(regs) = self.alloc.call_saves.get(self.call_i).cloned() else {
-            if !self.alloc.leaf_saved.is_empty() {
+    fn save_leaf_for_call(&mut self) -> Result<CallerSaves, String> {
+        let gp_regs = self.alloc.call_saves.get(self.call_i).cloned();
+        let xmm_regs = self.alloc.xmm_call_saves.get(self.call_i).cloned();
+        if gp_regs.is_none() && xmm_regs.is_none() {
+            if !self.alloc.leaf_saved.is_empty() || !self.alloc.xmm_saved.is_empty() {
                 return Err("internal error: an ABI call has no save list".into());
             }
-            return Ok(Vec::new());
-        };
+            return Ok(CallerSaves {
+                gp: Vec::new(),
+                xmm: Vec::new(),
+            });
+        }
         self.call_i += 1;
-        let mut slots = Vec::new();
         self.evac.clear();
-        for &reg in &regs {
+        let mut gp_slots = Vec::new();
+        for &reg in gp_regs.as_deref().unwrap_or(&[]) {
             let at = self
                 .frame
                 .leaf_saved
@@ -567,7 +682,7 @@ impl Gen<'_> {
                 .map(|(_, at)| *at)
                 .ok_or_else(|| "internal error: a leaf home has no save slot".to_string())?;
             self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
-            slots.push((reg, at));
+            gp_slots.push((reg, at));
             for (i, _) in self.alloc.home.iter().enumerate() {
                 let v = VReg(i as u32);
                 if self.alloc.home_at(v, self.pos) == Some(reg) {
@@ -575,15 +690,46 @@ impl Gen<'_> {
                 }
             }
         }
-        Ok(slots)
+        let mut xmm_slots = Vec::new();
+        for &reg in xmm_regs.as_deref().unwrap_or(&[]) {
+            let at = self
+                .frame
+                .xmm_saved
+                .iter()
+                .find(|(r, _)| *r == reg)
+                .map(|(_, at)| *at)
+                .ok_or_else(|| "internal error: an SSE home has no save slot".to_string())?;
+            self.ins(&format!("movaps {}, {at}(%rbp)", reg.name()));
+            xmm_slots.push((reg, at));
+            for (i, home) in self.alloc.xmm_home.iter().enumerate() {
+                if *home == Some(reg) {
+                    self.evac.insert(VReg(i as u32), at);
+                }
+            }
+        }
+        Ok(CallerSaves {
+            gp: gp_slots,
+            xmm: xmm_slots,
+        })
     }
 
-    fn restore_leaf_for_call(&mut self, slots: &[(Reg, i64)], keep: Option<Reg>) {
-        for (reg, at) in slots {
+    fn restore_leaf_for_call(
+        &mut self,
+        slots: &CallerSaves,
+        keep: Option<Reg>,
+        keep_xmm: Option<Xmm>,
+    ) {
+        for (reg, at) in &slots.gp {
             if keep == Some(*reg) {
                 continue;
             }
             self.ins(&format!("movq {at}(%rbp), {}", reg.name(8)));
+        }
+        for (reg, at) in &slots.xmm {
+            if keep_xmm == Some(*reg) {
+                continue;
+            }
+            self.ins(&format!("movaps {at}(%rbp), {}", reg.name()));
         }
         self.evac.clear();
     }
@@ -592,7 +738,11 @@ impl Gen<'_> {
     /// setup will overwrite. Those values often die at the call, so they
     /// are not in the across-call save list, but [`Gen::load`] still has
     /// to read them when filling the ABI registers afterwards.
-    fn evac_setup_scratches(&mut self, places: &[Place]) -> Result<(), String> {
+    fn evac_setup_scratches(
+        &mut self,
+        places: &[Place],
+        args: &[(Ty, ArgAttrs, Val)],
+    ) -> Result<(), String> {
         let mut clobbered: Vec<Reg> = Vec::new();
         let mut add = |r: Reg| {
             if !clobbered.contains(&r) {
@@ -616,7 +766,7 @@ impl Gen<'_> {
             }
         }
         if clobbered.is_empty() {
-            return Ok(());
+            return self.evac_xmm_setup(places, args);
         }
         let pos = self.pos;
         let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
@@ -646,6 +796,7 @@ impl Gen<'_> {
             }
             self.evac.insert(v, at);
         }
+        self.evac_xmm_setup(places, args)?;
         Ok(())
     }
 
@@ -677,7 +828,7 @@ impl Gen<'_> {
         let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
         let places = assigned.places;
         let leaf = self.save_leaf_for_call()?;
-        self.evac_setup_scratches(&places)?;
+        self.evac_setup_scratches(&places, args)?;
         let area = align_up(assigned.stack, 16);
         let realign = assigned.align > 16;
         if realign {
@@ -764,13 +915,13 @@ impl Gen<'_> {
         }
         let keep = def.and_then(|d| self.home(d));
         if *ret == Ty::Void {
-            self.restore_leaf_for_call(&leaf, None);
+            self.restore_leaf_for_call(&leaf, None, None);
             return Ok(());
         }
         if *ret == Ty::F80 {
             // Always pop %st(0), even when the result is unused.
             self.fstp_def(def, ret)?;
-            self.restore_leaf_for_call(&leaf, keep);
+            self.restore_leaf_for_call(&leaf, keep, None);
             return Ok(());
         }
         if is_aggregate(ret) {
@@ -789,17 +940,18 @@ impl Gen<'_> {
                     self.store_mem(field)?;
                 }
             }
-            self.restore_leaf_for_call(&leaf, None);
+            self.restore_leaf_for_call(&leaf, None, None);
             return Ok(());
         }
         if is_sse(ret) {
             self.store_xmm(def, ret, 0)?;
-            self.restore_leaf_for_call(&leaf, keep);
+            let keep_xmm = def.and_then(|d| self.xmm_home(d));
+            self.restore_leaf_for_call(&leaf, keep, keep_xmm);
             return Ok(());
         }
         if is_pair(ret) {
             self.store_def_any(def, ret)?;
-            self.restore_leaf_for_call(&leaf, keep);
+            self.restore_leaf_for_call(&leaf, keep, None);
             return Ok(());
         }
         let (bytes, is_bool) = width(ret)?;
@@ -812,7 +964,7 @@ impl Gen<'_> {
         if let Some(def) = def {
             self.store_def(def, Reg::Ax, bytes);
         }
-        self.restore_leaf_for_call(&leaf, keep);
+        self.restore_leaf_for_call(&leaf, keep, None);
         Ok(())
     }
 
@@ -921,7 +1073,7 @@ impl Gen<'_> {
                     }
                 }
                 self.ins(&format!("call {base}@PLT"));
-                self.restore_leaf_for_call(&leaf, None);
+                self.restore_leaf_for_call(&leaf, None, None);
                 Ok(())
             }
             _ => self

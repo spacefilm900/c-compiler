@@ -35,10 +35,15 @@
 //! coalescing). Hole-based live-range splitting is implemented but
 //! stays disabled: enabling it miscompiled existing tests.
 //! Inline `asm` that clobbers one already saves it around itself
-//! ([`super::intrin`]). The values that may have a home are integers of 1,
-//! 8, 16, 32 or 64 bits, pointers, `float` and `double` (moved to and from
-//! `%xmm` registers with `movd`/`movq`). A value that does not get a
-//! register is *spilled*: it keeps its stack slot, exactly as at `-O0`.
+//! ([`super::intrin`]). The values that may have a general-purpose home are integers of 1,
+//! 8, 16, 32 or 64 bits, and pointers. At milestone M11 a `float`,
+//! `double` or `<2 x float>` may have a home in `%xmm2` to `%xmm15`
+//! (linear scan over a separate allowed set; `%xmm0` and `%xmm1` stay
+//! instruction-selection scratches, like `%r10` and `%r11`). Every XMM
+//! data register is caller-saved (psABI 3.2.1), so a value live across
+//! an ABI call is saved and restored around that call. `x86_fp80` stays
+//! in its 16-byte slot. A value that does not get a register is
+//! *spilled*: it keeps its stack slot, exactly as at `-O0`.
 //!
 //! A function that calls `setjmp` or a function like it gets no homes
 //! (see [`super::opt::mem2reg`]): `longjmp` restores callee-saved
@@ -53,7 +58,7 @@ use std::collections::HashSet;
 
 use super::bir::*;
 use super::frame::MAX_ALIGN;
-use super::isel::Reg;
+use super::isel::{Reg, Xmm};
 use super::opt::mem2reg::calls_setjmp;
 
 /// Callee-saved registers values may live in, in the order they are
@@ -84,6 +89,26 @@ pub const CALLER: [Reg; 7] = [
     Reg::Dx,
 ];
 
+/// SSE homes, `%xmm2` to `%xmm15`. `%xmm0` and `%xmm1` stay instruction-
+/// selection scratches (the same role as `%r10` and `%r11` for general
+/// registers).
+pub const XMM_POOL: [Xmm; 14] = [
+    Xmm(2),
+    Xmm(3),
+    Xmm(4),
+    Xmm(5),
+    Xmm(6),
+    Xmm(7),
+    Xmm(8),
+    Xmm(9),
+    Xmm(10),
+    Xmm(11),
+    Xmm(12),
+    Xmm(13),
+    Xmm(14),
+    Xmm(15),
+];
+
 /// Where values live, for one function.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Alloc {
@@ -104,20 +129,35 @@ pub struct Alloc {
     /// Positions where a value with a home lives in its frame slot
     /// (cheap live-range splitting).
     pub holes: Vec<split::Hole>,
+    /// The SSE home of each virtual register, `None` if it has none.
+    pub xmm_home: Vec<Option<Xmm>>,
+    /// SSE homes that need a frame slot around ABI calls, since every
+    /// XMM data register is caller-saved.
+    pub xmm_saved: Vec<Xmm>,
+    /// For each ABI call in emission order, the [`xmm_saved`] registers
+    /// live across that call.
+    pub xmm_call_saves: Vec<Vec<Xmm>>,
 }
 
 impl Alloc {
     pub fn home(&self, reg: VReg) -> Option<Reg> {
         self.home.get(reg.0 as usize).copied().flatten()
     }
+
+    pub fn xmm_home(&self, reg: VReg) -> Option<Xmm> {
+        self.xmm_home.get(reg.0 as usize).copied().flatten()
+    }
 }
 
 /// Whether a value of this type may live in a general-purpose register.
 pub fn fits_register(ty: &Ty) -> bool {
-    matches!(
-        ty,
-        Ty::Int(1 | 8 | 16 | 32 | 64) | Ty::Ptr | Ty::F32 | Ty::F64
-    )
+    matches!(ty, Ty::Int(1 | 8 | 16 | 32 | 64) | Ty::Ptr)
+}
+
+/// Whether a value of this type may live in an SSE register (`%xmm2` to
+/// `%xmm15` at milestone M11).
+pub fn fits_xmm(ty: &Ty) -> bool {
+    super::isel::is_sse(ty)
 }
 
 /// Whether the `alloca` `op` in block `block` has a fixed place in the
@@ -145,6 +185,9 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
             call_saves: Vec::new(),
             intervals: Vec::new(),
             holes: Vec::new(),
+            xmm_home: vec![None; n],
+            xmm_saved: Vec::new(),
+            xmm_call_saves: Vec::new(),
         };
     }
     let mut candidate: Vec<bool> = func.vreg_types.iter().map(fits_register).collect();
@@ -238,7 +281,128 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     split::split(&mut a, &intervals, &calls, &bounds, &allow_of);
     fill_call_saves(&mut a, &intervals, &calls);
     a.intervals = intervals;
+    allocate_xmm(func, &mut a, &calls);
     a
+}
+
+/// Colour `float`, `double` and `<2 x float>` intervals in [`XMM_POOL`].
+fn allocate_xmm(func: &Function, a: &mut Alloc, calls: &[u32]) {
+    let n = func.vreg_types.len();
+    let mut candidate: Vec<bool> = func.vreg_types.iter().map(fits_xmm).collect();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(def) = inst.def {
+                if is_fixed_alloca(&inst.op, b) {
+                    candidate[def.0 as usize] = false;
+                }
+            }
+        }
+    }
+    for block in &func.blocks {
+        if let Term::IndirectBr { dests, .. } = &block.term {
+            for to in dests {
+                for inst in &func.blocks[to.0 as usize].insts {
+                    if let (Op::Phi { .. }, Some(def)) = (&inst.op, inst.def) {
+                        candidate[def.0 as usize] = false;
+                    }
+                }
+            }
+        }
+    }
+    let intervals = liveness::intervals(func, &candidate);
+    let incoming = incoming_xmm_args(func);
+    let hints = xmm_hints(func);
+    let work: Vec<(liveness::Interval, Vec<Xmm>)> = intervals
+        .iter()
+        .copied()
+        .map(|iv| {
+            let mut allow: Vec<Xmm> = XMM_POOL.to_vec();
+            // At entry the first SSE arguments already sit in %xmm0–7.
+            // A different value live at position 0 must not take one.
+            if iv.start == 0 {
+                for (preg, preg_x) in &incoming {
+                    if *preg != iv.reg {
+                        allow.retain(|r| r != preg_x);
+                    }
+                }
+            }
+            if let Some(h) = hints.get(iv.reg.0 as usize) {
+                prefer_xmm(&mut allow, h);
+            }
+            (iv, allow)
+        })
+        .collect();
+    a.xmm_home = linear::scan_xmm(n, work);
+    fill_xmm_saves(a, &intervals, calls);
+}
+
+fn prefer_xmm(allow: &mut Vec<Xmm>, hints: &[Xmm]) {
+    let mut ordered = Vec::new();
+    for &h in hints {
+        if allow.contains(&h) && !ordered.contains(&h) {
+            ordered.push(h);
+        }
+    }
+    for &r in allow.iter() {
+        if !ordered.contains(&r) {
+            ordered.push(r);
+        }
+    }
+    *allow = ordered;
+}
+
+fn xmm_hints(func: &Function) -> Vec<Vec<Xmm>> {
+    let n = func.vreg_types.len();
+    let mut out = vec![Vec::new(); n];
+    let mut push = |reg: VReg, phys: Xmm| {
+        if (reg.0 as usize) < out.len() {
+            let list = &mut out[reg.0 as usize];
+            if !list.contains(&phys) {
+                list.push(phys);
+            }
+        }
+    };
+    for (preg, phys) in incoming_xmm_args(func) {
+        push(preg, phys);
+    }
+    for (v, phys) in super::call::xmm_call_arg_regs(func) {
+        push(v, phys);
+    }
+    out
+}
+
+/// Record, for each ABI call, the SSE homes live across it, and give
+/// every used SSE home a frame slot (argument setup can overwrite one).
+fn fill_xmm_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32]) {
+    let mut saved: Vec<Xmm> = Vec::new();
+    a.xmm_call_saves = calls
+        .iter()
+        .map(|&pos| {
+            let mut regs = Vec::new();
+            for iv in intervals {
+                if iv.start < pos && iv.end > pos {
+                    if let Some(r) = a.xmm_home(iv.reg) {
+                        if !regs.contains(&r) {
+                            regs.push(r);
+                        }
+                        if !saved.contains(&r) {
+                            saved.push(r);
+                        }
+                    }
+                }
+            }
+            regs
+        })
+        .collect();
+    for home in &a.xmm_home {
+        if let Some(r) = *home {
+            if !saved.contains(&r) {
+                saved.push(r);
+            }
+        }
+    }
+    saved.sort();
+    a.xmm_saved = saved;
 }
 
 /// Record, for each ABI call, the leaf homes live across it.
@@ -294,6 +458,10 @@ fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32
 /// order, each with the register it occupies at entry.
 pub(super) fn incoming_args(func: &Function) -> Vec<(VReg, Reg)> {
     super::call::incoming_register_args(func)
+}
+
+pub(super) fn incoming_xmm_args(func: &Function) -> Vec<(VReg, Xmm)> {
+    super::call::incoming_xmm_args(func)
 }
 
 #[cfg(test)]

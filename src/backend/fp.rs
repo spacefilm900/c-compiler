@@ -82,6 +82,12 @@ impl Gen<'_> {
                 let op = if *ty == Ty::F32 { "movss" } else { "movsd" };
                 self.ins(&format!("{op} {at}(%rbp), %xmm{n}"));
             }
+            Val::Reg(v) if self.xmm_home(*v).is_some() => {
+                let home = self.xmm_home(*v).expect("checked");
+                if home.0 != n as u8 {
+                    self.ins(&format!("movaps {}, %xmm{n}", home.name()));
+                }
+            }
             Val::Reg(v) if self.home(*v).is_some() => {
                 let home = self.home(*v).expect("checked");
                 if *ty == Ty::F32 {
@@ -105,6 +111,12 @@ impl Gen<'_> {
 
     /// Store `%xmm{n}` as the value of `def`.
     pub(super) fn store_xmm(&mut self, def: Option<VReg>, ty: &Ty, n: u32) -> Result<(), String> {
+        if let Some(home) = def.and_then(|d| self.xmm_home(d)) {
+            if home.0 != n as u8 {
+                self.ins(&format!("movaps %xmm{n}, {}", home.name()));
+            }
+            return Ok(());
+        }
         if let Some(home) = def.and_then(|d| self.home(d)) {
             if *ty == Ty::F32 {
                 self.ins(&format!("movd %xmm{n}, {}", home.name(4)));
@@ -130,7 +142,9 @@ impl Gen<'_> {
             _ => return Err("an x87 load of a non-floating type".into()),
         };
         let addr = match val {
-            Val::Reg(v) if self.home(*v).is_none() => self.slot(*v)?,
+            Val::Reg(v) if self.home(*v).is_none() && self.xmm_home(*v).is_none() => {
+                self.slot(*v)?
+            }
             _ => {
                 let at = self.scratch()? + 16 * half;
                 if *ty == Ty::F80 {
@@ -167,6 +181,13 @@ impl Gen<'_> {
             self.ins(&format!("mov{s} {at}(%rbp), {}", home.name(bytes)));
             return Ok(());
         }
+        if let Some(home) = def.and_then(|d| self.xmm_home(d)) {
+            let at = self.scratch()?;
+            self.ins(&format!("fstp{suffix} {at}(%rbp)"));
+            let op = if *ty == Ty::F32 { "movss" } else { "movsd" };
+            self.ins(&format!("{op} {at}(%rbp), {}", home.name()));
+            return Ok(());
+        }
         match def.and_then(|d| self.slot(d).ok()) {
             Some(slot) => self.ins(&format!("fstp{suffix} {slot}(%rbp)")),
             None => self.ins("fstp %st(0)"),
@@ -190,9 +211,12 @@ impl Gen<'_> {
                 self.ins("fstpt (%rsp)");
                 self.fld(ty, b, 1)?;
                 self.ins("fstpt 16(%rsp)");
+                let xmm = self.save_xmm_homes();
                 self.ins("call fmodl@PLT");
                 self.ins("addq $32, %rsp");
-                return self.fstp_def(def, ty);
+                self.fstp_def(def, ty)?;
+                self.restore_xmm_homes(&xmm, def.and_then(|d| self.xmm_home(d)));
+                return Ok(());
             }
             let name = match op {
                 BinOp::FAdd => "fadd",
@@ -222,8 +246,11 @@ impl Gen<'_> {
             BinOp::FDiv => "div",
             BinOp::FRem => {
                 let f = if *ty == Ty::F32 { "fmodf" } else { "fmod" };
+                let xmm = self.save_xmm_homes();
                 self.ins(&format!("call {f}@PLT"));
-                return self.store_xmm(def, ty, 0);
+                self.store_xmm(def, ty, 0)?;
+                self.restore_xmm_homes(&xmm, def.and_then(|d| self.xmm_home(d)));
+                return Ok(());
             }
             _ => return Err("an integer operation on a floating type".into()),
         };
@@ -375,12 +402,15 @@ impl Gen<'_> {
         if *from == Ty::Int(128) {
             self.load2(a, Reg::Di, Reg::Si)?;
             let u = if signed { "" } else { "un" };
+            let xmm = self.save_xmm_homes();
             self.ins(&format!("call __float{u}ti{letter}f@PLT"));
-            return if *to == Ty::F80 {
-                self.fstp_def(def, to)
+            if *to == Ty::F80 {
+                self.fstp_def(def, to)?;
             } else {
-                self.store_xmm(def, to, 0)
-            };
+                self.store_xmm(def, to, 0)?;
+            }
+            self.restore_xmm_homes(&xmm, def.and_then(|d| self.xmm_home(d)));
+            return Ok(());
         }
         self.int_to_rax64(from, a, signed)?;
         let unsigned64 = !signed && width(from)?.0 == 8;
@@ -445,11 +475,14 @@ impl Gen<'_> {
                 self.xmm(from, a, 0)?;
             }
             let u = if signed { "" } else { "uns" };
+            let xmm = self.save_xmm_homes();
             self.ins(&format!("call __fix{u}{letter}fti@PLT"));
             if *from == Ty::F80 {
                 self.ins("addq $16, %rsp");
             }
-            return self.store_def_any(def, to);
+            self.store_def_any(def, to)?;
+            self.restore_xmm_homes(&xmm, None);
+            return Ok(());
         }
         let (bytes, is_bool) = width(to)?;
         let unsigned64 = !signed && bytes == 8;
