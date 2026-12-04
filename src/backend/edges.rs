@@ -13,7 +13,7 @@
 //! through a label of its own whose code makes them and jumps on.
 
 use super::bir::*;
-use super::isel::{Gen, Reg};
+use super::isel::{Gen, Reg, SCRATCH};
 
 /// The register moves the phis with homes need on the edge to a block.
 pub(super) type EdgeMoves = (BlockId, Vec<(Reg, Ty, Val)>);
@@ -151,9 +151,10 @@ impl Gen<'_> {
                 None => {
                     // Every move is in a cycle: free the first one's source.
                     let src = regs[0].1;
-                    self.ins(&format!("movq {}, %rax", src.name(8)));
+                    let tmp = SCRATCH[0];
+                    self.ins(&format!("movq {}, {}", src.name(8), tmp.name(8)));
                     for m in regs.iter_mut().filter(|(_, s)| *s == src) {
-                        m.1 = Reg::Ax;
+                        m.1 = tmp;
                     }
                 }
             }

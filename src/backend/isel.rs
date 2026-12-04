@@ -26,7 +26,16 @@
 //! At `-O1` (milestone M8) some values have a home register instead of a
 //! slot ([`super::regalloc`]): the same patterns then read the operand
 //! with a register move and write the result with one, and the phi copies
-//! of such values run on the edges ([`super::edges`]).
+//! of such values run on the edges ([`super::edges`]). Temporary
+//! computation still uses only the reserved scratch set ([`SCRATCH`]):
+//! `%rax`, `%rcx`, `%rdx`, `%r10` and `%r11`. Those are never homes, so
+//! a live home is never overwritten by a scratch. The leaf homes `%rdi`,
+//! `%rsi`, `%r8` and `%r9` are written only when moving a value to or
+//! from its home, when setting up a call or a return, or in a pattern
+//! already listed in [`super::regalloc::liveness::leaf_clobbers`] (`rep
+//! stosb`/`movsb`, wide and floating helpers, atomics, TLS's
+//! `__tls_get_addr`). Call arguments in registers are moved in parallel
+//! when a destination would overwrite a source still needed.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -34,11 +43,15 @@ use std::fmt::Write;
 use super::bir::*;
 use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
-use super::regalloc::{allocate, Alloc};
+use super::regalloc::{allocate_with, Alloc};
 use super::verify::{op_uses, term_uses};
 
 /// Registers for the first six integer arguments (psABI 3.2.3).
 pub(super) const ARG_REGS: [Reg; 6] = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
+
+/// Temporary registers instruction selection may always overwrite.
+/// They are never allocated as homes.
+pub(super) const SCRATCH: [Reg; 5] = [Reg::Ax, Reg::Cx, Reg::Dx, Reg::R10, Reg::R11];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reg {
@@ -236,7 +249,7 @@ pub(super) struct Gen<'a> {
 pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<String, String> {
     let layout = Layout::new(&info.types);
     let alloc = if info.regalloc {
-        allocate(func)
+        allocate_with(func, &info.thread_locals)
     } else {
         Alloc {
             home: vec![None; func.vreg_types.len()],

@@ -182,6 +182,21 @@ fn sse_move(ty: &Ty) -> &'static str {
     }
 }
 
+/// Whether moving these arguments in order would overwrite a source still
+/// needed for a later one.
+fn arg_moves_conflict(gen: &Gen, moves: &[(Reg, Ty, Val, ArgAttrs)]) -> bool {
+    for (i, (dest, _, _, _)) in moves.iter().enumerate() {
+        for (_, _, val, _) in &moves[i + 1..] {
+            if let Val::Reg(v) = val {
+                if gen.home(*v) == Some(*dest) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 impl Gen<'_> {
     pub(super) fn prologue(&mut self) -> Result<(), String> {
         self.ins("pushq %rbp");
@@ -385,6 +400,60 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Move integer and pointer arguments into their ABI registers.
+    ///
+    /// When a destination is the home of a value still needed as a later
+    /// source, the register moves run in parallel ([`Gen::parallel_move`]),
+    /// using a scratch to break a cycle. Otherwise they run in argument
+    /// order, so `-O0` (and `-O1` when no leaf home sits in an argument
+    /// register) keeps its previous instruction sequence.
+    fn setup_gp_args(
+        &mut self,
+        args: &[(Ty, ArgAttrs, Val)],
+        places: &[Place],
+    ) -> Result<(), String> {
+        let mut moves: Vec<(Reg, Ty, Val, ArgAttrs)> = Vec::new();
+        for ((ty, attrs, val), place) in args.iter().zip(places) {
+            if let Place::Reg(reg) = *place {
+                moves.push((reg, ty.clone(), val.clone(), attrs.clone()));
+            }
+        }
+        if arg_moves_conflict(self, &moves) {
+            self.parallel_move(
+                moves
+                    .iter()
+                    .map(|(reg, ty, val, _)| (*reg, ty.clone(), val.clone()))
+                    .collect(),
+            )?;
+            for (reg, ty, _, attrs) in &moves {
+                if attrs.signext || attrs.zeroext {
+                    let (bytes, is_bool) = width(ty)?;
+                    self.extend32(*reg, bytes, is_bool, attrs.signext);
+                }
+            }
+            for ((_, _, val), place) in args.iter().zip(places) {
+                if let Place::Pair(lo, hi) = *place {
+                    self.load2(val, lo, hi)?;
+                }
+            }
+            return Ok(());
+        }
+        for ((ty, attrs, val), place) in args.iter().zip(places) {
+            match *place {
+                Place::Reg(reg) => {
+                    let (bytes, is_bool) = width(ty)?;
+                    self.load(ty, val, reg)?;
+                    if attrs.signext || attrs.zeroext {
+                        self.extend32(reg, bytes, is_bool, attrs.signext);
+                    }
+                }
+                Place::Pair(lo, hi) => self.load2(val, lo, hi)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn call(
         &mut self,
@@ -424,7 +493,8 @@ impl Gen<'_> {
         if realign {
             self.ins(&format!("andq $-{}, %rsp", assigned.align));
         }
-        // Stack arguments first: they use %rax, %rcx, %rdx, %rsi and %rdi.
+        // Stack arguments first. Ordinary slots use only scratches (`%rax`,
+        // `%rdx`). A `byval` copy uses `rep movsb` (`%rsi`, `%rdi`, `%rcx`).
         for ((ty, attrs, val), place) in args.iter().zip(&places) {
             match *place {
                 Place::Stack(at) => {
@@ -456,19 +526,7 @@ impl Gen<'_> {
                 self.xmm(ty, val, n)?;
             }
         }
-        for ((ty, attrs, val), place) in args.iter().zip(&places) {
-            match *place {
-                Place::Reg(reg) => {
-                    let (bytes, is_bool) = width(ty)?;
-                    self.load(ty, val, reg)?;
-                    if attrs.signext || attrs.zeroext {
-                        self.extend32(reg, bytes, is_bool, attrs.signext);
-                    }
-                }
-                Place::Pair(lo, hi) => self.load2(val, lo, hi)?,
-                _ => {}
-            }
-        }
+        self.setup_gp_args(args, &places)?;
         if let Callee::Indirect(target) = callee {
             self.load(&Ty::Ptr, target, Reg::R10)?;
         }
@@ -627,9 +685,11 @@ impl Gen<'_> {
                     // which may define `memcpy` itself: copy inline.
                     return self.volatile_mem(base, args);
                 }
-                for ((ty, _, val), reg) in args[..3].iter().zip(ARG_REGS) {
+                let mem_places: Vec<Place> =
+                    ARG_REGS.iter().take(3).copied().map(Place::Reg).collect();
+                self.setup_gp_args(&args[..3], &mem_places)?;
+                for ((ty, _, _), reg) in args[..3].iter().zip(ARG_REGS) {
                     let (bytes, _) = width(ty)?;
-                    self.load(ty, val, reg)?;
                     match bytes {
                         // memset's fill byte, as an int.
                         1 => self.extend32(reg, 1, false, false),

@@ -24,7 +24,8 @@
 //! `%rcx`, `%rdx`, `%r10` and `%r11` stay scratches. A value live across
 //! a call still prefers a callee-saved register, which the prologue
 //! saves and the epilogue restores; caller-saved homes need no prologue
-//! save. Instruction patterns that write a leaf home are recorded in
+//! save. Instruction patterns that write a leaf home, including a use of a
+//! thread-local symbol (`__tls_get_addr` in `%rdi`), are recorded in
 //! [`liveness::leaf_clobbers`].
 //! Inline `asm` that clobbers one already saves it around itself
 //! ([`super::intrin`]). The values that may have a home are integers of 1,
@@ -38,6 +39,8 @@
 
 pub mod linear;
 pub mod liveness;
+
+use std::collections::HashSet;
 
 use super::bir::*;
 use super::frame::MAX_ALIGN;
@@ -88,6 +91,12 @@ pub fn is_fixed_alloca(op: &Op, block: usize) -> bool {
 
 /// Choose homes for the values of `func`.
 pub fn allocate(func: &Function) -> Alloc {
+    allocate_with(func, &HashSet::new())
+}
+
+/// Like [`allocate`], with the module's thread-local names so a use of
+/// one can be treated as clobbering the leaf homes (`__tls_get_addr`).
+pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc {
     let n = func.vreg_types.len();
     if func.blocks.is_empty() || calls_setjmp(func) {
         return Alloc {
@@ -119,7 +128,7 @@ pub fn allocate(func: &Function) -> Alloc {
         }
     }
     let intervals = liveness::intervals(func, &candidate);
-    let clobbers = liveness::leaf_clobbers(func);
+    let clobbers = liveness::leaf_clobbers(func, thread_locals);
     let incoming = incoming_args(func);
     let work = intervals
         .into_iter()

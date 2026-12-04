@@ -21,6 +21,8 @@
 //! longer than the value's real lifetime where the blocks of a loop are
 //! not contiguous, never shorter.
 
+use std::collections::HashSet;
+
 use super::super::bir::*;
 use super::super::verify::{op_uses, predecessors, term_uses};
 
@@ -234,8 +236,12 @@ pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
 /// helpers, atomics, a pair `select`, an `i128` `switch`); an interval
 /// that covers such a position must not live in a register that pattern
 /// clobbers. A call clobbers all four.
-pub fn leaf_clobbers(func: &Function) -> Vec<(u32, Vec<super::super::isel::Reg>)> {
+pub fn leaf_clobbers(
+    func: &Function,
+    thread_locals: &HashSet<String>,
+) -> Vec<(u32, Vec<super::super::isel::Reg>)> {
     use super::super::isel::Reg;
+    const ALL_LEAF: [Reg; 4] = [Reg::Di, Reg::Si, Reg::R8, Reg::R9];
     let mut out = Vec::new();
     let mut pos = 1u32;
     for block in &func.blocks {
@@ -244,24 +250,46 @@ pub fn leaf_clobbers(func: &Function) -> Vec<(u32, Vec<super::super::isel::Reg>)
             if matches!(inst.op, Op::Phi { .. }) {
                 continue;
             }
-            let regs = clobbers_of(&inst.op);
+            let mut regs = clobbers_of(&inst.op);
+            // `__tls_get_addr` is a call, emitted at the start of an
+            // instruction that names a thread-local symbol (stack.rs).
+            // It uses `%rdi` and clobbers every caller-saved register.
+            if uses_tls(op_uses(&inst.op), thread_locals) {
+                for r in ALL_LEAF {
+                    if !regs.contains(&r) {
+                        regs.push(r);
+                    }
+                }
+            }
             if !regs.is_empty() {
                 out.push((pos, regs));
             }
             pos += 1;
         }
-        let term_regs = match &block.term {
+        let mut term_regs = match &block.term {
             Term::Switch {
                 ty: Ty::Int(128), ..
             } => vec![Reg::R8],
             _ => Vec::new(),
         };
+        if uses_tls(term_uses(&block.term), thread_locals) {
+            for r in ALL_LEAF {
+                if !term_regs.contains(&r) {
+                    term_regs.push(r);
+                }
+            }
+        }
         if !term_regs.is_empty() {
             out.push((pos, term_regs));
         }
         pos += 1;
     }
     out
+}
+
+fn uses_tls<'a>(vals: impl IntoIterator<Item = &'a Val>, tls: &HashSet<String>) -> bool {
+    vals.into_iter()
+        .any(|v| matches!(v, Val::Sym(name, _) if tls.contains(name)))
 }
 
 fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
