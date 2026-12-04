@@ -1,0 +1,505 @@
+//! Copy coalescing for milestone M10.
+//!
+//! After linear scan has coloured the intervals, two values connected by a
+//! copy share a register when that colour is allowed for both and they are
+//! not live at the same time, except at the copy itself. The copies are
+//! the moves of a `phi` on an incoming edge and identity casts (`bitcast`,
+//! `ptrtoint`, `inttoptr` of the same width). Instruction selection already
+//! drops a move whose source and destination are the same register
+//! ([`super::super::edges::Gen::parallel_move`], [`super::super::isel`]).
+//!
+//! Register *hints* are applied before the scan so the first colouring
+//! already prefers an incoming argument register, a call-argument
+//! register, or `%rax` for a returned value (the hint of Wimmer and
+//! Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010).
+
+use std::collections::HashSet;
+
+use super::super::bir::*;
+use super::super::isel::{Reg, ARG_REGS};
+use super::super::verify::{op_uses, term_uses};
+use super::{fits_register, Alloc};
+
+/// Preferred physical registers for each virtual register, in order.
+pub fn hints(func: &Function) -> Vec<Vec<Reg>> {
+    let n = func.vreg_types.len();
+    let mut out = vec![Vec::new(); n];
+    let mut push = |reg: VReg, phys: Reg| {
+        if (reg.0 as usize) < out.len() {
+            let list = &mut out[reg.0 as usize];
+            if !list.contains(&phys) {
+                list.push(phys);
+            }
+        }
+    };
+    for (preg, phys) in super::incoming_args(func) {
+        push(preg, phys);
+    }
+    for block in &func.blocks {
+        if let Term::Ret(Some((ty, Val::Reg(v)))) = &block.term {
+            if fits_register(ty) && !ty.is_float() {
+                push(*v, Reg::Ax);
+            }
+        }
+        for inst in &block.insts {
+            if let Op::Call { args, .. } = &inst.op {
+                for (v, phys) in gp_arg_regs(args) {
+                    push(v, phys);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Put each hint that the interval may use at the front of `allow`.
+pub fn prefer(allow: &mut Vec<Reg>, hints: &[Reg]) {
+    let mut ordered = Vec::new();
+    for &h in hints {
+        if allow.contains(&h) && !ordered.contains(&h) {
+            ordered.push(h);
+        }
+    }
+    for &r in allow.iter() {
+        if !ordered.contains(&r) {
+            ordered.push(r);
+        }
+    }
+    *allow = ordered;
+}
+
+/// Recolour copy-related values so they share a register when they do
+/// not interfere. `allow[v]` is the physical set linear scan considered
+/// for `v`. Rebuilds [`Alloc::used`] from the resulting homes; the
+/// caller refreshes call-site saves.
+pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
+    let n = a.home.len();
+    if n == 0 {
+        return;
+    }
+    let live = live_for_coalesce(func, n);
+    let pairs = copy_pairs(func);
+    let exclude = copy_positions(func);
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for (x, y) in &pairs {
+        let (x, y) = (x.0 as usize, y.0 as usize);
+        if x >= n || y >= n {
+            continue;
+        }
+        let (hx, hy) = (a.home[x], a.home[y]);
+        let Some(rx) = hx else { continue };
+        let Some(ry) = hy else { continue };
+        if rx == ry {
+            let px = find(&mut parent, x);
+            let py = find(&mut parent, y);
+            parent[py] = px;
+            continue;
+        }
+        let try_recolor = |a: &mut Alloc, to: usize, r: Reg| {
+            if to >= allow.len() || !allow[to].contains(&r) {
+                return false;
+            }
+            for (w, home) in a.home.iter().enumerate() {
+                if *home != Some(r) || w == to {
+                    continue;
+                }
+                // Including `from` and its group: a copy pair may still
+                // be live at the same time, and must not share a register.
+                if interfere(to, w, &live, &exclude) {
+                    return false;
+                }
+            }
+            a.home[to] = Some(r);
+            true
+        };
+        if try_recolor(a, y, rx) || try_recolor(a, x, ry) {
+            let px = find(&mut parent, x);
+            let py = find(&mut parent, y);
+            parent[py] = px;
+        }
+    }
+    let live_regs: Vec<Reg> = a.home.iter().flatten().copied().collect();
+    a.used = super::POOL
+        .iter()
+        .copied()
+        .filter(|r| live_regs.contains(r))
+        .collect();
+}
+
+/// Integer and pointer call arguments that travel in the ABI registers,
+/// in that order. Aggregates and unusual cases are skipped; a wrong hint
+/// is only a preference.
+fn gp_arg_regs(args: &[(Ty, ArgAttrs, Val)]) -> Vec<(VReg, Reg)> {
+    let mut gp = 0usize;
+    let mut out = Vec::new();
+    for (ty, _, val) in args {
+        if ty.is_float() {
+            continue;
+        }
+        if matches!(ty, Ty::Int(128)) {
+            gp += 2;
+            continue;
+        }
+        if gp >= ARG_REGS.len() {
+            continue;
+        }
+        if fits_register(ty) {
+            if let Val::Reg(v) = val {
+                out.push((*v, ARG_REGS[gp]));
+            }
+            gp += 1;
+        } else {
+            gp += 1;
+        }
+    }
+    out
+}
+
+fn is_identity_cast(op: &CastOp, from: &Ty, to: &Ty) -> bool {
+    matches!(op, CastOp::Bitcast | CastOp::PtrToInt | CastOp::IntToPtr)
+        && fits_register(from)
+        && fits_register(to)
+        && !from.is_float()
+        && !to.is_float()
+        && gpr_bits(from) == gpr_bits(to)
+}
+
+fn gpr_bits(ty: &Ty) -> u32 {
+    match ty {
+        Ty::Int(n) => *n,
+        Ty::Ptr => 64,
+        _ => 0,
+    }
+}
+
+/// Copy-related virtual-register pairs (phi with an incoming value, or
+/// an identity cast and its source).
+fn copy_pairs(func: &Function) -> Vec<(VReg, VReg)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |a: VReg, b: VReg| {
+        if a != b {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if seen.insert(key) {
+                out.push(key);
+            }
+        }
+    };
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match (&inst.op, inst.def) {
+                (Op::Phi { incoming, .. }, Some(def)) => {
+                    for (val, _) in incoming {
+                        if let Val::Reg(v) = val {
+                            add(def, *v);
+                        }
+                    }
+                }
+                (
+                    Op::Cast {
+                        op,
+                        from,
+                        a: Val::Reg(v),
+                        to,
+                        ..
+                    },
+                    Some(def),
+                ) if is_identity_cast(op, from, to) => {
+                    add(def, *v);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Positions of an identity-cast copy, which should not count as
+/// interference for that pair. Phi copies are handled by not marking the
+/// dest live at the predecessor bottom.
+fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
+    // (vreg_a, vreg_b, pos) with a < b
+    let mut out = HashSet::new();
+    let mut key = |a: VReg, b: VReg, pos: u32| {
+        let (a, b) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
+        out.insert((a, b, pos));
+    };
+    let nb = func.blocks.len();
+    let mut top = vec![0u32; nb];
+    let mut bottom = vec![0u32; nb];
+    let mut pos = 1u32;
+    for (b, block) in func.blocks.iter().enumerate() {
+        top[b] = pos;
+        pos += 1;
+        for inst in &block.insts {
+            if matches!(inst.op, Op::Phi { .. }) {
+                continue;
+            }
+            if let (
+                Op::Cast {
+                    op, from, a, to, ..
+                },
+                Some(def),
+            ) = (&inst.op, inst.def)
+            {
+                if is_identity_cast(op, from, to) {
+                    if let Val::Reg(v) = a {
+                        key(def, *v, pos);
+                    }
+                }
+            }
+            pos += 1;
+        }
+        bottom[b] = pos;
+        pos += 1;
+    }
+    // Phi copies are not excluded: the dest is not marked live at the
+    // predecessor bottom, so a simple loop phi and its increment do not
+    // meet, but two sources copied on the same edge still do (rotate3).
+    let _ = (top, bottom);
+    out
+}
+
+fn interfere(
+    a: usize,
+    b: usize,
+    live: &[HashSet<u32>],
+    exclude: &HashSet<(u32, u32, u32)>,
+) -> bool {
+    if a >= live.len() || b >= live.len() {
+        return false;
+    }
+    let (lo, hi) = if a < b {
+        (a as u32, b as u32)
+    } else {
+        (b as u32, a as u32)
+    };
+    for pos in live[a].intersection(&live[b]) {
+        if !exclude.contains(&(lo, hi, *pos)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Positions at which each virtual register must keep its value, for
+/// coalescing: uses and values live through an instruction, but not the
+/// instruction that defines it. Two ranges that meet at a two-address
+/// instruction (`%j = add %i, 1` whose result is later copied to `%i`)
+/// therefore do not interfere there.
+fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> {
+    let mut live = vec![HashSet::new(); n];
+    if n == 0 || func.blocks.is_empty() {
+        return live;
+    }
+    let mark = |live: &mut [HashSet<u32>], r: VReg, pos: u32| {
+        if (r.0 as usize) < live.len() {
+            live[r.0 as usize].insert(pos);
+        }
+    };
+    let index = |val: &Val| match val {
+        Val::Reg(r) if (r.0 as usize) < n => Some(*r),
+        _ => None,
+    };
+    let nb = func.blocks.len();
+    let mut top = vec![0u32; nb];
+    let mut bottom = vec![0u32; nb];
+    let mut pos = 1u32;
+    for (b, block) in func.blocks.iter().enumerate() {
+        top[b] = pos;
+        pos += 1;
+        for inst in &block.insts {
+            if !matches!(inst.op, Op::Phi { .. }) {
+                pos += 1;
+            }
+        }
+        bottom[b] = pos;
+        pos += 1;
+    }
+    let mut gen = vec![Bits::new(n); nb];
+    let mut kill = vec![Bits::new(n); nb];
+    let mut phi_out = vec![Bits::new(n); nb];
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, from) in incoming {
+                        if let Some(r) = index(val) {
+                            let p = from.0 as usize;
+                            if p < nb {
+                                phi_out[p].set(r.0 as usize);
+                            }
+                        }
+                    }
+                    if let Some(d) = inst.def {
+                        if (d.0 as usize) < n {
+                            kill[b].set(d.0 as usize);
+                        }
+                    }
+                }
+                op => {
+                    for val in op_uses(op) {
+                        if let Some(r) = index(val) {
+                            if !kill[b].get(r.0 as usize) {
+                                gen[b].set(r.0 as usize);
+                            }
+                        }
+                    }
+                    if let Some(d) = inst.def {
+                        if (d.0 as usize) < n {
+                            kill[b].set(d.0 as usize);
+                        }
+                    }
+                }
+            }
+        }
+        for val in term_uses(&block.term) {
+            if let Some(r) = index(val) {
+                if !kill[b].get(r.0 as usize) {
+                    gen[b].set(r.0 as usize);
+                }
+            }
+        }
+        if matches!(block.term, Term::Ret(None)) {
+            if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
+                if (param.reg.0 as usize) < n && !kill[b].get(param.reg.0 as usize) {
+                    gen[b].set(param.reg.0 as usize);
+                }
+            }
+        }
+    }
+    let succs: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|b| b.term.successors().iter().map(|s| s.0 as usize).collect())
+        .collect();
+    let mut live_in = gen.clone();
+    let mut live_out = phi_out;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..nb).rev() {
+            let mut out = live_out[b].clone();
+            for &s in &succs[b] {
+                out.union(&live_in[s]);
+            }
+            let mut inn = out.clone();
+            for (w, k) in inn.0.iter_mut().zip(&kill[b].0) {
+                *w &= !k;
+            }
+            changed |= live_in[b].union(&inn);
+            live_out[b] = out;
+        }
+    }
+    for (b, block) in func.blocks.iter().enumerate() {
+        let mut current: HashSet<u32> = live_out[b].ones().map(|i| i as u32).collect();
+        for r in &current {
+            mark(&mut live, VReg(*r), bottom[b]);
+        }
+        // Incoming values of successor phis are live at the predecessor
+        // bottom (the source of the edge copy). The phi itself is not:
+        // it only receives the new value there, and marking it would make
+        // every phi look live at the same time as its incoming value, and
+        // as any other value copied on the same edge (rotate3 in
+        // tests/backend/m8_registers.c).
+        for &s in &succs[b] {
+            for inst in &func.blocks[s].insts {
+                if let (Op::Phi { incoming, .. }, Some(_)) = (&inst.op, inst.def) {
+                    for (val, from) in incoming {
+                        if *from == BlockId(b as u32) {
+                            if let Some(r) = index(val) {
+                                mark(&mut live, r, bottom[b]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for val in term_uses(&block.term) {
+            if let Some(r) = index(val) {
+                mark(&mut live, r, bottom[b]);
+            }
+        }
+        if matches!(block.term, Term::Ret(None)) {
+            if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
+                mark(&mut live, param.reg, bottom[b]);
+            }
+        }
+        let mut inst_pos = Vec::new();
+        let mut p = top[b];
+        for inst in &block.insts {
+            if !matches!(inst.op, Op::Phi { .. }) {
+                p += 1;
+                inst_pos.push((p, inst));
+            }
+        }
+        for (p, inst) in inst_pos.into_iter().rev() {
+            if let Some(d) = inst.def {
+                current.remove(&d.0);
+            }
+            for val in op_uses(&inst.op) {
+                if let Some(r) = index(val) {
+                    current.insert(r.0);
+                }
+            }
+            for r in &current {
+                mark(&mut live, VReg(*r), p);
+            }
+        }
+        for inst in &block.insts {
+            if let (Op::Phi { .. }, Some(d)) = (&inst.op, inst.def) {
+                mark(&mut live, d, top[b]);
+            }
+        }
+        for r in live_in[b].ones() {
+            mark(&mut live, VReg(r as u32), top[b]);
+        }
+    }
+    // Parameters are live at position 0.
+    for param in &func.params {
+        if (param.reg.0 as usize) < n {
+            live[param.reg.0 as usize].insert(0);
+        }
+    }
+    live
+}
+
+/// A compact bit set, local to this file so the coalescer can reuse the
+/// same data-flow shape as [`liveness`] without exporting the helper.
+#[derive(Clone)]
+struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(n: usize) -> Bits {
+        Bits(vec![0; n.div_ceil(64)])
+    }
+    fn set(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+    fn get(&self, i: usize) -> bool {
+        (self.0[i / 64] >> (i % 64)) & 1 == 1
+    }
+    fn union(&mut self, other: &Bits) -> bool {
+        let mut changed = false;
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            let new = *a | *b;
+            changed |= new != *a;
+            *a = new;
+        }
+        changed
+    }
+    fn ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(w, &word)| {
+            (0..64)
+                .filter(move |bit| (word >> bit) & 1 == 1)
+                .map(move |bit| w * 64 + bit)
+        })
+    }
+}

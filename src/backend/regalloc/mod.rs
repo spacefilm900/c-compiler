@@ -26,8 +26,11 @@
 //! that write a leaf home (other than ABI calls), including a use of a
 //! thread-local symbol (`__tls_get_addr` in `%rdi`), are recorded in
 //! [`liveness::leaf_clobbers`]; an interval that overlaps one must not
-//! use that register. `%rax`, `%rcx`, `%rdx`, `%r10` and `%r11` stay
-//! scratches.
+//! use that register. `%rax`, `%rcx` and `%rdx` may also be homes, evicted
+//! around an instruction that still computes in them; `%r10` and `%r11`
+//! stay dedicated temps. After colouring, [`coalesce`] gives copy-related
+//! values the same home when they do not interfere, so a phi, argument
+//! or return move can be dropped.
 //! Inline `asm` that clobbers one already saves it around itself
 //! ([`super::intrin`]). The values that may have a home are integers of 1,
 //! 8, 16, 32 or 64 bits, pointers, `float` and `double` (moved to and from
@@ -38,6 +41,7 @@
 //! (see [`super::opt::mem2reg`]): `longjmp` restores callee-saved
 //! registers to their values at the `setjmp`.
 
+pub mod coalesce;
 pub mod linear;
 pub mod liveness;
 
@@ -161,7 +165,8 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     let calls = liveness::call_positions(func);
     let bounds = liveness::boundary_positions(func);
     let incoming = incoming_args(func);
-    let work = intervals
+    let hints = coalesce::hints(func);
+    let work: Vec<(liveness::Interval, Vec<Reg>)> = intervals
         .iter()
         .copied()
         .map(|iv| {
@@ -188,7 +193,8 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                 Some(TEMP.iter().copied().filter(|r| !blocked.contains(r)))
             };
             let mut allow = Vec::new();
-            if liveness::covers_call(iv.start, iv.end, &calls) {
+            let crossing = liveness::covers_call(iv.start, iv.end, &calls);
+            if crossing {
                 // Prefer callee-saved for values live across a call.
                 allow.extend(POOL.iter().copied());
                 allow.extend(leaf);
@@ -199,10 +205,26 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
             if let Some(temp) = temp {
                 allow.extend(temp);
             }
+            if let Some(h) = hints.get(iv.reg.0 as usize) {
+                // A caller-saved hint must not outrank a callee-saved
+                // register for a value live across a call: the prologue
+                // move is cheaper than a save and restore around the call.
+                let h: Vec<Reg> = if crossing {
+                    h.iter().copied().filter(|r| POOL.contains(r)).collect()
+                } else {
+                    h.clone()
+                };
+                coalesce::prefer(&mut allow, &h);
+            }
             (iv, allow)
         })
         .collect();
+    let mut allow_of: Vec<Vec<Reg>> = vec![Vec::new(); n];
+    for (iv, allow) in &work {
+        allow_of[iv.reg.0 as usize] = allow.clone();
+    }
     let mut a = linear::scan_in(n, work, &POOL);
+    coalesce::coalesce(func, &mut a, &allow_of);
     fill_call_saves(&mut a, &intervals, &calls);
     a.intervals = intervals;
     a
@@ -248,7 +270,7 @@ fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32
 
 /// The integer and pointer arguments that arrive in registers, in psABI
 /// order, each with the register it occupies at entry.
-fn incoming_args(func: &Function) -> Vec<(VReg, Reg)> {
+pub(super) fn incoming_args(func: &Function) -> Vec<(VReg, Reg)> {
     let mut out = Vec::new();
     let mut next = 0usize;
     for p in &func.params {

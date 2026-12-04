@@ -79,9 +79,85 @@ fn intervals_cover_loops_and_phi_copies() {
     let a = allocate(&f);
     let homes: Vec<_> = (0..4).map(|r| a.home[r]).collect();
     assert!(homes.iter().all(Option::is_some), "{homes:?}");
-    // %i and %j overlap at the end of %body (the edge copy), so they
-    // have different registers.
-    assert_ne!(a.home[1], a.home[2]);
+    // %i and %j meet only at the back-edge copy, so they share a
+    // register and the copy is a no-op.
+    assert_eq!(a.home[1], a.home[2], "phi and increment should coalesce");
+}
+
+#[test]
+fn a_call_argument_prefers_its_abi_register() {
+    // %y is the second argument of the call, so it should live in %rsi
+    // and the argument move can be dropped. Without the hint it would
+    // take the first free leaf home, %rdi.
+    let f = func(
+        "declare i32 @g(i32, i32)
+         define i32 @f(i32 %x) {
+entry:
+  %y = add i32 %x, 1
+           %r = call i32 @g(i32 0, i32 %y)
+  ret i32 %r
+}
+",
+    );
+    let a = allocate(&f);
+    // %x is vreg 0, %y is vreg 1.
+    assert_eq!(a.home[1], Some(Reg::Si), "homes {:?}", a.home);
+}
+
+#[test]
+fn an_identity_cast_shares_its_sources_register() {
+    let f = func(
+        "define i64 @f(i64 %x) {
+entry:
+  %p = inttoptr i64 %x to ptr
+           %y = ptrtoint ptr %p to i64
+  ret i64 %y
+}
+",
+    );
+    let a = allocate(&f);
+    assert!(
+        a.home[0].is_some() && a.home[1].is_some() && a.home[2].is_some(),
+        "{:?}",
+        a.home
+    );
+    assert_eq!(a.home[0], a.home[1], "inttoptr {:?}", a.home);
+    assert_eq!(a.home[1], a.home[2], "ptrtoint {:?}", a.home);
+}
+
+#[test]
+fn rotating_phis_keep_distinct_registers() {
+    // x = y; y = z; z = t (= x+y+z) on a back edge: each old value is
+    // still needed for another copy, so they must not share a register.
+    let f = func(
+        "define i32 @f(i32 %n) {\nentry:\n  br label %h\n         h:\n  %x = phi i32 [ 0, %entry ], [ %y, %h ]\n           %y = phi i32 [ 1, %entry ], [ %z, %h ]\n           %z = phi i32 [ 1, %entry ], [ %t, %h ]\n           %c = icmp eq i32 %n, 0\n  br i1 %c, label %d, label %b\n         b:\n  %s = add i32 %x, %y\n  %t = add i32 %s, %z\n  br label %h\n         d:\n  %r = add i32 %x, %y\n  %q = add i32 %r, %z\n  ret i32 %q\n}\n",
+    );
+    let a = allocate(&f);
+    // The three phis are used together in %d, so each has a home and
+    // the three homes are different.
+    let get = |name: u32| a.home[name as usize];
+    let mut phis = Vec::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if matches!(inst.op, Op::Phi { .. }) {
+                if let Some(d) = inst.def {
+                    phis.push(d.0);
+                }
+            }
+        }
+    }
+    assert_eq!(phis.len(), 3, "three phis");
+    let h0 = get(phis[0]);
+    let h1 = get(phis[1]);
+    let h2 = get(phis[2]);
+    assert!(
+        h0.is_some() && h1.is_some() && h2.is_some(),
+        "homes {:?}",
+        a.home
+    );
+    assert_ne!(h0, h1, "x and y {:?}", a.home);
+    assert_ne!(h1, h2, "y and z {:?}", a.home);
+    assert_ne!(h0, h2, "x and z {:?}", a.home);
 }
 
 #[test]

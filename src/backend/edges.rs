@@ -45,7 +45,14 @@ impl Gen<'_> {
                         .map(|(v, _)| v.clone())
                         .ok_or("a phi without a value for an edge")?;
                     match self.home(def) {
-                        Some(home) => moves.push((home, ty.clone(), val)),
+                        Some(home) => {
+                            // A coalesced incoming value already sits in
+                            // the phi's register; the move would be a no-op.
+                            let same = matches!(&val, Val::Reg(v) if self.home(*v) == Some(home));
+                            if !same {
+                                moves.push((home, ty.clone(), val));
+                            }
+                        }
                         None => copies.push((ty.clone(), val, self.frame.phi_in[&def])),
                     }
                 }

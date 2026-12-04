@@ -872,7 +872,8 @@ fn registers_at_o1() {
         "sret return reused the loaded value:{text}"
     );
     // A loop: the back edge's phi copy runs after the branch, on the edge
-    // itself.
+    // itself. The increment cannot share the phi's register: the old value
+    // is still live on the exit edge (the lost-copy problem).
     let text = o1("define i32 @g(i32 %n) {\nentry:\n  br label %h\n\
          h:\n  %i = phi i32 [ 0, %entry ], [ %j, %h ]\n  %j = add i32 %i, 1\n  \
          %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\nd:\n  ret i32 %i\n}\n");
