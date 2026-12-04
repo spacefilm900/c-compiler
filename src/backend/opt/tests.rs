@@ -55,7 +55,7 @@ fn levels_and_pass_lists() {
         })
     );
     assert_eq!(
-        Passes::parse("mem2reg,constfold,dce,gvn,regalloc"),
+        Passes::parse("mem2reg,constfold,dce,gvn,licm,regalloc"),
         Ok(Passes::ALL)
     );
     assert!(Passes::parse("inline").unwrap_err().contains("unknown"));
@@ -541,6 +541,128 @@ fn gvn_is_off_at_o0() {
         "  %u = add i32 %a, %b\n",
         "  %s = mul i32 %t, %u\n",
         "  ret i32 %s\n",
+        "}\n",
+    );
+    let before = print_module(&module(body)).unwrap();
+    assert_eq!(after(body, Passes::NONE), before);
+}
+
+#[test]
+fn licm_hoists_an_invariant_add_from_a_header() {
+    let body = concat!(
+        "define i32 @f(i32 %a, i32 %b, i32 %n) {\n",
+        "entry:\n",
+        "  br label %header\n",
+        "header:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %next, %body ]\n",
+        "  %x = add i32 %a, %b\n",
+        "  %c = icmp slt i32 %i, %n\n",
+        "  br i1 %c, label %body, label %exit\n",
+        "body:\n",
+        "  %next = add i32 %i, 1\n",
+        "  br label %header\n",
+        "exit:\n",
+        "  ret i32 %x\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    // The unique predecessor of the header is the preheader; the
+    // invariant add should sit there, before the loop.
+    let entry = text.split("header:").next().unwrap();
+    assert!(entry.contains("add i32"), "{text}");
+    let header = text
+        .split("header:")
+        .nth(1)
+        .unwrap()
+        .split("body:")
+        .next()
+        .unwrap();
+    assert!(!header.contains("add i32"), "{text}");
+}
+
+#[test]
+fn licm_leaves_an_invariant_in_a_body_that_is_not_must_execute() {
+    let body = concat!(
+        "define i32 @f(i32 %a, i32 %b, i32 %n) {\n",
+        "entry:\n",
+        "  br label %header\n",
+        "header:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %next, %body ]\n",
+        "  %s = phi i32 [ 0, %entry ], [ %s2, %body ]\n",
+        "  %c = icmp slt i32 %i, %n\n",
+        "  br i1 %c, label %body, label %exit\n",
+        "body:\n",
+        "  %x = add i32 %a, %b\n",
+        "  %s2 = add i32 %s, %x\n",
+        "  %next = add i32 %i, 1\n",
+        "  br label %header\n",
+        "exit:\n",
+        "  ret i32 %s\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    let body_text = text.split("body:").nth(1).unwrap();
+    assert!(body_text.contains("add i32"), "{text}");
+    let entry = text.split("header:").next().unwrap();
+    assert!(!entry.contains("add i32"), "{text}");
+}
+
+#[test]
+fn licm_hoists_from_a_do_while_header() {
+    let body = concat!(
+        "define i32 @f(i32 %a, i32 %b, i32 %n) {\n",
+        "entry:\n",
+        "  br label %header\n",
+        "header:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %next, %header ]\n",
+        "  %x = add i32 %a, %b\n",
+        "  %next = add i32 %i, 1\n",
+        "  %c = icmp slt i32 %next, %n\n",
+        "  br i1 %c, label %header, label %exit\n",
+        "exit:\n",
+        "  ret i32 %x\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    let entry = text.split("header:").next().unwrap();
+    assert!(entry.contains("add i32"), "{text}");
+    let header = text.split("header:").nth(1).unwrap();
+    // The induction increment stays; the invariant add does not.
+    assert_eq!(header.matches("add i32").count(), 1, "{text}");
+}
+
+#[test]
+fn licm_is_off_at_o0() {
+    let body = concat!(
+        "define i32 @f(i32 %a, i32 %b, i32 %n) {\n",
+        "entry:\n",
+        "  br label %header\n",
+        "header:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %next, %header ]\n",
+        "  %x = add i32 %a, %b\n",
+        "  %next = add i32 %i, 1\n",
+        "  %c = icmp slt i32 %next, %n\n",
+        "  br i1 %c, label %header, label %exit\n",
+        "exit:\n",
+        "  ret i32 %x\n",
         "}\n",
     );
     let before = print_module(&module(body)).unwrap();
