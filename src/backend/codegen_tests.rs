@@ -992,10 +992,7 @@ fn instruction_selection_at_o1() {
         "}\n",
     );
     let text = o1(end_ir);
-    let cmp = text
-        .lines()
-        .find(|l| l.contains("cmpq "))
-        .unwrap_or("");
+    let cmp = text.lines().find(|l| l.contains("cmpq ")).unwrap_or("");
     let parts: Vec<&str> = cmp
         .trim()
         .strip_prefix("cmpq ")
