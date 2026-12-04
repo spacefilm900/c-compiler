@@ -310,6 +310,11 @@ fn m8_registers() {
 }
 
 #[test]
+fn m10_registers() {
+    check_units_with(&["m10_registers.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m1_arith() {
     check_program("m1_arith.c");
 }
