@@ -224,3 +224,109 @@ pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
     out.sort_by_key(|i| (i.start, i.reg));
     out
 }
+
+/// Call positions and extra clobbers of the caller-saved homes (`%rdi`,
+/// `%rsi`, `%r8`, `%r9`) in the same numbering [`intervals`] uses.
+///
+/// Instruction selection still computes in `%rax`, `%rcx`, `%rdx`, `%r10`
+/// and `%r11`, so those are never homes. The four leaf homes are written
+/// as temps by a few patterns (calls, `rep stosb`, wide and floating
+/// helpers, atomics, a pair `select`, an `i128` `switch`); an interval
+/// that covers such a position must not live in a register that pattern
+/// clobbers. A call clobbers all four.
+pub fn leaf_clobbers(func: &Function) -> Vec<(u32, Vec<super::super::isel::Reg>)> {
+    use super::super::isel::Reg;
+    let mut out = Vec::new();
+    let mut pos = 1u32;
+    for block in &func.blocks {
+        pos += 1; // phis share the top
+        for inst in &block.insts {
+            if matches!(inst.op, Op::Phi { .. }) {
+                continue;
+            }
+            let regs = clobbers_of(&inst.op);
+            if !regs.is_empty() {
+                out.push((pos, regs));
+            }
+            pos += 1;
+        }
+        let term_regs = match &block.term {
+            Term::Switch {
+                ty: Ty::Int(128), ..
+            } => vec![Reg::R8],
+            _ => Vec::new(),
+        };
+        if !term_regs.is_empty() {
+            out.push((pos, term_regs));
+        }
+        pos += 1;
+    }
+    out
+}
+
+fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
+    use super::super::isel::Reg;
+    const LEAF: [Reg; 4] = [Reg::Di, Reg::Si, Reg::R8, Reg::R9];
+    fn i128(ty: &Ty) -> bool {
+        matches!(ty, Ty::Int(128))
+    }
+    fn fp(ty: &Ty) -> bool {
+        ty.is_float()
+    }
+    match op {
+        Op::Call { .. } => LEAF.to_vec(),
+        Op::MemZero { .. } => vec![Reg::Di],
+        Op::Select { ty, .. } if i128(ty) || matches!(ty, Ty::Struct(..)) => {
+            vec![Reg::R8, Reg::R9]
+        }
+        Op::Select { .. } => Vec::new(),
+        Op::Bin { ty, .. } if i128(ty) || fp(ty) => vec![Reg::R8, Reg::R9, Reg::Di, Reg::Si],
+        Op::FNeg { .. } | Op::FCmp { .. } => vec![Reg::Di, Reg::Si],
+        Op::Cast { from, to, .. } if i128(from) || i128(to) => vec![Reg::R8, Reg::R9],
+        Op::Cast { from, to, .. } if fp(from) || fp(to) => vec![Reg::Di, Reg::Si],
+        Op::AtomicRmw { .. } | Op::CmpXchg { .. } => vec![Reg::R8],
+        Op::Load {
+            atomic: Some(_), ..
+        }
+        | Op::Store {
+            atomic: Some(_), ..
+        } => vec![Reg::R8],
+        Op::ExtractValue { agg_ty, .. } | Op::InsertValue { agg_ty, .. } if i128(agg_ty) => {
+            vec![Reg::R8, Reg::R9]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `[start, end]` is live across a call: defined before the call
+/// and still live after it.
+pub fn covers_call(start: u32, end: u32, clobbers: &[(u32, Vec<super::super::isel::Reg>)]) -> bool {
+    use super::super::isel::Reg;
+    clobbers.iter().any(|(pos, regs)| {
+        regs.contains(&Reg::Di)
+            && regs.contains(&Reg::Si)
+            && regs.contains(&Reg::R8)
+            && regs.contains(&Reg::R9)
+            && start < *pos
+            && end > *pos
+    })
+}
+
+/// The leaf homes clobbered at some position inside `[start, end]`.
+pub fn clobbered_in(
+    start: u32,
+    end: u32,
+    clobbers: &[(u32, Vec<super::super::isel::Reg>)],
+) -> Vec<super::super::isel::Reg> {
+    let mut out = Vec::new();
+    for (pos, regs) in clobbers {
+        if start <= *pos && *pos <= end {
+            for &r in regs {
+                if !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out
+}

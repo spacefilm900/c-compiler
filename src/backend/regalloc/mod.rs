@@ -16,10 +16,16 @@
 //! ([`linear`], Poletto and Sarkar, "Linear Scan Register Allocation",
 //! 1999) over the live intervals of [`liveness`].
 //!
-//! Homes are only the callee-saved registers `%rbx` and `%r12` to `%r15`
-//! (psABI 3.2.1, figure 3.4), which no instruction pattern uses and every
-//! function called preserves, so nothing needs saving around a call; the
-//! prologue saves those a function uses and the epilogue restores them.
+//! Homes at milestone M8 were only the callee-saved registers `%rbx` and
+//! `%r12` to `%r15` (psABI 3.2.1, figure 3.4). Milestone M10 also gives
+//! a home in the caller-saved `%rdi`, `%rsi`, `%r8` or `%r9` to a value
+//! whose interval does not cross a call and does not overlap an
+//! instruction-selection pattern that writes that register. `%rax`,
+//! `%rcx`, `%rdx`, `%r10` and `%r11` stay scratches. A value live across
+//! a call still prefers a callee-saved register, which the prologue
+//! saves and the epilogue restores; caller-saved homes need no prologue
+//! save. Instruction patterns that write a leaf home are recorded in
+//! [`liveness::leaf_clobbers`].
 //! Inline `asm` that clobbers one already saves it around itself
 //! ([`super::intrin`]). The values that may have a home are integers of 1,
 //! 8, 16, 32 or 64 bits, pointers, `float` and `double` (moved to and from
@@ -35,11 +41,19 @@ pub mod liveness;
 
 use super::bir::*;
 use super::frame::MAX_ALIGN;
-use super::isel::Reg;
+use super::isel::{Reg, ARG_REGS};
 use super::opt::mem2reg::calls_setjmp;
 
-/// The registers values may live in, in the order they are handed out.
+/// Callee-saved registers values may live in, in the order they are
+/// handed out and saved in the prologue.
 pub const POOL: [Reg; 5] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+
+/// Caller-saved registers that may be homes of values not live across a
+/// call, in the order they are preferred (so a later crossing value still
+/// has the callee-saved set free). Instruction selection does not use
+/// these as standing scratches; a few patterns write them, listed in
+/// [`liveness::leaf_clobbers`].
+pub const LEAF: [Reg; 4] = [Reg::Di, Reg::Si, Reg::R8, Reg::R9];
 
 /// Where values live, for one function.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,7 +119,56 @@ pub fn allocate(func: &Function) -> Alloc {
         }
     }
     let intervals = liveness::intervals(func, &candidate);
-    linear::scan(n, intervals, &POOL)
+    let clobbers = liveness::leaf_clobbers(func);
+    let incoming = incoming_args(func);
+    let work = intervals
+        .into_iter()
+        .map(|iv| {
+            let mut blocked = liveness::clobbered_in(iv.start, iv.end, &clobbers);
+            // At entry the first integer and pointer arguments already sit
+            // in ARG_REGS. A different value whose interval covers
+            // position 0 must not take one of those registers as a home,
+            // or the copy into the home would overwrite a parameter that
+            // has not yet been moved (tests/backend/m1_pointers.c, `six`).
+            if iv.start == 0 {
+                for (preg, preg_r) in &incoming {
+                    if *preg != iv.reg && !blocked.contains(preg_r) {
+                        blocked.push(*preg_r);
+                    }
+                }
+            }
+            let mut allow = Vec::new();
+            if !liveness::covers_call(iv.start, iv.end, &clobbers) {
+                allow.extend(LEAF.iter().copied().filter(|r| !blocked.contains(r)));
+            }
+            allow.extend(POOL.iter().copied());
+            (iv, allow)
+        })
+        .collect();
+    linear::scan_in(n, work, &POOL)
+}
+
+/// The integer and pointer arguments that arrive in registers, in psABI
+/// order, each with the register it occupies at entry.
+fn incoming_args(func: &Function) -> Vec<(VReg, Reg)> {
+    let mut out = Vec::new();
+    let mut next = 0usize;
+    for p in &func.params {
+        if p.ty.is_float() {
+            continue;
+        }
+        if matches!(p.ty, Ty::Int(128)) {
+            next += 2;
+            continue;
+        }
+        if next < ARG_REGS.len() && fits_register(&p.ty) {
+            out.push((p.reg, ARG_REGS[next]));
+            next += 1;
+        } else if next < ARG_REGS.len() {
+            next += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

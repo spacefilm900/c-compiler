@@ -5,7 +5,7 @@ use super::super::isel::Reg;
 use super::super::reader::read_module;
 use super::linear::scan;
 use super::liveness::{intervals, Interval};
-use super::{allocate, POOL};
+use super::{allocate, LEAF, POOL};
 
 const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
 
@@ -133,4 +133,66 @@ fn an_sret_pointer_stays_live_through_ret_void() {
         "the load must not reuse the sret pointer's register"
     );
     assert!(a.home[0].is_some() && a.home[1].is_some(), "{:?}", a.home);
+}
+
+#[test]
+fn values_not_live_across_a_call_use_caller_saved_homes() {
+    let f =
+        func("define i32 @f(i32 %a, i32 %b) {\nentry:\n  %s = add i32 %a, %b\n  ret i32 %s\n}\n");
+    let a = allocate(&f);
+    assert!(a.home.iter().all(Option::is_some), "{:?}", a.home);
+    assert!(a.used.is_empty(), "no callee-saved prologue save: {a:?}");
+    assert!(
+        a.home.iter().flatten().all(|r| LEAF.contains(r)),
+        "homes {:?}",
+        a.home
+    );
+}
+
+#[test]
+fn a_value_live_across_a_call_stays_in_a_callee_saved_register() {
+    let f = func(
+        "declare i32 @h(i32)\n         define i32 @g(i32 %a) {\nentry:\n  %x = add i32 %a, 1\n           %r = call i32 @h(i32 %x)\n  %y = add i32 %r, %a\n  ret i32 %y\n}\n",
+    );
+    let a = allocate(&f);
+    // %a is the first parameter, live through the call to the last add.
+    assert!(a.home[0].is_some(), "{:?}", a.home);
+    assert!(
+        POOL.contains(&a.home[0].unwrap()),
+        "%a got {:?}, wanted a callee-saved home",
+        a.home[0]
+    );
+    assert!(a.used.contains(&a.home[0].unwrap()));
+}
+
+#[test]
+fn six_arguments_do_not_steal_each_others_incoming_registers() {
+    // The six integer arguments arrive in %rdi, %rsi, %rdx, %rcx, %r8,
+    // %r9. A home of one must not be another's incoming register, or
+    // the copy at entry overwrites a parameter still sitting there.
+    let f = func(
+        "define i64 @six(i8 %a, i16 %b, i32 %c, i64 %d, i8 %e, i16 %f) {\nentry:\n  \
+         %a64 = sext i8 %a to i64\n  %b64 = sext i16 %b to i64\n  %c64 = sext i32 %c to i64\n  \
+         %e64 = zext i8 %e to i64\n  %f64 = zext i16 %f to i64\n  \
+         %t1 = mul i64 %a64, 100000\n  %t2 = mul i64 %b64, 1000\n  %t3 = mul i64 %c64, 100\n  \
+         %t4 = mul i64 %d, 10\n  %s1 = add i64 %t1, %t2\n  %s2 = add i64 %t3, %t4\n  \
+         %s3 = add i64 %e64, %f64\n  %s4 = add i64 %s1, %s2\n  %r = add i64 %s4, %s3\n  ret i64 %r\n}\n",
+    );
+    let a = allocate(&f);
+    // %a and %e are vregs 0 and 4, incoming %rdi and %r8; %b and %f are
+    // 1 and 5, incoming %rsi and %r9. Neither pair may share a home with
+    // the other's incoming register if both are live at entry.
+    let incoming = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
+    for i in 0..6 {
+        if let Some(home) = a.home[i] {
+            for j in 0..6 {
+                if i != j && incoming[j] == home {
+                    panic!(
+                        "param {i} home {home:?} is param {j}\'s incoming {:?}",
+                        incoming[j]
+                    );
+                }
+            }
+        }
+    }
 }
