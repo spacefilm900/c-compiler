@@ -374,3 +374,33 @@ fn a_spilled_interval_may_get_a_register_once_one_is_free() {
     );
     assert!(a.home.iter().flatten().count() >= 8, "homes {:?}", a.home);
 }
+
+#[test]
+fn i128_icmp_does_not_clobber_a_live_flag() {
+    // wcmp writes %r8 and %r9. An i1 defined before an i128 icmp and
+    // used after it must not live in either, or the flag is lost
+    // (tests/gnu/both/04_builtins_overflow.c, 0 * LONG_MIN).
+    let f = func(
+        "define i32 @f(i128 %a, i128 %b, i128 %c) {\nentry:\n           %z = icmp eq i128 %a, 0\n  %t = icmp ugt i128 %b, %c\n           %r = and i1 %z, %t\n  %e = zext i1 %r to i32\n  ret i32 %e\n}\n",
+    );
+    let a = allocate(&f);
+    let mut flags = Vec::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if matches!(inst.op, Op::ICmp { .. }) {
+                if let Some(d) = inst.def {
+                    flags.push(d.0 as usize);
+                }
+            }
+        }
+    }
+    assert_eq!(flags.len(), 2, "two icmps");
+    // The first flag is live across the second icmp.
+    if let Some(home) = a.home[flags[0]] {
+        assert!(
+            home != Reg::R8 && home != Reg::R9,
+            "flag in {home:?} would be overwritten by the i128 icmp, homes={:?}",
+            a.home
+        );
+    }
+}

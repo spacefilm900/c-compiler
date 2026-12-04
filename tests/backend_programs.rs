@@ -315,6 +315,11 @@ fn m10_registers() {
 }
 
 #[test]
+fn m10_overflow() {
+    check_units_with(&["m10_overflow.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m1_arith() {
     check_program("m1_arith.c");
 }

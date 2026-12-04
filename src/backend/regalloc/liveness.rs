@@ -416,6 +416,8 @@ fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
         }
         Op::Select { .. } => Vec::new(),
         Op::Bin { ty, .. } if i128(ty) || fp(ty) => vec![Reg::R8, Reg::R9, Reg::Di, Reg::Si],
+        // wcmp loads the second operand into %r8/%r9 (wide.rs).
+        Op::ICmp { ty, .. } if i128(ty) => vec![Reg::R8, Reg::R9],
         Op::FNeg { .. } | Op::FCmp { .. } => vec![Reg::Di, Reg::Si],
         Op::Cast { from, to, .. } if i128(from) || i128(to) => vec![Reg::R8, Reg::R9],
         Op::Cast { from, to, .. } if fp(from) || fp(to) => vec![Reg::Di, Reg::Si],
