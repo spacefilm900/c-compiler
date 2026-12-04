@@ -429,15 +429,18 @@ entry:
 #[test]
 fn an_fp80_select_does_not_clobber_a_live_flag() {
     // The false arm of an x86_fp80 select is loaded into %r8:%r9 before
-    // the condition is read. A flag defined before the select and used
-    // after it must not live in either.
+    // the condition is read. %a and %b stay live through the select (they
+    // are used afterwards), so the flag is under enough pressure that it
+    // could take %r8 or %r9 if those were allowed. It must not.
     let f = func(
-        "define x86_fp80 @f(x86_fp80 %x, x86_fp80 %y, i32 %a) {
+        "define x86_fp80 @f(x86_fp80 %x, x86_fp80 %y, i32 %a, i32 %b) {
 entry:
            %c = icmp eq i32 %a, 0
   %s = select i1 %c, x86_fp80 %x, x86_fp80 %y
            %e = zext i1 %c to i32
-  %t = sitofp i32 %e to x86_fp80
+  %k = add i32 %e, %a
+           %m = add i32 %k, %b
+  %t = sitofp i32 %m to x86_fp80
            %r = fadd x86_fp80 %s, %t
   ret x86_fp80 %r
 }
