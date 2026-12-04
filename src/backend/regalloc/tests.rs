@@ -424,3 +424,37 @@ fn byval_does_not_steal_a_later_incoming_register() {
         a.home
     );
 }
+
+#[test]
+fn a_call_result_does_not_share_a_register_with_a_value_live_across_the_call() {
+    // %v is a phi of an incoming argument, so coalescing wants to give
+    // it %n's %rdi; %u is an unused call result that also prefers a
+    // leaf home. They overlap at the call and must not share a register,
+    // or the restore after the call would be skipped (keep == %rdi) and
+    // `ret %v` would return %u (hosted/08_threads.c, worker).
+    let f = func(
+        "declare i32 @g()\n\
+         define i32 @f(i32 %n) {\nentry:\n  %c = icmp ne i32 %n, 0\n  \
+         br i1 %c, label %nz, label %z\n\
+         z:\n  br label %join\n\
+         nz:\n  br label %join\n\
+         join:\n  %v = phi i32 [ 0, %z ], [ %n, %nz ]\n  %u = call i32 @g()\n  ret i32 %v\n}\n",
+    );
+    let a = allocate(&f);
+    let candidate: Vec<bool> = f.vreg_types.iter().map(super::fits_register).collect();
+    let list = intervals(&f, &candidate);
+    let calls = super::liveness::call_positions(&f);
+    assert_eq!(calls.len(), 1);
+    let pos = calls[0];
+    let at_call: Vec<Reg> = list
+        .iter()
+        .filter(|iv| iv.start <= pos && iv.end >= pos)
+        .filter_map(|iv| a.home(iv.reg))
+        .collect();
+    for (i, r) in at_call.iter().enumerate() {
+        assert!(
+            !at_call[i + 1..].contains(r),
+            "a value live across the call shares a home with the result, homes={at_call:?}"
+        );
+    }
+}

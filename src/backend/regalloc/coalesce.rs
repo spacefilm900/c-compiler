@@ -221,9 +221,10 @@ fn copy_pairs(func: &Function) -> Vec<(VReg, VReg)> {
     out
 }
 
-/// Positions of an identity-cast copy, which should not count as
-/// interference for that pair. Phi copies are handled by not marking the
-/// dest live at the predecessor bottom.
+/// Positions where a definition meets one of its sources. Those two may
+/// share a register there (a two-address increment, an identity cast).
+/// Phi copies are handled by not marking the dest live at the
+/// predecessor bottom.
 fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
     // (vreg_a, vreg_b, pos) with a < b
     let mut out = HashSet::new();
@@ -231,39 +232,27 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
         let (a, b) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
         out.insert((a, b, pos));
     };
-    let nb = func.blocks.len();
-    let mut top = vec![0u32; nb];
-    let mut bottom = vec![0u32; nb];
     let mut pos = 1u32;
-    for (b, block) in func.blocks.iter().enumerate() {
-        top[b] = pos;
+    for block in &func.blocks {
         pos += 1;
         for inst in &block.insts {
             if matches!(inst.op, Op::Phi { .. }) {
                 continue;
             }
-            if let (
-                Op::Cast {
-                    op, from, a, to, ..
-                },
-                Some(def),
-            ) = (&inst.op, inst.def)
-            {
-                if is_identity_cast(op, from, to) {
-                    if let Val::Reg(v) = a {
+            if let Some(def) = inst.def {
+                for val in op_uses(&inst.op) {
+                    if let Val::Reg(v) = val {
                         key(def, *v, pos);
                     }
                 }
             }
             pos += 1;
         }
-        bottom[b] = pos;
         pos += 1;
     }
     // Phi copies are not excluded: the dest is not marked live at the
     // predecessor bottom, so a simple loop phi and its increment do not
     // meet, but two sources copied on the same edge still do (rotate3).
-    let _ = (top, bottom);
     out
 }
 
@@ -290,10 +279,13 @@ fn interfere(
 }
 
 /// Positions at which each virtual register must keep its value, for
-/// coalescing: uses and values live through an instruction, but not the
-/// instruction that defines it. Two ranges that meet at a two-address
-/// instruction (`%j = add %i, 1` whose result is later copied to `%i`)
-/// therefore do not interfere there.
+/// coalescing: uses, values live through an instruction, and the
+/// instruction that defines it. A def and its own sources are excluded
+/// at that position ([`copy_positions`]), so two ranges that meet at a
+/// two-address instruction (`%j = add %i, 1` whose result is later
+/// copied to `%i`) still do not interfere there. An unused call result
+/// has no uses, but must still interfere at the call with values live
+/// across it.
 fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> {
     let mut live = vec![HashSet::new(); n];
     if n == 0 || func.blocks.is_empty() {
@@ -425,11 +417,15 @@ fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> {
         for val in term_uses(&block.term) {
             if let Some(r) = index(val) {
                 mark(&mut live, r, bottom[b]);
+                // Used at the terminator, so live at earlier instructions
+                // in this block (a phi returned after a call).
+                current.insert(r.0);
             }
         }
         if matches!(block.term, Term::Ret(None)) {
             if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
                 mark(&mut live, param.reg, bottom[b]);
+                current.insert(param.reg.0);
             }
         }
         let mut inst_pos = Vec::new();
@@ -442,6 +438,10 @@ fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> {
         }
         for (p, inst) in inst_pos.into_iter().rev() {
             if let Some(d) = inst.def {
+                // The def occupies its register at this position, so it
+                // interferes with other values live here (an unused call
+                // result would otherwise have an empty live set).
+                mark(&mut live, d, p);
                 current.remove(&d.0);
             }
             for val in op_uses(&inst.op) {

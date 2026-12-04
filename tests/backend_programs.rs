@@ -330,6 +330,11 @@ fn m10_byval_setup() {
 }
 
 #[test]
+fn m10_call_result() {
+    check_units_with(&["m10_call_result.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m1_arith() {
     check_program("m1_arith.c");
 }
