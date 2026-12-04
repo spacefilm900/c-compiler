@@ -202,7 +202,9 @@ The baseline output for the same function stores both arguments to the stack, re
 - Allocation is Poletto and Sarkar's linear scan over `%rbx` and `%r12`-`%r15` only, one interval per value. Because no instruction pattern uses those registers and every callee preserves them, a call needs no saves. `%rax`, `%rcx`, `%rdx` and the argument registers stay scratch, so a spilled value or an unpromoted one works as at `-O0`. A `float` or `double` lives in a general register and moves to `%xmm` with `movd`/`movq` when used.
 - A `phi` with a register is written on the edge, after the branch, as one parallel move (`%rax` breaks cycles). Writing it at the end of the predecessor loses a value the other successor still needs (the lost-copy problem, gcc torture `ieee/20001122-1.c`).
 - A variable that would need a `phi` in a block an `indirectbr` can reach stays in memory. Without this rule, Lua's computed-goto interpreter loop was six times slower at `-O1` than at `-O0`.
-- Not done: spilling around calls with caller-saved registers, live-range splitting, coalescing, and register-to-register moves that skip identity copies. Allocating more registers (the caller-saved ones) is the obvious next step if speed matters.
+- Not done in M8: spilling around calls with caller-saved registers, live-range splitting, coalescing, and register-to-register moves that skip identity copies. Allocating more registers (the caller-saved ones) is the obvious next step if speed matters.
+
+**M10 (approved 2026-12-04).** Fuller allocation at `-O1` only; `-O0` stays the spill-everything baseline and its assembly must stay byte-identical. The allocator may use every usable general register, including the caller-saved ones (`%rax`, `%rcx`, `%rdx`, `%rsi`, `%rdi`, `%r8`–`%r11`): either for intervals that do not cross a call, or with a save and restore around each call that would clobber them. Callee-saved registers stay preferred for values that are live across a call. Fixed-register constraints are respected (argument and return registers, `div`/`shift`/`rep`, varargs `%al`). Copy coalescing covers phi and edge copies and argument and return moves. Live-range splitting is used instead of a whole-interval spill where it is cheap (for example around calls or at loop boundaries). Algorithms: Poletto and Sarkar (1999) remains the scan; Traub, Holloway and Smith (1998, second-chance binpacking) and Wimmer and Franz (2010, SSA linear scan) may be used for splitting and for working with SSA intervals. Floats in `%xmm` stay out of scope.
 
 ## 12. Assembler syntax, linking and the driver flag
 
@@ -246,8 +248,9 @@ Each milestone is one or two pull requests into the step 18 branch, with CI and 
 | M7 | Constant folding and dead-code removal | All gates of M5 and M6 still pass at `-O1`; the constant-folding fuzz test passes; generated code is measurably smaller on the harness. |
 | M8 | Keeping values in registers | Register promotion plus linear scan: all earlier gates pass at `-O1`; on a fixed benchmark set chosen at M7 (the longest-running harness and torture programs plus a few Csmith programs), programs run at least twice as fast as the spill-everything build. Speed against LLVM `-O0` and `-O2` is reported, not gated. |
 | M9 | Big programs (stretch) | Lua's test suite passes; SQLite's tests in `run_sqlite.py` pass; DOOM's demos give the same frame hashes. Then a STATUS.md summary and the owner's decision on what happens next. |
+| M10 | Fuller register allocation | At `-O1` only (`-O0` output stays byte-identical to M9): allocate across all usable general registers, including the caller-saved ones (`%rax`, `%rcx`, `%rdx`, `%rsi`, `%rdi`, `%r8`–`%r11`), with correct save/restore around calls; prefer callee-saved registers for values live across a call; respect fixed-register constraints (argument and return registers, `div`/`shift`/`rep`, varargs `%al`); copy coalescing; live-range splitting where it is cheap. Floats in `%xmm` stay later. All earlier gates still pass at `-O0` and `-O1` (harness, torture, Csmith CI and a 1,000-seed campaign at own `-O1`, `abi_fuzz` at `-O1`, `constfold_fuzz`, Lua, SQLite and DOOM at own `-O1`). Speed against LLVM `-O0` and `-O2` is reported again (`tools/own_big_bench.py`). The owner approved this milestone on 2026-12-04, after M9. |
 
-Order matters: the baseline (M1 to M6) is finished before the speed-ups (M7, M8), so each speed-up is measured against a back end that is already correct.
+Order matters: the baseline (M1 to M6) is finished before the speed-ups (M7, M8, M10), so each speed-up is measured against a back end that is already correct. M9 measured the big programs after M8; M10 then improves the allocator.
 
 ## 15. Decisions (approved by the owner on 2026-11-29)
 
@@ -259,7 +262,7 @@ The owner approved all seven recommendations on 2026-11-29.
 4. **Linker driver: the system `cc`** (normally GCC), overridable with `$HCC_CC`, used as a black-box assembler and linker driver, so the own-back-end path needs no LLVM.
 5. **Processors: baseline x86-64 only** (SSE2). No `popcnt`, `lzcnt`, SSE3 or SSE4 instructions. hcc's IR names no processor model, so the LLVM path also targets baseline x86-64.
 6. **CI.** The `own-backend` job is allowed to fail until M6 is reached, then becomes required on the step 18 branch only. It does not run on `main` unless the back end is later merged there.
-7. **Where it ends.** After M9 the results are reported and the owner decides whether the back end is merged into `main` as an experimental, off-by-default option, stays on its branch, or is archived. It does not become a default without a separate decision, as PLAN.md says.
+7. **Where it ends.** After M9 the results were reported and, on 2026-12-04, the owner approved a further milestone (M10, fuller register allocation) rather than merging, parking or archiving the back end then. After M10 the results are reported again and the owner decides whether the back end is merged into `main` as an experimental, off-by-default option, stays on its branch, or is archived. It does not become a default without a separate decision, as PLAN.md says.
 
 ## 16. Risks
 
@@ -285,7 +288,7 @@ Allowed for step 18 (approved by the owner on 2026-11-29, section 15, decision 3
 - System V gABI (ELF format) and Ulrich Drepper, "ELF Handling For Thread-Local Storage".
 - The GNU assembler (`as`) manual, for AT&T syntax and directives.
 - The LLVM Language Reference (to read hcc's IR) and C11 (N1570).
-- Published algorithm papers: Poletto and Sarkar (1999), linear scan register allocation; Cytron, Ferrante, Rosen, Wegman and Zadeck (1991), SSA construction; Cooper, Harvey and Kennedy (2001), dominators.
+- Published algorithm papers: Poletto and Sarkar (1999), linear scan register allocation; Traub, Holloway and Smith (1998), second-chance binpacking; Wimmer and Franz (2010), linear scan on SSA; Cytron, Ferrante, Rosen, Wegman and Zadeck (1991), SSA construction; Cooper, Harvey and Kennedy (2001), dominators.
 
 Not allowed: the source of LLVM (including its back ends), Clang, GCC, any other compiler or assembler, or C library; compiler code generated by ChatGPT or another AI assistant. Clang, GCC, `as` and `ld` are used only as black-box tools and oracles.
 
