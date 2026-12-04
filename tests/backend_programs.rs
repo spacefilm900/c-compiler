@@ -336,7 +336,11 @@ fn m10_call_result() {
 
 #[test]
 fn m10_i128_setup() {
-    check_units_with(&["m10_i128_setup_def.c", "m10_i128_setup_use.c"], "gnu11", &[]);
+    check_units_with(
+        &["m10_i128_setup_def.c", "m10_i128_setup_use.c"],
+        "gnu11",
+        &[],
+    );
 }
 
 #[test]
