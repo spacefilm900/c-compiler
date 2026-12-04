@@ -446,11 +446,62 @@ impl Gen<'_> {
     /// using a scratch to break a cycle. Otherwise they run in argument
     /// order, so `-O0` (and `-O1` when no leaf home sits in an argument
     /// register) keeps its previous instruction sequence.
+    /// Evict argument values whose homes are destinations of an earlier
+    /// integer argument. An `i128` occupies two registers, which
+    /// [`arg_moves_conflict`] did not consider, so a later integer living
+    /// in `%r8` was overwritten when the pair was loaded into `%rcx:%r8`.
+    fn evac_clobbered_arg_homes(
+        &mut self,
+        args: &[(Ty, ArgAttrs, Val)],
+        places: &[Place],
+    ) -> Result<(), String> {
+        let mut steps: Vec<(Vec<Reg>, Val)> = Vec::new();
+        for ((_, _, val), place) in args.iter().zip(places) {
+            let dests = match *place {
+                Place::Reg(r) => vec![r],
+                Place::Pair(lo, hi) => vec![lo, hi],
+                _ => continue,
+            };
+            steps.push((dests, val.clone()));
+        }
+        let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
+        for i in 0..steps.len() {
+            for &dest in &steps[i].0 {
+                for (_, val) in &steps[i + 1..] {
+                    let Val::Reg(v) = val else { continue };
+                    if self.home(*v) != Some(dest) || self.evac.contains_key(v) {
+                        continue;
+                    }
+                    let at = self
+                        .frame
+                        .leaf_saved
+                        .iter()
+                        .find(|(reg, _)| *reg == dest)
+                        .map(|(_, at)| *at)
+                        .ok_or_else(|| {
+                            "internal error: a setup scratch has no evac slot".to_string()
+                        })?;
+                    pending.push((*v, dest, at));
+                }
+            }
+        }
+        let mut stored: Vec<Reg> = Vec::new();
+        for (v, r, at) in pending {
+            if !stored.contains(&r) && !self.evac.values().any(|&s| s == at) {
+                self.ins(&format!("movq {}, {at}(%rbp)", r.name(8)));
+                stored.push(r);
+            }
+            self.evac.insert(v, at);
+        }
+        Ok(())
+    }
+
     fn setup_gp_args(
         &mut self,
         args: &[(Ty, ArgAttrs, Val)],
         places: &[Place],
     ) -> Result<(), String> {
+        self.evac_clobbered_arg_homes(args, places)?;
         let mut moves: Vec<(Reg, Ty, Val, ArgAttrs)> = Vec::new();
         for ((ty, attrs, val), place) in args.iter().zip(places) {
             if let Place::Reg(reg) = *place {
