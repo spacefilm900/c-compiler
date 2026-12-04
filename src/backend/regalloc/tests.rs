@@ -3,9 +3,11 @@
 use super::super::bir::*;
 use super::super::isel::Reg;
 use super::super::reader::read_module;
+use std::collections::HashSet;
+
 use super::linear::scan;
 use super::liveness::{intervals, Interval};
-use super::{allocate, POOL};
+use super::{allocate, allocate_with, split, Alloc, CALLER, LEAF, POOL, TEMP};
 
 const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
 
@@ -79,9 +81,85 @@ fn intervals_cover_loops_and_phi_copies() {
     let a = allocate(&f);
     let homes: Vec<_> = (0..4).map(|r| a.home[r]).collect();
     assert!(homes.iter().all(Option::is_some), "{homes:?}");
-    // %i and %j overlap at the end of %body (the edge copy), so they
-    // have different registers.
-    assert_ne!(a.home[1], a.home[2]);
+    // %i and %j meet only at the back-edge copy, so they share a
+    // register and the copy is a no-op.
+    assert_eq!(a.home[1], a.home[2], "phi and increment should coalesce");
+}
+
+#[test]
+fn a_call_argument_prefers_its_abi_register() {
+    // %y is the second argument of the call, so it should live in %rsi
+    // and the argument move can be dropped. Without the hint it would
+    // take the first free leaf home, %rdi.
+    let f = func(
+        "declare i32 @g(i32, i32)
+         define i32 @f(i32 %x) {
+entry:
+  %y = add i32 %x, 1
+           %r = call i32 @g(i32 0, i32 %y)
+  ret i32 %r
+}
+",
+    );
+    let a = allocate(&f);
+    // %x is vreg 0, %y is vreg 1.
+    assert_eq!(a.home[1], Some(Reg::Si), "homes {:?}", a.home);
+}
+
+#[test]
+fn an_identity_cast_shares_its_sources_register() {
+    let f = func(
+        "define i64 @f(i64 %x) {
+entry:
+  %p = inttoptr i64 %x to ptr
+           %y = ptrtoint ptr %p to i64
+  ret i64 %y
+}
+",
+    );
+    let a = allocate(&f);
+    assert!(
+        a.home[0].is_some() && a.home[1].is_some() && a.home[2].is_some(),
+        "{:?}",
+        a.home
+    );
+    assert_eq!(a.home[0], a.home[1], "inttoptr {:?}", a.home);
+    assert_eq!(a.home[1], a.home[2], "ptrtoint {:?}", a.home);
+}
+
+#[test]
+fn rotating_phis_keep_distinct_registers() {
+    // x = y; y = z; z = t (= x+y+z) on a back edge: each old value is
+    // still needed for another copy, so they must not share a register.
+    let f = func(
+        "define i32 @f(i32 %n) {\nentry:\n  br label %h\n         h:\n  %x = phi i32 [ 0, %entry ], [ %y, %b ]\n           %y = phi i32 [ 1, %entry ], [ %z, %b ]\n           %z = phi i32 [ 1, %entry ], [ %t, %b ]\n           %c = icmp eq i32 %n, 0\n  br i1 %c, label %d, label %b\n         b:\n  %s = add i32 %x, %y\n  %t = add i32 %s, %z\n  br label %h\n         d:\n  %r = add i32 %x, %y\n  %q = add i32 %r, %z\n  ret i32 %q\n}\n",
+    );
+    let a = allocate(&f);
+    // The three phis are used together in %d, so each has a home and
+    // the three homes are different.
+    let get = |name: u32| a.home[name as usize];
+    let mut phis = Vec::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if matches!(inst.op, Op::Phi { .. }) {
+                if let Some(d) = inst.def {
+                    phis.push(d.0);
+                }
+            }
+        }
+    }
+    assert_eq!(phis.len(), 3, "three phis");
+    let h0 = get(phis[0]);
+    let h1 = get(phis[1]);
+    let h2 = get(phis[2]);
+    assert!(
+        h0.is_some() && h1.is_some() && h2.is_some(),
+        "homes {:?}",
+        a.home
+    );
+    assert_ne!(h0, h1, "x and y {:?}", a.home);
+    assert_ne!(h1, h2, "y and z {:?}", a.home);
+    assert_ne!(h0, h2, "x and z {:?}", a.home);
 }
 
 #[test]
@@ -133,4 +211,369 @@ fn an_sret_pointer_stays_live_through_ret_void() {
         "the load must not reuse the sret pointer's register"
     );
     assert!(a.home[0].is_some() && a.home[1].is_some(), "{:?}", a.home);
+}
+
+#[test]
+fn values_not_live_across_a_call_use_caller_saved_homes() {
+    let f =
+        func("define i32 @f(i32 %a, i32 %b) {\nentry:\n  %s = add i32 %a, %b\n  ret i32 %s\n}\n");
+    let a = allocate(&f);
+    assert!(a.home.iter().all(Option::is_some), "{:?}", a.home);
+    assert!(a.used.is_empty(), "no callee-saved prologue save: {a:?}");
+    assert!(
+        a.home.iter().flatten().all(|r| LEAF.contains(r)),
+        "homes {:?}",
+        a.home
+    );
+}
+
+#[test]
+fn a_value_live_across_a_call_stays_in_a_callee_saved_register() {
+    let f = func(
+        "declare i32 @h(i32)\n         define i32 @g(i32 %a) {\nentry:\n  %x = add i32 %a, 1\n           %r = call i32 @h(i32 %x)\n  %y = add i32 %r, %a\n  ret i32 %y\n}\n",
+    );
+    let a = allocate(&f);
+    // %a is the first parameter, live through the call to the last add.
+    assert!(a.home[0].is_some(), "{:?}", a.home);
+    assert!(
+        POOL.contains(&a.home[0].unwrap()),
+        "%a got {:?}, wanted a callee-saved home",
+        a.home[0]
+    );
+    assert!(a.used.contains(&a.home[0].unwrap()));
+}
+
+#[test]
+fn six_arguments_do_not_steal_each_others_incoming_registers() {
+    // The six integer arguments arrive in %rdi, %rsi, %rdx, %rcx, %r8,
+    // %r9. A home of one must not be another's incoming register, or
+    // the copy at entry overwrites a parameter still sitting there.
+    let f = func(
+        "define i64 @six(i8 %a, i16 %b, i32 %c, i64 %d, i8 %e, i16 %f) {\nentry:\n  \
+         %a64 = sext i8 %a to i64\n  %b64 = sext i16 %b to i64\n  %c64 = sext i32 %c to i64\n  \
+         %e64 = zext i8 %e to i64\n  %f64 = zext i16 %f to i64\n  \
+         %t1 = mul i64 %a64, 100000\n  %t2 = mul i64 %b64, 1000\n  %t3 = mul i64 %c64, 100\n  \
+         %t4 = mul i64 %d, 10\n  %s1 = add i64 %t1, %t2\n  %s2 = add i64 %t3, %t4\n  \
+         %s3 = add i64 %e64, %f64\n  %s4 = add i64 %s1, %s2\n  %r = add i64 %s4, %s3\n  ret i64 %r\n}\n",
+    );
+    let a = allocate(&f);
+    // %a and %e are vregs 0 and 4, incoming %rdi and %r8; %b and %f are
+    // 1 and 5, incoming %rsi and %r9. Neither pair may share a home with
+    // the other's incoming register if both are live at entry.
+    let incoming = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
+    for (i, home) in a.home.iter().take(6).copied().enumerate() {
+        if let Some(home) = home {
+            if let Some(j) = incoming.iter().position(|&r| r == home) {
+                if i != j {
+                    panic!(
+                        "param {i} home {home:?} is param {j}'s incoming {:?}",
+                        incoming[j]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn values_live_across_a_call_may_use_leaf_homes_once_csrs_are_full() {
+    // Eight values defined before a call and used after it: five fill the
+    // callee-saved set, the rest may live in a leaf home and be saved
+    // around the call.
+    let f = func(
+        "declare i64 @id(i64)\n         define i64 @f(i64 %n) {\nentry:\n           %a = add i64 %n, 1\n  %b = add i64 %n, 2\n  %c = add i64 %n, 3\n           %d = add i64 %n, 4\n  %e = add i64 %n, 5\n  %f = add i64 %n, 6\n           %g = add i64 %n, 7\n  %h = add i64 %n, 8\n           %t = call i64 @id(i64 %a)\n           %s1 = add i64 %a, %b\n  %s2 = add i64 %c, %d\n  %s3 = add i64 %e, %f\n           %s4 = add i64 %g, %h\n  %s5 = add i64 %s1, %s2\n  %s6 = add i64 %s3, %s4\n           %r = add i64 %s5, %s6\n  %out = add i64 %r, %t\n  ret i64 %out\n}\n",
+    );
+    let a = allocate(&f);
+    // %n is vreg 0; %a..%h are 1..8.
+    let crossing: Vec<_> = (1..=8).filter_map(|i| a.home[i]).collect();
+    assert_eq!(
+        crossing.len(),
+        8,
+        "all eight should have a home: {:?}",
+        a.home
+    );
+    assert_eq!(
+        a.used.len(),
+        5,
+        "all five callee-saved in use: {:?}",
+        a.used
+    );
+    let leaf: Vec<_> = crossing
+        .iter()
+        .copied()
+        .filter(|r| LEAF.contains(r))
+        .collect();
+    assert!(
+        !leaf.is_empty(),
+        "some crossing value should have a leaf home: {crossing:?}"
+    );
+    for r in &leaf {
+        assert!(
+            a.leaf_saved.contains(r),
+            "{r:?} should have a save slot, leaf_saved={:?}",
+            a.leaf_saved
+        );
+    }
+    assert_eq!(a.call_saves.len(), 1);
+    for r in &leaf {
+        assert!(
+            a.call_saves[0].contains(r),
+            "call should save {r:?}: {:?}",
+            a.call_saves
+        );
+    }
+}
+
+#[test]
+fn many_leaf_values_may_use_rax_rcx_or_rdx() {
+    // More live values than the five callee-saved and four leaf
+    // registers, and no call or branch in the way, so extras may live
+    // in %rax, %rcx or %rdx.
+    let mut body = String::from("define i64 @f(i64 %s) {\nentry:\n");
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    for (i, n) in names.iter().enumerate() {
+        body.push_str(&format!("  %{n} = add i64 %s, {}\n", i + 1));
+    }
+    body.push_str("  %t0 = add i64 %a, %b\n  %t1 = add i64 %c, %d\n  %t2 = add i64 %e, %f\n");
+    body.push_str("  %t3 = add i64 %g, %h\n  %t4 = add i64 %i, %j\n  %t5 = add i64 %k, %l\n");
+    body.push_str("  %u0 = add i64 %t0, %t1\n  %u1 = add i64 %t2, %t3\n  %u2 = add i64 %t4, %t5\n");
+    body.push_str("  %u3 = add i64 %u0, %u1\n  %r = add i64 %u2, %u3\n  ret i64 %r\n}\n");
+    let a = allocate(&func(&body));
+    let temps: Vec<_> = a
+        .home
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|r| TEMP.contains(r))
+        .collect();
+    assert!(
+        !temps.is_empty(),
+        "expected a home in %rax/%rcx/%rdx, homes={:?}",
+        a.home
+    );
+}
+
+#[test]
+fn a_spilled_interval_may_get_a_register_once_one_is_free() {
+    // After colouring and coalescing, a spilled interval whose range now
+    // has a free allowed register is given that register (second chance).
+    let mut body = String::from("define i64 @f(i64 %s) {\nentry:\n  %long = add i64 %s, 1\n");
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    for (i, n) in names.iter().enumerate() {
+        body.push_str(&format!("  %{n} = add i64 %s, {}\n", i + 2));
+    }
+    body.push_str("  %t0 = add i64 %a, %b\n  %t1 = add i64 %c, %d\n  %t2 = add i64 %e, %f\n");
+    body.push_str("  %t3 = add i64 %g, %h\n  %t4 = add i64 %i, %j\n  %t5 = add i64 %k, %l\n");
+    body.push_str("  %u0 = add i64 %t0, %t1\n  %u1 = add i64 %t2, %t3\n  %u2 = add i64 %t4, %t5\n");
+    body.push_str("  %u3 = add i64 %u0, %u1\n  %u4 = add i64 %u2, %u3\n");
+    body.push_str("  %r = add i64 %u4, %long\n  ret i64 %r\n}\n");
+    let a = allocate(&func(&body));
+    assert_eq!(a.home.len(), func(&body).vreg_types.len());
+    assert!(
+        a.holes.is_empty(),
+        "holes are not yet enabled: {:?}",
+        a.holes
+    );
+    assert!(a.home.iter().flatten().count() >= 8, "homes {:?}", a.home);
+}
+
+#[test]
+fn split_gives_a_spilled_interval_a_register_free_for_its_range() {
+    // The first colouring left vreg 1 spilled; %rbx is free for its
+    // whole range. If the pass were a no-op, this would stay spilled.
+    let mut a = Alloc {
+        home: vec![Some(Reg::R12), None],
+        used: vec![Reg::R12],
+        ..Alloc::default()
+    };
+    let intervals = vec![iv(0, 1, 4), iv(1, 2, 5)];
+    let allow_of = vec![vec![Reg::R12], vec![Reg::Bx, Reg::R12]];
+    split::split(&mut a, &intervals, &[], &[1, 4, 5], &allow_of);
+    assert_eq!(a.home[1], Some(Reg::Bx), "homes {:?}", a.home);
+    assert!(a.used.contains(&Reg::Bx), "used {:?}", a.used);
+}
+
+#[test]
+fn a_tls_phi_on_one_edge_clobbers_caller_saved_homes_at_the_terminator() {
+    // Instruction selection looks up @t at entry's terminator, even on
+    // the branch that does not take the phi, so %b must not live in a
+    // caller-saved home there.
+    let f = func(
+        "@t = thread_local global i32 1
+         define i32 @f(i32 %a, i32 %b) {
+entry:
+           %c = icmp eq i32 %a, 0
+  br i1 %c, label %yes, label %no
+         yes:
+  ret i32 %b
+         no:
+  %p = phi ptr [ @t, %entry ]
+  %v = load i32, ptr %p
+  ret i32 %v
+}
+",
+    );
+    let mut tls = HashSet::new();
+    tls.insert("t".into());
+    let a = allocate_with(&f, &tls);
+    // %b is vreg 1, live at entry's terminator.
+    if let Some(home) = a.home[1] {
+        assert!(
+            !CALLER.contains(&home),
+            "%b in {home:?} would be overwritten by __tls_get_addr, homes={:?}",
+            a.home
+        );
+    }
+}
+
+#[test]
+fn an_fp80_select_does_not_clobber_a_live_flag() {
+    // The false arm of an x86_fp80 select is loaded into %r8:%r9 before
+    // the condition is read. %a and %b stay live through the select (they
+    // are used afterwards), so the flag is under enough pressure that it
+    // could take %r8 or %r9 if those were allowed. It must not.
+    let f = func(
+        "define x86_fp80 @f(x86_fp80 %x, x86_fp80 %y, i32 %a, i32 %b) {
+entry:
+           %c = icmp eq i32 %a, 0
+  %s = select i1 %c, x86_fp80 %x, x86_fp80 %y
+           %e = zext i1 %c to i32
+  %k = add i32 %e, %a
+           %m = add i32 %k, %b
+  %t = sitofp i32 %m to x86_fp80
+           %r = fadd x86_fp80 %s, %t
+  ret x86_fp80 %r
+}
+",
+    );
+    let a = allocate(&f);
+    let mut flags = Vec::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if matches!(inst.op, Op::ICmp { .. }) {
+                if let Some(d) = inst.def {
+                    flags.push(d.0 as usize);
+                }
+            }
+        }
+    }
+    assert_eq!(flags.len(), 1, "one icmp");
+    if let Some(home) = a.home[flags[0]] {
+        assert!(
+            home != Reg::R8 && home != Reg::R9,
+            "flag in {home:?} would be overwritten by the fp80 select, homes={:?}",
+            a.home
+        );
+    }
+}
+
+#[test]
+fn an_i128_float_conversion_clobbers_caller_saved_homes() {
+    // sitofp i128 calls __floattidf after loading the integer into
+    // %rdi:%rsi. %k is live across that helper and must not keep a
+    // caller-saved home.
+    let f = func(
+        "define double @f(i64 %k, i128 %n) {
+entry:
+           %d = sitofp i128 %n to double
+  %t = add i64 %k, 1
+           %e = sitofp i64 %t to double
+  %r = fadd double %d, %e
+  ret double %r
+}
+",
+    );
+    let a = allocate(&f);
+    // %k is vreg 0.
+    if let Some(home) = a.home[0] {
+        assert!(
+            !CALLER.contains(&home),
+            "%k in {home:?} would be overwritten by __floattidf, homes={:?}",
+            a.home
+        );
+    }
+}
+
+#[test]
+fn i128_icmp_does_not_clobber_a_live_flag() {
+    // wcmp writes %r8 and %r9. An i1 defined before an i128 icmp and
+    // used after it must not live in either, or the flag is lost
+    // (tests/gnu/both/04_builtins_overflow.c, 0 * LONG_MIN).
+    let f = func(
+        "define i32 @f(i128 %a, i128 %b, i128 %c) {\nentry:\n           %z = icmp eq i128 %a, 0\n  %t = icmp ugt i128 %b, %c\n           %r = and i1 %z, %t\n  %e = zext i1 %r to i32\n  ret i32 %e\n}\n",
+    );
+    let a = allocate(&f);
+    let mut flags = Vec::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if matches!(inst.op, Op::ICmp { .. }) {
+                if let Some(d) = inst.def {
+                    flags.push(d.0 as usize);
+                }
+            }
+        }
+    }
+    assert_eq!(flags.len(), 2, "two icmps");
+    // The first flag is live across the second icmp.
+    if let Some(home) = a.home[flags[0]] {
+        assert!(
+            home != Reg::R8 && home != Reg::R9,
+            "flag in {home:?} would be overwritten by the i128 icmp, homes={:?}",
+            a.home
+        );
+    }
+}
+
+#[test]
+fn byval_does_not_steal_a_later_incoming_register() {
+    // `%e` is byval (no register); `%k` arrives in %rdi. A home for the
+    // byval pointer must not be %rdi, or the prologue overwrites %k.
+    let f = func(
+        "%E = type { [0 x i8] }\n\
+         define i32 @take(ptr byval(%E) %e, i32 %k) {\nentry:\n  \
+         %p = getelementptr [0 x i8], ptr %e, i64 0\n  %ignored = ptrtoint ptr %p to i64\n  \
+         ret i32 %k\n}\n",
+    );
+    let a = allocate(&f);
+    // %e is vreg 0, %k is vreg 1 (then %p, %ignored).
+    assert_ne!(
+        a.home[0],
+        Some(Reg::Di),
+        "%e must not sit in %k's incoming %rdi, homes={:?}",
+        a.home
+    );
+}
+
+#[test]
+fn a_call_result_does_not_share_a_register_with_a_value_live_across_the_call() {
+    // %v is a phi of an incoming argument, so coalescing wants to give
+    // it %n's %rdi; %u is an unused call result that also prefers a
+    // leaf home. They overlap at the call and must not share a register,
+    // or the restore after the call would be skipped (keep == %rdi) and
+    // `ret %v` would return %u (hosted/08_threads.c, worker).
+    let f = func(
+        "declare i32 @g()\n\
+         define i32 @f(i32 %n) {\nentry:\n  %c = icmp ne i32 %n, 0\n  \
+         br i1 %c, label %nz, label %z\n\
+         z:\n  br label %join\n\
+         nz:\n  br label %join\n\
+         join:\n  %v = phi i32 [ 0, %z ], [ %n, %nz ]\n  %u = call i32 @g()\n  ret i32 %v\n}\n",
+    );
+    let a = allocate(&f);
+    let candidate: Vec<bool> = f.vreg_types.iter().map(super::fits_register).collect();
+    let list = intervals(&f, &candidate);
+    let calls = super::liveness::call_positions(&f);
+    assert_eq!(calls.len(), 1);
+    let pos = calls[0];
+    let at_call: Vec<Reg> = list
+        .iter()
+        .filter(|iv| iv.start <= pos && iv.end >= pos)
+        .filter_map(|iv| a.home(iv.reg))
+        .collect();
+    for (i, r) in at_call.iter().enumerate() {
+        assert!(
+            !at_call[i + 1..].contains(r),
+            "a value live across the call shares a home with the result, homes={at_call:?}"
+        );
+    }
 }

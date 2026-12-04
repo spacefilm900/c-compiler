@@ -174,12 +174,49 @@ enum RetReg {
 /// saved `%rbp` and the return address.
 const INCOMING: i64 = 16;
 
+/// The integer and pointer arguments that arrive in registers, each with
+/// the register it occupies at entry. A `byval` argument (including a
+/// GNU C empty struct) uses no register, so a later integer argument
+/// keeps the next register (tests/gnu/20_zero_size_records.c).
+pub(super) fn incoming_register_args(func: &Function) -> Vec<(VReg, Reg)> {
+    let Ok(assigned) = assign(func.params.iter().map(|p| (&p.ty, &p.attrs))) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (param, place) in func.params.iter().zip(assigned.places) {
+        match place {
+            Place::Reg(r) => out.push((param.reg, r)),
+            Place::Pair(lo, hi) => {
+                out.push((param.reg, lo));
+                out.push((param.reg, hi));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn sse_move(ty: &Ty) -> &'static str {
     if *ty == Ty::F32 {
         "movss"
     } else {
         "movsd"
     }
+}
+
+/// Whether moving these arguments in order would overwrite a source still
+/// needed for a later one.
+fn arg_moves_conflict(gen: &Gen, moves: &[(Reg, Ty, Val, ArgAttrs)]) -> bool {
+    for (i, (dest, _, _, _)) in moves.iter().enumerate() {
+        for (_, _, val, _) in &moves[i + 1..] {
+            if let Val::Reg(v) = val {
+                if gen.home(*v) == Some(*dest) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 impl Gen<'_> {
@@ -217,13 +254,30 @@ impl Gen<'_> {
                 INCOMING + assigned.stack as i64,
             ));
         }
-        for (param, place) in func.params.iter().zip(assigned.places) {
+        // When a parameter has a home in an argument register, copy
+        // register incoming arguments before a byval one is written into
+        // that register. With no homes (the -O0 path), keep the original
+        // parameter order so the output stays unchanged.
+        let params: Vec<(&Param, Place)> = func.params.iter().zip(assigned.places).collect();
+        let reorder = params.iter().any(|(p, _)| self.home(p.reg).is_some());
+        let register_first = |place: &Place| matches!(place, Place::Reg(_) | Place::Pair(_, _));
+        let params: Vec<(&Param, Place)> = if reorder {
+            params
+                .iter()
+                .filter(|(_, p)| register_first(p))
+                .chain(params.iter().filter(|(_, p)| !register_first(p)))
+                .copied()
+                .collect()
+        } else {
+            params
+        };
+        for (param, place) in &params {
             if self.home(param.reg).is_some() {
-                self.param_home(param, place)?;
+                self.param_home(param, *place)?;
                 continue;
             }
             let slot = self.slot(param.reg)?;
-            match place {
+            match *place {
                 Place::Reg(reg) => {
                     let (bytes, is_bool) = width(&param.ty)?;
                     if is_bool {
@@ -385,6 +439,216 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Move integer and pointer arguments into their ABI registers.
+    ///
+    /// When a destination is the home of a value still needed as a later
+    /// source, the register moves run in parallel ([`Gen::parallel_move`]),
+    /// using a scratch to break a cycle. Otherwise they run in argument
+    /// order, so `-O0` (and `-O1` when no leaf home sits in an argument
+    /// register) keeps its previous instruction sequence.
+    /// Evict argument values whose homes are destinations of an earlier
+    /// integer argument. An `i128` occupies two registers, which
+    /// [`arg_moves_conflict`] did not consider, so a later integer living
+    /// in `%r8` was overwritten when the pair was loaded into `%rcx:%r8`.
+    fn evac_clobbered_arg_homes(
+        &mut self,
+        args: &[(Ty, ArgAttrs, Val)],
+        places: &[Place],
+    ) -> Result<(), String> {
+        let mut steps: Vec<(Vec<Reg>, Val)> = Vec::new();
+        for ((_, _, val), place) in args.iter().zip(places) {
+            let dests = match *place {
+                Place::Reg(r) => vec![r],
+                Place::Pair(lo, hi) => vec![lo, hi],
+                _ => continue,
+            };
+            steps.push((dests, val.clone()));
+        }
+        let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
+        for i in 0..steps.len() {
+            for &dest in &steps[i].0 {
+                for (_, val) in &steps[i + 1..] {
+                    let Val::Reg(v) = val else { continue };
+                    if self.home(*v) != Some(dest) || self.evac.contains_key(v) {
+                        continue;
+                    }
+                    let at = self
+                        .frame
+                        .leaf_saved
+                        .iter()
+                        .find(|(reg, _)| *reg == dest)
+                        .map(|(_, at)| *at)
+                        .ok_or_else(|| {
+                            "internal error: a setup scratch has no evac slot".to_string()
+                        })?;
+                    pending.push((*v, dest, at));
+                }
+            }
+        }
+        let mut stored: Vec<Reg> = Vec::new();
+        for (v, r, at) in pending {
+            if !stored.contains(&r) && !self.evac.values().any(|&s| s == at) {
+                self.ins(&format!("movq {}, {at}(%rbp)", r.name(8)));
+                stored.push(r);
+            }
+            self.evac.insert(v, at);
+        }
+        Ok(())
+    }
+
+    fn setup_gp_args(
+        &mut self,
+        args: &[(Ty, ArgAttrs, Val)],
+        places: &[Place],
+    ) -> Result<(), String> {
+        self.evac_clobbered_arg_homes(args, places)?;
+        let mut moves: Vec<(Reg, Ty, Val, ArgAttrs)> = Vec::new();
+        for ((ty, attrs, val), place) in args.iter().zip(places) {
+            if let Place::Reg(reg) = *place {
+                moves.push((reg, ty.clone(), val.clone(), attrs.clone()));
+            }
+        }
+        if arg_moves_conflict(self, &moves) {
+            self.parallel_move(
+                moves
+                    .iter()
+                    .map(|(reg, ty, val, _)| (*reg, ty.clone(), val.clone()))
+                    .collect(),
+            )?;
+            for (reg, ty, _, attrs) in &moves {
+                if attrs.signext || attrs.zeroext {
+                    let (bytes, is_bool) = width(ty)?;
+                    self.extend32(*reg, bytes, is_bool, attrs.signext);
+                }
+            }
+            for ((_, _, val), place) in args.iter().zip(places) {
+                if let Place::Pair(lo, hi) = *place {
+                    self.load2(val, lo, hi)?;
+                }
+            }
+            return Ok(());
+        }
+        for ((ty, attrs, val), place) in args.iter().zip(places) {
+            match *place {
+                Place::Reg(reg) => {
+                    let (bytes, is_bool) = width(ty)?;
+                    self.load(ty, val, reg)?;
+                    if attrs.signext || attrs.zeroext {
+                        self.extend32(reg, bytes, is_bool, attrs.signext);
+                    }
+                }
+                Place::Pair(lo, hi) => self.load2(val, lo, hi)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Save caller-saved homes that are live across this ABI call.
+    /// Subsequent [`Gen::load`] of those values reads the save slot, not
+    /// the register, which argument setup may overwrite. Restore after
+    /// the call, while the result is still in the ABI return registers.
+    fn save_leaf_for_call(&mut self) -> Result<Vec<(Reg, i64)>, String> {
+        let Some(regs) = self.alloc.call_saves.get(self.call_i).cloned() else {
+            if !self.alloc.leaf_saved.is_empty() {
+                return Err("internal error: an ABI call has no save list".into());
+            }
+            return Ok(Vec::new());
+        };
+        self.call_i += 1;
+        let mut slots = Vec::new();
+        self.evac.clear();
+        for &reg in &regs {
+            let at = self
+                .frame
+                .leaf_saved
+                .iter()
+                .find(|(r, _)| *r == reg)
+                .map(|(_, at)| *at)
+                .ok_or_else(|| "internal error: a leaf home has no save slot".to_string())?;
+            self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+            slots.push((reg, at));
+            for (i, _) in self.alloc.home.iter().enumerate() {
+                let v = VReg(i as u32);
+                if self.alloc.home_at(v, self.pos) == Some(reg) {
+                    self.evac.insert(v, at);
+                }
+            }
+        }
+        Ok(slots)
+    }
+
+    fn restore_leaf_for_call(&mut self, slots: &[(Reg, i64)], keep: Option<Reg>) {
+        for (reg, at) in slots {
+            if keep == Some(*reg) {
+                continue;
+            }
+            self.ins(&format!("movq {at}(%rbp), {}", reg.name(8)));
+        }
+        self.evac.clear();
+    }
+
+    /// Evict argument values that live in registers the stack or `byval`
+    /// setup will overwrite. Those values often die at the call, so they
+    /// are not in the across-call save list, but [`Gen::load`] still has
+    /// to read them when filling the ABI registers afterwards.
+    fn evac_setup_scratches(&mut self, places: &[Place]) -> Result<(), String> {
+        let mut clobbered: Vec<Reg> = Vec::new();
+        let mut add = |r: Reg| {
+            if !clobbered.contains(&r) {
+                clobbered.push(r);
+            }
+        };
+        for place in places {
+            match place {
+                Place::Memory(..) => {
+                    add(Reg::Si);
+                    add(Reg::Di);
+                    add(Reg::Cx);
+                }
+                Place::Stack(_) => add(Reg::Ax),
+                Place::Stack16(_) => {
+                    add(Reg::Ax);
+                    add(Reg::Dx);
+                }
+                Place::Xmm(_) => add(Reg::Ax),
+                _ => {}
+            }
+        }
+        if clobbered.is_empty() {
+            return Ok(());
+        }
+        let pos = self.pos;
+        let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
+        for iv in &self.alloc.intervals {
+            if iv.start < pos && iv.end >= pos {
+                if let Some(r) = self.alloc.home_at(iv.reg, pos) {
+                    if clobbered.contains(&r) && !self.evac.contains_key(&iv.reg) {
+                        let at = self
+                            .frame
+                            .leaf_saved
+                            .iter()
+                            .find(|(reg, _)| *reg == r)
+                            .map(|(_, at)| *at)
+                            .ok_or_else(|| {
+                                "internal error: a setup scratch has no evac slot".to_string()
+                            })?;
+                        pending.push((iv.reg, r, at));
+                    }
+                }
+            }
+        }
+        let mut stored: Vec<Reg> = Vec::new();
+        for (v, r, at) in pending {
+            if !stored.contains(&r) && !self.evac.values().any(|&s| s == at) {
+                self.ins(&format!("movq {}, {at}(%rbp)", r.name(8)));
+                stored.push(r);
+            }
+            self.evac.insert(v, at);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn call(
         &mut self,
@@ -412,6 +676,8 @@ impl Gen<'_> {
         }
         let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
         let places = assigned.places;
+        let leaf = self.save_leaf_for_call()?;
+        self.evac_setup_scratches(&places)?;
         let area = align_up(assigned.stack, 16);
         let realign = assigned.align > 16;
         if realign {
@@ -424,7 +690,9 @@ impl Gen<'_> {
         if realign {
             self.ins(&format!("andq $-{}, %rsp", assigned.align));
         }
-        // Stack arguments first: they use %rax, %rcx, %rdx, %rsi and %rdi.
+        // Stack arguments first. Ordinary slots use only scratches (`%rax`,
+        // `%rdx`). A `byval` copy uses `rep movsb` (`%rsi`, `%rdi`, `%rcx`).
+        // Values that lived in those registers were evicted above.
         for ((ty, attrs, val), place) in args.iter().zip(&places) {
             match *place {
                 Place::Stack(at) => {
@@ -456,20 +724,21 @@ impl Gen<'_> {
                 self.xmm(ty, val, n)?;
             }
         }
-        for ((ty, attrs, val), place) in args.iter().zip(&places) {
-            match *place {
-                Place::Reg(reg) => {
-                    let (bytes, is_bool) = width(ty)?;
-                    self.load(ty, val, reg)?;
-                    if attrs.signext || attrs.zeroext {
-                        self.extend32(reg, bytes, is_bool, attrs.signext);
-                    }
-                }
-                Place::Pair(lo, hi) => self.load2(val, lo, hi)?,
-                _ => {}
-            }
+        // An indirect target in an argument register must be moved to
+        // the scratch %r10 before those registers are filled, or the
+        // load would read a just-written argument (apply() in
+        // tests/backend/m1_pointers.c).
+        let early_target = if let Callee::Indirect(Val::Reg(v)) = callee {
+            self.home(*v)
+                .is_some_and(|r| ARG_REGS.contains(&r) || r == Reg::Ax || r == Reg::Cx)
+        } else {
+            false
+        };
+        if let (Callee::Indirect(target), true) = (callee, early_target) {
+            self.load(&Ty::Ptr, target, Reg::R10)?;
         }
-        if let Callee::Indirect(target) = callee {
+        self.setup_gp_args(args, &places)?;
+        if let (Callee::Indirect(target), false) = (callee, early_target) {
             self.load(&Ty::Ptr, target, Reg::R10)?;
         }
         if sig.is_some_and(|s| s.variadic) {
@@ -493,12 +762,16 @@ impl Gen<'_> {
         } else if area > 0 {
             self.ins(&format!("addq ${area}, %rsp"));
         }
+        let keep = def.and_then(|d| self.home(d));
         if *ret == Ty::Void {
+            self.restore_leaf_for_call(&leaf, None);
             return Ok(());
         }
         if *ret == Ty::F80 {
             // Always pop %st(0), even when the result is unused.
-            return self.fstp_def(def, ret);
+            self.fstp_def(def, ret)?;
+            self.restore_leaf_for_call(&leaf, keep);
+            return Ok(());
         }
         if is_aggregate(ret) {
             let elements = self.ret_elements(ret)?;
@@ -516,13 +789,18 @@ impl Gen<'_> {
                     self.store_mem(field)?;
                 }
             }
+            self.restore_leaf_for_call(&leaf, None);
             return Ok(());
         }
         if is_sse(ret) {
-            return self.store_xmm(def, ret, 0);
+            self.store_xmm(def, ret, 0)?;
+            self.restore_leaf_for_call(&leaf, keep);
+            return Ok(());
         }
         if is_pair(ret) {
-            return self.store_def_any(def, ret);
+            self.store_def_any(def, ret)?;
+            self.restore_leaf_for_call(&leaf, keep);
+            return Ok(());
         }
         let (bytes, is_bool) = width(ret)?;
         if is_bool || ret_attrs.zeroext || ret_attrs.signext {
@@ -534,6 +812,7 @@ impl Gen<'_> {
         if let Some(def) = def {
             self.store_def(def, Reg::Ax, bytes);
         }
+        self.restore_leaf_for_call(&leaf, keep);
         Ok(())
     }
 
@@ -627,9 +906,12 @@ impl Gen<'_> {
                     // which may define `memcpy` itself: copy inline.
                     return self.volatile_mem(base, args);
                 }
-                for ((ty, _, val), reg) in args[..3].iter().zip(ARG_REGS) {
+                let leaf = self.save_leaf_for_call()?;
+                let mem_places: Vec<Place> =
+                    ARG_REGS.iter().take(3).copied().map(Place::Reg).collect();
+                self.setup_gp_args(&args[..3], &mem_places)?;
+                for ((ty, _, _), reg) in args[..3].iter().zip(ARG_REGS) {
                     let (bytes, _) = width(ty)?;
-                    self.load(ty, val, reg)?;
                     match bytes {
                         // memset's fill byte, as an int.
                         1 => self.extend32(reg, 1, false, false),
@@ -639,6 +921,7 @@ impl Gen<'_> {
                     }
                 }
                 self.ins(&format!("call {base}@PLT"));
+                self.restore_leaf_for_call(&leaf, None);
                 Ok(())
             }
             _ => self

@@ -13,7 +13,7 @@
 //! through a label of its own whose code makes them and jumps on.
 
 use super::bir::*;
-use super::isel::{Gen, Reg};
+use super::isel::{Gen, Reg, SCRATCH};
 
 /// The register moves the phis with homes need on the edge to a block.
 pub(super) type EdgeMoves = (BlockId, Vec<(Reg, Ty, Val)>);
@@ -45,7 +45,14 @@ impl Gen<'_> {
                         .map(|(v, _)| v.clone())
                         .ok_or("a phi without a value for an edge")?;
                     match self.home(def) {
-                        Some(home) => moves.push((home, ty.clone(), val)),
+                        Some(home) => {
+                            // A coalesced incoming value already sits in
+                            // the phi's register; the move would be a no-op.
+                            let same = matches!(&val, Val::Reg(v) if self.home(*v) == Some(home));
+                            if !same {
+                                moves.push((home, ty.clone(), val));
+                            }
+                        }
                         None => copies.push((ty.clone(), val, self.frame.phi_in[&def])),
                     }
                 }
@@ -130,6 +137,7 @@ impl Gen<'_> {
         let mut rest = Vec::new();
         for (dst, ty, val) in moves {
             match val {
+                Val::Reg(v) if self.evac.contains_key(&v) => rest.push((dst, ty, val)),
                 Val::Reg(v) if self.home(v).is_some() => {
                     let src = self.home(v).expect("checked");
                     if src != dst {
@@ -151,9 +159,10 @@ impl Gen<'_> {
                 None => {
                     // Every move is in a cycle: free the first one's source.
                     let src = regs[0].1;
-                    self.ins(&format!("movq {}, %rax", src.name(8)));
+                    let tmp = SCRATCH[0];
+                    self.ins(&format!("movq {}, {}", src.name(8), tmp.name(8)));
                     for m in regs.iter_mut().filter(|(_, s)| *s == src) {
-                        m.1 = Reg::Ax;
+                        m.1 = tmp;
                     }
                 }
             }

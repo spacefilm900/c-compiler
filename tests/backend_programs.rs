@@ -310,6 +310,40 @@ fn m8_registers() {
 }
 
 #[test]
+fn m10_registers() {
+    check_units_with(&["m10_registers.c"], "gnu11", &[]);
+}
+
+#[test]
+fn m10_overflow() {
+    check_units_with(&["m10_overflow.c"], "gnu11", &[]);
+}
+
+#[test]
+fn m10_byval_incoming() {
+    check_units_with(&["m10_byval_incoming.c"], "gnu11", &[]);
+}
+
+#[test]
+fn m10_byval_setup() {
+    check_units_with(&["m10_byval_setup.c"], "gnu11", &[]);
+}
+
+#[test]
+fn m10_call_result() {
+    check_units_with(&["m10_call_result.c"], "gnu11", &[]);
+}
+
+#[test]
+fn m10_i128_setup() {
+    check_units_with(
+        &["m10_i128_setup_def.c", "m10_i128_setup_use.c"],
+        "gnu11",
+        &[],
+    );
+}
+
+#[test]
 fn m1_arith() {
     check_program("m1_arith.c");
 }
