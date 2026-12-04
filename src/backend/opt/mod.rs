@@ -6,19 +6,20 @@
 //! every pass implemented so far runs, in this order:
 //!
 //! 1. [`mem2reg`]: local variables kept in SSA values instead of stack
-//!    memory (register promotion);
-//! 2. [`constfold`]: operations on constants computed at compile time, and
-//!    branches on constants turned into jumps;
-//! 3. [`gvn`]: common-subexpression elimination and global value numbering
-//!    of pure integer and pointer operations (Alpern, Wegman and Zadeck,
-//!    POPL 1988; Click, PLDI 1995);
-//! 4. [`licm`]: loop-invariant computations moved to the preheader
-//!    (Click, PLDI 1995);
-//! 5. [`inline`]: small leaf functions copied into their callers
-//!    (Ayers, Gottlieb and Schooler, PLDI 1997);
-//! 6. [`dce`]: unused side-effect-free instructions and unreachable blocks
-//!    deleted;
-//! 7. `regalloc`: not a BIR pass, but a switch for code generation, which
+//!    memory (register promotion), in every function;
+//! 2. [`inline`], once for the whole module: small leaf functions copied
+//!    into their callers (Ayers, Gottlieb and Schooler, PLDI 1997);
+//! 3. then, on each function, up to four rounds of:
+//!    - [`constfold`]: operations on constants computed at compile time,
+//!      and branches on constants turned into jumps;
+//!    - [`gvn`]: common-subexpression elimination and global value
+//!      numbering of pure integer and pointer operations (Alpern, Wegman
+//!      and Zadeck, POPL 1988; Click, PLDI 1995);
+//!    - [`licm`]: loop-invariant computations moved to the preheader
+//!      (Click, PLDI 1995);
+//!    - [`dce`]: unused side-effect-free instructions and unreachable
+//!      blocks deleted;
+//! 4. `regalloc`: not a BIR pass, but a switch for code generation, which
 //!    then keeps values in registers chosen by linear scan
 //!    ([`super::regalloc`]) instead of a stack slot each.
 //!

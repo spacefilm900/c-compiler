@@ -7,9 +7,9 @@
 //! every legal site, and growth of each caller is bounded. The first
 //! slice inlines only leaf functions (no calls other than GNU basic
 //! `asm`), so a round does not unfold a chain. `noinline` is honoured;
-//! `alwaysinline` uses a higher size cap. Variadic functions, dynamic
-//! allocas, indirect branches, and functions whose block addresses are
-//! taken are left alone. `-O0` does not run the pass.
+//! `alwaysinline` uses a higher size cap. Variadic functions, weak
+//! definitions, any `alloca`, indirect branches, and functions whose
+//! block addresses are taken are left alone. `-O0` does not run the pass.
 
 use std::collections::{HashMap, HashSet};
 
@@ -44,13 +44,13 @@ pub fn run(module: &mut Module) -> bool {
         let caller_name = module.funcs[i].name.clone();
         let mut growth = 0usize;
         loop {
-            let site = next_site(&module.funcs[i], &caller_name, &inlinable);
-            let Some((block, inst, callee, always)) = site else {
+            // Past the growth budget only `alwaysinline` sites are
+            // considered, so an earlier one is still found.
+            let only_always = growth >= MAX_GROWTH;
+            let site = next_site(&module.funcs[i], &caller_name, &inlinable, only_always);
+            let Some((block, inst, callee, _always)) = site else {
                 break;
             };
-            if !always && growth >= MAX_GROWTH {
-                break;
-            }
             let Some(body) = module
                 .funcs
                 .iter()
@@ -106,6 +106,10 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<bool> {
     if func.is_declaration() || func.variadic {
         return None;
     }
+    // The linker may replace a weak body with a strong one elsewhere.
+    if matches!(func.linkage, Linkage::Weak | Linkage::ExternWeak) {
+        return None;
+    }
     if taken.contains(&func.name) {
         return None;
     }
@@ -146,7 +150,10 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<bool> {
 fn leaf_and_simple(op: &Op) -> bool {
     match op {
         Op::Call { callee, .. } => matches!(callee, Callee::Asm { .. }),
-        Op::Alloca { count, .. } => count.is_none(),
+        // An alloca copied out of the callee's entry block would sit in
+        // a non-entry block of the caller, which the back end treats as
+        // dynamic: inside a loop it would lower %rsp every iteration.
+        Op::Alloca { .. } => false,
         _ => !op_has_blockaddr(op),
     }
 }
@@ -171,6 +178,7 @@ fn next_site(
     caller: &Function,
     caller_name: &str,
     inlinable: &HashMap<String, bool>,
+    only_always: bool,
 ) -> Option<(BlockId, usize, String, bool)> {
     for (bi, block) in caller.blocks.iter().enumerate().rev() {
         for (ii, inst) in block.insts.iter().enumerate().rev() {
@@ -188,6 +196,9 @@ fn next_site(
             let Some(&always) = inlinable.get(name) else {
                 continue;
             };
+            if only_always && !always {
+                continue;
+            }
             if args.iter().any(|(_, attrs, _)| attrs.byval.is_some()) {
                 continue;
             }
@@ -330,6 +341,14 @@ fn inline_site(caller: &mut Function, block: BlockId, inst: usize, callee: &Func
                 continue; // already rewritten
             }
             if BlockId(bi as u32) == block {
+                // Only its phis can name the result (on a self-edge,
+                // now from the continuation); the insts before the call
+                // cannot.
+                for inst in &mut blk.insts {
+                    if matches!(inst.op, Op::Phi { .. }) {
+                        replace_op(&mut inst.op, &subst);
+                    }
+                }
                 continue;
             }
             for inst in &mut blk.insts {

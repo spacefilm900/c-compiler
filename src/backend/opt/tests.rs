@@ -620,10 +620,20 @@ fn licm_leaves_an_invariant_in_a_body_that_is_not_must_execute() {
             ..Passes::NONE
         },
     );
+    // All three adds, the invariant %x included, stay in the body; none
+    // moves to the entry block or the header.
     let body_text = text.split("body:").nth(1).unwrap();
-    assert!(body_text.contains("add i32"), "{text}");
+    assert_eq!(body_text.matches("add i32").count(), 3, "{text}");
     let entry = text.split("header:").next().unwrap();
     assert!(!entry.contains("add i32"), "{text}");
+    let header = text
+        .split("header:")
+        .nth(1)
+        .unwrap()
+        .split("body:")
+        .next()
+        .unwrap();
+    assert!(!header.contains("add i32"), "{text}");
 }
 
 #[test]
@@ -778,7 +788,8 @@ fn inlining_does_not_treat_a_caller_register_as_a_callee_one() {
     assert!(!f.contains("call i32 @sub"), "{text}");
     // The inlined subtract takes the add's result and the first
     // parameter, not the callee's second parameter in place of either.
-    assert!(f.contains("sub i32"), "{text}");
+    assert!(f.contains("%r2 = add i32 %r0, %r1"), "{text}");
+    assert!(f.contains("sub i32 %r2, %r0"), "{text}");
 }
 
 #[test]
@@ -824,4 +835,157 @@ fn licm_appends_after_existing_preheader_insts() {
     )
     .unwrap();
     super::super::verify::verify_module(&m).unwrap();
+}
+
+#[test]
+fn gvn_does_not_merge_a_ptr_select_with_an_i64_select() {
+    let body = concat!(
+        "declare void @use(ptr, i64)\n",
+        "define void @f(i1 %c) {\n",
+        "entry:\n",
+        "  %p = select i1 %c, ptr zeroinitializer, ptr zeroinitializer\n",
+        "  %i = select i1 %c, i64 zeroinitializer, i64 zeroinitializer\n",
+        "  call void @use(ptr %p, i64 %i)\n",
+        "  ret void\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            gvn: true,
+            dce: true,
+            ..Passes::NONE
+        },
+    );
+    assert_eq!(text.matches("select i1").count(), 2, "{text}");
+}
+
+#[test]
+fn licm_does_not_hoist_a_division_past_a_call() {
+    let body = concat!(
+        "declare void @maybe_exit(i32)\n",
+        "define i32 @f(i32 %d, i32 %n) {\n",
+        "entry:\n",
+        "  br label %header\n",
+        "header:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %next, %header ]\n",
+        "  call void @maybe_exit(i32 %d)\n",
+        "  %q = sdiv i32 42, %d\n",
+        "  %next = add i32 %i, %q\n",
+        "  %c = icmp slt i32 %next, %n\n",
+        "  br i1 %c, label %header, label %exit\n",
+        "exit:\n",
+        "  ret i32 %next\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    let entry = text.split("header:").next().unwrap();
+    assert!(!entry.contains("sdiv"), "{text}");
+}
+
+#[test]
+fn inlining_skips_weak_callees_and_allocas() {
+    let body = concat!(
+        "define weak i32 @w() {\n",
+        "entry:\n",
+        "  ret i32 1\n",
+        "}\n",
+        "define i32 @a(i32 %x) {\n",
+        "entry:\n",
+        "  %s = alloca i32\n",
+        "  store i32 %x, ptr %s\n",
+        "  %v = load i32, ptr %s\n",
+        "  ret i32 %v\n",
+        "}\n",
+        "define i32 @f(i32 %x) {\n",
+        "entry:\n",
+        "  %r = call i32 @w()\n",
+        "  %t = call i32 @a(i32 %x)\n",
+        "  %s = add i32 %r, %t\n",
+        "  ret i32 %s\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(f.contains("call i32 @w"), "{text}");
+    assert!(f.contains("call i32 @a"), "{text}");
+}
+
+#[test]
+fn inlining_finds_an_alwaysinline_site_past_the_budget() {
+    // Five ordinary 16-cost sites after the always-inline one use up the
+    // 64-instruction budget in the reverse scan; the earlier
+    // alwaysinline call must still be inlined.
+    let mut body = String::from("define i32 @big(i32 %x) {\nentry:\n");
+    for k in 0..14 {
+        let prev = if k == 0 {
+            "%x".to_string()
+        } else {
+            format!("%b{}", k - 1)
+        };
+        body += &format!("  %b{k} = add i32 {prev}, 1\n");
+    }
+    body += "  %b14 = add i32 %b13, 1\n  ret i32 %b14\n}\n";
+    body +=
+        "define i32 @tiny(i32 %x) alwaysinline {\nentry:\n  %y = add i32 %x, 7\n  ret i32 %y\n}\n";
+    body += "define i32 @f(i32 %x) {\nentry:\n  %t = call i32 @tiny(i32 %x)\n";
+    let mut prev = "%t".to_string();
+    for k in 0..6 {
+        body += &format!("  %c{k} = call i32 @big(i32 {prev})\n");
+        prev = format!("%c{k}");
+    }
+    body += &format!("  ret i32 {prev}\n}}\n");
+    let text = after(
+        &body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(!f.contains("call i32 @tiny"), "{text}");
+    assert!(f.contains("call i32 @big"), "{text}");
+}
+
+#[test]
+fn inlining_rewrites_a_phi_on_the_call_blocks_self_edge() {
+    let body = concat!(
+        "define i32 @inc(i32 %x) {\n",
+        "entry:\n",
+        "  %y = add i32 %x, 1\n",
+        "  ret i32 %y\n",
+        "}\n",
+        "define i32 @f(i32 %n) {\n",
+        "entry:\n",
+        "  br label %loop\n",
+        "loop:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %j, %loop ]\n",
+        "  %j = call i32 @inc(i32 %i)\n",
+        "  %c = icmp slt i32 %j, %n\n",
+        "  br i1 %c, label %loop, label %exit\n",
+        "exit:\n",
+        "  ret i32 %j\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(!f.contains("call i32 @inc"), "{text}");
 }

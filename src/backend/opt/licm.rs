@@ -208,6 +208,22 @@ fn must_execute(
 
 fn movable(op: &Op) -> bool {
     match op {
+        // An earlier instruction in the loop (a call that exits, say) may
+        // be what keeps a division from running with a zero divisor, so
+        // division and remainder move only by a constant that cannot
+        // trap: nonzero, and for signed ops not -1 (INT_MIN / -1).
+        Op::Bin { op, ty, b, .. }
+            if matches!(op, BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem) =>
+        {
+            let Val::Int(d) = b else {
+                return false;
+            };
+            let ones = match ty {
+                Ty::Int(n) if *n < 128 => (1u128 << n) - 1,
+                _ => u128::MAX,
+            };
+            *d != 0 && (matches!(op, BinOp::UDiv | BinOp::URem) || *d != ones)
+        }
         Op::Bin { .. }
         | Op::FNeg { .. }
         | Op::ICmp { .. }

@@ -172,10 +172,15 @@ fn available(
     dominates(idom, lead_b, here)
 }
 
+/// A type tag for the value-number key. `ptr` gets its own tag, not
+/// 64, so a `ptr` result is never merged with an `i64` one (the
+/// replacement would make the IR ill-typed).
+const PTR_TAG: u32 = u32::MAX;
+
 fn bits_of(ty: &Ty) -> Option<u32> {
     match ty {
         Ty::Int(n) if *n <= 64 => Some(*n),
-        Ty::Ptr => Some(64),
+        Ty::Ptr => Some(PTR_TAG),
         _ => None,
     }
 }
