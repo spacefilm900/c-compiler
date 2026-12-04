@@ -254,16 +254,24 @@ impl Gen<'_> {
                 INCOMING + assigned.stack as i64,
             ));
         }
-        // Copy register incoming arguments before a byval or stack
-        // parameter is written into a leaf home that is one of those
-        // registers (the argument still sitting there would be lost).
+        // When a parameter has a home in an argument register, copy
+        // register incoming arguments before a byval one is written into
+        // that register. With no homes (the -O0 path), keep the original
+        // parameter order so the output stays unchanged.
         let params: Vec<(&Param, Place)> = func.params.iter().zip(assigned.places).collect();
+        let reorder = params.iter().any(|(p, _)| self.home(p.reg).is_some());
         let register_first = |place: &Place| matches!(place, Place::Reg(_) | Place::Pair(_, _));
-        for (param, place) in params
-            .iter()
-            .filter(|(_, p)| register_first(p))
-            .chain(params.iter().filter(|(_, p)| !register_first(p)))
-        {
+        let params: Vec<(&Param, Place)> = if reorder {
+            params
+                .iter()
+                .filter(|(_, p)| register_first(p))
+                .chain(params.iter().filter(|(_, p)| !register_first(p)))
+                .copied()
+                .collect()
+        } else {
+            params
+        };
+        for (param, place) in &params {
             if self.home(param.reg).is_some() {
                 self.param_home(param, *place)?;
                 continue;
@@ -529,6 +537,67 @@ impl Gen<'_> {
         self.evac.clear();
     }
 
+    /// Evict argument values that live in registers the stack or `byval`
+    /// setup will overwrite. Those values often die at the call, so they
+    /// are not in the across-call save list, but [`Gen::load`] still has
+    /// to read them when filling the ABI registers afterwards.
+    fn evac_setup_scratches(&mut self, places: &[Place]) -> Result<(), String> {
+        let mut clobbered: Vec<Reg> = Vec::new();
+        let mut add = |r: Reg| {
+            if !clobbered.contains(&r) {
+                clobbered.push(r);
+            }
+        };
+        for place in places {
+            match place {
+                Place::Memory(..) => {
+                    add(Reg::Si);
+                    add(Reg::Di);
+                    add(Reg::Cx);
+                }
+                Place::Stack(_) => add(Reg::Ax),
+                Place::Stack16(_) => {
+                    add(Reg::Ax);
+                    add(Reg::Dx);
+                }
+                Place::Xmm(_) => add(Reg::Ax),
+                _ => {}
+            }
+        }
+        if clobbered.is_empty() {
+            return Ok(());
+        }
+        let pos = self.pos;
+        let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
+        for iv in &self.alloc.intervals {
+            if iv.start < pos && iv.end >= pos {
+                if let Some(r) = self.alloc.home_at(iv.reg, pos) {
+                    if clobbered.contains(&r) && !self.evac.contains_key(&iv.reg) {
+                        let at = self
+                            .frame
+                            .leaf_saved
+                            .iter()
+                            .find(|(reg, _)| *reg == r)
+                            .map(|(_, at)| *at)
+                            .ok_or_else(|| {
+                                "internal error: a setup scratch has no evac slot".to_string()
+                            })?;
+                        pending.push((iv.reg, r, at));
+                    }
+                }
+            }
+        }
+        let mut stored: Vec<Reg> = Vec::new();
+        for (v, r, at) in pending {
+            if !stored.contains(&r) && !self.evac.values().any(|&s| s == at) {
+                self.ins(&format!("movq {}, {at}(%rbp)", r.name(8)));
+                stored.push(r);
+            }
+            self.evac.insert(v, at);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn call(
         &mut self,
@@ -557,6 +626,7 @@ impl Gen<'_> {
         let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
         let places = assigned.places;
         let leaf = self.save_leaf_for_call()?;
+        self.evac_setup_scratches(&places)?;
         let area = align_up(assigned.stack, 16);
         let realign = assigned.align > 16;
         if realign {
@@ -571,6 +641,7 @@ impl Gen<'_> {
         }
         // Stack arguments first. Ordinary slots use only scratches (`%rax`,
         // `%rdx`). A `byval` copy uses `rep movsb` (`%rsi`, `%rdi`, `%rcx`).
+        // Values that lived in those registers were evicted above.
         for ((ty, attrs, val), place) in args.iter().zip(&places) {
             match *place {
                 Place::Stack(at) => {

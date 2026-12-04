@@ -261,10 +261,13 @@ fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32
         })
         .collect();
     // Instruction-local evict of `%rax`/`%rcx`/`%rdx` needs a slot even
-    // when the value does not cross a call.
+    // when the value does not cross a call. Stack and `byval` setup at a
+    // call also overwrite `%rdi` and `%rsi` (and those three), so a
+    // dying argument in one of them needs a slot too.
+    const SETUP: [Reg; 5] = [Reg::Di, Reg::Si, Reg::Ax, Reg::Cx, Reg::Dx];
     for home in &a.home {
         if let Some(r) = *home {
-            if TEMP.contains(&r) && !saved.contains(&r) {
+            if SETUP.contains(&r) && !saved.contains(&r) {
                 saved.push(r);
             }
         }
