@@ -14,9 +14,11 @@
 //!    POPL 1988; Click, PLDI 1995);
 //! 4. [`licm`]: loop-invariant computations moved to the preheader
 //!    (Click, PLDI 1995);
-//! 5. [`dce`]: unused side-effect-free instructions and unreachable blocks
+//! 5. [`inline`]: small leaf functions copied into their callers
+//!    (Ayers, Gottlieb and Schooler, PLDI 1997);
+//! 6. [`dce`]: unused side-effect-free instructions and unreachable blocks
 //!    deleted;
-//! 6. `regalloc`: not a BIR pass, but a switch for code generation, which
+//! 7. `regalloc`: not a BIR pass, but a switch for code generation, which
 //!    then keeps values in registers chosen by linear scan
 //!    ([`super::regalloc`]) instead of a stack slot each.
 //!
@@ -27,6 +29,7 @@
 pub mod constfold;
 pub mod dce;
 pub mod gvn;
+pub mod inline;
 pub mod licm;
 pub mod mem2reg;
 
@@ -41,6 +44,7 @@ pub struct Passes {
     pub constfold: bool,
     pub dce: bool,
     pub gvn: bool,
+    pub inlining: bool,
     pub licm: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
@@ -52,6 +56,7 @@ impl Passes {
         constfold: false,
         dce: false,
         gvn: false,
+        inlining: false,
         licm: false,
         mem2reg: false,
         regalloc: false,
@@ -61,6 +66,7 @@ impl Passes {
         constfold: true,
         dce: true,
         gvn: true,
+        inlining: true,
         licm: true,
         mem2reg: true,
         regalloc: true,
@@ -94,12 +100,13 @@ impl Passes {
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
                 "gvn" => passes.gvn = true,
+                "inline" => passes.inlining = true,
                 "licm" => passes.licm = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use mem2reg, constfold, dce, gvn, licm, regalloc, all or none"
+                        "unknown own back end pass '{name}'; use mem2reg, constfold, dce, gvn, licm, inline, regalloc, all or none"
                     ))
                 }
             }
@@ -124,10 +131,22 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         if func.is_declaration() {
             continue;
         }
-        let keep = taken.get(&func.name).unwrap_or(&none);
         if passes.mem2reg && mem2reg::run(func) {
             check(func, "register promotion")?;
         }
+    }
+    if passes.inlining && inline::run(module) {
+        for func in &module.funcs {
+            if !func.is_declaration() {
+                check(func, "inlining")?;
+            }
+        }
+    }
+    for func in &mut module.funcs {
+        if func.is_declaration() {
+            continue;
+        }
+        let keep = taken.get(&func.name).unwrap_or(&none);
         // Removing blocks can leave a phi with one incoming value, which
         // folding then replaces; a few rounds reach a fixed point in
         // practice, and the bound keeps a pathological function cheap.

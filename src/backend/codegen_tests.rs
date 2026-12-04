@@ -497,7 +497,7 @@ mod driver {
         ok(&["--backend=own", "-O1", "-c", "a.c", "-o", "a.o"]);
         ok(&["--backend=own", "-O1", "--link", "a.c", "-o", "prog"]);
         assert!(err(&["--own-passes=dce", "a.c", "-o", "a.ll"]).contains("needs --backend=own"));
-        assert!(err(&[&s[..], &["--own-passes=inline"]].concat()).contains("unknown"));
+        assert!(err(&[&s[..], &["--own-passes=foo"]].concat()).contains("unknown"));
         // The LLVM path still takes -O only with --link.
         assert!(err(&["-O1", "a.c", "-o", "a.ll"]).contains("needs --link"));
     }

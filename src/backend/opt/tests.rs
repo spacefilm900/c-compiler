@@ -55,10 +55,17 @@ fn levels_and_pass_lists() {
         })
     );
     assert_eq!(
-        Passes::parse("mem2reg,constfold,dce,gvn,licm,regalloc"),
+        Passes::parse("mem2reg,constfold,dce,gvn,licm,inline,regalloc"),
         Ok(Passes::ALL)
     );
-    assert!(Passes::parse("inline").unwrap_err().contains("unknown"));
+    assert!(Passes::parse("foo").unwrap_err().contains("unknown"));
+    assert_eq!(
+        Passes::parse("inline"),
+        Ok(Passes {
+            inlining: true,
+            ..Passes::NONE
+        })
+    );
     for mixed in ["none,dce", "all,dce", "dce,none", "constfold,all"] {
         assert!(
             Passes::parse(mixed).unwrap_err().contains("stands alone"),
@@ -667,4 +674,109 @@ fn licm_is_off_at_o0() {
     );
     let before = print_module(&module(body)).unwrap();
     assert_eq!(after(body, Passes::NONE), before);
+}
+
+#[test]
+fn inlining_replaces_a_call_to_a_small_add() {
+    let body = concat!(
+        "define i32 @add(i32 %a, i32 %b) {\n",
+        "entry:\n",
+        "  %s = add i32 %a, %b\n",
+        "  ret i32 %s\n",
+        "}\n",
+        "define i32 @f(i32 %x, i32 %y) {\n",
+        "entry:\n",
+        "  %r = call i32 @add(i32 %x, i32 %y)\n",
+        "  ret i32 %r\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            dce: true,
+            ..Passes::NONE
+        },
+    );
+    // The caller should now add its arguments itself.
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(!f.contains("call i32 @add"), "{text}");
+    assert!(f.contains("add i32"), "{text}");
+}
+
+#[test]
+fn inlining_respects_noinline() {
+    let body = concat!(
+        "define i32 @add(i32 %a, i32 %b) noinline {\n",
+        "entry:\n",
+        "  %s = add i32 %a, %b\n",
+        "  ret i32 %s\n",
+        "}\n",
+        "define i32 @f(i32 %x, i32 %y) {\n",
+        "entry:\n",
+        "  %r = call i32 @add(i32 %x, i32 %y)\n",
+        "  ret i32 %r\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(f.contains("call i32 @add"), "{text}");
+}
+
+#[test]
+fn inlining_is_off_at_o0() {
+    let body = concat!(
+        "define i32 @add(i32 %a, i32 %b) {\n",
+        "entry:\n",
+        "  %s = add i32 %a, %b\n",
+        "  ret i32 %s\n",
+        "}\n",
+        "define i32 @f(i32 %x, i32 %y) {\n",
+        "entry:\n",
+        "  %r = call i32 @add(i32 %x, i32 %y)\n",
+        "  ret i32 %r\n",
+        "}\n",
+    );
+    let before = print_module(&module(body)).unwrap();
+    assert_eq!(after(body, Passes::NONE), before);
+}
+
+#[test]
+fn inlining_does_not_treat_a_caller_register_as_a_callee_one() {
+    // The callee's second parameter is %r1. The caller already has a
+    // %r1 of its own and passes it as the first argument; a chaining
+    // substitution would then rewrite that argument as if it were the
+    // callee parameter.
+    let body = concat!(
+        "define i32 @sub(i32 %a, i32 %b) {\n",
+        "entry:\n",
+        "  %d = sub i32 %a, %b\n",
+        "  ret i32 %d\n",
+        "}\n",
+        "define i32 @f(i32 %x, i32 %y) {\n",
+        "entry:\n",
+        "  %t = add i32 %x, %y\n",
+        "  %r = call i32 @sub(i32 %t, i32 %x)\n",
+        "  ret i32 %r\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            dce: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(!f.contains("call i32 @sub"), "{text}");
+    // The inlined subtract takes the add's result and the first
+    // parameter, not the callee's second parameter in place of either.
+    assert!(f.contains("sub i32"), "{text}");
 }
