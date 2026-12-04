@@ -236,8 +236,6 @@ impl Gen<'_> {
         if !matches!(ty, Ty::F32 | Ty::F64) {
             return Err("vector arithmetic is not supported".into());
         }
-        self.xmm(ty, a, 0)?;
-        self.xmm(ty, b, 1)?;
         let s = sse_suffix(ty);
         let name = match op {
             BinOp::FAdd => "add",
@@ -245,6 +243,8 @@ impl Gen<'_> {
             BinOp::FMul => "mul",
             BinOp::FDiv => "div",
             BinOp::FRem => {
+                self.xmm(ty, a, 0)?;
+                self.xmm(ty, b, 1)?;
                 let f = if *ty == Ty::F32 { "fmodf" } else { "fmod" };
                 let xmm = self.save_xmm_homes();
                 self.ins(&format!("call {f}@PLT"));
@@ -254,8 +254,77 @@ impl Gen<'_> {
             }
             _ => return Err("an integer operation on a floating type".into()),
         };
+        // At -O1 write the result into its home, so `a + b` is
+        // `addsd %xmmB, %xmmD` rather than three moves through %xmm0
+        // and %xmm1 (Intel SDM vol. 2, ADDSD / ADDSS).
+        if let Some(dest) = def.and_then(|d| self.xmm_home(d)) {
+            let dest_n = dest.0;
+            let a_home = match a {
+                Val::Reg(v) => self.xmm_home(*v),
+                _ => None,
+            };
+            let b_home = match b {
+                Val::Reg(v) => self.xmm_home(*v),
+                _ => None,
+            };
+            let commutative = matches!(op, BinOp::FAdd | BinOp::FMul);
+            if b_home == Some(dest) && a_home != Some(dest) {
+                if commutative {
+                    self.sse_op_from(ty, a, dest_n, name, s)?;
+                } else {
+                    self.xmm(ty, a, 0)?;
+                    self.ins(&format!("{name}{s} {}, %xmm0", dest.name()));
+                    if dest_n != 0 {
+                        self.ins(&format!("movaps %xmm0, {}", dest.name()));
+                    }
+                }
+                return Ok(());
+            }
+            if a_home != Some(dest) {
+                self.xmm(ty, a, dest_n as u32)?;
+            }
+            self.sse_op_from(ty, b, dest_n, name, s)?;
+            return Ok(());
+        }
+        self.xmm(ty, a, 0)?;
+        self.xmm(ty, b, 1)?;
         self.ins(&format!("{name}{s} %xmm1, %xmm0"));
         self.store_xmm(def, ty, 0)
+    }
+
+    /// `{name}{s} <src>, %xmm{dest}` with a register or memory source.
+    fn sse_op_from(
+        &mut self,
+        ty: &Ty,
+        val: &Val,
+        dest: u8,
+        name: &str,
+        s: &str,
+    ) -> Result<(), String> {
+        let d = format!("%xmm{dest}");
+        match val {
+            Val::Reg(v) if self.evac.contains_key(v) => {
+                let at = self.evac[v];
+                self.ins(&format!("{name}{s} {at}(%rbp), {d}"));
+            }
+            Val::Reg(v) if self.xmm_home(*v).is_some() => {
+                let home = self.xmm_home(*v).expect("checked");
+                self.ins(&format!("{name}{s} {}, {d}", home.name()));
+            }
+            Val::Reg(v) if self.home(*v).is_some() => {
+                self.xmm(ty, val, 1)?;
+                self.ins(&format!("{name}{s} %xmm1, {d}"));
+            }
+            Val::Reg(v) => {
+                let slot = self.slot(*v)?;
+                self.ins(&format!("{name}{s} {slot}(%rbp), {d}"));
+            }
+            _ => {
+                self.xmm(ty, val, 1)?;
+                self.ins(&format!("{name}{s} %xmm1, {d}"));
+            }
+        }
+        Ok(())
     }
 
     /// Negation flips the sign bit of the value's bits.

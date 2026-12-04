@@ -178,7 +178,7 @@ pub(super) fn odd_bits(ty: &Ty) -> Option<u32> {
 }
 
 /// The bytes a load or store of an integer or pointer type touches.
-fn mem_bytes(ty: &Ty) -> Result<u32, String> {
+pub(super) fn mem_bytes(ty: &Ty) -> Result<u32, String> {
     match (odd_bits(ty), ty) {
         (Some(bits), _) => Ok(bits / 8),
         (None, Ty::F80) => Ok(10),
@@ -197,7 +197,7 @@ pub fn suffix(bytes: u32) -> char {
 }
 
 /// A constant's bits as a signed value of `bytes` bytes.
-fn signed_imm(bits: u128, bytes: u32) -> i64 {
+pub(super) fn signed_imm(bits: u128, bytes: u32) -> i64 {
     let shift = 64 - 8 * bytes;
     (((bits as u64) << shift) as i64) >> shift
 }
@@ -274,6 +274,11 @@ pub(super) struct Gen<'a> {
     evict_def: Option<VReg>,
     /// Current emission position, matching [`super::regalloc::liveness`].
     pub(super) pos: u32,
+    /// The block being emitted.
+    pub(super) block: BlockId,
+    /// Pointers whose `lea` was skipped because every use is a folded
+    /// load or store (M12, `-O1` only).
+    pub(super) folded_ptrs: HashMap<VReg, super::addr::Mem>,
 }
 
 /// The body of one function, from its label to its last instruction.
@@ -316,11 +321,14 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         evict_pos: 0,
         evict_def: None,
         pos: 0,
+        block: BlockId(0),
+        folded_ptrs: HashMap::new(),
     };
     gen.prologue()?;
     let mut pos = 1u32;
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
+        gen.block = BlockId(b as u32);
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
         pos += 1; // phis share the top; TEMP homes are not live here
         gen.pos = pos;
@@ -342,7 +350,14 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
             if !matches!(inst.op, Op::Phi { .. }) {
                 gen.sync_holes(pos)?;
                 gen.pos = pos;
-                let evict = !is_abi_call(&inst.op);
+                // A fused icmp is emitted with the condbr, so evicting
+                // here would save a TEMP home and then drop it in
+                // restore_temps (the value dies at this position). The
+                // terminator evicts at this position instead.
+                let delayed = inst
+                    .def
+                    .is_some_and(|d| gen.icmp_feeds_condbr(d, gen.block));
+                let evict = !delayed && !is_abi_call(&inst.op);
                 if evict {
                     gen.evict_temps(pos, inst.def)?;
                 }
@@ -353,13 +368,19 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 pos += 1;
             }
         }
-        // Terminators may use `%rax`; TEMP homes are not live here.
+        // Terminators may use `%rax`. TEMP homes are not live at a
+        // block boundary, except a fused icmp's operands, which are
+        // still live at the icmp (the previous position).
         gen.sync_holes(pos)?;
         gen.pos = pos;
         gen.term(BlockId(b as u32), &block.term)?;
         pos += 1;
     }
-    Ok(gen.out)
+    if info.regalloc {
+        Ok(super::peephole::run(&gen.out))
+    } else {
+        Ok(gen.out)
+    }
 }
 
 impl Gen<'_> {
@@ -928,24 +949,12 @@ impl Gen<'_> {
             Op::ICmp { pred, ty, a, b } if *ty == Ty::Int(128) => self.wcmp(def, pred, a, b)?,
             Op::ICmp { pred, ty, a, b } if *ty == Ty::Int(256) => self.qcmp(def, pred, a, b)?,
             Op::ICmp { pred, ty, a, b } => {
-                let (bytes, is_bool) = width(ty)?;
-                self.load(ty, a, Reg::Ax)?;
-                self.load(ty, b, Reg::Cx)?;
-                let cc = condition(pred)?;
-                let signed = matches!(cc, "l" | "le" | "g" | "ge");
-                self.normalize(Reg::Ax, ty, signed);
-                self.normalize(Reg::Cx, ty, signed);
-                if is_bool && matches!(cc, "l" | "le" | "g" | "ge") {
-                    // A signed i1 is 0 or -1.
-                    self.ins("negb %al");
-                    self.ins("negb %cl");
+                // At -O1 an icmp that only feeds this block's condbr is
+                // emitted with the branch, so the flags are still live.
+                if def.is_some_and(|d| self.icmp_feeds_condbr(d, self.block)) {
+                    return Ok(());
                 }
-                let s = suffix(bytes);
-                self.ins(&format!(
-                    "cmp{s} {}, {}",
-                    Reg::Cx.name(bytes),
-                    Reg::Ax.name(bytes)
-                ));
+                let cc = self.emit_icmp_cmp(pred, ty, a, b)?;
                 self.ins(&format!("set{cc} %al"));
                 if let Some(def) = def {
                     self.store_def(def, Reg::Ax, 1);
@@ -982,8 +991,14 @@ impl Gen<'_> {
                 // every ordering is kept by its loads (Intel SDM vol. 3,
                 // 9.1.1 and 9.2.2).
                 move_width(ty)?;
-                self.load(&Ty::Ptr, ptr, Reg::Cx)?;
-                self.load_mem_any(ty)?;
+                if self.info.regalloc
+                    && atomic.is_none()
+                    && def.is_some_and(|d| self.xmm_home(d).is_some())
+                    && self.load_sse_home(def.unwrap(), ty, ptr)?
+                {
+                    return Ok(());
+                }
+                self.load_ptr(ty, ptr)?;
                 if *ty == Ty::Int(1) {
                     self.ins("andb $1, %al");
                 }
@@ -1000,9 +1015,11 @@ impl Gen<'_> {
                     self.atomic_store(ty, val, ptr, *ordering)?;
                     return Ok(());
                 }
+                if self.info.regalloc && self.store_sse(ty, val, ptr)? {
+                    return Ok(());
+                }
                 self.load_any(ty, val)?;
-                self.load(&Ty::Ptr, ptr, Reg::Cx)?;
-                self.store_mem_any(ty)?;
+                self.store_ptr(ty, ptr)?;
             }
             Op::MemZero { ptr, size, .. } => {
                 // `rep stosb` stores %al to (%rdi), %rcx times; the direction
@@ -1014,6 +1031,9 @@ impl Gen<'_> {
             }
             Op::Alloca { size, count, align } => self.alloca(def, *size, count.as_ref(), *align)?,
             Op::PtrOff { base, offset } => {
+                if def.is_some_and(|d| self.fold_away_ptr(d, base, *offset, None)) {
+                    return Ok(());
+                }
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.add_offset(Reg::Ax, *offset);
                 if let Some(def) = def {
@@ -1026,6 +1046,11 @@ impl Gen<'_> {
                 index,
                 scale,
             } => {
+                if def.is_some_and(|d| {
+                    self.fold_away_ptr(d, base, 0, Some((index, index_ty, *scale)))
+                }) {
+                    return Ok(());
+                }
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.load(index_ty, index, Reg::Cx)?;
                 let (bytes, is_bool) = width(index_ty)?;
@@ -1278,6 +1303,15 @@ impl Gen<'_> {
     }
 
     fn term(&mut self, here: BlockId, term: &Term) -> Result<(), String> {
+        // A fused icmp's operands may still live in TEMP homes at the
+        // icmp (the previous position). `edges` copies phi incomings
+        // through `%rax` before the branch, which would clobber those
+        // homes; evict them first so load() can read the evac slots.
+        if let Term::CondBr(Val::Reg(v), _, _) = term {
+            if self.icmp_feeds_condbr(*v, here) {
+                self.evict_temps(self.pos - 1, None)?;
+            }
+        }
         self.thread_locals(term_and_edge_uses(self.func, here, term))?;
         let mut targets = term.successors();
         targets.sort();
@@ -1293,19 +1327,54 @@ impl Gen<'_> {
             }
             Term::Br(to) => self.goto(*to, &moves, &tramps)?,
             Term::CondBr(cond, then_to, else_to) => {
-                self.load(&Ty::Int(1), cond, Reg::Ax)?;
-                self.ins("testb $1, %al");
+                let fused = if let Val::Reg(v) = cond {
+                    if self.icmp_feeds_condbr(*v, here) {
+                        let inst = self.func.blocks[here.0 as usize]
+                            .insts
+                            .iter()
+                            .rev()
+                            .find(|i| !matches!(i.op, Op::Phi { .. }))
+                            .expect("icmp_feeds_condbr");
+                        let (pred, ty, a, b) = match &inst.op {
+                            Op::ICmp { pred, ty, a, b } => {
+                                (*pred, ty.clone(), a.clone(), b.clone())
+                            }
+                            _ => unreachable!("icmp_feeds_condbr"),
+                        };
+                        // Evicted at the start of term(), before
+                        // edges() could clobber a TEMP home. The
+                        // compare runs here so the flags last until
+                        // the jcc.
+                        let icmp_pos = self.pos - 1;
+                        let saved = self.pos;
+                        self.pos = icmp_pos;
+                        let cc = self.emit_icmp_cmp(pred, &ty, &a, &b)?;
+                        self.pos = saved;
+                        Some(cc)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let (if_true, if_false) = if let Some(cc) = fused {
+                    (cc, Self::invert_cc(cc))
+                } else {
+                    self.load(&Ty::Int(1), cond, Reg::Ax)?;
+                    self.ins("testb $1, %al");
+                    ("ne", "e")
+                };
                 let has = |to: &BlockId| moves.iter().any(|(t, _, _)| t == to);
                 if then_to == else_to {
                     self.goto(*else_to, &moves, &tramps)?;
                 } else if has(then_to) && !has(else_to) {
                     // Branch away on false and make the moves inline: a
                     // loop's back edge then costs one jump.
-                    self.ins(&format!("je {}{}", self.prefix, else_to.0));
+                    self.ins(&format!("j{if_false} {}{}", self.prefix, else_to.0));
                     self.goto(*then_to, &moves, &tramps)?;
                 } else {
                     let label = self.target(*then_to, &moves, &mut tramps);
-                    self.ins(&format!("jne {label}"));
+                    self.ins(&format!("j{if_true} {label}"));
                     self.goto(*else_to, &moves, &tramps)?;
                 }
             }
@@ -1364,6 +1433,38 @@ impl Gen<'_> {
             Term::Unreachable => self.ins("ud2"),
         }
         self.trampolines(&moves, tramps)
+    }
+}
+
+impl Gen<'_> {
+    /// Compare `a` and `b` of type `ty` and leave the flags of `a - b`.
+    /// Returns the `setcc` / `jcc` suffix for `pred`.
+    pub(super) fn emit_icmp_cmp(
+        &mut self,
+        pred: &str,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+    ) -> Result<&'static str, String> {
+        let (bytes, is_bool) = width(ty)?;
+        self.load(ty, a, Reg::Ax)?;
+        self.load(ty, b, Reg::Cx)?;
+        let cc = condition(pred)?;
+        let signed = matches!(cc, "l" | "le" | "g" | "ge");
+        self.normalize(Reg::Ax, ty, signed);
+        self.normalize(Reg::Cx, ty, signed);
+        if is_bool && signed {
+            // A signed i1 is 0 or -1.
+            self.ins("negb %al");
+            self.ins("negb %cl");
+        }
+        let s = suffix(bytes);
+        self.ins(&format!(
+            "cmp{s} {}, {}",
+            Reg::Cx.name(bytes),
+            Reg::Ax.name(bytes)
+        ));
+        Ok(cc)
     }
 }
 

@@ -900,7 +900,7 @@ fn registers_at_o1() {
     let text = o1("define i32 @g(i32 %n) {\nentry:\n  br label %h\n\
          h:\n  %i = phi i32 [ 0, %entry ], [ %j, %h ]\n  %j = add i32 %i, 1\n  \
          %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\nd:\n  ret i32 %i\n}\n");
-    assert!(text.contains("je .LBB0_2\n\tmovq "), "{text}");
+    assert!(text.contains("jge .LBB0_2\n\tmovq "), "{text}");
     assert!(text.contains("\tjmp .LBB0_1\n"), "{text}");
     // With moves on both edges, the taken edge gets a label of its own.
     let text = o1(
@@ -910,6 +910,145 @@ fn registers_at_o1() {
          %c = icmp slt i32 %j, %n\n  br i1 %c, label %h, label %d\n\
          d:\n  %r = phi i32 [ 0, %entry ], [ %j, %h ]\n  ret i32 %r\n}\n",
     );
-    assert!(text.contains("jne .LBB0_x1\n"), "{text}");
+    assert!(text.contains("je .LBB0_x1\n"), "{text}");
     assert!(text.contains(".LBB0_x1:\n\tmovq "), "{text}");
+}
+
+#[test]
+fn instruction_selection_at_o1() {
+    use super::{compile, compile_with, opt::Passes};
+    let o1 = |body: &str| {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let o0 = |body: &str| compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
+
+    // Compare-and-branch fusion: cmp plus jcc, no setcc or test of the i1.
+    let cmp_ir = "define i32 @lt(i32 %a, i32 %b) {\nentry:\n  %c = icmp slt i32 %a, %b\n  br i1 %c, label %t, label %e\nt:\n  ret i32 1\ne:\n  ret i32 0\n}\n";
+    let text = o1(cmp_ir);
+    assert!(
+        text.contains("cmpl ") && (text.contains("\tjl ") || text.contains("\tjge ")),
+        "fused compare-and-branch missing in\n{text}"
+    );
+    assert!(
+        !text.contains("setl ") && !text.contains("testb $1,"),
+        "unfused setcc/test still present in\n{text}"
+    );
+    // -O0 keeps the setcc form, so the two levels are not mixed.
+    let text0 = o0(cmp_ir);
+    assert!(
+        text0.contains("setl ") && text0.contains("testb $1,"),
+        "{text0}"
+    );
+
+    // A load from a pointer in a register uses that register as the base.
+    let load_ir = "define i32 @ld(ptr %p) {\nentry:\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n";
+    let text = o1(load_ir);
+    assert!(
+        text.lines()
+            .any(|l| l.contains("movl ") && l.contains("), %eax")),
+        "folded load missing in\n{text}"
+    );
+
+    // A constant getelementptr folds into the displacement when the
+    // base is still live at the load (here %p is used again after).
+    let gep_ir = "define i32 @ldoff(ptr %p) {\nentry:\n  %q = getelementptr i32, ptr %p, i64 3\n  %v = load i32, ptr %q\n  %w = ptrtoint ptr %p to i32\n  %s = add i32 %v, %w\n  ret i32 %s\n}\n";
+    let text = o1(gep_ir);
+    assert!(
+        text.lines().any(|l| l.contains("movl 12(")),
+        "folded PtrOff load missing in\n{text}"
+    );
+    assert!(
+        !text.contains("leaq 12("),
+        "lea of a folded address still present in\n{text}"
+    );
+
+    // A float add at -O1 writes an xmm home, not only the %xmm0 / %xmm1 scratches.
+    let fadd_ir = "define double @fadd(double %a, double %b) {\nentry:\n  %s = fadd double %a, %b\n  ret double %s\n}\n";
+    let text = o1(fadd_ir);
+    assert!(text.contains("addsd "), "addsd missing in\n{text}");
+    let text0 = o0(fadd_ir);
+    assert!(
+        text0.contains("addsd %xmm1, %xmm0"),
+        "-O0 should still use the scratch form\n{text0}"
+    );
+
+    // A fused pointer compare against the address of a global must
+    // not copy the first operand into the second (pr69691.c: the GEP
+    // result had a TEMP home, evicted at the delayed icmp, then
+    // treated as still in %rax at the branch).
+    let end_ir = concat!(
+        "@r = global [7 x i64] zeroinitializer\n",
+        "@r2 = global ptr @r\n",
+        "define i32 @past() {\n",
+        "entry:\n",
+        "  %p = load ptr, ptr @r2\n",
+        "  %e = getelementptr [7 x i64], ptr @r, i64 1\n",
+        "  %c = icmp eq ptr %p, %e\n",
+        "  br i1 %c, label %t, label %f\n",
+        "t:\n",
+        "  ret i32 1\n",
+        "f:\n",
+        "  ret i32 0\n",
+        "}\n",
+    );
+    let text = o1(end_ir);
+    let cmp = text.lines().find(|l| l.contains("cmpq ")).unwrap_or("");
+    let parts: Vec<&str> = cmp
+        .trim()
+        .strip_prefix("cmpq ")
+        .unwrap_or("")
+        .split(", ")
+        .collect();
+    assert!(
+        parts.len() == 2 && parts[0] != parts[1],
+        "fused pointer compare uses the same operand twice:\n{cmp}\nin\n{text}"
+    );
+    // The always-equal form was: movq %reg, %rax; movq %rax, %rcx; cmpq %rcx, %rax.
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let bad = lines.windows(3).any(|w| {
+        w[0].starts_with("movq %")
+            && w[0].ends_with(", %rax")
+            && w[1] == "movq %rax, %rcx"
+            && w[2] == "cmpq %rcx, %rax"
+    });
+    assert!(!bad, "TEMP home reused for both icmp operands in\n{text}");
+
+    // An atomic store through a field must keep the lea: atomic_store
+    // loads the pointer into %rcx and does not use a folded operand.
+    let atomic_ir = concat!(
+        "%S = type { i32, i32 }\n",
+        "define void @st(ptr %p, i32 %v) {\n",
+        "entry:\n",
+        "  %q = getelementptr %S, ptr %p, i64 0, i32 1\n",
+        "  store atomic i32 %v, ptr %q seq_cst, align 4\n",
+        "  ret void\n",
+        "}\n",
+    );
+    let text = o1(atomic_ir);
+    assert!(
+        text.contains("leaq 4(") && text.contains("xchgl "),
+        "atomic store through a folded field missing lea in\n{text}"
+    );
+
+    // A constant i1 index is sign-extended (true is -1), matching the
+    // unfolded PtrIndex path. %p stays live so the fold still fires.
+    let i1_ir = concat!(
+        "define i32 @ldi1(ptr %p) {\n",
+        "entry:\n",
+        "  %q = getelementptr i32, ptr %p, i1 true\n",
+        "  %v = load i32, ptr %q\n",
+        "  %w = ptrtoint ptr %p to i32\n",
+        "  %s = add i32 %v, %w\n",
+        "  ret i32 %s\n",
+        "}\n",
+    );
+    let text = o1(i1_ir);
+    assert!(
+        text.lines().any(|l| l.contains("movl -4(")),
+        "i1-true PtrIndex should fold to a -4 displacement in\n{text}"
+    );
+    assert!(
+        !text.contains("movl 4("),
+        "i1-true PtrIndex was zero-extended in\n{text}"
+    );
 }

@@ -359,7 +359,7 @@ fn a_jump_to_the_next_block_is_left_out_with_dce() {
     let o1 = super::super::compile_with(&ir, Passes::ALL).unwrap();
     assert!(!o1.contains("jmp .LBB0_1"), "{o1}");
     assert!(!o1.contains("jmp .LBB0_2"), "{o1}");
-    assert!(o1.contains("jne .LBB0_3"), "{o1}");
+    assert!(o1.contains("je .LBB0_3"), "{o1}");
 }
 
 fn promoted(body: &str) -> String {

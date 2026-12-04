@@ -320,6 +320,11 @@ fn m11_xmm() {
 }
 
 #[test]
+fn m12_isel() {
+    check_units_with(&["m12_isel.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m10_overflow() {
     check_units_with(&["m10_overflow.c"], "gnu11", &[]);
 }

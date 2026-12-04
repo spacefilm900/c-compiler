@@ -16,6 +16,7 @@
 //! From milestone M7, [`compile_with`] first runs the optimisations in
 //! [`opt`] (constant folding and dead-code removal) at `-O1` and above.
 
+pub mod addr;
 pub mod atomic;
 pub mod bir;
 pub mod call;
@@ -29,6 +30,7 @@ pub mod isel;
 pub mod layout;
 mod lex;
 pub mod opt;
+pub mod peephole;
 pub mod printer;
 pub mod reader;
 mod reader_func;
