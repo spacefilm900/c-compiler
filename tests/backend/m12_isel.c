@@ -33,7 +33,33 @@ __attribute__((noinline)) int past_end(void) {
     return r2 == &r[7];
 }
 
+
+/* SQLite sqlite3WhereEnd at own-O1: a fused null check of a pointer
+   loaded in a TEMP home, with phi slot copies on the edges of the
+   branch. Those copies use %rax before the compare, so the pointer
+   must already have been evicted (otherwise the branch is taken on
+   a clobbered value and the store writes through NULL+offset). */
+struct RJ { char pad[16]; int end; };
+struct Level { struct RJ *pRJ; int addrCont; };
+
+__attribute__((noinline)) int current_addr(void) { return 7; }
+__attribute__((noinline)) int make_label(void) { return 3; }
+
+int null_ptr_loop(struct Level *levels, int n) {
+    int i, acc = 0;
+    for (i = n - 1; i >= 0; i--) {
+        struct Level *pLevel = &levels[i];
+        if (pLevel->pRJ) {
+            acc += pLevel->addrCont;
+            pLevel->addrCont = make_label();
+            pLevel->pRJ->end = current_addr();
+        }
+    }
+    return acc;
+}
+
 int main(void) {
+
 
     int a[4];
     double d[4];
@@ -56,5 +82,14 @@ int main(void) {
     printf("%d\n", past_end());
     r2 = &r[6];
     printf("%d\n", past_end());
+    {
+        struct Level levels[3] = {{0, 10}, {0, 20}, {0, 30}};
+        struct RJ rj;
+        rj.end = 0;
+        printf("%d\n", null_ptr_loop(levels, 3));
+        levels[1].pRJ = &rj;
+        printf("%d\n", null_ptr_loop(levels, 3));
+        printf("%d\n", rj.end);
+    }
     return 0;
 }

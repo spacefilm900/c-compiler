@@ -1303,6 +1303,15 @@ impl Gen<'_> {
     }
 
     fn term(&mut self, here: BlockId, term: &Term) -> Result<(), String> {
+        // A fused icmp's operands may still live in TEMP homes at the
+        // icmp (the previous position). `edges` copies phi incomings
+        // through `%rax` before the branch, which would clobber those
+        // homes; evict them first so load() can read the evac slots.
+        if let Term::CondBr(Val::Reg(v), _, _) = term {
+            if self.icmp_feeds_condbr(*v, here) {
+                self.evict_temps(self.pos - 1, None)?;
+            }
+        }
         self.thread_locals(term_and_edge_uses(self.func, here, term))?;
         let mut targets = term.successors();
         targets.sort();
@@ -1332,13 +1341,11 @@ impl Gen<'_> {
                             }
                             _ => unreachable!("icmp_feeds_condbr"),
                         };
-                        // The operands are live at the icmp, one
-                        // position before this terminator. Evict any
-                        // TEMP homes there so load() reads the evac
-                        // slots; the compare runs here so the flags
-                        // last until the jcc.
+                        // Evicted at the start of term(), before
+                        // edges() could clobber a TEMP home. The
+                        // compare runs here so the flags last until
+                        // the jcc.
                         let icmp_pos = self.pos - 1;
-                        self.evict_temps(icmp_pos, None)?;
                         let saved = self.pos;
                         self.pos = icmp_pos;
                         let cc = self.emit_icmp_cmp(pred, &ty, &a, &b)?;
