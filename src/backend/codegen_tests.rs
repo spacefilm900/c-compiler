@@ -949,6 +949,19 @@ fn instruction_selection_at_o1() {
         "folded load missing in\n{text}"
     );
 
+    // A constant getelementptr folds into the displacement when the
+    // base is still live at the load (here %p is used again after).
+    let gep_ir = "define i32 @ldoff(ptr %p) {\nentry:\n  %q = getelementptr i32, ptr %p, i64 3\n  %v = load i32, ptr %q\n  %w = ptrtoint ptr %p to i32\n  %s = add i32 %v, %w\n  ret i32 %s\n}\n";
+    let text = o1(gep_ir);
+    assert!(
+        text.lines().any(|l| l.contains("movl 12(")),
+        "folded PtrOff load missing in\n{text}"
+    );
+    assert!(
+        !text.contains("leaq 12("),
+        "lea of a folded address still present in\n{text}"
+    );
+
     // A float add at -O1 writes an xmm home, not only the %xmm0 / %xmm1 scratches.
     let fadd_ir = "define double @fadd(double %a, double %b) {\nentry:\n  %s = fadd double %a, %b\n  ret double %s\n}\n";
     let text = o1(fadd_ir);

@@ -197,7 +197,7 @@ pub fn suffix(bytes: u32) -> char {
 }
 
 /// A constant's bits as a signed value of `bytes` bytes.
-fn signed_imm(bits: u128, bytes: u32) -> i64 {
+pub(super) fn signed_imm(bits: u128, bytes: u32) -> i64 {
     let shift = 64 - 8 * bytes;
     (((bits as u64) << shift) as i64) >> shift
 }
@@ -276,6 +276,9 @@ pub(super) struct Gen<'a> {
     pub(super) pos: u32,
     /// The block being emitted.
     pub(super) block: BlockId,
+    /// Pointers whose `lea` was skipped because every use is a folded
+    /// load or store (M12, `-O1` only).
+    pub(super) folded_ptrs: HashMap<VReg, super::addr::Mem>,
 }
 
 /// The body of one function, from its label to its last instruction.
@@ -319,6 +322,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         evict_def: None,
         pos: 0,
         block: BlockId(0),
+        folded_ptrs: HashMap::new(),
     };
     gen.prologue()?;
     let mut pos = 1u32;
@@ -1018,6 +1022,9 @@ impl Gen<'_> {
             }
             Op::Alloca { size, count, align } => self.alloca(def, *size, count.as_ref(), *align)?,
             Op::PtrOff { base, offset } => {
+                if def.is_some_and(|d| self.fold_away_ptr(d, base, *offset, None)) {
+                    return Ok(());
+                }
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.add_offset(Reg::Ax, *offset);
                 if let Some(def) = def {
@@ -1030,6 +1037,11 @@ impl Gen<'_> {
                 index,
                 scale,
             } => {
+                if def.is_some_and(|d| {
+                    self.fold_away_ptr(d, base, 0, Some((index, index_ty, *scale)))
+                }) {
+                    return Ok(());
+                }
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.load(index_ty, index, Reg::Cx)?;
                 let (bytes, is_bool) = width(index_ty)?;

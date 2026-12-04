@@ -12,11 +12,12 @@
 //! `-O0` does not take either path.
 
 use super::bir::*;
-use super::isel::{is_sse, move_width, suffix, Gen, Reg};
+use super::isel::{is_sse, move_width, signed_imm, suffix, width, Gen, Reg};
+use super::regalloc::TEMP;
 use super::verify::{op_uses, term_and_edge_uses};
 
 /// An x86-64 memory operand in AT&T syntax.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Mem {
     /// Displacement, fitting in a signed 32-bit field once formatted.
     disp: i64,
@@ -54,6 +55,15 @@ impl Mem {
         i32::try_from(disp).ok()?;
         let mut m = self.clone();
         m.disp = disp;
+        Some(m)
+    }
+
+    fn with_index(&self, index: &'static str, scale: i32) -> Option<Mem> {
+        if !matches!(scale, 1 | 2 | 4 | 8) || self.index.is_some() || self.rip.is_some() {
+            return None;
+        }
+        let mut m = self.clone();
+        m.index = Some((index, scale));
         Some(m)
     }
 
@@ -96,6 +106,9 @@ impl Gen<'_> {
             return None;
         }
         match ptr {
+            // A skipped lea is recorded here; the vreg may still have an
+            // unused home, which must not be read as the address.
+            Val::Reg(v) if self.folded_ptrs.contains_key(v) => Some(self.folded_ptrs[v].clone()),
             // A slot in `evac` holds the pointer, not the object, so
             // it is not a memory operand for the load or store.
             Val::Reg(v) if self.home(*v).is_some() && !self.evac.contains_key(v) => {
@@ -104,9 +117,6 @@ impl Gen<'_> {
             Val::Reg(v) if self.frame.fixed.contains_key(v) => {
                 Mem::sib(self.frame.fixed[v], "%rbp")
             }
-            // PtrOff / PtrIndex folding is only safe if the lea is
-            // skipped and the base (and index) are still in the same
-            // homes at the use. That comes in a later slice.
             Val::Sym(name, offset)
                 if !self.info.thread_locals.contains(name) && self.info.local.contains(name) =>
             {
@@ -115,6 +125,171 @@ impl Gen<'_> {
             }
             _ => None,
         }
+    }
+
+    /// If `def` is used only as the address of a load or store, and
+    /// `base` (plus an optional scaled index) forms the same memory
+    /// operand at every use, skip the `lea` and record that operand.
+    /// The base and index must keep the same non-`TEMP` homes, so the
+    /// later use still finds them there after eviction around that
+    /// instruction (Intel SDM vol. 1, 3.7.5).
+    pub(super) fn fold_away_ptr(
+        &mut self,
+        def: VReg,
+        base: &Val,
+        offset: i64,
+        index: Option<(&Val, &Ty, i64)>,
+    ) -> bool {
+        if !self.info.regalloc {
+            return false;
+        }
+        let Some(uses) = self.address_only_uses(def) else {
+            return false;
+        };
+        if uses.is_empty() {
+            return true;
+        }
+        let mut addr = None;
+        for &pos in &uses {
+            let Some(mut mem) = self.folded_addr_at(base, pos) else {
+                return false;
+            };
+            if let Some((ix, ix_ty, scale)) = index {
+                if let Some(off) = const_index_offset(ix, ix_ty, scale) {
+                    let Some(next) = mem.plus(off) else {
+                        return false;
+                    };
+                    mem = next;
+                } else {
+                    let Some(ixr) = self.stable_index_reg(ix, ix_ty, pos) else {
+                        return false;
+                    };
+                    let Ok(sc) = i32::try_from(scale) else {
+                        return false;
+                    };
+                    let Some(next) = mem.with_index(ixr, sc) else {
+                        return false;
+                    };
+                    mem = next;
+                }
+            }
+            let Some(mem) = mem.plus(offset) else {
+                return false;
+            };
+            // A store writes %rax/%rdx first; those names cannot be
+            // the address if we never materialise the pointer.
+            if mem.uses_ax_or_dx() {
+                return false;
+            }
+            match &addr {
+                None => addr = Some(mem),
+                Some(prev) if *prev == mem => {}
+                Some(_) => return false,
+            }
+        }
+        let Some(addr) = addr else {
+            return true;
+        };
+        self.folded_ptrs.insert(def, addr);
+        true
+    }
+
+    /// Positions of every load or store that uses `v` as its pointer,
+    /// or `None` if `v` has some other use.
+    fn address_only_uses(&self, v: VReg) -> Option<Vec<u32>> {
+        let is_v = |val: &Val| matches!(val, Val::Reg(r) if *r == v);
+        let mut uses = Vec::new();
+        let mut pos = 1u32;
+        for (b, block) in self.func.blocks.iter().enumerate() {
+            pos += 1; // phis share the top
+            for inst in &block.insts {
+                if matches!(inst.op, Op::Phi { .. }) {
+                    continue;
+                }
+                let as_addr = match &inst.op {
+                    Op::Load { ptr, .. } if is_v(ptr) => true,
+                    Op::Store { ptr, val, .. } if is_v(ptr) => {
+                        if is_v(val) {
+                            return None;
+                        }
+                        true
+                    }
+                    op => {
+                        if op_uses(op).iter().copied().any(is_v) {
+                            return None;
+                        }
+                        false
+                    }
+                };
+                if as_addr {
+                    uses.push(pos);
+                }
+                pos += 1;
+            }
+            if term_and_edge_uses(self.func, BlockId(b as u32), &block.term)
+                .iter()
+                .copied()
+                .any(is_v)
+            {
+                return None;
+            }
+            pos += 1;
+        }
+        Some(uses)
+    }
+
+    /// A memory operand for `ptr` at `pos`, ignoring eviction around
+    /// the current instruction. `%rax`/`%rcx`/`%rdx` homes are refused
+    /// because they would be evicted at the use.
+    fn folded_addr_at(&self, ptr: &Val, pos: u32) -> Option<Mem> {
+        match ptr {
+            Val::Reg(v) if self.folded_ptrs.contains_key(v) => Some(self.folded_ptrs[v].clone()),
+            Val::Reg(v) if self.frame.fixed.contains_key(v) => {
+                Mem::sib(self.frame.fixed[v], "%rbp")
+            }
+            Val::Reg(v) => {
+                let r = self.usable_home_at(*v, pos)?;
+                Mem::sib(0, r.name(8))
+            }
+            Val::Sym(name, offset)
+                if !self.info.thread_locals.contains(name) && self.info.local.contains(name) =>
+            {
+                let sym = super::isel::symbol(name).ok()?;
+                Mem::rip(sym, *offset)
+            }
+            _ => None,
+        }
+    }
+
+    fn stable_index_reg(&self, index: &Val, index_ty: &Ty, pos: u32) -> Option<&'static str> {
+        if !matches!(index_ty, Ty::Int(64) | Ty::Ptr) {
+            return None;
+        }
+        let Val::Reg(v) = index else {
+            return None;
+        };
+        let r = self.usable_home_at(*v, pos)?;
+        Some(r.name(8))
+    }
+
+    /// A general-purpose home of `v` that is live at `pos`. A dead
+    /// value's register may have been overwritten by a later definition
+    /// that is itself dead at `pos`, so the end of the interval is
+    /// enough to refuse the fold.
+    fn usable_home_at(&self, v: VReg, pos: u32) -> Option<Reg> {
+        if !self
+            .alloc
+            .intervals
+            .iter()
+            .any(|iv| iv.reg == v && iv.start <= pos && pos <= iv.end)
+        {
+            return None;
+        }
+        let r = self.alloc.home_at(v, pos)?;
+        if TEMP.contains(&r) {
+            return None;
+        }
+        Some(r)
     }
 
     /// Load a non-aggregate value from `addr` into `%rax` (and `%rdx`).
@@ -348,4 +523,14 @@ impl Gen<'_> {
             _ => unreachable!("not a jcc suffix: {cc}"),
         }
     }
+}
+
+fn const_index_offset(index: &Val, index_ty: &Ty, scale: i64) -> Option<i64> {
+    let Val::Int(bits) = *index else {
+        return None;
+    };
+    let (bytes, _) = width(index_ty).ok()?;
+    signed_imm(bits, bytes)
+        .checked_mul(scale)
+        .filter(|off| i32::try_from(*off).is_ok())
 }
