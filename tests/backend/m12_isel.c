@@ -58,7 +58,19 @@ int null_ptr_loop(struct Level *levels, int n) {
     return acc;
 }
 
+
+__attribute__((noinline)) void atomic_field(_Atomic int *p, int v) {
+    *p = v;
+}
+
+struct AtomicField { int a; _Atomic int b; };
+
+__attribute__((noinline)) void atomic_in_struct(struct AtomicField *p, int v) {
+    p->b = v;
+}
+
 int main(void) {
+
 
 
     int a[4];
@@ -90,6 +102,14 @@ int main(void) {
         levels[1].pRJ = &rj;
         printf("%d\n", null_ptr_loop(levels, 3));
         printf("%d\n", rj.end);
+    }
+    {
+        _Atomic int x = 0;
+        struct AtomicField s = {1, 0};
+        atomic_field(&x, 42);
+        atomic_in_struct(&s, 99);
+        printf("%d\n", x);
+        printf("%d\n", s.b);
     }
     return 0;
 }

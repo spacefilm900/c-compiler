@@ -1012,4 +1012,43 @@ fn instruction_selection_at_o1() {
             && w[2] == "cmpq %rcx, %rax"
     });
     assert!(!bad, "TEMP home reused for both icmp operands in\n{text}");
+
+    // An atomic store through a field must keep the lea: atomic_store
+    // loads the pointer into %rcx and does not use a folded operand.
+    let atomic_ir = concat!(
+        "%S = type { i32, i32 }\n",
+        "define void @st(ptr %p, i32 %v) {\n",
+        "entry:\n",
+        "  %q = getelementptr %S, ptr %p, i64 0, i32 1\n",
+        "  store atomic i32 %v, ptr %q seq_cst, align 4\n",
+        "  ret void\n",
+        "}\n",
+    );
+    let text = o1(atomic_ir);
+    assert!(
+        text.contains("leaq 4(") && text.contains("xchgl "),
+        "atomic store through a folded field missing lea in\n{text}"
+    );
+
+    // A constant i1 index is sign-extended (true is -1), matching the
+    // unfolded PtrIndex path. %p stays live so the fold still fires.
+    let i1_ir = concat!(
+        "define i32 @ldi1(ptr %p) {\n",
+        "entry:\n",
+        "  %q = getelementptr i32, ptr %p, i1 true\n",
+        "  %v = load i32, ptr %q\n",
+        "  %w = ptrtoint ptr %p to i32\n",
+        "  %s = add i32 %v, %w\n",
+        "  ret i32 %s\n",
+        "}\n",
+    );
+    let text = o1(i1_ir);
+    assert!(
+        text.lines().any(|l| l.contains("movl -4(")),
+        "i1-true PtrIndex should fold to a -4 displacement in\n{text}"
+    );
+    assert!(
+        !text.contains("movl 4("),
+        "i1-true PtrIndex was zero-extended in\n{text}"
+    );
 }

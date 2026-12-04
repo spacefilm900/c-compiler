@@ -12,7 +12,7 @@
 //! `-O0` does not take either path.
 
 use super::bir::*;
-use super::isel::{is_sse, move_width, signed_imm, suffix, width, Gen, Reg};
+use super::isel::{is_sse, move_width, suffix, width, Gen, Reg};
 use super::regalloc::TEMP;
 use super::verify::{op_uses, term_and_edge_uses};
 
@@ -208,8 +208,13 @@ impl Gen<'_> {
                 }
                 let as_addr = match &inst.op {
                     Op::Load { ptr, .. } if is_v(ptr) => true,
-                    Op::Store { ptr, val, .. } if is_v(ptr) => {
-                        if is_v(val) {
+                    Op::Store {
+                        ptr, val, atomic, ..
+                    } if is_v(ptr) => {
+                        // atomic_store loads the pointer with the
+                        // generic load, which does not see a folded
+                        // address, so the lea must remain.
+                        if is_v(val) || atomic.is_some() {
                             return None;
                         }
                         true
@@ -529,8 +534,16 @@ fn const_index_offset(index: &Val, index_ty: &Ty, scale: i64) -> Option<i64> {
     let Val::Int(bits) = *index else {
         return None;
     };
-    let (bytes, _) = width(index_ty).ok()?;
-    signed_imm(bits, bytes)
+    // Sign-extend from the declared bit width, as the unfolded
+    // PtrIndex path does (an i1 true is -1, not +1).
+    let value_bits = index_ty
+        .int_bits()
+        .filter(|b| *b <= 64)
+        .or_else(|| matches!(index_ty, Ty::Ptr).then_some(64))?;
+    width(index_ty).ok()?;
+    let shift = 64 - value_bits;
+    let value = (((bits as u64) << shift) as i64) >> shift;
+    value
         .checked_mul(scale)
         .filter(|off| i32::try_from(*off).is_ok())
 }
