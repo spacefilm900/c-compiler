@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,6 +85,39 @@ class Scorecard(unittest.TestCase):
         text = run_doom.render_scorecard(self.payload(demo("demo end", 50)), "t")
         self.assertIn("to their natural end", text)
         self.assertIn("| Matches Clang | yes |", text)
+
+    def test_backend_is_described(self):
+        payload = self.payload(demo("demo end", 50))
+        payload["meta"] = {"backend": "own"}
+        own = run_doom.render_scorecard(payload, "t")
+        self.assertIn("hcc --backend=own", own)
+        self.assertIn("- Back end: hcc --backend=own", own)
+        self.assertIn("own back end writing each object", own)
+        self.assertNotIn("Clang turning", own)
+        llvm = run_doom.render_scorecard(self.payload(demo("demo end", 50)), "t")
+        self.assertIn("hcc IR compiled by Clang", llvm)
+        self.assertIn("Clang turning", llvm)
+
+
+class OwnBackend(unittest.TestCase):
+    def test_own_backend_writes_the_object_itself(self) -> None:
+        calls = []
+
+        def fake_run(cmd, timeout, **kw):
+            calls.append(cmd)
+            return 0, "", 0.5
+
+        with mock.patch.object(run_doom, "run", fake_run), mock.patch.object(run_doom, "OWN_BACKEND", True):
+            res = run_doom.ours_obj(Path("a.c"), Path("out/a.o"), "O0")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--backend=own", calls[0])
+        self.assertEqual(calls[0][-2:], ["-o", "out/a.o"])
+
+    def test_scorecard_names_the_backend_and_old_payloads_are_llvm(self) -> None:
+        with mock.patch.object(run_doom, "OWN_BACKEND", True):
+            self.assertEqual(run_doom.metadata()["backend"], "own")
+        self.assertEqual(run_doom.metadata()["backend"], "llvm")
 
 
 if __name__ == "__main__":
