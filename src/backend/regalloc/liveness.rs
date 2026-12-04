@@ -241,7 +241,15 @@ pub fn leaf_clobbers(
     thread_locals: &HashSet<String>,
 ) -> Vec<(u32, Vec<super::super::isel::Reg>)> {
     use super::super::isel::Reg;
-    const ALL_LEAF: [Reg; 4] = [Reg::Di, Reg::Si, Reg::R8, Reg::R9];
+    const ALL_CALLER: [Reg; 7] = [
+        Reg::Di,
+        Reg::Si,
+        Reg::R8,
+        Reg::R9,
+        Reg::Ax,
+        Reg::Cx,
+        Reg::Dx,
+    ];
     let mut out = Vec::new();
     let mut pos = 1u32;
     for block in &func.blocks {
@@ -255,7 +263,7 @@ pub fn leaf_clobbers(
             // instruction that names a thread-local symbol (stack.rs).
             // It uses `%rdi` and clobbers every caller-saved register.
             if uses_tls(op_uses(&inst.op), thread_locals) {
-                for r in ALL_LEAF {
+                for r in ALL_CALLER {
                     if !regs.contains(&r) {
                         regs.push(r);
                     }
@@ -273,7 +281,7 @@ pub fn leaf_clobbers(
             _ => Vec::new(),
         };
         if uses_tls(term_uses(&block.term), thread_locals) {
-            for r in ALL_LEAF {
+            for r in ALL_CALLER {
                 if !term_regs.contains(&r) {
                     term_regs.push(r);
                 }
@@ -353,9 +361,42 @@ pub fn call_positions(func: &Function) -> Vec<u32> {
     out
 }
 
+/// Positions of block tops (shared by the phis) and terminators, in the
+/// numbering [`intervals`] uses.
+pub fn boundary_positions(func: &Function) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut pos = 1u32;
+    for block in &func.blocks {
+        pos += 1; // phis share the top
+        out.push(pos);
+        for inst in &block.insts {
+            if matches!(inst.op, Op::Phi { .. }) {
+                continue;
+            }
+            pos += 1;
+        }
+        out.push(pos); // terminator
+        pos += 1;
+    }
+    out
+}
+
+/// Whether `[start, end]` includes a block top or a terminator.
+pub fn covers_boundary(start: u32, end: u32, bounds: &[u32]) -> bool {
+    bounds.iter().any(|&pos| start <= pos && pos <= end)
+}
+
 fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
     use super::super::isel::Reg;
-    const LEAF: [Reg; 4] = [Reg::Di, Reg::Si, Reg::R8, Reg::R9];
+    const CALLER: [Reg; 7] = [
+        Reg::Di,
+        Reg::Si,
+        Reg::R8,
+        Reg::R9,
+        Reg::Ax,
+        Reg::Cx,
+        Reg::Dx,
+    ];
     // ABI calls are handled by save/restore around the call, not by
     // refusing the register for the whole interval.
     if is_abi_call(op) {
@@ -368,8 +409,8 @@ fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
         ty.is_float()
     }
     match op {
-        Op::Call { .. } => LEAF.to_vec(),
-        Op::MemZero { .. } => vec![Reg::Di],
+        Op::Call { .. } => CALLER.to_vec(),
+        Op::MemZero { .. } => vec![Reg::Di, Reg::Ax, Reg::Cx],
         Op::Select { ty, .. } if i128(ty) || matches!(ty, Ty::Struct(..)) => {
             vec![Reg::R8, Reg::R9]
         }

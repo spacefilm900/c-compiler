@@ -43,7 +43,8 @@ use std::fmt::Write;
 use super::bir::*;
 use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
-use super::regalloc::{allocate_with, Alloc};
+use super::regalloc::liveness::is_abi_call;
+use super::regalloc::{allocate_with, Alloc, TEMP};
 use super::verify::{op_uses, term_uses};
 
 /// Registers for the first six integer arguments (psABI 3.2.3).
@@ -245,9 +246,14 @@ pub(super) struct Gen<'a> {
     pub(super) out: String,
     /// Index into [`Alloc::call_saves`] for the next ABI call.
     pub(super) call_i: usize,
-    /// Homes saved around the current ABI call, read from these slots
-    /// until they are restored.
+    /// Homes saved around the current ABI call or instruction, read from
+    /// these slots until they are restored.
     pub(super) evac: HashMap<VReg, i64>,
+    /// [`TEMP`] homes evicted around the current instruction, and the
+    /// position and definition used to decide what to restore.
+    evicted: Vec<(Reg, i64)>,
+    evict_pos: u32,
+    evict_def: Option<VReg>,
 }
 
 /// The body of one function, from its label to its last instruction.
@@ -261,6 +267,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
             used: Vec::new(),
             leaf_saved: Vec::new(),
             call_saves: Vec::new(),
+            intervals: Vec::new(),
         }
     };
     let mut gen = Gen {
@@ -281,13 +288,18 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         out: String::new(),
         call_i: 0,
         evac: HashMap::new(),
+        evicted: Vec::new(),
+        evict_pos: 0,
+        evict_def: None,
     };
     gen.prologue()?;
+    let mut pos = 1u32;
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
-        // Each phi takes the value its predecessor left in its incoming
-        // slot; one with a home already has it there.
+        pos += 1; // phis share the top; TEMP homes are not live here
+                  // Each phi takes the value its predecessor left in its incoming
+                  // slot; one with a home already has it there.
         for inst in &block.insts {
             if let (Op::Phi { ty, .. }, Some(def)) = (&inst.op, inst.def) {
                 if is_aggregate(ty) {
@@ -302,10 +314,20 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         }
         for inst in &block.insts {
             if !matches!(inst.op, Op::Phi { .. }) {
+                let evict = !is_abi_call(&inst.op);
+                if evict {
+                    gen.evict_temps(pos, inst.def)?;
+                }
                 gen.inst(inst)?;
+                if evict {
+                    gen.restore_temps(false)?;
+                }
+                pos += 1;
             }
         }
+        // Terminators may use `%rax`; TEMP homes are not live here.
         gen.term(BlockId(b as u32), &block.term)?;
+        pos += 1;
     }
     Ok(gen.out)
 }
@@ -331,6 +353,69 @@ impl Gen<'_> {
     /// The register `reg` lives in, if it has one.
     pub(super) fn home(&self, reg: VReg) -> Option<Reg> {
         self.alloc.home(reg)
+    }
+
+    /// Save [`TEMP`] homes that are live at `pos` so the standing
+    /// scratches `%rax`, `%rcx` and `%rdx` are free for this instruction.
+    fn evict_temps(&mut self, pos: u32, def: Option<VReg>) -> Result<(), String> {
+        self.evac.clear();
+        self.evicted.clear();
+        self.evict_pos = pos;
+        self.evict_def = def;
+        let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
+        for iv in &self.alloc.intervals {
+            if iv.start < pos && iv.end >= pos {
+                if let Some(r) = self.alloc.home(iv.reg) {
+                    if TEMP.contains(&r) {
+                        let at = self
+                            .frame
+                            .leaf_saved
+                            .iter()
+                            .find(|(reg, _)| *reg == r)
+                            .map(|(_, at)| *at)
+                            .ok_or_else(|| {
+                                "internal error: a temp home has no evict slot".to_string()
+                            })?;
+                        pending.push((iv.reg, r, at));
+                    }
+                }
+            }
+        }
+        for (v, r, at) in pending {
+            if !self.evicted.iter().any(|(reg, _)| *reg == r) {
+                self.ins(&format!("movq {}, {at}(%rbp)", r.name(8)));
+                self.evicted.push((r, at));
+            }
+            self.evac.insert(v, at);
+        }
+        Ok(())
+    }
+
+    /// Restore evicted [`TEMP`] homes that are still live after this
+    /// instruction, unless this instruction just wrote that register.
+    /// `after_ret` skips `%rax`, which holds the return value.
+    fn restore_temps(&mut self, after_ret: bool) -> Result<(), String> {
+        let def_home = self.evict_def.and_then(|d| self.alloc.home(d));
+        let evicted = self.evicted.clone();
+        for (r, at) in evicted {
+            if after_ret && r == Reg::Ax {
+                continue;
+            }
+            if def_home == Some(r) {
+                continue;
+            }
+            let still = self.alloc.intervals.iter().any(|iv| {
+                self.evac.contains_key(&iv.reg)
+                    && self.alloc.home(iv.reg) == Some(r)
+                    && iv.end > self.evict_pos
+            });
+            if still {
+                self.ins(&format!("movq {at}(%rbp), {}", r.name(8)));
+            }
+        }
+        self.evac.clear();
+        self.evicted.clear();
+        Ok(())
     }
 
     /// Load `val` (of type `ty`) into all 64 bits of `reg`; only the low

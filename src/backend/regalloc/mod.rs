@@ -52,12 +52,29 @@ use super::opt::mem2reg::calls_setjmp;
 /// handed out and saved in the prologue.
 pub const POOL: [Reg; 5] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
 
-/// Caller-saved registers that may be homes. Values not live across a
-/// call prefer these first; values that are still prefer [`POOL`], and
-/// take a leaf home only when the callee-saved set is full. Instruction
-/// selection does not use these as standing scratches; a few patterns
-/// write them, listed in [`liveness::leaf_clobbers`].
+/// Caller-saved registers that instruction selection does not use as
+/// standing scratches. Values not live across a call prefer these first;
+/// values that are still prefer [`POOL`], and take a leaf home only when
+/// the callee-saved set is full.
 pub const LEAF: [Reg; 4] = [Reg::Di, Reg::Si, Reg::R8, Reg::R9];
+
+/// Extra caller-saved homes, used last because instruction selection
+/// still computes in `%rax`, `%rcx` and `%rdx` and evicts a live home
+/// there to a frame slot for the duration of the instruction. `%r10` and
+/// `%r11` stay dedicated temps and are never homes.
+pub const TEMP: [Reg; 3] = [Reg::Ax, Reg::Cx, Reg::Dx];
+
+/// Every caller-saved register that may be a home, in preference order
+/// after the leaf set.
+pub const CALLER: [Reg; 7] = [
+    Reg::Di,
+    Reg::Si,
+    Reg::R8,
+    Reg::R9,
+    Reg::Ax,
+    Reg::Cx,
+    Reg::Dx,
+];
 
 /// Where values live, for one function.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,6 +89,8 @@ pub struct Alloc {
     /// For each ABI call in emission order, the [`leaf_saved`] registers
     /// live across that call.
     pub call_saves: Vec<Vec<Reg>>,
+    /// Live intervals, for evicting [`TEMP`] homes around an instruction.
+    pub intervals: Vec<liveness::Interval>,
 }
 
 impl Alloc {
@@ -111,6 +130,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
             used: Vec::new(),
             leaf_saved: Vec::new(),
             call_saves: Vec::new(),
+            intervals: Vec::new(),
         };
     }
     let mut candidate: Vec<bool> = func.vreg_types.iter().map(fits_register).collect();
@@ -139,6 +159,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     let intervals = liveness::intervals(func, &candidate);
     let clobbers = liveness::leaf_clobbers(func, thread_locals);
     let calls = liveness::call_positions(func);
+    let bounds = liveness::boundary_positions(func);
     let incoming = incoming_args(func);
     let work = intervals
         .iter()
@@ -158,6 +179,14 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                 }
             }
             let leaf = LEAF.iter().copied().filter(|r| !blocked.contains(r));
+            // `%rax`/`%rcx`/`%rdx` are standing scratches, evicted around
+            // each instruction, and must not hold a value live at a
+            // block boundary (phi copies and terminators use them too).
+            let temp = if liveness::covers_boundary(iv.start, iv.end, &bounds) {
+                None
+            } else {
+                Some(TEMP.iter().copied().filter(|r| !blocked.contains(r)))
+            };
             let mut allow = Vec::new();
             if liveness::covers_call(iv.start, iv.end, &calls) {
                 // Prefer callee-saved for values live across a call.
@@ -167,11 +196,15 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                 allow.extend(leaf);
                 allow.extend(POOL.iter().copied());
             }
+            if let Some(temp) = temp {
+                allow.extend(temp);
+            }
             (iv, allow)
         })
         .collect();
     let mut a = linear::scan_in(n, work, &POOL);
     fill_call_saves(&mut a, &intervals, &calls);
+    a.intervals = intervals;
     a
 }
 
@@ -185,7 +218,7 @@ fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32
             for iv in intervals {
                 if iv.start < pos && iv.end > pos {
                     if let Some(r) = a.home(iv.reg) {
-                        if LEAF.contains(&r) && !regs.contains(&r) {
+                        if CALLER.contains(&r) && !regs.contains(&r) {
                             regs.push(r);
                             if !saved.contains(&r) {
                                 saved.push(r);
@@ -197,7 +230,20 @@ fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32
             regs
         })
         .collect();
-    a.leaf_saved = LEAF.iter().copied().filter(|r| saved.contains(r)).collect();
+    // Instruction-local evict of `%rax`/`%rcx`/`%rdx` needs a slot even
+    // when the value does not cross a call.
+    for home in &a.home {
+        if let Some(r) = *home {
+            if TEMP.contains(&r) && !saved.contains(&r) {
+                saved.push(r);
+            }
+        }
+    }
+    a.leaf_saved = CALLER
+        .iter()
+        .copied()
+        .filter(|r| saved.contains(r))
+        .collect();
 }
 
 /// The integer and pointer arguments that arrive in registers, in psABI

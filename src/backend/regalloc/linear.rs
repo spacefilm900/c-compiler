@@ -86,6 +86,7 @@ pub fn scan_in(n: usize, work: Vec<(Interval, Vec<Reg>)>, used_order: &[Reg]) ->
         used,
         leaf_saved: Vec::new(),
         call_saves: Vec::new(),
+        intervals: Vec::new(),
     }
 }
 

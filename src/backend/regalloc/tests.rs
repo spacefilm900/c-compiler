@@ -5,7 +5,7 @@ use super::super::isel::Reg;
 use super::super::reader::read_module;
 use super::linear::scan;
 use super::liveness::{intervals, Interval};
-use super::{allocate, LEAF, POOL};
+use super::{allocate, LEAF, POOL, TEMP};
 
 const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
 
@@ -244,4 +244,33 @@ fn values_live_across_a_call_may_use_leaf_homes_once_csrs_are_full() {
             a.call_saves
         );
     }
+}
+
+#[test]
+fn many_leaf_values_may_use_rax_rcx_or_rdx() {
+    // More live values than the five callee-saved and four leaf
+    // registers, and no call or branch in the way, so extras may live
+    // in %rax, %rcx or %rdx.
+    let mut body = String::from("define i64 @f(i64 %s) {\nentry:\n");
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    for (i, n) in names.iter().enumerate() {
+        body.push_str(&format!("  %{n} = add i64 %s, {}\n", i + 1));
+    }
+    body.push_str("  %t0 = add i64 %a, %b\n  %t1 = add i64 %c, %d\n  %t2 = add i64 %e, %f\n");
+    body.push_str("  %t3 = add i64 %g, %h\n  %t4 = add i64 %i, %j\n  %t5 = add i64 %k, %l\n");
+    body.push_str("  %u0 = add i64 %t0, %t1\n  %u1 = add i64 %t2, %t3\n  %u2 = add i64 %t4, %t5\n");
+    body.push_str("  %u3 = add i64 %u0, %u1\n  %r = add i64 %u2, %u3\n  ret i64 %r\n}\n");
+    let a = allocate(&func(&body));
+    let temps: Vec<_> = a
+        .home
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|r| TEMP.contains(r))
+        .collect();
+    assert!(
+        !temps.is_empty(),
+        "expected a home in %rax/%rcx/%rdx, homes={:?}",
+        a.home
+    );
 }

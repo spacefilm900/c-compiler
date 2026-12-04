@@ -487,8 +487,11 @@ impl Gen<'_> {
         Ok(slots)
     }
 
-    fn restore_leaf_for_call(&mut self, slots: &[(Reg, i64)]) {
+    fn restore_leaf_for_call(&mut self, slots: &[(Reg, i64)], keep: Option<Reg>) {
         for (reg, at) in slots {
+            if keep == Some(*reg) {
+                continue;
+            }
             self.ins(&format!("movq {at}(%rbp), {}", reg.name(8)));
         }
         self.evac.clear();
@@ -605,13 +608,16 @@ impl Gen<'_> {
         } else if area > 0 {
             self.ins(&format!("addq ${area}, %rsp"));
         }
-        self.restore_leaf_for_call(&leaf);
+        let keep = def.and_then(|d| self.home(d));
         if *ret == Ty::Void {
+            self.restore_leaf_for_call(&leaf, None);
             return Ok(());
         }
         if *ret == Ty::F80 {
             // Always pop %st(0), even when the result is unused.
-            return self.fstp_def(def, ret);
+            self.fstp_def(def, ret)?;
+            self.restore_leaf_for_call(&leaf, keep);
+            return Ok(());
         }
         if is_aggregate(ret) {
             let elements = self.ret_elements(ret)?;
@@ -629,13 +635,18 @@ impl Gen<'_> {
                     self.store_mem(field)?;
                 }
             }
+            self.restore_leaf_for_call(&leaf, None);
             return Ok(());
         }
         if is_sse(ret) {
-            return self.store_xmm(def, ret, 0);
+            self.store_xmm(def, ret, 0)?;
+            self.restore_leaf_for_call(&leaf, keep);
+            return Ok(());
         }
         if is_pair(ret) {
-            return self.store_def_any(def, ret);
+            self.store_def_any(def, ret)?;
+            self.restore_leaf_for_call(&leaf, keep);
+            return Ok(());
         }
         let (bytes, is_bool) = width(ret)?;
         if is_bool || ret_attrs.zeroext || ret_attrs.signext {
@@ -647,6 +658,7 @@ impl Gen<'_> {
         if let Some(def) = def {
             self.store_def(def, Reg::Ax, bytes);
         }
+        self.restore_leaf_for_call(&leaf, keep);
         Ok(())
     }
 
@@ -755,7 +767,7 @@ impl Gen<'_> {
                     }
                 }
                 self.ins(&format!("call {base}@PLT"));
-                self.restore_leaf_for_call(&leaf);
+                self.restore_leaf_for_call(&leaf, None);
                 Ok(())
             }
             _ => self
