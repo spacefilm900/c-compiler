@@ -55,7 +55,7 @@ fn levels_and_pass_lists() {
         })
     );
     assert_eq!(
-        Passes::parse("mem2reg,constfold,dce,regalloc"),
+        Passes::parse("mem2reg,constfold,dce,gvn,regalloc"),
         Ok(Passes::ALL)
     );
     assert!(Passes::parse("inline").unwrap_err().contains("unknown"));
@@ -453,4 +453,96 @@ fn mem2reg_leaves_what_it_cannot_promote() {
         let text = promoted(body);
         assert!(text.contains("alloca"), "{why}:\n{text}");
     }
+}
+
+#[test]
+fn gvn_replaces_a_dominated_common_subexpression() {
+    let body = concat!(
+        "define i32 @f(i32 %a, i32 %b) {\n",
+        "entry:\n",
+        "  %t = add i32 %a, %b\n",
+        "  %u = add i32 %a, %b\n",
+        "  %s = mul i32 %t, %u\n",
+        "  ret i32 %s\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            gvn: true,
+            dce: true,
+            ..Passes::NONE
+        },
+    );
+    // One add remains; the multiply uses it twice. The printer
+    // numbers the remaining register as %r2.
+    assert_eq!(text.matches("add i32").count(), 1, "{text}");
+    assert!(text.contains("mul i32 %r2, %r2"), "{text}");
+}
+
+#[test]
+fn gvn_does_not_use_a_value_that_does_not_dominate() {
+    // The two adds sit on sibling branches; neither is available on
+    // the other, so both stay.
+    let body = concat!(
+        "define i32 @f(i1 %c, i32 %a, i32 %b) {\n",
+        "entry:\n",
+        "  br i1 %c, label %t, label %e\n",
+        "t:\n",
+        "  %x = add i32 %a, %b\n",
+        "  br label %m\n",
+        "e:\n",
+        "  %y = add i32 %a, %b\n",
+        "  br label %m\n",
+        "m:\n",
+        "  %z = phi i32 [ %x, %t ], [ %y, %e ]\n",
+        "  ret i32 %z\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            gvn: true,
+            dce: true,
+            ..Passes::NONE
+        },
+    );
+    assert_eq!(text.matches("add i32").count(), 2, "{text}");
+}
+
+#[test]
+fn gvn_treats_commutative_adds_as_the_same() {
+    let body = concat!(
+        "define i32 @f(i32 %a, i32 %b) {\n",
+        "entry:\n",
+        "  %t = add i32 %a, %b\n",
+        "  %u = add i32 %b, %a\n",
+        "  %s = add i32 %t, %u\n",
+        "  ret i32 %s\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            gvn: true,
+            dce: true,
+            ..Passes::NONE
+        },
+    );
+    assert_eq!(text.matches("add i32").count(), 2, "{text}");
+}
+
+#[test]
+fn gvn_is_off_at_o0() {
+    let body = concat!(
+        "define i32 @f(i32 %a, i32 %b) {\n",
+        "entry:\n",
+        "  %t = add i32 %a, %b\n",
+        "  %u = add i32 %a, %b\n",
+        "  %s = mul i32 %t, %u\n",
+        "  ret i32 %s\n",
+        "}\n",
+    );
+    let before = print_module(&module(body)).unwrap();
+    assert_eq!(after(body, Passes::NONE), before);
 }

@@ -11,7 +11,10 @@
 //!    branches on constants turned into jumps;
 //! 3. [`dce`]: unused side-effect-free instructions and unreachable blocks
 //!    deleted;
-//! 4. `regalloc`: not a BIR pass, but a switch for code generation, which
+//! 4. [`gvn`]: common-subexpression elimination and global value numbering
+//!    of pure integer and pointer operations (Alpern, Wegman and Zadeck,
+//!    POPL 1988; Click, PLDI 1995);
+//! 5. `regalloc`: not a BIR pass, but a switch for code generation, which
 //!    then keeps values in registers chosen by linear scan
 //!    ([`super::regalloc`]) instead of a stack slot each.
 //!
@@ -21,6 +24,7 @@
 
 pub mod constfold;
 pub mod dce;
+pub mod gvn;
 pub mod mem2reg;
 
 use std::collections::{HashMap, HashSet};
@@ -33,6 +37,7 @@ use super::verify::verify_function;
 pub struct Passes {
     pub constfold: bool,
     pub dce: bool,
+    pub gvn: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
 }
@@ -42,6 +47,7 @@ impl Passes {
     pub const NONE: Passes = Passes {
         constfold: false,
         dce: false,
+        gvn: false,
         mem2reg: false,
         regalloc: false,
     };
@@ -49,6 +55,7 @@ impl Passes {
     pub const ALL: Passes = Passes {
         constfold: true,
         dce: true,
+        gvn: true,
         mem2reg: true,
         regalloc: true,
     };
@@ -80,11 +87,12 @@ impl Passes {
                 }
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
+                "gvn" => passes.gvn = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use mem2reg, constfold, dce, regalloc, all or none"
+                        "unknown own back end pass '{name}'; use mem2reg, constfold, dce, gvn, regalloc, all or none"
                     ))
                 }
             }
@@ -122,11 +130,15 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 changed |= constfold::run(func);
                 check(func, "constant folding")?;
             }
+            if passes.gvn {
+                changed |= gvn::run(func);
+                check(func, "value numbering")?;
+            }
             if passes.dce {
                 changed |= dce::run(func, keep);
                 check(func, "dead-code removal")?;
             }
-            if !(changed && passes.constfold && passes.dce) {
+            if !(changed && (passes.constfold || passes.gvn) && passes.dce) {
                 break;
             }
         }
