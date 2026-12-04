@@ -31,8 +31,9 @@
 //! stay dedicated temps. After colouring, [`coalesce`] gives copy-related
 //! values the same home when they do not interfere, so a phi, argument
 //! or return move can be dropped. A spilled interval may then get a
-//! register in the parts of its range where one is free, living in its
-//! slot only in the remaining holes.
+//! register if one is free for its whole range (second chance after
+//! coalescing). Hole-based live-range splitting is implemented but
+//! stays disabled: enabling it miscompiled existing tests.
 //! Inline `asm` that clobbers one already saves it around itself
 //! ([`super::intrin`]). The values that may have a home are integers of 1,
 //! 8, 16, 32 or 64 bits, pointers, `float` and `double` (moved to and from
@@ -90,8 +91,10 @@ pub struct Alloc {
     pub home: Vec<Option<Reg>>,
     /// The callee-saved registers used, in [`POOL`] order.
     pub used: Vec<Reg>,
-    /// Caller-saved homes that are live across at least one ABI call, in
-    /// [`LEAF`] order. Each has a frame slot used around those calls.
+    /// Caller-saved homes that need a frame slot, in [`CALLER`] order:
+    /// those live across an ABI call, and also any used for setup or
+    /// temporary eviction (a later fill can overwrite a dying argument's
+    /// home, and `%rax`/`%rcx`/`%rdx` are evicted around an instruction).
     pub leaf_saved: Vec<Reg>,
     /// For each ABI call in emission order, the [`leaf_saved`] registers
     /// live across that call.

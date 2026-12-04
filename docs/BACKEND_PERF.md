@@ -220,9 +220,10 @@ Against its own spill-everything build, own `-O1` is 4.4–8.4 times
 faster (was 4.4–8.6×). On the heavier programs that is 5.1–7.9× (SQLite
 5.1×, DOOM 7.3×, `benchmarks` 7.9×, `tables` 7.9×, `math` 8.4×).
 
-That is a modest but consistent win for the fuller allocator, most
+That is a modest win for the fuller allocator on most workloads, most
 visible on the larger programs and in `.text` size, not a jump to llvm
-`-O0`. Hole-based live-range splitting stayed disabled, because
+`-O0`. It is not uniform: `objects.lua` is a little slower against both
+llvm `-O0` and llvm `-O2`. Hole-based live-range splitting stayed disabled, because
 enabling it miscompiled existing tests; only second-chance unspill of
 a whole interval is on. Floats in `%xmm` are still later. llvm `-O2`
 still adds the rest of LLVM's optimiser (inlining and so on), which

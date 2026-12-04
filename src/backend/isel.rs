@@ -27,9 +27,10 @@
 //! slot ([`super::regalloc`]): the same patterns then read the operand
 //! with a register move and write the result with one, and the phi copies
 //! of such values run on the edges ([`super::edges`]). Temporary
-//! computation still uses only the reserved scratch set ([`SCRATCH`]):
-//! `%rax`, `%rcx`, `%rdx`, `%r10` and `%r11`. Those are never homes, so
-//! a live home is never overwritten by a scratch. The leaf homes `%rdi`,
+//! computation still uses the reserved scratch set ([`SCRATCH`]):
+//! `%rax`, `%rcx`, `%rdx`, `%r10` and `%r11`. `%r10` and `%r11` are
+//! never homes. A live home in `%rax`, `%rcx` or `%rdx` is evicted
+//! around the instruction. The leaf homes `%rdi`,
 //! `%rsi`, `%r8` and `%r9` are written only when moving a value to or
 //! from its home, when setting up a call or a return, or in a pattern
 //! already listed in [`super::regalloc::liveness::leaf_clobbers`] (`rep
@@ -45,13 +46,15 @@ use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
 use super::regalloc::liveness::is_abi_call;
 use super::regalloc::{allocate_with, Alloc, TEMP};
-use super::verify::{op_uses, term_uses};
+use super::verify::{op_uses, term_and_edge_uses};
 
 /// Registers for the first six integer arguments (psABI 3.2.3).
 pub(super) const ARG_REGS: [Reg; 6] = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
 
-/// Temporary registers instruction selection may always overwrite.
-/// They are never allocated as homes.
+/// Temporary registers instruction selection may overwrite. `%r10` and
+/// `%r11` are never homes. `%rax`, `%rcx` and `%rdx` may be homes at
+/// `-O1`; a live home there is evicted to a frame slot for the duration
+/// of the instruction.
 pub(super) const SCRATCH: [Reg; 5] = [Reg::Ax, Reg::Cx, Reg::Dx, Reg::R10, Reg::R11];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1218,15 +1221,7 @@ impl Gen<'_> {
     }
 
     fn term(&mut self, here: BlockId, term: &Term) -> Result<(), String> {
-        let mut uses: Vec<&Val> = term_uses(term);
-        for to in term.successors() {
-            for inst in &self.func.blocks[to.0 as usize].insts {
-                if let Op::Phi { incoming, .. } = &inst.op {
-                    uses.extend(incoming.iter().filter(|(_, b)| *b == here).map(|(v, _)| v));
-                }
-            }
-        }
-        self.thread_locals(uses)?;
+        self.thread_locals(term_and_edge_uses(self.func, here, term))?;
         let mut targets = term.successors();
         targets.sort();
         targets.dedup();

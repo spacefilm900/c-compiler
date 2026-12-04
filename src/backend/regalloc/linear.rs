@@ -10,10 +10,12 @@
 //! position where another starts still holds its register there, since an
 //! instruction may write its result before it has read every operand.
 //!
-//! Each interval has its own allowed set (milestone M10): values live
-//! across a call may use only callee-saved registers; other values may
-//! also use the caller-saved homes that instruction selection does not
-//! treat as standing scratches.
+//! Each interval has its own allowed set (milestone M10). Values live
+//! across a call prefer callee-saved registers; they may still use a
+//! caller-saved home, and the caller then saves and restores that
+//! register around each ABI call the interval crosses. Values that do
+//! not cross a call may also use the caller-saved homes that
+//! instruction selection does not treat as standing scratches.
 
 use super::super::isel::Reg;
 use super::liveness::Interval;

@@ -3,9 +3,11 @@
 use super::super::bir::*;
 use super::super::isel::Reg;
 use super::super::reader::read_module;
+use std::collections::HashSet;
+
 use super::linear::scan;
 use super::liveness::{intervals, Interval};
-use super::{allocate, LEAF, POOL, TEMP};
+use super::{allocate, allocate_with, split, Alloc, CALLER, LEAF, POOL, TEMP};
 
 const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
 
@@ -130,7 +132,7 @@ fn rotating_phis_keep_distinct_registers() {
     // x = y; y = z; z = t (= x+y+z) on a back edge: each old value is
     // still needed for another copy, so they must not share a register.
     let f = func(
-        "define i32 @f(i32 %n) {\nentry:\n  br label %h\n         h:\n  %x = phi i32 [ 0, %entry ], [ %y, %h ]\n           %y = phi i32 [ 1, %entry ], [ %z, %h ]\n           %z = phi i32 [ 1, %entry ], [ %t, %h ]\n           %c = icmp eq i32 %n, 0\n  br i1 %c, label %d, label %b\n         b:\n  %s = add i32 %x, %y\n  %t = add i32 %s, %z\n  br label %h\n         d:\n  %r = add i32 %x, %y\n  %q = add i32 %r, %z\n  ret i32 %q\n}\n",
+        "define i32 @f(i32 %n) {\nentry:\n  br label %h\n         h:\n  %x = phi i32 [ 0, %entry ], [ %y, %b ]\n           %y = phi i32 [ 1, %entry ], [ %z, %b ]\n           %z = phi i32 [ 1, %entry ], [ %t, %b ]\n           %c = icmp eq i32 %n, 0\n  br i1 %c, label %d, label %b\n         b:\n  %s = add i32 %x, %y\n  %t = add i32 %s, %z\n  br label %h\n         d:\n  %r = add i32 %x, %y\n  %q = add i32 %r, %z\n  ret i32 %q\n}\n",
     );
     let a = allocate(&f);
     // The three phis are used together in %d, so each has a home and
@@ -373,6 +375,120 @@ fn a_spilled_interval_may_get_a_register_once_one_is_free() {
         a.holes
     );
     assert!(a.home.iter().flatten().count() >= 8, "homes {:?}", a.home);
+}
+
+#[test]
+fn split_gives_a_spilled_interval_a_register_free_for_its_range() {
+    // The first colouring left vreg 1 spilled; %rbx is free for its
+    // whole range. If the pass were a no-op, this would stay spilled.
+    let mut a = Alloc {
+        home: vec![Some(Reg::R12), None],
+        used: vec![Reg::R12],
+        ..Alloc::default()
+    };
+    let intervals = vec![iv(0, 1, 4), iv(1, 2, 5)];
+    let allow_of = vec![vec![Reg::R12], vec![Reg::Bx, Reg::R12]];
+    split::split(&mut a, &intervals, &[], &[1, 4, 5], &allow_of);
+    assert_eq!(a.home[1], Some(Reg::Bx), "homes {:?}", a.home);
+    assert!(a.used.contains(&Reg::Bx), "used {:?}", a.used);
+}
+
+#[test]
+fn a_tls_phi_on_one_edge_clobbers_caller_saved_homes_at_the_terminator() {
+    // Instruction selection looks up @t at entry's terminator, even on
+    // the branch that does not take the phi, so %b must not live in a
+    // caller-saved home there.
+    let f = func(
+        "@t = thread_local global i32 1
+         define i32 @f(i32 %a, i32 %b) {
+entry:
+           %c = icmp eq i32 %a, 0
+  br i1 %c, label %yes, label %no
+         yes:
+  ret i32 %b
+         no:
+  %p = phi ptr [ @t, %entry ]
+  %v = load i32, ptr %p
+  ret i32 %v
+}
+",
+    );
+    let mut tls = HashSet::new();
+    tls.insert("t".into());
+    let a = allocate_with(&f, &tls);
+    // %b is vreg 1, live at entry's terminator.
+    if let Some(home) = a.home[1] {
+        assert!(
+            !CALLER.contains(&home),
+            "%b in {home:?} would be overwritten by __tls_get_addr, homes={:?}",
+            a.home
+        );
+    }
+}
+
+#[test]
+fn an_fp80_select_does_not_clobber_a_live_flag() {
+    // The false arm of an x86_fp80 select is loaded into %r8:%r9 before
+    // the condition is read. A flag defined before the select and used
+    // after it must not live in either.
+    let f = func(
+        "define x86_fp80 @f(x86_fp80 %x, x86_fp80 %y, i32 %a) {
+entry:
+           %c = icmp eq i32 %a, 0
+  %s = select i1 %c, x86_fp80 %x, x86_fp80 %y
+           %e = zext i1 %c to i32
+  %t = sitofp i32 %e to x86_fp80
+           %r = fadd x86_fp80 %s, %t
+  ret x86_fp80 %r
+}
+",
+    );
+    let a = allocate(&f);
+    let mut flags = Vec::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if matches!(inst.op, Op::ICmp { .. }) {
+                if let Some(d) = inst.def {
+                    flags.push(d.0 as usize);
+                }
+            }
+        }
+    }
+    assert_eq!(flags.len(), 1, "one icmp");
+    if let Some(home) = a.home[flags[0]] {
+        assert!(
+            home != Reg::R8 && home != Reg::R9,
+            "flag in {home:?} would be overwritten by the fp80 select, homes={:?}",
+            a.home
+        );
+    }
+}
+
+#[test]
+fn an_i128_float_conversion_clobbers_caller_saved_homes() {
+    // sitofp i128 calls __floattidf after loading the integer into
+    // %rdi:%rsi. %k is live across that helper and must not keep a
+    // caller-saved home.
+    let f = func(
+        "define double @f(i64 %k, i128 %n) {
+entry:
+           %d = sitofp i128 %n to double
+  %t = add i64 %k, 1
+           %e = sitofp i64 %t to double
+  %r = fadd double %d, %e
+  ret double %r
+}
+",
+    );
+    let a = allocate(&f);
+    // %k is vreg 0.
+    if let Some(home) = a.home[0] {
+        assert!(
+            !CALLER.contains(&home),
+            "%k in {home:?} would be overwritten by __floattidf, homes={:?}",
+            a.home
+        );
+    }
 }
 
 #[test]

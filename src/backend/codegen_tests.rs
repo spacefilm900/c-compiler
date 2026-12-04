@@ -830,10 +830,12 @@ fn registers_at_o1() {
         !text.contains("pushq %rbx") && !text.contains("%rbx"),
         "{text}"
     );
-    // The result is in %rax at the return.
+    // The result is in %rax/%eax at the return (the add writes it, or
+    // a move copies it there). `leave` alone is not evidence.
+    let before_leave = text.split("\tleave\n").next().expect("leave");
     assert!(
-        text.contains(", %rax\n") || text.contains("\tleave\n"),
-        "{text}"
+        before_leave.contains(", %rax\n") || before_leave.contains(", %eax\n"),
+        "no write to the return register:{text}"
     );
     // A fixed alloca that stays in memory is addressed directly.
     let text = o1(

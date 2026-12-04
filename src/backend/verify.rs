@@ -57,6 +57,22 @@ pub fn term_uses(term: &Term) -> Vec<&Val> {
     }
 }
 
+/// The terminator's own operands plus each successor phi operand that
+/// arrives on an edge from `here`. Instruction selection materialises
+/// those phi uses at the predecessor's terminator (including a TLS
+/// lookup into `%rdi`), so a clobber scan must see them there too.
+pub fn term_and_edge_uses<'a>(func: &'a Function, here: BlockId, term: &'a Term) -> Vec<&'a Val> {
+    let mut uses: Vec<&Val> = term_uses(term);
+    for to in term.successors() {
+        for inst in &func.blocks[to.0 as usize].insts {
+            if let Op::Phi { incoming, .. } = &inst.op {
+                uses.extend(incoming.iter().filter(|(_, b)| *b == here).map(|(v, _)| v));
+            }
+        }
+    }
+    uses
+}
+
 /// Predecessor lists, in block order.
 pub fn predecessors(func: &Function) -> Vec<Vec<BlockId>> {
     let mut preds = vec![Vec::new(); func.blocks.len()];

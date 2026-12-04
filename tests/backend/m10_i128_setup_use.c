@@ -2,9 +2,7 @@
    lives in one of those registers must be evicted before the pair is
    loaded, or the integer is overwritten (abi_fuzz own-O1 seed 492:
    f1.p6 received the high half of p3). Seed 131 is the same class. */
-#include <stdio.h>
-#include <stdarg.h>
-#define I128(x) (unsigned long long)((unsigned __int128)(x) >> 64), (unsigned long long)(x)
+int printf(const char *, ...);
 typedef struct { int b0 : 6; unsigned short a1[1]; unsigned __int128 m2; } S0;
 typedef struct { short a0[1]; char m1; } S1;
 typedef struct { char m0; char a1[3]; char m2; int m3; __int128 a4[1]; } S2;
@@ -30,7 +28,7 @@ int main(void) {
   S2 a0_3 = {-30, -58, -8, -71, 63, 283104667, (__int128)(((unsigned __int128)17220553216108413087ull << 64) | 16957411761239136643ull)};
   int a0_4 = -2057935984;
   S0 r0 = f0(a0_0, a0_1, a0_2, a0_3, a0_4);
-  printf("f0.ret %d %u %llx:%llx\n", r0.b0, (unsigned)(r0.a1[0]), I128(r0.m2));
+  printf("f0.ret %d %u %llx:%llx\n", r0.b0, (unsigned)(r0.a1[0]), (unsigned long long)((unsigned __int128)(r0.m2) >> 64), (unsigned long long)(r0.m2));
   char a1_0 = 55;
   H4 a1_1 = {3.0f};
   S5 a1_2 = {123.0625f, 1657};

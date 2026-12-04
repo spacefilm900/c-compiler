@@ -2,15 +2,13 @@
 //!
 //! Linear scan uses one closed interval per value (Poletto and Sarkar
 //! 1999), so a long interval that overlaps a short burst of high register
-//! pressure is spilled for its whole life. After the first colouring,
-//! this pass gives a spilled interval a register for the parts of its
-//! range where one is free, and records the rest as *holes* (the value
-//! lives in its frame slot). The same register is used on both sides of
-//! a hole, so a value live at a block boundary keeps a consistent home
-//! there: a hole is not allowed to cover a top or terminator where the
-//! value is live (Traub, Holloway and Smith, "Quality and Speed in
-//! Linear-scan Register Allocation", PLDI 1998, the second-chance idea
-//! of allocating a spilled range where a register is free).
+//! pressure is spilled for its whole life. After colouring and
+//! coalescing, this pass gives a spilled interval a register if one is
+//! now free for its whole range (second chance). Hole-based splitting
+//! (a register for only part of the range, with the rest in a frame
+//! slot) is implemented below but stays disabled: enabling it
+//! miscompiled existing tests (Traub, Holloway and Smith, "Quality and
+//! Speed in Linear-scan Register Allocation", PLDI 1998).
 
 use super::super::isel::Reg;
 use super::liveness::Interval;
@@ -126,43 +124,39 @@ fn ranges_for(
     segs: &[(u32, u32, Reg)],
     calls: &[u32],
 ) -> (Ranges, Ranges) {
-    let mut blocked_pts: Vec<u32> = Vec::new();
+    let mut blocked: Vec<(u32, u32)> = Vec::new();
     for &(s, e, reg) in segs {
         if reg == r {
             let lo = s.max(start);
             let hi = e.min(end);
             if lo <= hi {
-                for p in lo..=hi {
-                    if !blocked_pts.contains(&p) {
-                        blocked_pts.push(p);
-                    }
-                }
+                blocked.push((lo, hi));
             }
         }
     }
     if CALLER.contains(&r) || TEMP.contains(&r) {
         for &c in calls {
-            if start <= c && c <= end && !blocked_pts.contains(&c) {
-                blocked_pts.push(c);
+            if start <= c && c <= end {
+                blocked.push((c, c));
             }
         }
     }
-    blocked_pts.sort_unstable();
-    let holes = runs(&blocked_pts);
+    let holes = merge_ranges(blocked);
     let free = complement(start, end, &holes);
     (free, holes)
 }
 
-fn runs(pts: &[u32]) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < pts.len() {
-        let s = pts[i];
-        let mut e = s;
-        i += 1;
-        while i < pts.len() && pts[i] == e + 1 {
-            e = pts[i];
-            i += 1;
+fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (s, e) in ranges {
+        if let Some((_, last)) = out.last_mut() {
+            if s <= last.saturating_add(1) {
+                if e > *last {
+                    *last = e;
+                }
+                continue;
+            }
         }
         out.push((s, e));
     }

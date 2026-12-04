@@ -24,7 +24,8 @@
 use std::collections::HashSet;
 
 use super::super::bir::*;
-use super::super::verify::{op_uses, predecessors, term_uses};
+use super::super::isel::is_pair;
+use super::super::verify::{op_uses, predecessors, term_and_edge_uses, term_uses};
 
 /// One value's interval: `[start, end]` positions, both inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,7 +253,7 @@ pub fn leaf_clobbers(
     ];
     let mut out = Vec::new();
     let mut pos = 1u32;
-    for block in &func.blocks {
+    for (bi, block) in func.blocks.iter().enumerate() {
         pos += 1; // phis share the top
         for inst in &block.insts {
             if matches!(inst.op, Op::Phi { .. }) {
@@ -280,7 +281,13 @@ pub fn leaf_clobbers(
             } => vec![Reg::R8],
             _ => Vec::new(),
         };
-        if uses_tls(term_uses(&block.term), thread_locals) {
+        // Instruction selection looks up TLS for successor phi operands
+        // at this terminator, before the branch, so the clobber applies
+        // even on the edge that does not take the symbol.
+        if uses_tls(
+            term_and_edge_uses(func, BlockId(bi as u32), &block.term),
+            thread_locals,
+        ) {
             for r in ALL_CALLER {
                 if !term_regs.contains(&r) {
                     term_regs.push(r);
@@ -411,7 +418,10 @@ fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
     match op {
         Op::Call { .. } => CALLER.to_vec(),
         Op::MemZero { .. } => vec![Reg::Di, Reg::Ax, Reg::Cx],
-        Op::Select { ty, .. } if i128(ty) || matches!(ty, Ty::Struct(..)) => {
+        // Pair selects (i128, x86_fp80) load the false arm into %r8:%r9
+        // before reading the condition (isel). A struct select uses the
+        // same pair of scratches.
+        Op::Select { ty, .. } if is_pair(ty) || matches!(ty, Ty::Struct(..)) => {
             vec![Reg::R8, Reg::R9]
         }
         Op::Select { .. } => Vec::new(),
@@ -419,6 +429,13 @@ fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
         // wcmp loads the second operand into %r8/%r9 (wide.rs).
         Op::ICmp { ty, .. } if i128(ty) => vec![Reg::R8, Reg::R9],
         Op::FNeg { .. } | Op::FCmp { .. } => vec![Reg::Di, Reg::Si],
+        // sitofp/uitofp of i128, and the matching fptosi/fptoui, call a
+        // runtime helper (`__floattidf`, `__fixunssfti`, ...) after
+        // loading the integer into %rdi:%rsi (fp.rs). Inline integer
+        // casts keep the narrower set.
+        Op::Cast { from, to, .. } if (i128(from) || i128(to)) && (fp(from) || fp(to)) => {
+            CALLER.to_vec()
+        }
         Op::Cast { from, to, .. } if i128(from) || i128(to) => vec![Reg::R8, Reg::R9],
         Op::Cast { from, to, .. } if fp(from) || fp(to) => vec![Reg::Di, Reg::Si],
         Op::AtomicRmw { .. } | Op::CmpXchg { .. } => vec![Reg::R8],
