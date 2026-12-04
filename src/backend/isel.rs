@@ -363,7 +363,11 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         gen.term(BlockId(b as u32), &block.term)?;
         pos += 1;
     }
-    Ok(gen.out)
+    if info.regalloc {
+        Ok(super::peephole::run(&gen.out))
+    } else {
+        Ok(gen.out)
+    }
 }
 
 impl Gen<'_> {

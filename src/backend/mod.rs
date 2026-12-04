@@ -30,6 +30,7 @@ pub mod isel;
 pub mod layout;
 mod lex;
 pub mod opt;
+pub mod peephole;
 pub mod printer;
 pub mod reader;
 mod reader_func;
