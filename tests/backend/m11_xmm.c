@@ -1,4 +1,4 @@
-#include <stdio.h>
+int printf(const char *, ...);
 
 float addf(float a, float b) { return a + b; }
 

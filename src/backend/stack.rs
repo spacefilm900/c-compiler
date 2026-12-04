@@ -152,11 +152,12 @@ impl Gen<'_> {
             let sym = symbol(name)?;
             // The general dynamic sequence, padded to 16 bytes as the
             // specification requires so the linker can rewrite it.
+            // SSE homes are saved before that sequence, not inside it.
+            let xmm = self.save_xmm_homes();
             self.ins(".byte 0x66");
             self.ins(&format!("leaq {sym}@tlsgd(%rip), %rdi"));
             self.ins(".value 0x6666");
             self.ins("rex64");
-            let xmm = self.save_xmm_homes();
             self.ins("call __tls_get_addr@PLT");
             self.restore_xmm_homes(&xmm, None);
             self.ins(&format!("movq %rax, {slot}(%rbp)"));

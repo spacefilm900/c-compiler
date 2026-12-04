@@ -754,11 +754,13 @@ fn review_fixes_for_m5_sections_used_and_volatile_copies() {
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
-    // Clobbers of the frame registers' byte names and unknown names are
-    // rejected; caller-saved ones are accepted.
+    // Clobbers of the frame registers' byte names, of XMM registers,
+    // and of unknown names are rejected; other caller-saved ones are
+    // accepted.
     for (clobber, want) in [
         ("bpl", "inline asm that clobbers %bpl"),
         ("spl", "inline asm that clobbers %spl"),
+        ("xmm15", "inline asm that clobbers %xmm15"),
         ("not_a_register", "the unknown clobber 'not_a_register'"),
     ] {
         let err = error(&format!(
@@ -766,7 +768,7 @@ fn review_fixes_for_m5_sections_used_and_volatile_copies() {
         ));
         assert!(err.contains(want), "{err}");
     }
-    asm("define void @f() {\nentry:\n  call void asm sideeffect \"\", \"~{rax},~{r8d},~{xmm15},~{st(7)},~{cc}\"()\n  ret void\n}\n");
+    asm("define void @f() {\nentry:\n  call void asm sideeffect \"\", \"~{rax},~{r8d},~{st(7)},~{cc}\"()\n  ret void\n}\n");
 }
 
 #[test]
