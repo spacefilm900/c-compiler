@@ -259,12 +259,12 @@ fn six_arguments_do_not_steal_each_others_incoming_registers() {
     // 1 and 5, incoming %rsi and %r9. Neither pair may share a home with
     // the other's incoming register if both are live at entry.
     let incoming = [Reg::Di, Reg::Si, Reg::Dx, Reg::Cx, Reg::R8, Reg::R9];
-    for i in 0..6 {
-        if let Some(home) = a.home[i] {
-            for j in 0..6 {
-                if i != j && incoming[j] == home {
+    for (i, home) in a.home.iter().take(6).copied().enumerate() {
+        if let Some(home) = home {
+            if let Some(j) = incoming.iter().position(|&r| r == home) {
+                if i != j {
                     panic!(
-                        "param {i} home {home:?} is param {j}\'s incoming {:?}",
+                        "param {i} home {home:?} is param {j}'s incoming {:?}",
                         incoming[j]
                     );
                 }
