@@ -74,6 +74,10 @@ impl Mem {
         self.base.is_some_and(hit) || self.index.is_some_and(|(r, _)| hit(r))
     }
 
+    fn needs_live_reg(&self) -> bool {
+        self.rip.is_none() && (self.base.is_some() || self.index.is_some())
+    }
+
     pub(super) fn operand(&self) -> String {
         if let Some(sym) = &self.rip {
             return match self.disp.cmp(&0) {
@@ -190,6 +194,16 @@ impl Gen<'_> {
         let Some(addr) = addr else {
             return true;
         };
+        // A register operand is only safe if every use is in the block
+        // that defines the pointer. After GVN, a GEP can be reused in a
+        // later executed block that is listed earlier; the base may then
+        // not be live at the use, and a [start, end] interval in list
+        // order can still look as if the home is there (Lua nextrand).
+        // A rip-relative symbol needs no live register, so it may fold
+        // across blocks.
+        if addr.needs_live_reg() && !self.same_block_address_uses(def) {
+            return false;
+        }
         self.folded_ptrs.insert(def, addr);
         true
     }
@@ -240,6 +254,31 @@ impl Gen<'_> {
             }
         }
         Some(uses)
+    }
+
+    /// True if every load or store that uses `v` as its address is in
+    /// the block that defines `v`.
+    fn same_block_address_uses(&self, v: VReg) -> bool {
+        let mut def_block = None;
+        let mut use_blocks = Vec::new();
+        for (b, block) in self.func.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                if inst.def == Some(v) {
+                    def_block = Some(b);
+                }
+                let is_v = |val: &Val| matches!(val, Val::Reg(r) if *r == v);
+                match &inst.op {
+                    Op::Load { ptr, .. } | Op::Store { ptr, .. } if is_v(ptr) => {
+                        use_blocks.push(b);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match def_block {
+            Some(def) => use_blocks.iter().all(|&b| b == def),
+            None => false,
+        }
     }
 
     /// A memory operand for `ptr` at `pos`, ignoring eviction around
