@@ -780,3 +780,48 @@ fn inlining_does_not_treat_a_caller_register_as_a_callee_one() {
     // parameter, not the callee's second parameter in place of either.
     assert!(f.contains("sub i32"), "{text}");
 }
+
+#[test]
+fn licm_appends_after_existing_preheader_insts() {
+    // The unique predecessor already defines the operand of the
+    // invariant add; the hoist must sit after that definition.
+    let body = concat!(
+        "define i32 @f(i32 %n) {\n",
+        "entry:\n",
+        "  %t = add i32 %n, 1\n",
+        "  br label %header\n",
+        "header:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %next, %header ]\n",
+        "  %x = add i32 %t, 2\n",
+        "  %next = add i32 %i, 1\n",
+        "  %c = icmp slt i32 %next, %n\n",
+        "  br i1 %c, label %header, label %exit\n",
+        "exit:\n",
+        "  ret i32 %x\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    let entry = text.split("header:").next().unwrap();
+    assert!(entry.contains("add i32"), "{text}");
+    // %t then the hoisted add, in that order.
+    let t_at = entry.find("add i32").unwrap();
+    let x_at = entry.rfind("add i32").unwrap();
+    assert!(x_at > t_at, "{text}");
+    super::super::verify::verify_module(&module(body)).unwrap();
+    let mut m = module(body);
+    run(
+        &mut m,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    super::super::verify::verify_module(&m).unwrap();
+}

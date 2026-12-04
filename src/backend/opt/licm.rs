@@ -161,13 +161,12 @@ fn hoist_one(func: &mut Function, idom: &[Option<BlockId>], loops: &mut [Loop], 
             keep
         });
     }
+    // Append after the preheader's existing instructions (just before
+    // the branch). Inserting at the first non-phi would place a hoist
+    // before a value the preheader itself defines, for example an
+    // alloca that an invariant GEP uses.
     let pre_block = &mut func.blocks[pre.0 as usize];
-    let at = pre_block
-        .insts
-        .iter()
-        .position(|inst| !matches!(inst.op, Op::Phi { .. }))
-        .unwrap_or(pre_block.insts.len());
-    pre_block.insts.splice(at..at, insts);
+    pre_block.insts.extend(insts);
     true
 }
 

@@ -1052,3 +1052,26 @@ fn instruction_selection_at_o1() {
         "i1-true PtrIndex was zero-extended in\n{text}"
     );
 }
+
+#[test]
+fn folded_address_is_recorded_before_a_later_block_is_emitted() {
+    // The use block is listed before the definition. Inlining produces
+    // this layout; the use must still see the folded operand.
+    use super::{compile_with, opt::Passes};
+    let text = compile_with(
+        &format!(
+            "{HEAD}@g = internal global [16 x i8] zeroinitializer, align 16\n\
+             define i32 @f() {{\n\
+             entry:\n  br label %make\n\
+             use:\n  %v = load i32, ptr %p\n  ret i32 %v\n\
+             make:\n  %p = getelementptr i8, ptr @g, i64 4\n  br label %use\n\
+             }}\n"
+        ),
+        Passes::ALL,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        text.contains("g+4(%rip)"),
+        "folded load of g+4 missing in\n{text}"
+    );
+}

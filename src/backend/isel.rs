@@ -325,6 +325,11 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         folded_ptrs: HashMap::new(),
     };
     gen.prologue()?;
+    // Record folded addresses before any block is emitted. Inlining
+    // (and a newly appended preheader) can put a pointer definition in
+    // a later block than a use of it, and emitting the use first would
+    // miss the fold and also skip the lea.
+    gen.prefold_ptrs();
     let mut pos = 1u32;
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
@@ -911,6 +916,50 @@ impl Gen<'_> {
                 let literal = self.layout.literal(agg_ty)?;
                 let (offset, field) = self.layout.field(&literal, u64::from(index))?;
                 Ok((offset, field.clone()))
+            }
+        }
+    }
+
+    fn prefold_ptrs(&mut self) {
+        if !self.info.regalloc {
+            return;
+        }
+        loop {
+            let before = self.folded_ptrs.len();
+            type FoldCand = (VReg, Val, i64, Option<(Val, Ty, i64)>);
+            let cands: Vec<FoldCand> = self
+                .func
+                .blocks
+                .iter()
+                .flat_map(|block| block.insts.iter())
+                .filter_map(|inst| {
+                    let def = inst.def?;
+                    match &inst.op {
+                        Op::PtrOff { base, offset } => Some((def, base.clone(), *offset, None)),
+                        Op::PtrIndex {
+                            base,
+                            index_ty,
+                            index,
+                            scale,
+                        } => Some((
+                            def,
+                            base.clone(),
+                            0,
+                            Some((index.clone(), index_ty.clone(), *scale)),
+                        )),
+                        _ => None,
+                    }
+                })
+                .collect();
+            for (def, base, offset, index) in &cands {
+                if self.folded_ptrs.contains_key(def) {
+                    continue;
+                }
+                let ix = index.as_ref().map(|(i, ty, s)| (i, ty, *s));
+                let _ = self.fold_away_ptr(*def, base, *offset, ix);
+            }
+            if self.folded_ptrs.len() == before {
+                break;
             }
         }
     }
