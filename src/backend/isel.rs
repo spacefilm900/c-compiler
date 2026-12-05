@@ -292,6 +292,30 @@ pub(super) struct Gen<'a> {
     pub(super) inst_index: usize,
     /// The next instruction was already emitted with this one (M14).
     pub(super) skip_next: bool,
+    /// A volatile access's lines are open; see [`Gen::close_volatile`].
+    pub(super) volatile_open: bool,
+}
+
+/// A volatile memory access, which the peephole pass must not fold.
+fn is_volatile(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Load { volatile: true, .. }
+            | Op::Store { volatile: true, .. }
+            | Op::MemZero { volatile: true, .. }
+            | Op::AtomicRmw { volatile: true, .. }
+            | Op::CmpXchg { volatile: true, .. }
+    )
+}
+
+impl Gen<'_> {
+    /// End the protected lines of a volatile access (M14).
+    fn close_volatile(&mut self) {
+        if self.volatile_open {
+            self.line(super::peephole::VOLATILE_END);
+            self.volatile_open = false;
+        }
+    }
 }
 
 /// The body of one function, from its label to its last instruction.
@@ -339,6 +363,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         uses: Vec::new(),
         inst_index: 0,
         skip_next: false,
+        volatile_open: false,
     };
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
@@ -376,6 +401,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         }
         for (i, inst) in block.insts.iter().enumerate() {
             if !matches!(inst.op, Op::Phi { .. }) {
+                gen.close_volatile();
                 gen.sync_holes(pos)?;
                 gen.pos = pos;
                 gen.inst_index = i;
@@ -384,6 +410,11 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                     gen.skip_next = false;
                     pos += 1;
                     continue;
+                }
+                if gen.info.regalloc && is_volatile(&inst.op) {
+                    // The peephole pass leaves these lines alone.
+                    gen.line(super::peephole::VOLATILE_START);
+                    gen.volatile_open = true;
                 }
                 // A fused icmp is emitted with the condbr, so evicting
                 // here would save a TEMP home and then drop it in
@@ -427,6 +458,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 pos += 1;
             }
         }
+        gen.close_volatile();
         // Terminators may use `%rax`. TEMP homes are not live at a
         // block boundary, except a fused icmp's operands, which are
         // still live at the icmp (the previous position).
@@ -1406,6 +1438,20 @@ impl Gen<'_> {
         self.ins(&format!("jmp {label}"));
     }
 
+    /// The `icmp` a fused conditional branch at the end of `here` reads.
+    fn fused_icmp(&self, here: BlockId) -> (&'static str, Ty, Val, Val) {
+        let inst = self.func.blocks[here.0 as usize]
+            .insts
+            .iter()
+            .rev()
+            .find(|i| !matches!(i.op, Op::Phi { .. }))
+            .expect("icmp_feeds_condbr");
+        match &inst.op {
+            Op::ICmp { pred, ty, a, b } => (*pred, ty.clone(), a.clone(), b.clone()),
+            _ => unreachable!("icmp_feeds_condbr"),
+        }
+    }
+
     fn term(&mut self, here: BlockId, term: &Term) -> Result<(), String> {
         // A fused icmp's operands may still live in TEMP homes at the
         // icmp (the previous position). `edges` copies phi incomings
@@ -1421,7 +1467,18 @@ impl Gen<'_> {
         let mark = self.out.len();
         let mut moves = Vec::new();
         let mut done = false;
-        if fused {
+        // The general compare loads through %rax/%rcx, which could
+        // overwrite an operand's TEMP home before reading it, so the
+        // shortcut needs a compare that reads the operands in place.
+        let direct = fused && {
+            let (pred, ty, a, b) = self.fused_icmp(here);
+            let saved = self.pos;
+            self.pos -= 1;
+            let plan = self.direct_cmp_plan(pred, &ty, &a, &b);
+            self.pos = saved;
+            plan?.is_some()
+        };
+        if direct {
             let labels = self.labels;
             self.thread_locals(term_and_edge_uses(self.func, here, term))?;
             moves = self.edges(here, &targets)?;
@@ -1451,18 +1508,7 @@ impl Gen<'_> {
             Term::CondBr(cond, then_to, else_to) => {
                 let fused = if let Val::Reg(v) = cond {
                     if self.icmp_feeds_condbr(*v, here) {
-                        let inst = self.func.blocks[here.0 as usize]
-                            .insts
-                            .iter()
-                            .rev()
-                            .find(|i| !matches!(i.op, Op::Phi { .. }))
-                            .expect("icmp_feeds_condbr");
-                        let (pred, ty, a, b) = match &inst.op {
-                            Op::ICmp { pred, ty, a, b } => {
-                                (*pred, ty.clone(), a.clone(), b.clone())
-                            }
-                            _ => unreachable!("icmp_feeds_condbr"),
-                        };
+                        let (pred, ty, a, b) = self.fused_icmp(here);
                         // Evicted at the start of term(), before
                         // edges() could clobber a TEMP home. The
                         // compare runs here so the flags last until

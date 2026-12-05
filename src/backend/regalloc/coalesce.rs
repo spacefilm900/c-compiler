@@ -283,10 +283,34 @@ fn op_pairs(func: &Function) -> Vec<(VReg, VReg)> {
     out
 }
 
+/// Every virtual register some instruction, phi or terminator reads.
+fn used_vregs(func: &Function) -> HashSet<VReg> {
+    let mut out = HashSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let vals: Vec<&Val> = match &inst.op {
+                Op::Phi { incoming, .. } => incoming.iter().map(|(v, _)| v).collect(),
+                op => op_uses(op),
+            };
+            out.extend(vals.into_iter().filter_map(|v| match v {
+                Val::Reg(r) => Some(*r),
+                _ => None,
+            }));
+        }
+        out.extend(term_uses(&block.term).into_iter().filter_map(|v| match v {
+            Val::Reg(r) => Some(*r),
+            _ => None,
+        }));
+    }
+    out
+}
+
 /// Positions where a definition meets one of its sources. Those two may
 /// share a register there (a two-address increment, an identity cast).
-/// Phi copies are handled by not marking the dest live at the
-/// predecessor bottom.
+/// Not for an unused result (a division kept for its trap): it is live
+/// only at its definition, so sharing would let its write destroy a
+/// source that is still read later. Phi copies are handled by not
+/// marking the dest live at the predecessor bottom.
 fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
     // (vreg_a, vreg_b, pos) with a < b
     let mut out = HashSet::new();
@@ -294,6 +318,7 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
         let (a, b) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
         out.insert((a, b, pos));
     };
+    let used = used_vregs(func);
     let (tops, _bottoms) = super::liveness::number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
         let mut pos = tops[b];
@@ -302,7 +327,7 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
                 continue;
             }
             pos += 1;
-            if let Some(def) = inst.def {
+            if let Some(def) = inst.def.filter(|d| used.contains(d)) {
                 for val in op_uses(&inst.op) {
                     if let Val::Reg(v) = val {
                         key(def, *v, pos);

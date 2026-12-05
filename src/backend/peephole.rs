@@ -6,10 +6,38 @@
 //! a register with its own contents is dropped. `-O0` does not run this
 //! pass, so its assembly stays byte-identical.
 
-/// Rewrite `asm` in place, leaving labels and directives alone.
+/// Instruction selection brackets a volatile access with these lines;
+/// the pass copies what is between them unchanged and drops the markers.
+pub const VOLATILE_START: &str = "#VOLATILE";
+pub const VOLATILE_END: &str = "#NO_VOLATILE";
+
+/// Rewrite `asm` in place, leaving labels and directives alone. Inline
+/// asm (between `#APP` and `#NO_APP`) and volatile accesses are copied
+/// unchanged; neither is ever the instruction a rule drops or rewrites.
 pub fn run(asm: &str) -> String {
     let mut out: Vec<String> = Vec::new();
+    let mut guard: Option<&str> = None;
     for line in asm.lines() {
+        let t = line.trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+                if end == VOLATILE_END {
+                    continue;
+                }
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            out.push(line.to_string());
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            continue;
+        }
         if is_instruction(line) {
             if is_identity(line) {
                 continue;
@@ -46,8 +74,19 @@ enum Fold {
 fn jumps(lines: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0;
+    let mut in_asm = false;
     while i < lines.len() {
         let line = &lines[i];
+        match line.trim() {
+            "#APP" => in_asm = true,
+            "#NO_APP" => in_asm = false,
+            _ => {}
+        }
+        if in_asm {
+            out.push(line.clone());
+            i += 1;
+            continue;
+        }
         if let (Some(next), Some(label)) = (lines.get(i + 1), lines.get(i + 2)) {
             if let (Some((cc, l1)), Some(l2)) = (jcc(line), jmp(next)) {
                 if label.strip_suffix(':') == Some(l1) {
@@ -368,6 +407,18 @@ mod tests {
         assert_eq!(run(src), ".LBB0_3:\n\tret\n");
         let src = "\tjmp *%rax\n.LBB0_3:\n";
         assert_eq!(run(src), src);
+    }
+
+    #[test]
+    fn inline_asm_and_volatile_accesses_are_left_alone() {
+        let src = "#APP\n\tmovq -8(%rbp), %rax\n\tmovq %rax, -8(%rbp)\n\tmovq %rax, %rax\n\tjmp 1f\n1:\n#NO_APP\n";
+        assert_eq!(run(src), src);
+        // A volatile reload is not forwarded from the store before it,
+        // and the markers are dropped.
+        let src = "\tmovq %rbx, -8(%rbp)\n#VOLATILE\n\tmovq -8(%rbp), %r12\n#NO_VOLATILE\n";
+        assert_eq!(run(src), "\tmovq %rbx, -8(%rbp)\n\tmovq -8(%rbp), %r12\n");
+        let src = "#VOLATILE\n\tmovq %rbx, -8(%rbp)\n#NO_VOLATILE\n#VOLATILE\n\tmovq -8(%rbp), %r12\n#NO_VOLATILE\n";
+        assert_eq!(run(src), "\tmovq %rbx, -8(%rbp)\n\tmovq -8(%rbp), %r12\n");
     }
 
     #[test]

@@ -55,6 +55,19 @@ __attribute__((noinline)) long walk(const int *p, int n, int lim) {
     return s;
 }
 
+/* Review fixes: an unused division must not share a register with an
+   operand still read later; a fused compare against a symbol takes the
+   general compare; a volatile reload is not forwarded. */
+int g_target;
+__attribute__((noinline)) int keep_a(int a, int b) { int q = a / b; (void)q; return a; }
+__attribute__((noinline)) long keep_t(long a, long b) { long t = a + 1; long q = t % b; (void)q; return t * 3; }
+__attribute__((noinline)) int is_target(int *p, int k) {
+    int *r = p + k;
+    if (r == &g_target) return 1;
+    return 2;
+}
+__attribute__((noinline)) long vol_twice(long x) { volatile long v; v = x; return v + v; }
+
 int main(void) {
     unsigned char ub[8] = {1, 200, 3, 4, 250, 6, 7, 8};
     signed char sb[8] = {-1, -100, 3, 4, -5, 6, 7, 8};
@@ -74,5 +87,6 @@ int main(void) {
     printf("%d %d %d\n", disp(0), disp(1), disp(5));
     printf("%u %u\n", mix(1, 2, 3), mix(0xdeadbeef, 0x12345678, 99));
     printf("%ld %ld\n", walk(arr, 8, 6), walk(arr, 8, -100));
+    printf("%d %ld %d %d %ld\n", keep_a(7, 2), keep_t(10, 4), is_target(&g_target, 0), is_target(&g_target + 1, 0), vol_twice(21));
     return 0;
 }

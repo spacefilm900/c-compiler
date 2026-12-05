@@ -393,13 +393,16 @@ impl Gen<'_> {
     /// `cmp` of `a` with `b` on their locations, leaving the flags of
     /// `a - b`; returns the condition for `pred`, or `None` (nothing
     /// emitted) when the operands need the general path.
-    pub(super) fn direct_cmp(
-        &mut self,
+    /// The operands and condition [`Self::direct_cmp`] would use, or
+    /// `None` when it would decline (and the caller would need the
+    /// general compare, which loads through `%rax` and `%rcx`).
+    pub(super) fn direct_cmp_plan(
+        &self,
         pred: &str,
         ty: &Ty,
         a: &Val,
         b: &Val,
-    ) -> Result<Option<&'static str>, String> {
+    ) -> Result<Option<(u32, &'static str, Loc, Loc)>, String> {
         let Some((bytes, is_bool)) = plain_int(ty) else {
             return Ok(None);
         };
@@ -418,6 +421,19 @@ impl Gen<'_> {
             std::mem::swap(&mut la, &mut lb);
             cc = swap_cc(cc);
         }
+        Ok(Some((bytes, cc, la, lb)))
+    }
+
+    pub(super) fn direct_cmp(
+        &mut self,
+        pred: &str,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+    ) -> Result<Option<&'static str>, String> {
+        let Some((bytes, cc, mut la, lb)) = self.direct_cmp_plan(pred, ty, a, b)? else {
+            return Ok(None);
+        };
         let s = suffix(bytes);
         // A register against zero: `test` sets the same flags as `cmp $0`
         // (CF and OF clear, ZF and SF from the value) and is shorter.
