@@ -1589,14 +1589,21 @@ impl Gen<'_> {
                 let (bytes, _) = width(ty)?;
                 // M14: compare the value where it lives when it is in a
                 // register that the edge copies above do not touch.
-                let a = match self.term_loc(ty, val) {
-                    Some(l @ super::direct::Loc::R(_)) => l.text(bytes),
+                let reg = match self.term_loc(ty, val) {
+                    Some(super::direct::Loc::R(r)) => r,
                     _ => {
                         self.load(ty, val, Reg::Ax)?;
                         self.normalize(Reg::Ax, ty, false);
-                        Reg::Ax.name(bytes).to_string()
+                        Reg::Ax
                     }
                 };
+                // M15: a jump table or a compare tree at -O1.
+                if self.info.regalloc
+                    && self.switch_shaped(ty, reg, *default, cases, &moves, &mut tramps)?
+                {
+                    return self.trampolines(&moves, tramps);
+                }
+                let a = reg.name(bytes).to_string();
                 let s = suffix(bytes);
                 for (value, to) in cases {
                     let imm = signed_imm(*value, bytes);

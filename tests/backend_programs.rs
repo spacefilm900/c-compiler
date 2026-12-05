@@ -330,6 +330,16 @@ fn m14_isel() {
 }
 
 #[test]
+fn m15_mem() {
+    check_units_with(&["m15_mem.c"], "gnu11", &[]);
+}
+
+#[test]
+fn m15_switch() {
+    check_units_with(&["m15_switch.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m13_nextrand() {
     check_units_with(&["m13_nextrand.c"], "c11", &[]);
 }

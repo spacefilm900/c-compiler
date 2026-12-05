@@ -1217,3 +1217,37 @@ fn scratch_use_detection() {
     assert!(uses_scratch("#APP\n\tnop\n#NO_APP\n"));
     assert!(uses_scratch("\tlock cmpxchgq %rsi, (%rdi)\n"));
 }
+
+#[test]
+fn inline_memory_copies_and_switch_tables_at_o1() {
+    // M15 (memops.rs, switch.rs); -O0 keeps the library call and the
+    // chain of compares.
+    use super::{compile, compile_with, opt::Passes};
+    let o1 = |body: &str| {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let o0 = |body: &str| compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
+    let decl = "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n";
+    let mv = format!("{decl}define void @m(ptr %d, ptr %s) {{\nentry:\n  call void @llvm.memmove.p0.p0.i64(ptr %d, ptr %s, i64 24, i1 false)\n  ret void\n}}\n");
+    let text = o1(&mv);
+    assert!(!text.contains("call memmove"), "{text}");
+    // Both loads come before the first store.
+    let load = text.find("movdqu (%rsi), %xmm0").expect("16-byte load");
+    let load2 = text.find("movq 16(%rsi), %rax").expect("8-byte load");
+    let store = text.find("movdqu %xmm0, (%rdi)").expect("16-byte store");
+    assert!(load < store && load2 < store, "{text}");
+    assert!(o0(&mv).contains("call memmove@PLT"), "-O0 changed");
+    // Over the limit, or volatile: unchanged.
+    let big = mv.replace("i64 24", "i64 57");
+    assert!(o1(&big).contains("call memmove@PLT"));
+    let vol = mv.replace("i1 false", "i1 true");
+    assert!(o1(&vol).contains("rep movsb"));
+    let set = format!("{decl}define void @z(ptr %d) {{\nentry:\n  call void @llvm.memset.p0.i64(ptr %d, i8 0, i64 40, i1 false)\n  ret void\n}}\n");
+    let text = o1(&set);
+    assert!(text.contains("movdqu %xmm0, 16(%rdi)") && !text.contains("call memset"), "{text}");
+
+    let sw = "define i32 @s(i32 %x) {\nentry:\n  switch i32 %x, label %d [ i32 3, label %a  i32 4, label %b  i32 5, label %c  i32 7, label %e ]\na:\n  ret i32 1\nb:\n  ret i32 2\nc:\n  ret i32 3\ne:\n  ret i32 4\nd:\n  ret i32 0\n}\n";
+    let text = o1(sw);
+    assert!(text.contains("jmp *%rax") && text.contains(".long .LBB0_"), "{text}");
+    assert!(!o0(sw).contains("jmp *%rax"), "-O0 changed");
+}

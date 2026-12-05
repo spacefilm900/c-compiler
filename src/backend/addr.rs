@@ -50,7 +50,7 @@ impl Mem {
         })
     }
 
-    fn plus(&self, extra: i64) -> Option<Mem> {
+    pub(super) fn plus(&self, extra: i64) -> Option<Mem> {
         let disp = self.disp.checked_add(extra)?;
         i32::try_from(disp).ok()?;
         let mut m = self.clone();
