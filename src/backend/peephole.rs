@@ -154,6 +154,37 @@ fn combine(a: &str, b: &str) -> Option<Fold> {
             return Some(Fold::Drop);
         }
     }
+    // A 32-bit write already clears bits 63..32 (Intel SDM vol. 1,
+    // 3.4.1.1), so `movl %eR, %eR` right after one is a no-op.
+    if bm == "movl"
+        && bops.len() == 2
+        && bops[0] == bops[1]
+        && reg(&bops[0]).is_some_and(|(_, w)| w == 4)
+    {
+        let writes32 = matches!(
+            am,
+            "addl"
+                | "subl"
+                | "andl"
+                | "orl"
+                | "xorl"
+                | "shll"
+                | "shrl"
+                | "sarl"
+                | "imull"
+                | "movl"
+                | "leal"
+                | "negl"
+                | "notl"
+                | "movzbl"
+                | "movzwl"
+                | "movsbl"
+                | "movswl"
+        );
+        if writes32 && aops.last() == Some(&bops[0]) {
+            return Some(Fold::Drop);
+        }
+    }
     // Store of a register to a slot, then a read of that slot.
     let store_w = store_width(am)?;
     if aops.len() != 2 || !is_slot(&aops[1]) {
@@ -313,6 +344,11 @@ mod tests {
         assert_eq!(run(src), "\tmovq %rax, -80(%rbp)\n");
         let src = "\tmovb %dil, -8(%rbp)\n\tmovzbl -8(%rbp), %esi\n";
         assert_eq!(run(src), "\tmovb %dil, -8(%rbp)\n\tmovzbl %dil, %esi\n");
+        // A zero-extension right after a 32-bit write to that register.
+        let src = "\tandl $127, %edi\n\tmovl %edi, %edi\n";
+        assert_eq!(run(src), "\tandl $127, %edi\n");
+        let src = "\tcmpl $1, %edi\n\tmovl %edi, %edi\n";
+        assert_eq!(run(src), src);
         // A wider read than the store is kept.
         let src = "\tmovl %eax, -8(%rbp)\n\tmovq -8(%rbp), %rcx\n";
         assert_eq!(run(src), src);

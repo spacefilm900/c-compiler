@@ -19,6 +19,7 @@
 //! general path in [`super::isel`]. `-O0` never comes here, so its
 //! assembly stays byte-identical.
 
+use super::addr::Mem;
 use super::bir::*;
 use super::isel::{
     condition, is_pair, mem_bytes, move_width, odd_bits, signed_imm, suffix, width, Gen, Reg,
@@ -541,6 +542,12 @@ impl Gen<'_> {
         base: &Val,
         offset: i64,
     ) -> Result<bool, String> {
+        if let Some(rb) = self.adjacent_address_base(def, base) {
+            if let Some(mem) = Mem::sib(offset, rb.name(8)) {
+                self.folded_ptrs.insert(def.expect("checked"), mem);
+                return Ok(true);
+            }
+        }
         let Some(dest) = self.dest(def) else {
             return Ok(false);
         };
@@ -604,6 +611,19 @@ impl Gen<'_> {
         }
         let d = dest.reg();
         let lbase = self.loc(&Ty::Ptr, base);
+        if let (8, Loc::R(ri), true) = (bytes, li, pow2) {
+            if !super::regalloc::TEMP.contains(&ri) {
+                if let Some(rb) = self.adjacent_address_base(def, base) {
+                    let sc = i32::try_from(scale).expect("1, 2, 4 or 8");
+                    if let Some(mem) =
+                        Mem::sib(0, rb.name(8)).and_then(|m| m.with_index(ri.name(8), sc))
+                    {
+                        self.folded_ptrs.insert(def.expect("checked"), mem);
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         if let (8, Loc::R(ri), Some(Loc::R(rb)), true) = (bytes, li, lbase, pow2) {
             self.ins(&format!(
                 "leaq ({},{},{scale}), {}",
@@ -618,7 +638,7 @@ impl Gen<'_> {
         // %r11; a 64-bit index in a register is used where it is when
         // the base does not need its register.
         let (ix, sc) = match (bytes, li, pow2) {
-            (8, Loc::R(ri), true) if ri != d || matches!(lbase, Some(Loc::R(_))) => (ri, scale),
+            (8, Loc::R(ri), true) => (ri, scale),
             (8, _, false) => {
                 self.ins(&format!("imulq ${scale}, {}, %r11", li.text(8)));
                 (Reg::R11, 1)
@@ -916,5 +936,41 @@ impl Gen<'_> {
         self.pos = here;
         self.skip_next = true;
         Ok(true)
+    }
+}
+
+impl Gen<'_> {
+    /// For a pointer `def` whose only use is the address of the load or
+    /// store right after it in the block, the register holding `base`
+    /// when that register can be the base of the memory operand there:
+    /// nothing runs in between, so the base is still in it even if it
+    /// dies here. `%rax`/`%rcx`/`%rdx` are refused, since the general
+    /// load and store patterns fill them before using the address.
+    fn adjacent_address_base(&self, def: Option<VReg>, base: &Val) -> Option<Reg> {
+        let def = def?;
+        if self.uses.get(def.0 as usize) != Some(&1) {
+            return None;
+        }
+        let Some(Loc::R(rb)) = self.loc(&Ty::Ptr, base) else {
+            return None;
+        };
+        if super::regalloc::TEMP.contains(&rb) {
+            return None;
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        let next = block.insts.get(self.inst_index + 1)?;
+        let is_def = |v: &Val| *v == Val::Reg(def);
+        match &next.op {
+            Op::Load {
+                ptr, atomic: None, ..
+            } if is_def(ptr) => Some(rb),
+            Op::Store {
+                ptr,
+                val,
+                atomic: None,
+                ..
+            } if is_def(ptr) && !is_def(val) => Some(rb),
+            _ => None,
+        }
     }
 }
