@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 P = Path("/workspace/backend-notes/profile")
 GROUPS = {
-    "mov_rr": ["mov_rr"], "mov_imm": ["mov_imm"], "stack_load": ["load_stack"], "stack_store": ["store_stack"],
-    "mem_load": ["load_mem"], "mem_store": ["store_mem"], "alu": ["alu", "lea", "cmp", "setcc", "other", "nop"],
-    "jcc": ["jcc"], "jmp": ["jmp", "jmp_indirect"], "call": ["call", "call_indirect", "ret", "push", "pop"],
+    "mov_rr": ["mov_rr"], "stack_mem": ["load_stack", "store_stack"], "heap_mem": ["load_mem", "store_mem"],
+    "branch": ["jcc", "jmp", "jmp_indirect", "call", "call_indirect", "ret", "push", "pop"],
+    "alu_etc": ["alu", "lea", "cmp", "setcc", "other", "nop", "mov_imm"],
 }
 KEYS = list(GROUPS) + ["libc"]
 V = ["own-O1", "llvm-O0", "llvm-O2"]
@@ -82,7 +82,7 @@ def scenarios():
         files = sorted((P / "cg" / prog).glob("*.own-O1.json")) if wl is None else [P / "cg" / prog / f"{wl}.own-O1.json"]
         base = 0.0
         sc = {k: 0.0 for k in ("A isel (scratch moves+imm folding)", "B phi/spill slot copies", "C switch jump tables",
-                              "D small memcpy/memset inline", "E loop rotation/jump cleanup", "F all of A-E")}
+                              "D small memcpy/memset inline", "E loop rotation/jump cleanup", "F all of A-E", "G spills+stack locals down to O2 level")}
         for f in files:
             js = json.load(open(f)); pat = js["patterns"]; mix = js["mix"]
             row = dict(zip(KEYS, feats(js)))
@@ -93,14 +93,17 @@ def scenarios():
                 for k, v in d.items():
                     r[k] = max(0, r[k] - v)
                 return r
-            a = minus(mov_rr=pat.get("mov_to_scratch", 0) + pat.get("mov_from_scratch", 0) - 0.0, mov_imm=pat.get("imm_via_register", 0))
-            b = minus(stack_load=pat.get("stack_copy_pair", 0), stack_store=pat.get("stack_copy_pair", 0))
-            c = minus(alu=pat.get("switch_chain_insns", 0) / 2, jcc=pat.get("switch_chain_insns", 0) / 2)
+            a = minus(mov_rr=pat.get("mov_to_scratch", 0) + pat.get("mov_from_scratch", 0) - 0.0, alu_etc=pat.get("imm_via_register", 0))
+            b = minus(stack_mem=2 * pat.get("stack_copy_pair", 0))
+            c = minus(alu_etc=pat.get("switch_chain_insns", 0) / 2, branch=pat.get("switch_chain_insns", 0) / 2)
             # memcpy: remove libc work down to the O2 level (approximated by 0) and the call sequence (~8 instr per call)
             o2 = json.load(open(str(f).replace("own-O1", "llvm-O2")))
             extra_libc = max(0, js["other_ir"] - o2["other_ir"])
             d = minus(libc=extra_libc)
-            e = minus(jmp=mix.get("jmp", 0) * 0.6, jcc=pat.get("jcc_over_jmp", 0))
+            e = minus(branch=mix.get("jmp", 0) * 0.6 + pat.get("jcc_over_jmp", 0))
+            o2s = o2["mix"].get("load_stack", 0) + o2["mix"].get("store_stack", 0)
+            gs = max(0, mix.get("load_stack", 0) + mix.get("store_stack", 0) - o2s)
+            sc["G spills+stack locals down to O2 level"] += t(minus(stack_mem=gs))
             sc["A isel (scratch moves+imm folding)"] += t(a)
             sc["B phi/spill slot copies"] += t(b)
             sc["C switch jump tables"] += t(c)
