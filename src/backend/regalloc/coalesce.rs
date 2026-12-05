@@ -78,7 +78,9 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
         return;
     }
     let live = live_for_coalesce(func, n);
-    let pairs = copy_pairs(func);
+    let mut pairs: Vec<((VReg, VReg), bool)> =
+        copy_pairs(func).into_iter().map(|p| (p, false)).collect();
+    pairs.extend(op_pairs(func).into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -88,7 +90,7 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
         }
         x
     }
-    for (x, y) in &pairs {
+    for &((x, y), strict) in &pairs {
         let (x, y) = (x.0 as usize, y.0 as usize);
         if x >= n || y >= n {
             continue;
@@ -104,6 +106,12 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
         }
         let try_recolor = |a: &mut Alloc, to: usize, r: Reg| {
             if to >= allow.len() || !allow[to].contains(&r) {
+                return false;
+            }
+            // An operation pair must not trade a callee-saved home (kept
+            // for a value live across a call) for a caller-saved one.
+            let pool = |reg: Reg| super::POOL.contains(&reg);
+            if strict && a.home[to].is_some_and(pool) && !pool(r) {
                 return false;
             }
             for (w, home) in a.home.iter().enumerate() {
@@ -214,6 +222,60 @@ fn copy_pairs(func: &Function) -> Vec<(VReg, VReg)> {
                 ) if is_identity_cast(op, from, to) => {
                     add(def, *v);
                 }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// M14: two-address operations prefer their result in the register of
+/// their first operand (and a commutative one, of either operand), so
+/// instruction selection need not copy it first. [`coalesce`] tries these
+/// after the phi and identity-cast pairs, which matter more, and never
+/// moves a value out of a callee-saved register for them.
+fn op_pairs(func: &Function) -> Vec<(VReg, VReg)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |a: VReg, b: VReg| {
+        if a != b {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if seen.insert(key) {
+                out.push(key);
+            }
+        }
+    };
+    // A result with an ABI hint (a call argument, a return value) keeps
+    // that preference instead.
+    let hinted = hints(func);
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let Some(def) = inst.def else { continue };
+            if hinted.get(def.0 as usize).is_some_and(|h| !h.is_empty()) {
+                continue;
+            }
+            match &inst.op {
+                Op::Bin { op, ty, a, b } if fits_register(ty) => {
+                    if let Val::Reg(v) = a {
+                        add(def, *v);
+                    }
+                    let commutative = matches!(
+                        op,
+                        BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor
+                    );
+                    if let (true, Val::Reg(v)) = (commutative, b) {
+                        add(def, *v);
+                    }
+                }
+                Op::Cast {
+                    op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
+                    from,
+                    a: Val::Reg(v),
+                    to,
+                } if fits_register(from) && fits_register(to) => add(def, *v),
+                Op::PtrOff {
+                    base: Val::Reg(v), ..
+                } => add(def, *v),
                 _ => {}
             }
         }

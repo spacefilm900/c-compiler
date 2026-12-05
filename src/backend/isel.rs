@@ -1564,8 +1564,14 @@ impl Gen<'_> {
                 if !moves.is_empty() {
                     return Err("internal error: register moves on an indirectbr edge".into());
                 }
-                self.load(&Ty::Ptr, addr, Reg::Ax)?;
-                self.ins("jmp *%rax");
+                match self.term_loc(&Ty::Ptr, addr) {
+                    // M14: jump through the home register or slot.
+                    Some(l) => self.ins(&format!("jmp *{}", l.text(8))),
+                    None => {
+                        self.load(&Ty::Ptr, addr, Reg::Ax)?;
+                        self.ins("jmp *%rax");
+                    }
+                }
             }
             Term::Unreachable => self.ins("ud2"),
         }

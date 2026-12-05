@@ -263,6 +263,15 @@ impl Gen<'_> {
         let d = dest.reg();
         let la = self.loc(ty, a);
         let s = suffix(bytes);
+        // A shift by zero is a copy.
+        if lb == Loc::I(0) && matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr) {
+            if !self.loadable(a) {
+                return Ok(false);
+            }
+            self.load(ty, a, d)?;
+            self.finish(dest, bytes);
+            return Ok(true);
+        }
         // The result register already holds the second operand.
         if lb == Loc::R(d) && la != Some(Loc::R(d)) {
             let Some(la) = la else {
@@ -358,6 +367,12 @@ impl Gen<'_> {
             cc = swap_cc(cc);
         }
         let s = suffix(bytes);
+        // A register against zero: `test` sets the same flags as `cmp $0`
+        // (CF and OF clear, ZF and SF from the value) and is shorter.
+        if let (Loc::R(r), Loc::I(0)) = (la, lb) {
+            self.ins(&format!("test{s} {0}, {0}", r.name(bytes)));
+            return Ok(Some(cc));
+        }
         if let (Loc::M(at), Loc::M(_)) = (la, lb) {
             self.ins(&format!("movq {at}(%rbp), %r11"));
             la = Loc::R(Reg::R11);
@@ -599,31 +614,51 @@ impl Gen<'_> {
             self.finish(dest, 8);
             return Ok(true);
         }
-        // The sign-extended index in %r11.
-        let text = match bytes {
-            1 => format!("movsbq {}, %r11", li.text(1)),
-            2 => format!("movswq {}, %r11", li.text(2)),
-            4 => format!("movslq {}, %r11", li.text(4)),
-            _ => format!("movq {}, %r11", li.text(8)),
-        };
-        self.ins(&text);
-        let sc = if pow2 {
-            scale
-        } else {
-            self.ins(&format!("imulq ${scale}, %r11, %r11"));
-            1
+        // The sign-extended (and, for an odd scale, multiplied) index in
+        // %r11; a 64-bit index in a register is used where it is when
+        // the base does not need its register.
+        let (ix, sc) = match (bytes, li, pow2) {
+            (8, Loc::R(ri), true) if ri != d || matches!(lbase, Some(Loc::R(_))) => (ri, scale),
+            (8, _, false) => {
+                self.ins(&format!("imulq ${scale}, {}, %r11", li.text(8)));
+                (Reg::R11, 1)
+            }
+            _ => {
+                let text = match bytes {
+                    1 => format!("movsbq {}, %r11", li.text(1)),
+                    2 => format!("movswq {}, %r11", li.text(2)),
+                    4 => format!("movslq {}, %r11", li.text(4)),
+                    _ => format!("movq {}, %r11", li.text(8)),
+                };
+                self.ins(&text);
+                if pow2 {
+                    (Reg::R11, scale)
+                } else {
+                    self.ins(&format!("imulq ${scale}, %r11, %r11"));
+                    (Reg::R11, 1)
+                }
+            }
         };
         let rb = match lbase {
             Some(Loc::R(rb)) => rb,
             _ => {
                 // %r11 holds the index; the base goes to the result
                 // register, or %r10 when the result is computed in %r11.
-                let tmp = if d == Reg::R11 { Reg::R10 } else { d };
+                let tmp = if d == Reg::R11 || d == ix {
+                    Reg::R10
+                } else {
+                    d
+                };
                 self.load(&Ty::Ptr, base, tmp)?;
                 tmp
             }
         };
-        self.ins(&format!("leaq ({},%r11,{sc}), {}", rb.name(8), d.name(8)));
+        self.ins(&format!(
+            "leaq ({},{},{sc}), {}",
+            rb.name(8),
+            ix.name(8),
+            d.name(8)
+        ));
         self.finish(dest, 8);
         Ok(true)
     }

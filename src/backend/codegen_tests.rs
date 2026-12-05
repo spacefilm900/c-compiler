@@ -833,7 +833,11 @@ fn registers_at_o1() {
         text.contains("addl ") || text.contains("leal (%rdi,%rsi), "),
         "{text}"
     );
-    assert!(text.contains("%rdi") && text.contains("%rsi"), "{text}");
+    assert!(
+        (text.contains("%rdi") || text.contains("%edi"))
+            && (text.contains("%rsi") || text.contains("%esi")),
+        "{text}"
+    );
     // No stack-slot access and no callee-saved save or restore.
     let memory = text.lines().filter(|l| l.contains("(%rbp)")).count();
     assert_eq!(memory, 0, "{text}");
