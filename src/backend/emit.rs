@@ -178,9 +178,9 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
 
 /// An `available_externally` function that must be inlined
 /// (`alwaysinline`, from a C99 `inline` definition with GNU
-/// `always_inline`): no other unit need define it, so this back end,
-/// which does not inline, emits the body as a local symbol that this
-/// unit's calls reach directly, as inlining it everywhere would.
+/// `always_inline`): no other unit need define it. Sites the inliner
+/// does not take still need a body in this unit, so the function is
+/// emitted as a local symbol that those calls reach directly.
 fn local_copy(func: &Function) -> bool {
     func.linkage == Linkage::AvailableExternally && func.attrs.iter().any(|a| a == "alwaysinline")
 }

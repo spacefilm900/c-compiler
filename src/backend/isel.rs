@@ -44,7 +44,7 @@ use std::fmt::Write;
 use super::bir::*;
 use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
-use super::regalloc::liveness::is_abi_call;
+use super::regalloc::liveness::{is_abi_call, number_positions};
 use super::regalloc::{allocate_with, Alloc, TEMP};
 use super::verify::{op_uses, term_and_edge_uses};
 
@@ -325,12 +325,21 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         folded_ptrs: HashMap::new(),
     };
     gen.prologue()?;
-    let mut pos = 1u32;
+    // Record folded addresses before any block is emitted. Inlining
+    // (and a newly appended preheader) can put a pointer definition in
+    // a later block than a use of it, and emitting the use first would
+    // miss the fold and also skip the lea.
+    gen.prefold_ptrs();
+    let (tops, bottoms) = number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.block = BlockId(b as u32);
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
-        pos += 1; // phis share the top; TEMP homes are not live here
+        // Phis share tops[b]; instruction selection treats TEMP homes as
+        // not live there, so gen.pos starts at the first instruction
+        // position (tops[b] + 1), which is also the terminator of an
+        // empty block.
+        let mut pos = tops[b] + 1;
         gen.pos = pos;
         // Each phi takes the value its predecessor left in its incoming
         // slot; one with a home already has it there.
@@ -373,8 +382,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         // still live at the icmp (the previous position).
         gen.sync_holes(pos)?;
         gen.pos = pos;
+        debug_assert_eq!(pos, bottoms[b]);
+        gen.pos = bottoms[b];
         gen.term(BlockId(b as u32), &block.term)?;
-        pos += 1;
     }
     if info.regalloc {
         Ok(super::peephole::run(&gen.out))
@@ -911,6 +921,50 @@ impl Gen<'_> {
                 let literal = self.layout.literal(agg_ty)?;
                 let (offset, field) = self.layout.field(&literal, u64::from(index))?;
                 Ok((offset, field.clone()))
+            }
+        }
+    }
+
+    fn prefold_ptrs(&mut self) {
+        if !self.info.regalloc {
+            return;
+        }
+        loop {
+            let before = self.folded_ptrs.len();
+            type FoldCand = (VReg, Val, i64, Option<(Val, Ty, i64)>);
+            let cands: Vec<FoldCand> = self
+                .func
+                .blocks
+                .iter()
+                .flat_map(|block| block.insts.iter())
+                .filter_map(|inst| {
+                    let def = inst.def?;
+                    match &inst.op {
+                        Op::PtrOff { base, offset } => Some((def, base.clone(), *offset, None)),
+                        Op::PtrIndex {
+                            base,
+                            index_ty,
+                            index,
+                            scale,
+                        } => Some((
+                            def,
+                            base.clone(),
+                            0,
+                            Some((index.clone(), index_ty.clone(), *scale)),
+                        )),
+                        _ => None,
+                    }
+                })
+                .collect();
+            for (def, base, offset, index) in &cands {
+                if self.folded_ptrs.contains_key(def) {
+                    continue;
+                }
+                let ix = index.as_ref().map(|(i, ty, s)| (i, ty, *s));
+                let _ = self.fold_away_ptr(*def, base, *offset, ix);
+            }
+            if self.folded_ptrs.len() == before {
+                break;
             }
         }
     }

@@ -6,11 +6,19 @@
 //! every pass implemented so far runs, in this order:
 //!
 //! 1. [`mem2reg`]: local variables kept in SSA values instead of stack
-//!    memory (register promotion);
-//! 2. [`constfold`]: operations on constants computed at compile time, and
-//!    branches on constants turned into jumps;
-//! 3. [`dce`]: unused side-effect-free instructions and unreachable blocks
-//!    deleted;
+//!    memory (register promotion), in every function;
+//! 2. [`inline`], once for the whole module: small leaf functions copied
+//!    into their callers (Ayers, Gottlieb and Schooler, PLDI 1997);
+//! 3. then, on each function, up to four rounds of:
+//!    - [`constfold`]: operations on constants computed at compile time,
+//!      and branches on constants turned into jumps;
+//!    - [`gvn`]: common-subexpression elimination and global value
+//!      numbering of pure integer and pointer operations (Alpern, Wegman
+//!      and Zadeck, POPL 1988; Click, PLDI 1995);
+//!    - [`licm`]: loop-invariant computations moved to the preheader
+//!      (Click, PLDI 1995);
+//!    - [`dce`]: unused side-effect-free instructions and unreachable
+//!      blocks deleted;
 //! 4. `regalloc`: not a BIR pass, but a switch for code generation, which
 //!    then keeps values in registers chosen by linear scan
 //!    ([`super::regalloc`]) instead of a stack slot each.
@@ -21,6 +29,9 @@
 
 pub mod constfold;
 pub mod dce;
+pub mod gvn;
+pub mod inline;
+pub mod licm;
 pub mod mem2reg;
 
 use std::collections::{HashMap, HashSet};
@@ -33,6 +44,9 @@ use super::verify::verify_function;
 pub struct Passes {
     pub constfold: bool,
     pub dce: bool,
+    pub gvn: bool,
+    pub inlining: bool,
+    pub licm: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
 }
@@ -42,6 +56,9 @@ impl Passes {
     pub const NONE: Passes = Passes {
         constfold: false,
         dce: false,
+        gvn: false,
+        inlining: false,
+        licm: false,
         mem2reg: false,
         regalloc: false,
     };
@@ -49,6 +66,9 @@ impl Passes {
     pub const ALL: Passes = Passes {
         constfold: true,
         dce: true,
+        gvn: true,
+        inlining: true,
+        licm: true,
         mem2reg: true,
         regalloc: true,
     };
@@ -80,11 +100,14 @@ impl Passes {
                 }
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
+                "gvn" => passes.gvn = true,
+                "inline" => passes.inlining = true,
+                "licm" => passes.licm = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use mem2reg, constfold, dce, regalloc, all or none"
+                        "unknown own back end pass '{name}'; use mem2reg, constfold, dce, gvn, licm, inline, regalloc, all or none"
                     ))
                 }
             }
@@ -109,10 +132,22 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         if func.is_declaration() {
             continue;
         }
-        let keep = taken.get(&func.name).unwrap_or(&none);
         if passes.mem2reg && mem2reg::run(func) {
             check(func, "register promotion")?;
         }
+    }
+    if passes.inlining && inline::run(module) {
+        for func in &module.funcs {
+            if !func.is_declaration() {
+                check(func, "inlining")?;
+            }
+        }
+    }
+    for func in &mut module.funcs {
+        if func.is_declaration() {
+            continue;
+        }
+        let keep = taken.get(&func.name).unwrap_or(&none);
         // Removing blocks can leave a phi with one incoming value, which
         // folding then replaces; a few rounds reach a fixed point in
         // practice, and the bound keeps a pathological function cheap.
@@ -122,11 +157,19 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 changed |= constfold::run(func);
                 check(func, "constant folding")?;
             }
+            if passes.gvn {
+                changed |= gvn::run(func);
+                check(func, "value numbering")?;
+            }
+            if passes.licm {
+                changed |= licm::run(func);
+                check(func, "loop-invariant motion")?;
+            }
             if passes.dce {
                 changed |= dce::run(func, keep);
                 check(func, "dead-code removal")?;
             }
-            if !(changed && passes.constfold && passes.dce) {
+            if !(changed && (passes.constfold || passes.gvn || passes.licm) && passes.dce) {
                 break;
             }
         }

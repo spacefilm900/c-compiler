@@ -497,7 +497,7 @@ mod driver {
         ok(&["--backend=own", "-O1", "-c", "a.c", "-o", "a.o"]);
         ok(&["--backend=own", "-O1", "--link", "a.c", "-o", "prog"]);
         assert!(err(&["--own-passes=dce", "a.c", "-o", "a.ll"]).contains("needs --backend=own"));
-        assert!(err(&[&s[..], &["--own-passes=inline"]].concat()).contains("unknown"));
+        assert!(err(&[&s[..], &["--own-passes=foo"]].concat()).contains("unknown"));
         // The LLVM path still takes -O only with --link.
         assert!(err(&["-O1", "a.c", "-o", "a.ll"]).contains("needs --link"));
     }
@@ -1051,4 +1051,79 @@ fn instruction_selection_at_o1() {
         !text.contains("movl 4("),
         "i1-true PtrIndex was zero-extended in\n{text}"
     );
+}
+
+#[test]
+fn folded_address_is_recorded_before_a_later_block_is_emitted() {
+    // The use block is listed before the definition. Inlining produces
+    // this layout; the use must still see the folded operand.
+    use super::{compile_with, opt::Passes};
+    let text = compile_with(
+        &format!(
+            "{HEAD}@g = internal global [16 x i8] zeroinitializer, align 16\n\
+             define i32 @f() {{\n\
+             entry:\n  br label %make\n\
+             use:\n  %v = load i32, ptr %p\n  ret i32 %v\n\
+             make:\n  %p = getelementptr i8, ptr @g, i64 4\n  br label %use\n\
+             }}\n"
+        ),
+        Passes::ALL,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        text.contains("g+4(%rip)"),
+        "folded load of g+4 missing in\n{text}"
+    );
+}
+
+#[test]
+fn folded_base_is_not_overwritten_before_its_use() {
+    // %p is dead after the GEP in B, so its register may be given to %r
+    // (defined between the GEP and the load). A folded 8(%reg) load must
+    // then not read %r's register (CodeRabbit, PR #103).
+    use super::{compile_with, opt::Passes};
+    let text = compile_with(
+        &format!(
+            "{HEAD}@a = internal global i64 11\n@b = internal global i64 22\n\
+             define i64 @f(ptr %p, i1 %c) {{\n\
+             entry:\n  br i1 %c, label %C, label %B\n\
+             C:\n  %uc = load volatile i64, ptr %p\n  %z = load volatile i64, ptr @a\n  br label %J\n\
+             tail:\n  ret i64 %y\n\
+             J:\n  %y = phi i64 [ %z, %C ], [ %r, %B ]\n  br label %tail\n\
+             B:\n  %q = getelementptr i8, ptr %p, i64 8\n  %r = load volatile i64, ptr @b\n  %ub = load volatile i64, ptr %q\n  br label %J\n\
+             }}\n"
+        ),
+        Passes::ALL,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    // Find the load of b and check that the register it fills is not the
+    // base of the next 8(...) load before being redefined.
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("b(%rip)"))
+        .unwrap_or_else(|| panic!("no load of b in\n{text}"));
+    // Register(s) written by the load of b and any move that follows it.
+    let mut written: Vec<String> = Vec::new();
+    for l in &lines[at..] {
+        if l.contains("8(%") {
+            let base = l
+                .split("8(")
+                .nth(1)
+                .unwrap()
+                .split([')', ','])
+                .next()
+                .unwrap();
+            assert!(
+                !written.iter().any(|w| w == base),
+                "folded 8({base}) reads a register overwritten by %r in\n{text}"
+            );
+            return;
+        }
+        if let Some(dst) = l.rsplit(", ").next() {
+            if dst.starts_with('%') {
+                written.push(dst.to_string());
+            }
+        }
+    }
 }

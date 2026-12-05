@@ -74,6 +74,10 @@ impl Mem {
         self.base.is_some_and(hit) || self.index.is_some_and(|(r, _)| hit(r))
     }
 
+    fn needs_live_reg(&self) -> bool {
+        self.rip.is_none() && (self.base.is_some() || self.index.is_some())
+    }
+
     pub(super) fn operand(&self) -> String {
         if let Some(sym) = &self.rip {
             return match self.disp.cmp(&0) {
@@ -190,6 +194,23 @@ impl Gen<'_> {
         let Some(addr) = addr else {
             return true;
         };
+        // A register operand is only safe if every use is in the block
+        // that defines the pointer. After GVN, a GEP can be reused in a
+        // later executed block that is listed earlier; the base may then
+        // not be live at the use, and a [start, end] interval in list
+        // order can still look as if the home is there (Lua nextrand).
+        // A rip-relative symbol needs no live register, so it may fold
+        // across blocks.
+        if addr.needs_live_reg() && !self.same_block_address_uses(def) {
+            return false;
+        }
+        // Intervals are conservative but coalescing uses exact live sets,
+        // so a value defined after the base dies may share its register.
+        // Refuse the fold if any definition between the pointer and its
+        // last use writes a register the operand reads.
+        if addr.needs_live_reg() && self.operand_reg_redefined(def, &addr, &uses) {
+            return false;
+        }
         self.folded_ptrs.insert(def, addr);
         true
     }
@@ -199,13 +220,14 @@ impl Gen<'_> {
     fn address_only_uses(&self, v: VReg) -> Option<Vec<u32>> {
         let is_v = |val: &Val| matches!(val, Val::Reg(r) if *r == v);
         let mut uses = Vec::new();
-        let mut pos = 1u32;
+        let (tops, _bottoms) = super::regalloc::liveness::number_positions(self.func);
         for (b, block) in self.func.blocks.iter().enumerate() {
-            pos += 1; // phis share the top
+            let mut pos = tops[b];
             for inst in &block.insts {
                 if matches!(inst.op, Op::Phi { .. }) {
                     continue;
                 }
+                pos += 1;
                 let as_addr = match &inst.op {
                     Op::Load { ptr, .. } if is_v(ptr) => true,
                     Op::Store {
@@ -229,7 +251,6 @@ impl Gen<'_> {
                 if as_addr {
                     uses.push(pos);
                 }
-                pos += 1;
             }
             if term_and_edge_uses(self.func, BlockId(b as u32), &block.term)
                 .iter()
@@ -238,9 +259,73 @@ impl Gen<'_> {
             {
                 return None;
             }
-            pos += 1;
         }
         Some(uses)
+    }
+
+    /// True if an instruction after `v`'s definition and up to its last
+    /// address use (all in one block) defines a value whose home is a
+    /// register that `addr` reads.
+    fn operand_reg_redefined(&self, v: VReg, addr: &Mem, uses: &[u32]) -> bool {
+        let Some(&last) = uses.iter().max() else {
+            return false;
+        };
+        let reads = |r: Reg| {
+            let n = r.name(8);
+            addr.base == Some(n) || addr.index.is_some_and(|(i, _)| i == n)
+        };
+        let (tops, _bottoms) = super::regalloc::liveness::number_positions(self.func);
+        for (b, block) in self.func.blocks.iter().enumerate() {
+            let mut pos = tops[b];
+            let mut after_def = false;
+            for inst in &block.insts {
+                if matches!(inst.op, Op::Phi { .. }) {
+                    continue;
+                }
+                pos += 1;
+                if inst.def == Some(v) {
+                    after_def = true;
+                    continue;
+                }
+                if !after_def || pos > last {
+                    continue;
+                }
+                if let Some(w) = inst.def {
+                    if self.alloc.home_at(w, pos).is_some_and(reads) {
+                        return true;
+                    }
+                }
+            }
+            if after_def {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// True if every load or store that uses `v` as its address is in
+    /// the block that defines `v`.
+    fn same_block_address_uses(&self, v: VReg) -> bool {
+        let mut def_block = None;
+        let mut use_blocks = Vec::new();
+        for (b, block) in self.func.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                if inst.def == Some(v) {
+                    def_block = Some(b);
+                }
+                let is_v = |val: &Val| matches!(val, Val::Reg(r) if *r == v);
+                match &inst.op {
+                    Op::Load { ptr, .. } | Op::Store { ptr, .. } if is_v(ptr) => {
+                        use_blocks.push(b);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match def_block {
+            Some(def) => use_blocks.iter().all(|&b| b == def),
+            None => false,
+        }
     }
 
     /// A memory operand for `ptr` at `pos`, ignoring eviction around

@@ -155,7 +155,7 @@ pub fn dominators(func: &Function, preds: &[Vec<BlockId>]) -> Vec<Option<BlockId
     idom
 }
 
-fn dominates(idom: &[Option<BlockId>], a: BlockId, mut b: BlockId) -> bool {
+pub(super) fn dominates(idom: &[Option<BlockId>], a: BlockId, mut b: BlockId) -> bool {
     loop {
         if a == b {
             return true;

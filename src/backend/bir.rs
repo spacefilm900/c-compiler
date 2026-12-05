@@ -75,7 +75,7 @@ pub struct NamedType {
 }
 
 /// An operand.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Val {
     Reg(VReg),
     /// The low bits of an integer constant (masked to the type's width;
@@ -98,7 +98,7 @@ pub enum Val {
 }
 
 /// Integer and floating binary operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -121,7 +121,7 @@ pub enum BinOp {
 }
 
 /// Conversions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CastOp {
     Trunc,
     ZExt,

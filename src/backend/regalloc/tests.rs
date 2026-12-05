@@ -65,25 +65,48 @@ fn intervals_cover_loops_and_phi_copies() {
     let candidate: Vec<bool> = f.vreg_types.iter().map(super::fits_register).collect();
     let list = intervals(&f, &candidate);
     let get = |r: u32| *list.iter().find(|i| i.reg == VReg(r)).expect("interval");
-    // Positions: param 0; entry top 1, bottom 2; head top 3, icmp 4,
-    // bottom 5; body top 6, add 7, bottom 8; done top 9, bottom 10.
-    // The reader numbers registers as it first meets them: %n, then %j
-    // (named by the phi), %i, %c.
+    // Positions in reverse postorder: param 0; entry top 1, bottom 2;
+    // head top 3, icmp 4, bottom 5; done top 6, bottom 7; body top 8,
+    // add 9, bottom 10. The false successor of the header is numbered
+    // before the latch, so the loop is not a contiguous range and %n's
+    // interval covers done. The reader numbers registers as it first
+    // meets them: %n, then %j (named by the phi), %i, %c.
     let (n, j, i, c) = (get(0), get(1), get(2), get(3));
-    assert_eq!((n.start, n.end), (0, 8), "%n is live on the back edge");
+    assert_eq!((n.start, n.end), (0, 10), "%n is live on the back edge");
     assert_eq!(
         (i.start, i.end),
         (2, 10),
         "%i: from the entry copy to the ret"
     );
     assert_eq!((c.start, c.end), (4, 5));
-    assert_eq!((j.start, j.end), (7, 8));
+    assert_eq!((j.start, j.end), (9, 10));
     let a = allocate(&f);
     let homes: Vec<_> = (0..4).map(|r| a.home[r]).collect();
     assert!(homes.iter().all(Option::is_some), "{homes:?}");
     // %i and %j meet only at the back-edge copy, so they share a
     // register and the copy is a no-op.
     assert_eq!(a.home[1], a.home[2], "phi and increment should coalesce");
+}
+
+#[test]
+fn program_points_follow_reverse_postorder() {
+    // Listed as entry, later, mid, but the CFG is entry -> mid -> later.
+    let f = func(
+        "define i64 @f(i64 %p) {\nentry:\n  br label %mid\n\
+         later:\n  ret i64 %p\n\
+         mid:\n  %x = add i64 %p, 1\n  br label %later\n}\n",
+    );
+    let order: Vec<u32> = super::liveness::program_order(&f)
+        .into_iter()
+        .map(|b| b.0)
+        .collect();
+    assert_eq!(order, vec![0, 2, 1], "entry, mid, later, not list order");
+    let (tops, bottoms) = super::liveness::number_positions(&f);
+    // mid (block 2) must be numbered before later (block 1).
+    assert!(
+        bottoms[2] < tops[1],
+        "mid {bottoms:?} should precede later {tops:?}"
+    );
 }
 
 #[test]
