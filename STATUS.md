@@ -158,11 +158,13 @@ Gate (design note, section 14: all earlier gates pass at `-O1`, and the fixed be
 - Harness: 231/231 at own `-O0`, own `-O1` and on the LLVM path.
 - GCC torture execute: own `-O0` 1,413 passed, 333 known, 0 unexpected; own `-O1` 1,415 passed, 331 known, 0 unexpected (1,746 executed).
 - Csmith CI (`harness/run_csmith.py`): own `-O0` and own `-O1` each 34 passed, 6 known, 0 unexpected, 40 seeds.
+- `csmith_campaign.py --backend own-O1`, 1,000 seeds: 909 agreement, 91 `reference-crash`, and no wrong output, crash, rejection or timeout (the same as M6 at `-O0` and M7–M13 at `-O1`).
 - `abi_fuzz.py --int128 --backend own --own-opt O1`: 1,000 of 1,000 seeds agree.
-- `constfold_fuzz.py --backend own`, 2,000 seeds: none wrong.
+- `constfold_fuzz.py --backend own`, 2,000 seeds: 1,266 agree, 734 discarded as invalid, none wrong.
 - Lua, SQLite and DOOM all pass at own `-O1` (Lua: three suite modes, 9/9 workloads, `luac -s` 42/42; SQLite: 10/10 scripts, database bytes included; DOOM: 39,209/39,209 frames on eight Freedoom demos).
 - `-O0` assembly compared with M13 on 641 C files: no differences.
 - Executed instructions (callgrind, the profile's six programs at own `-O1`): down 37–58% against M13 on every workload (Lua `math.lua` 54.0 to 22.5 billion, `tables.lua` 115.7 to 57.5 billion, the DOOM demo 87.9 to 40.9 billion, zlib 29.3 to 14.4 billion, SQLite 15.5 to 9.2 billion, QuickJS 18.1 to 11.4 billion). Moves into, out of and between the scratch registers fell by 89–99%. Tables in [docs/BACKEND_PERF.md](docs/BACKEND_PERF.md).
+- Performance against M13 (same method, 8 CPUs, 5 December 2026, Europe/London; tables in [docs/BACKEND_PERF.md](docs/BACKEND_PERF.md)): own `-O1` is 0.73–1.48 times the time of llvm `-O0` (was 1.21–1.97×) and 1.39–2.76 times the time of llvm `-O2` (was 1.72–3.97×). Seven of the eleven workloads are now as fast as, or faster than, llvm `-O0` (`math.lua` 1.33× to 0.73×, `benchmarks.lua` 1.47× to 0.79×, `objects.lua` 1.60× to 0.87×, the DOOM demo 1.51× to 0.98×, `format.lua`, `gc.lua`, `closures.lua`, `strings.lua`). The heavier ones that remain behind also improved (`tables.lua` 1.64× to 1.14×, the 200,000-row SQLite script 1.97× to 1.35×). Against M13's own `-O1`, those heavier programs are 1.45–1.94 times faster. own `-O0` `.text` is the same size as M13; own `-O1` `.text` shrank (Lua 410,126 to 269,000 bytes, SQLite 2,805,775 to 1,850,647, DOOM 536,223 to 327,472) and is now smaller than llvm `-O0` on all three programs. own `-O1` is 6.0–18.6 times faster than own `-O0` (was 5.1–10.3×).
 
 ## Coding standards
 

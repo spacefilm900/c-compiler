@@ -617,3 +617,112 @@ shifts when `%rcx` holds a value, calls and their arguments), and the
 spilled-phi copies between frame slots (`stack_copy_pair`, nearly
 unchanged: QuickJS 0.71 to 0.65 billion, SQLite 0.98 to 0.84 billion),
 which M16 is for.
+
+### Compile time and `.text` size
+
+| Program | Measure | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 |
+|---|---|---:|---:|---:|---:|---:|
+| lua | compile wall (s) | 0.428 | 1.176 | 0.341 | 1.133 | 0.719 |
+| sqlite | compile wall (s) | 3.840 | 9.745 | 2.559 | 21.84 | 23.72 |
+| doom | compile wall (s) | 0.446 | 0.436 | 0.504 | 0.950 | 1.037 |
+| lua | compile CPU (s) | 1.816 | 2.290 | 1.943 | 4.607 | 3.904 |
+| sqlite | compile CPU (s) | 4.773 | 11.95 | 3.159 | 25.38 | 27.04 |
+| doom | compile CPU (s) | 2.527 | 2.715 | 3.464 | 6.545 | 5.624 |
+| lua | .text bytes | 1,213,448 | 269,000 | 317,760 | 196,312 | 191,265 |
+| sqlite | .text bytes | 7,239,174 | 1,850,647 | 1,886,723 | 1,461,289 | 1,467,355 |
+| doom | .text bytes | 1,231,800 | 327,472 | 348,706 | 248,854 | 247,695 |
+
+own `-O0` `.text` is the same size as in M9–M13 on all three programs,
+as expected if `-O0` is unchanged (the M14 branch also compared `-O0`
+assembly with M13 on 641 C files: no differences). own `-O1` `.text`
+shrank sharply from M13: Lua 269,000 bytes (was 410,126), SQLite
+1,850,647 (was 2,805,775), DOOM 327,472 (was 536,223). That is 0.85×,
+0.98× and 0.94× llvm `-O0` (M13 was 1.29×, 1.49× and 1.54×): for the
+first time the own back end's `-O1` image is smaller than llvm `-O0` on
+all three. Compile time at own `-O1` is essentially the same as M13
+(Lua 1.18 s wall, was 1.11 s; SQLite 9.75 s, was 9.71 s).
+
+### Run time
+
+Wall seconds, median of five interleaved runs. Ratios are own `-O1`
+divided by llvm `-O0` and by llvm `-O2` (smaller is faster). Same
+method, 8 CPUs, 5 December 2026, Europe/London; start load 1.11.
+
+| Workload | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 | own-O1 / llvm-O0 | own-O1 / llvm-O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 33.08 | 1.775 | 2.243 | 0.811 | 0.930 | 0.79× | 2.19× |
+| lua/closures.lua | 1.657 | 0.202 | 0.222 | 0.140 | 0.135 | 0.91× | 1.44× |
+| lua/coroutines.lua | 1.653 | 0.219 | 0.148 | 0.106 | 0.077 | 1.48× | 2.05× |
+| lua/format.lua | 0.840 | 0.141 | 0.175 | 0.102 | 0.109 | 0.81× | 1.39× |
+| lua/gc.lua | 2.794 | 0.339 | 0.356 | 0.201 | 0.208 | 0.95× | 1.69× |
+| lua/math.lua | 27.55 | 1.486 | 2.022 | 0.828 | 0.894 | 0.73× | 1.80× |
+| lua/objects.lua | 4.406 | 0.335 | 0.385 | 0.166 | 0.162 | 0.87× | 2.01× |
+| lua/strings.lua | 0.659 | 0.075 | 0.076 | 0.051 | 0.042 | 0.99× | 1.48× |
+| lua/tables.lua | 54.15 | 3.803 | 3.325 | 1.379 | 1.396 | 1.14× | 2.76× |
+| sqlite (200,000-row script) | 5.358 | 0.652 | 0.485 | 0.240 | 0.239 | 1.35× | 2.71× |
+| doom/freedoom2/demo1 | 43.91 | 2.875 | 2.929 | 1.642 | 1.694 | 0.98× | 1.75× |
+
+CPU seconds (median):
+
+| Workload | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 32.54 | 1.774 | 2.238 | 0.811 | 0.920 |
+| lua/closures.lua | 1.657 | 0.201 | 0.222 | 0.139 | 0.135 |
+| lua/coroutines.lua | 1.530 | 0.147 | 0.146 | 0.085 | 0.076 |
+| lua/format.lua | 0.800 | 0.122 | 0.127 | 0.093 | 0.091 |
+| lua/gc.lua | 2.791 | 0.339 | 0.351 | 0.200 | 0.208 |
+| lua/math.lua | 27.55 | 1.486 | 2.022 | 0.828 | 0.893 |
+| lua/objects.lua | 4.405 | 0.334 | 0.384 | 0.166 | 0.162 |
+| lua/strings.lua | 0.659 | 0.075 | 0.076 | 0.051 | 0.042 |
+| lua/tables.lua | 54.14 | 3.796 | 3.325 | 1.372 | 1.395 |
+| sqlite (200,000-row script) | 5.342 | 0.635 | 0.471 | 0.228 | 0.225 |
+| doom/freedoom2/demo1 | 43.79 | 2.875 | 2.928 | 1.641 | 1.693 |
+
+On the heavier programs, wall and CPU agreed to a few milliseconds.
+Two short scripts did not: `coroutines.lua` is 1.48× llvm `-O0` on
+wall but 1.01× on CPU (0.147 s against 0.146 s), and `format.lua` is
+0.81× on wall but 0.96× on CPU. The wall range 0.73–1.48× therefore
+overstates the spread; on CPU it is 0.73–1.35×.
+
+## M13 and M14
+
+Ratios of own `-O1` to llvm `-O0` and to llvm `-O2`, M13 then M14:
+
+| Workload | vs llvm-O0 M13 | vs llvm-O0 M14 | vs llvm-O2 M13 | vs llvm-O2 M14 |
+|---|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.47× | 0.79× | 3.86× | 2.19× |
+| lua/closures.lua | 1.29× | 0.91× | 1.95× | 1.44× |
+| lua/coroutines.lua | 1.55× | 1.48× | 2.78× | 2.05× |
+| lua/format.lua | 1.21× | 0.81× | 1.72× | 1.39× |
+| lua/gc.lua | 1.30× | 0.95× | 2.27× | 1.69× |
+| lua/math.lua | 1.33× | 0.73× | 3.22× | 1.80× |
+| lua/objects.lua | 1.60× | 0.87× | 3.59× | 2.01× |
+| lua/strings.lua | 1.21× | 0.99× | 1.88× | 1.48× |
+| lua/tables.lua | 1.64× | 1.14× | 3.97× | 2.76× |
+| sqlite (200,000-row script) | 1.97× | 1.35× | 3.82× | 2.71× |
+| doom/freedoom2/demo1 | 1.51× | 0.98× | 2.74× | 1.75× |
+
+The range against llvm `-O0` is 0.73–1.48× (was 1.21–1.97× in M13),
+and against llvm `-O2` is 1.39–2.76× (was 1.72–3.97×). This is a
+consistent speed win on every workload that was long enough to time
+cleanly. Seven workloads now match or beat llvm `-O0`; the two that
+remain behind still moved a long way (`tables.lua` 1.64× to 1.14×, the
+SQLite script 1.97× to 1.35×). Against M13's own `-O1` times the
+heavier programs are 1.45–1.94 times faster (`math.lua` 2.812 s to
+1.486 s, `benchmarks.lua` 3.443 s to 1.775 s, `objects.lua` 0.625 s to
+0.335 s, the DOOM demo 4.556 s to 2.875 s, `tables.lua` 5.694 s to
+3.803 s, the SQLite script 0.948 s to 0.652 s).
+
+Against its own spill-everything build, own `-O1` is 6.0–18.6 times
+faster (was 5.1–10.3× in M13). On the heavier programs that is 8.2–18.6×
+(SQLite 8.2×, `tables` 14.2×, DOOM 15.3×, `math` 18.5×, `benchmarks`
+18.6×).
+
+What remains against llvm `-O2` is still real: even `format.lua` is
+1.39× slower, and `tables.lua` and the SQLite script are 2.7×. The
+profile's leftover cost is now spilled-phi copies between frame slots
+and operations that need a fixed register, which M15 and M16 are for.
+
+Clang `-O2` on the C sources remains essentially the same speed as
+Clang `-O2` on hcc's IR, so hcc's IR is still not obviously weak once
+LLVM's `-O2` optimiser has run.
