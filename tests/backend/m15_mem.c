@@ -1,6 +1,5 @@
 /* M15: small llvm.memcpy/memmove/memset copied inline at -O1 (memops.rs): every size class, overlapping memmove in both directions, struct copies just under and over the limits. */
-#include <stdio.h>
-#include <string.h>
+int printf(const char *, ...);
 struct S24 { int a, b, c; long d; };
 struct S56 { long x[7]; };
 struct S3 { char c[3]; };

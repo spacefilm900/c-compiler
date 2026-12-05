@@ -132,9 +132,9 @@ impl Gen<'_> {
         let src = if base == "memset" {
             None
         } else {
-            Some(self.mem_ptr(&args[1].2, Reg::R10)?)
+            Some(self.mem_ptr(&args[1].2, Reg::R10, n)?)
         };
-        let dst = self.mem_ptr(&args[0].2, Reg::R11)?;
+        let dst = self.mem_ptr(&args[0].2, Reg::R11, n)?;
         let at = |m: &Mem, off: u64| -> Result<String, String> {
             m.plus(off as i64)
                 .map(|m| m.operand())
@@ -223,15 +223,28 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// The memory operand for the bytes `ptr` points at: in place when
-    /// it is a home, a frame address or a local symbol that does not use
-    /// `%rax`/`%rcx`/`%rdx`, otherwise `ptr` loaded into `scratch`.
-    fn mem_ptr(&mut self, ptr: &Val, scratch: Reg) -> Result<Mem, String> {
+    /// The memory operand for the `n` bytes `ptr` points at: in place
+    /// when it is a home, a frame address or a local symbol that does not
+    /// use `%rax`/`%rcx`/`%rdx` and whose displacement still fits at byte
+    /// `n`, otherwise `ptr` loaded into `scratch`. `%rax` is free here
+    /// (the data moves come after both pointers).
+    fn mem_ptr(&mut self, ptr: &Val, scratch: Reg, n: u64) -> Result<Mem, String> {
         if let Some(m) = self.folded_addr(ptr) {
             let text = m.operand();
             let temp = ["%rax", "%rcx", "%rdx", "%r10", "%r11"];
-            if !temp.iter().any(|t| text.contains(t)) {
+            if !temp.iter().any(|t| text.contains(t)) && m.plus(n as i64).is_some() {
                 return Ok(m);
+            }
+        }
+        if let Val::Sym(name, offset) = ptr {
+            if i32::try_from(*offset).is_err() {
+                // `load` would add the offset through %r11, which may be
+                // `scratch` or hold the other pointer.
+                self.load(&Ty::Ptr, &Val::Sym(name.clone(), 0), scratch)?;
+                self.ins(&format!("movabsq ${offset}, %rax"));
+                self.ins(&format!("addq %rax, {}", scratch.name(8)));
+                return Mem::sib(0, scratch.name(8))
+                    .ok_or_else(|| "internal error: a pointer register".into());
             }
         }
         self.load(&Ty::Ptr, ptr, scratch)?;

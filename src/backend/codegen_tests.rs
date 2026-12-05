@@ -1244,10 +1244,31 @@ fn inline_memory_copies_and_switch_tables_at_o1() {
     assert!(o1(&vol).contains("rep movsb"));
     let set = format!("{decl}define void @z(ptr %d) {{\nentry:\n  call void @llvm.memset.p0.i64(ptr %d, i8 0, i64 40, i1 false)\n  ret void\n}}\n");
     let text = o1(&set);
-    assert!(text.contains("movdqu %xmm0, 16(%rdi)") && !text.contains("call memset"), "{text}");
+    assert!(
+        text.contains("movdqu %xmm0, 16(%rdi)") && !text.contains("call memset"),
+        "{text}"
+    );
+
+    // A destination 2^31 bytes past a symbol: the offset is added
+    // through %rax, not %r11 (which holds the pointer).
+    let far = format!("{decl}@g = global [8 x i8] zeroinitializer\ndefine void @f(ptr %s) {{\nentry:\n  call void @llvm.memmove.p0.p0.i64(ptr getelementptr (i8, ptr @g, i64 2147483648), ptr %s, i64 8, i1 false)\n  ret void\n}}\n");
+    let text = o1(&far);
+    assert!(
+        text.contains("movabsq $2147483648, %rax\n\taddq %rax, %r11"),
+        "{text}"
+    );
+    assert!(!text.contains("movabsq $2147483648, %r11"), "{text}");
+    // A local symbol whose later chunks would overflow the displacement
+    // is addressed through a register instead of failing.
+    let near = format!("{decl}@l = internal global [8 x i8] zeroinitializer\ndefine void @f(ptr %s) {{\nentry:\n  call void @llvm.memcpy.p0.p0.i64(ptr getelementptr (i8, ptr @l, i64 2147483640), ptr %s, i64 24, i1 false)\n  ret void\n}}\n");
+    let text = o1(&near);
+    assert!(!text.contains("call memcpy"), "{text}");
 
     let sw = "define i32 @s(i32 %x) {\nentry:\n  switch i32 %x, label %d [ i32 3, label %a  i32 4, label %b  i32 5, label %c  i32 7, label %e ]\na:\n  ret i32 1\nb:\n  ret i32 2\nc:\n  ret i32 3\ne:\n  ret i32 4\nd:\n  ret i32 0\n}\n";
     let text = o1(sw);
-    assert!(text.contains("jmp *%rax") && text.contains(".long .LBB0_"), "{text}");
+    assert!(
+        text.contains("jmp *%rax") && text.contains(".long .LBB0_"),
+        "{text}"
+    );
     assert!(!o0(sw).contains("jmp *%rax"), "-O0 changed");
 }
