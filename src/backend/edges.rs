@@ -68,6 +68,9 @@ impl Gen<'_> {
         }
         // The slot copies read their sources before any register changes.
         for (ty, val, slot) in copies {
+            if self.copy_to_slot_direct(&ty, &val, slot) {
+                continue;
+            }
             self.load_any(&ty, &val)?;
             self.store_any(&ty, slot)?;
         }

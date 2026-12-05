@@ -279,6 +279,12 @@ pub(super) struct Gen<'a> {
     /// Pointers whose `lea` was skipped because every use is a folded
     /// load or store (M12, `-O1` only).
     pub(super) folded_ptrs: HashMap<VReg, super::addr::Mem>,
+    /// Number of uses of each value (M14, `-O1` only; empty at `-O0`).
+    pub(super) uses: Vec<u32>,
+    /// Index of the current instruction in its block.
+    pub(super) inst_index: usize,
+    /// The next instruction was already emitted with this one (M14).
+    pub(super) skip_next: bool,
 }
 
 /// The body of one function, from its label to its last instruction.
@@ -323,7 +329,13 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         pos: 0,
         block: BlockId(0),
         folded_ptrs: HashMap::new(),
+        uses: Vec::new(),
+        inst_index: 0,
+        skip_next: false,
     };
+    if info.regalloc {
+        gen.uses = super::direct::use_counts(func);
+    }
     gen.prologue()?;
     // Record folded addresses before any block is emitted. Inlining
     // (and a newly appended preheader) can put a pointer definition in
@@ -355,10 +367,17 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 gen.copy_slot(ty, from, gen.slot(def)?)?;
             }
         }
-        for inst in &block.insts {
+        for (i, inst) in block.insts.iter().enumerate() {
             if !matches!(inst.op, Op::Phi { .. }) {
                 gen.sync_holes(pos)?;
                 gen.pos = pos;
+                gen.inst_index = i;
+                if gen.skip_next {
+                    // Emitted with the instruction before it (M14).
+                    gen.skip_next = false;
+                    pos += 1;
+                    continue;
+                }
                 // A fused icmp is emitted with the condbr, so evicting
                 // here would save a TEMP home and then drop it in
                 // restore_temps (the value dies at this position). The
@@ -372,6 +391,24 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 if evict && gen.try_direct(inst)? {
                     pos += 1;
                     continue;
+                }
+                // M14: emit the general pattern without evicting first; if
+                // it never touches %rax/%rcx/%rdx (explicitly or
+                // implicitly), the eviction would only have been a store
+                // and a reload of homes it leaves alone.
+                if evict && gen.info.regalloc && !matches!(inst.op, Op::Call { .. }) {
+                    let mark = gen.out.len();
+                    let (labels, call_i, evac) = (gen.labels, gen.call_i, gen.evac.clone());
+                    gen.inst(inst)?;
+                    if !super::direct::uses_scratch(&gen.out[mark..]) {
+                        pos += 1;
+                        continue;
+                    }
+                    gen.out.truncate(mark);
+                    gen.labels = labels;
+                    gen.call_i = call_i;
+                    gen.evac = evac;
+                    gen.pos = pos;
                 }
                 if evict {
                     gen.evict_temps(pos, inst.def)?;
@@ -1367,16 +1404,34 @@ impl Gen<'_> {
         // icmp (the previous position). `edges` copies phi incomings
         // through `%rax` before the branch, which would clobber those
         // homes; evict them first so load() can read the evac slots.
-        if let Term::CondBr(Val::Reg(v), _, _) = term {
-            if self.icmp_feeds_condbr(*v, here) {
-                self.evict_temps(self.pos - 1, None)?;
-            }
-        }
-        self.thread_locals(term_and_edge_uses(self.func, here, term))?;
+        let fused =
+            matches!(term, Term::CondBr(Val::Reg(v), _, _) if self.icmp_feeds_condbr(*v, here));
         let mut targets = term.successors();
         targets.sort();
         targets.dedup();
-        let moves = self.edges(here, &targets)?;
+        // M14: first try without evicting; keep that if the code before
+        // the branch leaves %rax/%rcx/%rdx alone.
+        let mark = self.out.len();
+        let mut moves = Vec::new();
+        let mut done = false;
+        if fused {
+            let labels = self.labels;
+            self.thread_locals(term_and_edge_uses(self.func, here, term))?;
+            moves = self.edges(here, &targets)?;
+            if super::direct::uses_scratch(&self.out[mark..]) {
+                self.out.truncate(mark);
+                self.labels = labels;
+            } else {
+                done = true;
+            }
+        }
+        if !done {
+            if fused {
+                self.evict_temps(self.pos - 1, None)?;
+            }
+            self.thread_locals(term_and_edge_uses(self.func, here, term))?;
+            moves = self.edges(here, &targets)?;
+        }
         let mut tramps = Vec::new();
         match term {
             Term::Ret(value) => {
@@ -1420,13 +1475,28 @@ impl Gen<'_> {
                 let (if_true, if_false) = if let Some(cc) = fused {
                     (cc, Self::invert_cc(cc))
                 } else {
-                    self.load(&Ty::Int(1), cond, Reg::Ax)?;
-                    self.ins("testb $1, %al");
+                    match self.term_loc(&Ty::Int(1), cond) {
+                        // M14: test the i1 where it lives.
+                        Some(l) => self.ins(&format!("testb $1, {}", l.text(1))),
+                        None => {
+                            self.load(&Ty::Int(1), cond, Reg::Ax)?;
+                            self.ins("testb $1, %al");
+                        }
+                    }
                     ("ne", "e")
                 };
                 let has = |to: &BlockId| moves.iter().any(|(t, _, _)| t == to);
                 if then_to == else_to {
                     self.goto(*else_to, &moves, &tramps)?;
+                } else if self.info.fall_through
+                    && self.next_block == Some(*then_to)
+                    && !has(then_to)
+                {
+                    // M14: the true edge falls through to the next block,
+                    // so branch away on false (no jcc over a jmp).
+                    let label = self.target(*else_to, &moves, &mut tramps);
+                    self.ins(&format!("j{if_false} {label}"));
+                    self.goto(*then_to, &moves, &tramps)?;
                 } else if has(then_to) && !has(else_to) {
                     // Branch away on false and make the moves inline: a
                     // loop's back edge then costs one jump.
@@ -1464,17 +1534,24 @@ impl Gen<'_> {
                 cases,
             } => {
                 let (bytes, _) = width(ty)?;
-                self.load(ty, val, Reg::Ax)?;
-                self.normalize(Reg::Ax, ty, false);
+                // M14: compare the value where it lives when it is in a
+                // register that the edge copies above do not touch.
+                let a = match self.term_loc(ty, val) {
+                    Some(l @ super::direct::Loc::R(_)) => l.text(bytes),
+                    _ => {
+                        self.load(ty, val, Reg::Ax)?;
+                        self.normalize(Reg::Ax, ty, false);
+                        Reg::Ax.name(bytes).to_string()
+                    }
+                };
                 let s = suffix(bytes);
-                let a = Reg::Ax.name(bytes);
                 for (value, to) in cases {
                     let imm = signed_imm(*value, bytes);
                     if i32::try_from(imm).is_ok() {
                         self.ins(&format!("cmp{s} ${imm}, {a}"));
                     } else {
                         self.ins(&format!("movabsq ${imm}, %rcx"));
-                        self.ins("cmpq %rcx, %rax");
+                        self.ins(&format!("cmpq %rcx, {a}"));
                     }
                     let label = self.target(*to, &moves, &mut tramps);
                     self.ins(&format!("je {label}"));

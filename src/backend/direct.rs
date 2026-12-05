@@ -635,6 +635,9 @@ impl Gen<'_> {
         if mem_bytes(ty)? != bytes {
             return Ok(false);
         }
+        if !is_bool && self.fuse_load_ext(def, ty, ptr, bytes)? {
+            return Ok(true);
+        }
         let Some(dest) = self.dest(def) else {
             return Ok(false);
         };
@@ -692,6 +695,191 @@ impl Gen<'_> {
             }
         };
         self.ins(&format!("mov{s} {}, {mem}", src.text(bytes)));
+        Ok(true)
+    }
+
+    /// A terminator operand's location at `-O1`: a register that is not
+    /// one of `%rax`/`%rcx`/`%rdx` (which the edge copies before the
+    /// terminator may use), or a frame slot; never an immediate.
+    pub(super) fn term_loc(&self, ty: &Ty, val: &Val) -> Option<Loc> {
+        if !self.info.regalloc {
+            return None;
+        }
+        match self.loc(ty, val)? {
+            Loc::R(r) if super::regalloc::TEMP.contains(&r) => None,
+            Loc::I(_) => None,
+            l => Some(l),
+        }
+    }
+
+    /// Copy `val` to the frame slot `slot` without a scratch register,
+    /// when it is in a register or is a small constant (`-O1` only).
+    /// Returns whether it did.
+    pub(super) fn copy_to_slot_direct(&mut self, ty: &Ty, val: &Val, slot: i64) -> bool {
+        if !self.info.regalloc {
+            return false;
+        }
+        let Some((bytes, _)) = plain_int(ty) else {
+            return false;
+        };
+        match self.loc(ty, val) {
+            Some(l @ (Loc::R(_) | Loc::I(_))) => {
+                self.ins(&format!(
+                    "mov{} {}, {slot}(%rbp)",
+                    suffix(bytes),
+                    l.text(bytes)
+                ));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether emitted assembly reads or writes `%rax`, `%rcx` or `%rdx`, by
+/// name or implicitly (calls, string operations, division, sign-extension
+/// into `%rdx`, `cmpxchg`, inline `asm`, ...). Used to decide whether a
+/// pattern could have run without evicting the homes in those registers.
+pub(super) fn uses_scratch(text: &str) -> bool {
+    const NAMES: [&str; 15] = [
+        "%rax", "%eax", "%ax", "%al", "%ah", "%rcx", "%ecx", "%cx", "%cl", "%ch", "%rdx", "%edx",
+        "%dx", "%dl", "%dh",
+    ];
+    const IMPLICIT: [&str; 31] = [
+        "call", "rep", "div", "idiv", "mul", "cqto", "cltd", "cwtd", "cltq", "cwtl", "cbtw",
+        "cmpxchg", "lock", "xchg", "xadd", "syscall", "cpuid", "rdtsc", "lods", "stos", "scas",
+        "cmps", "loop", "jrcxz", "jecxz", "lahf", "sahf", "xlat", "enter", "leave", "ret",
+    ];
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.ends_with(':') {
+            continue;
+        }
+        if t.starts_with('#') || (t.starts_with('.') && !t.starts_with(".L")) {
+            // `#APP` (inline asm) and directives (the TLS sequence's
+            // `.byte`/`.value` padding) are not plain instructions.
+            return true;
+        }
+        if NAMES.iter().any(|n| t.contains(n)) {
+            return true;
+        }
+        let (mnemonic, operands) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+        // SSE arithmetic (`divsd`, `mulss`, `cmpsd` with operands) names
+        // its registers.
+        let sse = ["ss", "sd", "ps", "pd"]
+            .iter()
+            .any(|x| mnemonic.ends_with(x))
+            && !operands.trim().is_empty();
+        if !sse && IMPLICIT.iter().any(|m| mnemonic.starts_with(m)) {
+            return true;
+        }
+        // One-operand imul writes %rdx:%rax; string moves have no operands.
+        if mnemonic.starts_with("imul") && !operands.contains(',') {
+            return true;
+        }
+        if mnemonic.starts_with("movs") && operands.trim().is_empty() {
+            return true;
+        }
+        // Anything we do not recognise as a plain instruction.
+        if !mnemonic.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many times each value is used (operands, terminators, phi edges).
+pub(super) fn use_counts(func: &Function) -> Vec<u32> {
+    let mut n = vec![0u32; func.vreg_types.len()];
+    let mut count = |val: &Val| {
+        if let Val::Reg(v) = val {
+            if let Some(c) = n.get_mut(v.0 as usize) {
+                *c += 1;
+            }
+        }
+    };
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            for val in super::verify::op_uses(&inst.op) {
+                count(val);
+            }
+        }
+        for val in super::verify::term_and_edge_uses(func, BlockId(b as u32), &block.term) {
+            count(val);
+        }
+    }
+    n
+}
+
+impl Gen<'_> {
+    /// A load whose only use is a `zext` or `sext` right after it in the
+    /// block is one `movz`/`movs` from memory into the extension's home;
+    /// the extension is then skipped. Writing that home here is safe: the
+    /// extension's value starts at the next position, so no value live
+    /// across both positions can share its register.
+    fn fuse_load_ext(
+        &mut self,
+        def: Option<VReg>,
+        ty: &Ty,
+        ptr: &Val,
+        bytes: u32,
+    ) -> Result<bool, String> {
+        let Some(def) = def else { return Ok(false) };
+        if self.uses.get(def.0 as usize) != Some(&1) {
+            return Ok(false);
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        let Some(next) = block.insts.get(self.inst_index + 1) else {
+            return Ok(false);
+        };
+        let Op::Cast { op, from, a, to } = &next.op else {
+            return Ok(false);
+        };
+        if from != ty || *a != Val::Reg(def) || !matches!(op, CastOp::ZExt | CastOp::SExt) {
+            return Ok(false);
+        }
+        let Some((tb, false)) = plain_int(to) else {
+            return Ok(false);
+        };
+        // The extension's result location, at its own position.
+        let here = self.pos;
+        self.pos = here + 1;
+        let dest = self.dest(next.def);
+        self.pos = here;
+        let Some(dest) = dest else { return Ok(false) };
+        let d = dest.reg();
+        let signed = *op == CastOp::SExt;
+        let mnemonic = match (bytes, signed, tb == 8) {
+            (1, false, _) => "movzbl",
+            (2, false, _) => "movzwl",
+            (4, false, true) => "movl",
+            (1, true, false) => "movsbl",
+            (1, true, true) => "movsbq",
+            (2, true, false) => "movswl",
+            (2, true, true) => "movswq",
+            (4, true, true) => "movslq",
+            _ => return Ok(false),
+        };
+        let dname = if mnemonic.ends_with('q') {
+            d.name(8)
+        } else {
+            d.name(4)
+        };
+        let mem = match self.folded_addr(ptr) {
+            Some(m) => m.operand(),
+            None => {
+                if !self.loadable(ptr) {
+                    return Ok(false);
+                }
+                self.load(&Ty::Ptr, ptr, d)?;
+                format!("({})", d.name(8))
+            }
+        };
+        self.ins(&format!("{mnemonic} {mem}, {dname}"));
+        self.pos = here + 1;
+        self.finish(dest, tb);
+        self.pos = here;
+        self.skip_next = true;
         Ok(true)
     }
 }
