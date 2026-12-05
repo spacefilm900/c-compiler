@@ -78,7 +78,9 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
         return;
     }
     let live = live_for_coalesce(func, n);
-    let pairs = copy_pairs(func);
+    let mut pairs: Vec<((VReg, VReg), bool)> =
+        copy_pairs(func).into_iter().map(|p| (p, false)).collect();
+    pairs.extend(op_pairs(func).into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -88,7 +90,7 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
         }
         x
     }
-    for (x, y) in &pairs {
+    for &((x, y), strict) in &pairs {
         let (x, y) = (x.0 as usize, y.0 as usize);
         if x >= n || y >= n {
             continue;
@@ -104,6 +106,12 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
         }
         let try_recolor = |a: &mut Alloc, to: usize, r: Reg| {
             if to >= allow.len() || !allow[to].contains(&r) {
+                return false;
+            }
+            // An operation pair must not trade a callee-saved home (kept
+            // for a value live across a call) for a caller-saved one.
+            let pool = |reg: Reg| super::POOL.contains(&reg);
+            if strict && a.home[to].is_some_and(pool) && !pool(r) {
                 return false;
             }
             for (w, home) in a.home.iter().enumerate() {
@@ -221,10 +229,88 @@ fn copy_pairs(func: &Function) -> Vec<(VReg, VReg)> {
     out
 }
 
+/// M14: two-address operations prefer their result in the register of
+/// their first operand (and a commutative one, of either operand), so
+/// instruction selection need not copy it first. [`coalesce`] tries these
+/// after the phi and identity-cast pairs, which matter more, and never
+/// moves a value out of a callee-saved register for them.
+fn op_pairs(func: &Function) -> Vec<(VReg, VReg)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |a: VReg, b: VReg| {
+        if a != b {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if seen.insert(key) {
+                out.push(key);
+            }
+        }
+    };
+    // A result with an ABI hint (a call argument, a return value) keeps
+    // that preference instead.
+    let hinted = hints(func);
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let Some(def) = inst.def else { continue };
+            if hinted.get(def.0 as usize).is_some_and(|h| !h.is_empty()) {
+                continue;
+            }
+            match &inst.op {
+                Op::Bin { op, ty, a, b } if fits_register(ty) => {
+                    if let Val::Reg(v) = a {
+                        add(def, *v);
+                    }
+                    let commutative = matches!(
+                        op,
+                        BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor
+                    );
+                    if let (true, Val::Reg(v)) = (commutative, b) {
+                        add(def, *v);
+                    }
+                }
+                Op::Cast {
+                    op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
+                    from,
+                    a: Val::Reg(v),
+                    to,
+                } if fits_register(from) && fits_register(to) => add(def, *v),
+                Op::PtrOff {
+                    base: Val::Reg(v), ..
+                } => add(def, *v),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Every virtual register some instruction, phi or terminator reads.
+fn used_vregs(func: &Function) -> HashSet<VReg> {
+    let mut out = HashSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let vals: Vec<&Val> = match &inst.op {
+                Op::Phi { incoming, .. } => incoming.iter().map(|(v, _)| v).collect(),
+                op => op_uses(op),
+            };
+            out.extend(vals.into_iter().filter_map(|v| match v {
+                Val::Reg(r) => Some(*r),
+                _ => None,
+            }));
+        }
+        out.extend(term_uses(&block.term).into_iter().filter_map(|v| match v {
+            Val::Reg(r) => Some(*r),
+            _ => None,
+        }));
+    }
+    out
+}
+
 /// Positions where a definition meets one of its sources. Those two may
 /// share a register there (a two-address increment, an identity cast).
-/// Phi copies are handled by not marking the dest live at the
-/// predecessor bottom.
+/// Not for an unused result (a division kept for its trap): it is live
+/// only at its definition, so sharing would let its write destroy a
+/// source that is still read later. Phi copies are handled by not
+/// marking the dest live at the predecessor bottom.
 fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
     // (vreg_a, vreg_b, pos) with a < b
     let mut out = HashSet::new();
@@ -232,6 +318,7 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
         let (a, b) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
         out.insert((a, b, pos));
     };
+    let used = used_vregs(func);
     let (tops, _bottoms) = super::liveness::number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
         let mut pos = tops[b];
@@ -240,7 +327,7 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
                 continue;
             }
             pos += 1;
-            if let Some(def) = inst.def {
+            if let Some(def) = inst.def.filter(|d| used.contains(d)) {
                 for val in op_uses(&inst.op) {
                     if let Val::Reg(v) = val {
                         key(def, *v, pos);

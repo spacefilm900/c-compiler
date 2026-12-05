@@ -58,7 +58,7 @@ Four ways of building the same sources with hcc, plus a Clang `-O2` oracle:
 | Label | How the objects are written |
 |---|---|
 | own-O0 | `hcc --backend=own -O0 -c` (spill everything) |
-| own-O1 | `hcc --backend=own -O1 -c` (constfold, dce, mem2reg, linear-scan regalloc; from M13 also inlining, GVN and LICM) |
+| own-O1 | `hcc --backend=own -O1 -c` (constfold, dce, mem2reg, linear-scan regalloc; from M13 also inlining, GVN and LICM; from M14 register-aware instruction selection) |
 | llvm-O0 | hcc emits LLVM IR; Clang compiles that IR at `-O0` |
 | llvm-O2 | hcc emits LLVM IR; Clang compiles that IR at `-O2` |
 | clang-O2 | Clang compiles the C sources at `-O2` (oracle) |
@@ -580,3 +580,40 @@ and the SQLite script is 1.97×.
 Clang `-O2` on the C sources remains essentially the same speed as
 Clang `-O2` on hcc's IR, so hcc's IR is still not obviously weak once
 LLVM's `-O2` optimiser has run.
+
+## M14 results (after)
+
+### Executed instructions
+
+Counted with callgrind (`tools/prof` on the `profile-m14` branch, the
+same six programs and workloads as the M13 profile, own `-O1` only).
+Instructions are billions executed inside the program (C library
+excluded). "Scratch moves" adds the profile's four move patterns that
+copy into, out of or between `%rax`/`%rcx`/`%rdx` (they overlap, so the
+sum can exceed the total); "jcc over jmp" counts a conditional jump that
+skips an unconditional one.
+
+| Workload | Instr. M13 | Instr. M14 | M14 / M13 | Scratch moves M13 | Scratch moves M14 | jcc over jmp M13 | jcc over jmp M14 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| awk/mixed | 6.13 | 3.33 | 0.54 | 4.57 | 0.35 | 0.30 | 0.01 |
+| doom/freedoom2-demo1 | 87.87 | 40.93 | 0.47 | 84.89 | 5.07 | 3.06 | 0.01 |
+| lua/benchmarks | 60.64 | 25.74 | 0.42 | 59.28 | 1.08 | 1.53 | 0.00 |
+| lua/closures | 3.87 | 1.68 | 0.44 | 3.65 | 0.12 | 0.07 | 0.00 |
+| lua/coroutines | 2.66 | 1.33 | 0.50 | 2.32 | 0.14 | 0.06 | 0.00 |
+| lua/format | 1.29 | 0.66 | 0.51 | 1.14 | 0.08 | 0.03 | 0.00 |
+| lua/gc | 5.79 | 3.13 | 0.54 | 4.73 | 0.39 | 0.15 | 0.00 |
+| lua/math | 53.98 | 22.53 | 0.42 | 54.97 | 1.25 | 1.11 | 0.00 |
+| lua/objects | 8.74 | 4.44 | 0.51 | 7.52 | 0.53 | 0.22 | 0.00 |
+| lua/strings | 1.58 | 0.92 | 0.58 | 1.28 | 0.14 | 0.04 | 0.00 |
+| lua/tables | 115.68 | 57.53 | 0.50 | 102.19 | 5.80 | 3.56 | 0.00 |
+| qjs/mixed | 18.14 | 11.39 | 0.63 | 12.21 | 1.32 | 0.33 | 0.03 |
+| sqlite/bench | 15.49 | 9.20 | 0.59 | 9.94 | 0.46 | 0.33 | 0.02 |
+| zlib/deflate-inflate | 29.29 | 14.37 | 0.49 | 25.98 | 0.13 | 0.55 | 0.00 |
+
+Every workload executes 37–58% fewer instructions than at M13, and the
+scratch-register moves fell by 89–99%. What is left of the old patterns
+includes operations that need a fixed register (division, variable
+shifts when `%rcx` holds a value, calls and their arguments), and the
+spilled-phi copies between frame slots (`stack_copy_pair`, nearly
+unchanged: QuickJS 0.71 to 0.65 billion, SQLite 0.98 to 0.84 billion),
+which M16 is for.

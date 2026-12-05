@@ -30,7 +30,7 @@ pub(super) struct Mem {
 }
 
 impl Mem {
-    fn sib(disp: i64, base: &'static str) -> Option<Mem> {
+    pub(super) fn sib(disp: i64, base: &'static str) -> Option<Mem> {
         i32::try_from(disp).ok()?;
         Some(Mem {
             disp,
@@ -58,7 +58,7 @@ impl Mem {
         Some(m)
     }
 
-    fn with_index(&self, index: &'static str, scale: i32) -> Option<Mem> {
+    pub(super) fn with_index(&self, index: &'static str, scale: i32) -> Option<Mem> {
         if !matches!(scale, 1 | 2 | 4 | 8) || self.index.is_some() || self.rip.is_some() {
             return None;
         }
