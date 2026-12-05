@@ -37,6 +37,13 @@
 //! stosb`/`movsb`, wide and floating helpers, atomics, TLS's
 //! `__tls_get_addr`). Call arguments in registers are moved in parallel
 //! when a destination would overwrite a source still needed.
+//!
+//! Since milestone M14, [`super::direct`] first tries a register-aware
+//! pattern for each instruction at `-O1` (operands read in their homes,
+//! frame slots or as immediates, the result written straight to its
+//! home); the patterns here are the fallback, and their eviction of
+//! `%rax`/`%rcx`/`%rdx` homes is skipped when the emitted text leaves
+//! those registers alone.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
