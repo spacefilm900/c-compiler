@@ -367,6 +367,12 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                     .def
                     .is_some_and(|d| gen.icmp_feeds_condbr(d, gen.block));
                 let evict = !delayed && !is_abi_call(&inst.op);
+                // M14: a register-aware pattern touches only the result's
+                // location, %r10 and %r11, so nothing is evicted.
+                if evict && gen.try_direct(inst)? {
+                    pos += 1;
+                    continue;
+                }
                 if evict {
                     gen.evict_temps(pos, inst.def)?;
                 }
@@ -1500,6 +1506,11 @@ impl Gen<'_> {
         a: &Val,
         b: &Val,
     ) -> Result<&'static str, String> {
+        if self.info.regalloc {
+            if let Some(cc) = self.direct_cmp(pred, ty, a, b)? {
+                return Ok(cc);
+            }
+        }
         let (bytes, is_bool) = width(ty)?;
         self.load(ty, a, Reg::Ax)?;
         self.load(ty, b, Reg::Cx)?;

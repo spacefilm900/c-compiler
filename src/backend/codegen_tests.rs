@@ -830,7 +830,7 @@ fn registers_at_o1() {
          %pb = alloca i32, align 4\n  store i32 %a, ptr %pa\n  store i32 %b, ptr %pb\n  \
          %x = load i32, ptr %pa\n  %y = load i32, ptr %pb\n  %s = add i32 %x, %y\n  ret i32 %s\n}\n");
     assert!(
-        text.contains("addl %ecx, %eax\n") || text.contains("addl "),
+        text.contains("addl ") || text.contains("leal (%rdi,%rsi), "),
         "{text}"
     );
     assert!(text.contains("%rdi") && text.contains("%rsi"), "{text}");
@@ -944,8 +944,7 @@ fn instruction_selection_at_o1() {
     let load_ir = "define i32 @ld(ptr %p) {\nentry:\n  %v = load i32, ptr %p\n  ret i32 %v\n}\n";
     let text = o1(load_ir);
     assert!(
-        text.lines()
-            .any(|l| l.contains("movl ") && l.contains("), %eax")),
+        text.lines().any(|l| l.contains("movl (%rdi), %e")),
         "folded load missing in\n{text}"
     );
 

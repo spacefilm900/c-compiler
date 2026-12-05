@@ -1,0 +1,697 @@
+//! Register-aware instruction selection at `-O1` (milestone M14,
+//! docs/BACKEND_DESIGN.md).
+//!
+//! The patterns in [`super::isel`] load every operand into `%rax` /
+//! `%rcx`, run the operation there and copy the result to its home, and
+//! they save any live `%rax` / `%rcx` / `%rdx` home around each
+//! instruction. Here the common integer operations run on the allocated
+//! locations instead: the result is computed in its own home register
+//! (or in `%r11` and stored once, for a value with a frame slot), and the
+//! second operand is a register, a frame slot (`N(%rbp)`) or an
+//! immediate when it fits the instruction's 32-bit immediate field
+//! (Intel SDM vol. 2, "ADD", "IMUL", "LEA", "CMOVcc", "SETcc", "MOVZX",
+//! "MOVSX"). These patterns write only the result's register, `%r10` and
+//! `%r11` (never homes), so nothing else needs to be evicted around them.
+//!
+//! A pattern applies only when every operand has a location it can read
+//! without help; anything else (odd widths such as `i24`, `i128`,
+//! division, floating point, thread-local symbols, ...) takes the
+//! general path in [`super::isel`]. `-O0` never comes here, so its
+//! assembly stays byte-identical.
+
+use super::bir::*;
+use super::isel::{
+    condition, is_pair, mem_bytes, move_width, odd_bits, signed_imm, suffix, width, Gen, Reg,
+};
+
+/// Where an operand can be read directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Loc {
+    /// A general-purpose register.
+    R(Reg),
+    /// An 8-byte frame slot at this offset from `%rbp` (the value is in
+    /// its low bytes).
+    M(i64),
+    /// A constant that fits a sign-extended 32-bit immediate.
+    I(i64),
+}
+
+impl Loc {
+    /// The operand in AT&T syntax at `bytes` bytes.
+    pub(super) fn text(self, bytes: u32) -> String {
+        match self {
+            Loc::R(r) => r.name(bytes).to_string(),
+            Loc::M(at) => format!("{at}(%rbp)"),
+            Loc::I(x) => format!("${x}"),
+        }
+    }
+}
+
+/// Where a result goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dest {
+    R(Reg),
+    Slot(i64),
+}
+
+impl Dest {
+    /// The register the result is computed in.
+    fn reg(self) -> Reg {
+        match self {
+            Dest::R(r) => r,
+            Dest::Slot(_) => Reg::R11,
+        }
+    }
+}
+
+/// The `setcc` / `jcc` suffix that keeps the meaning of `cc` with the
+/// two compared operands swapped.
+fn swap_cc(cc: &'static str) -> &'static str {
+    match cc {
+        "a" => "b",
+        "ae" => "be",
+        "b" => "a",
+        "be" => "ae",
+        "g" => "l",
+        "ge" => "le",
+        "l" => "g",
+        "le" => "ge",
+        other => other,
+    }
+}
+
+/// A plain integer or pointer type of 1, 2, 4 or 8 bytes (an `i1` too):
+/// no odd width, no pair.
+fn plain_int(ty: &Ty) -> Option<(u32, bool)> {
+    if odd_bits(ty).is_some() || is_pair(ty) || !matches!(ty, Ty::Int(_) | Ty::Ptr) {
+        return None;
+    }
+    width(ty).ok()
+}
+
+impl Gen<'_> {
+    /// Where `val` (of the plain integer type `ty`) can be read without
+    /// emitting anything, or `None`.
+    pub(super) fn loc(&self, ty: &Ty, val: &Val) -> Option<Loc> {
+        let (bytes, _) = plain_int(ty)?;
+        match val {
+            Val::Reg(v) => {
+                if let Some(at) = self.evac.get(v) {
+                    Some(Loc::M(*at))
+                } else if let Some(home) = self.home(*v) {
+                    Some(Loc::R(home))
+                } else if self.xmm_home(*v).is_some() || self.frame.fixed.contains_key(v) {
+                    None
+                } else {
+                    self.frame.slot[v.0 as usize].map(Loc::M)
+                }
+            }
+            Val::Int(bits) => {
+                let x = signed_imm(*bits, bytes);
+                i32::try_from(x).ok().map(|_| Loc::I(x))
+            }
+            Val::Null | Val::Undef | Val::Poison | Val::Zero => Some(Loc::I(0)),
+            _ => None,
+        }
+    }
+
+    /// Whether [`Gen::load`] can put `val` in a register touching nothing
+    /// but that register (no thread-local address, no `%r11` offset).
+    fn loadable(&self, val: &Val) -> bool {
+        match val {
+            Val::Reg(v) => self.xmm_home(*v).is_none(),
+            Val::Int(_) | Val::Null | Val::Undef | Val::Poison | Val::Zero => true,
+            Val::Sym(name, offset) => {
+                !self.info.thread_locals.contains(name) && i32::try_from(*offset).is_ok()
+            }
+            Val::BlockAddr(..) => true,
+            Val::Float(_) | Val::FloatPair(..) => false,
+        }
+    }
+
+    /// Where the integer result `def` goes, or `None` for a value with
+    /// an SSE home or no location.
+    fn dest(&self, def: Option<VReg>) -> Option<Dest> {
+        let def = def?;
+        if let Some(r) = self.home(def) {
+            return Some(Dest::R(r));
+        }
+        if self.xmm_home(def).is_some() || self.frame.fixed.contains_key(&def) {
+            return None;
+        }
+        self.frame.slot[def.0 as usize].map(Dest::Slot)
+    }
+
+    /// Store the result computed in `%r11` to its slot, if it has one.
+    fn finish(&mut self, dest: Dest, bytes: u32) {
+        if let Dest::Slot(at) = dest {
+            self.ins(&format!(
+                "mov{} {}, {at}(%rbp)",
+                suffix(bytes),
+                Reg::R11.name(bytes)
+            ));
+        }
+    }
+
+    /// Emit `inst` with a register-aware pattern if one applies, and say
+    /// whether it did. Nothing is emitted when the answer is `false`.
+    /// These patterns write only the result's location, `%r10` and
+    /// `%r11`, so the caller does not evict `TEMP` homes around them.
+    pub(super) fn try_direct(&mut self, inst: &Inst) -> Result<bool, String> {
+        if !self.info.regalloc {
+            return Ok(false);
+        }
+        let def = inst.def;
+        match &inst.op {
+            Op::Bin { op, ty, a, b } => self.direct_bin(def, *op, ty, a, b),
+            Op::ICmp { pred, ty, a, b } => {
+                if def.is_some_and(|d| self.icmp_feeds_condbr(d, self.block)) {
+                    return Ok(false);
+                }
+                self.direct_icmp(def, pred, ty, a, b)
+            }
+            Op::Cast { op, from, a, to } => self.direct_cast(def, *op, from, a, to),
+            Op::Select { ty, cond, a, b } => self.direct_select(def, ty, cond, a, b),
+            Op::PtrOff { base, offset } => {
+                if def.is_some_and(|d| self.fold_away_ptr(d, base, *offset, None)) {
+                    return Ok(true);
+                }
+                self.direct_ptroff(def, base, *offset)
+            }
+            Op::PtrIndex {
+                base,
+                index_ty,
+                index,
+                scale,
+            } => {
+                if def.is_some_and(|d| {
+                    self.fold_away_ptr(d, base, 0, Some((index, index_ty, *scale)))
+                }) {
+                    return Ok(true);
+                }
+                self.direct_ptrindex(def, base, index_ty, index, *scale)
+            }
+            Op::Load {
+                ty,
+                ptr,
+                atomic: None,
+                ..
+            } => self.direct_load(def, ty, ptr),
+            Op::Store {
+                ty,
+                val,
+                ptr,
+                atomic: None,
+                ..
+            } => self.direct_store(ty, val, ptr),
+            _ => Ok(false),
+        }
+    }
+
+    fn direct_bin(
+        &mut self,
+        def: Option<VReg>,
+        op: BinOp,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+    ) -> Result<bool, String> {
+        let Some((bytes, is_bool)) = plain_int(ty) else {
+            return Ok(false);
+        };
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        let commutative = matches!(
+            op,
+            BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor
+        );
+        let (mut a, mut b) = (a, b);
+        // A constant first operand of a commutative operation goes second,
+        // where it can be an immediate.
+        if commutative
+            && matches!(self.loc(ty, a), Some(Loc::I(_)))
+            && !matches!(self.loc(ty, b), Some(Loc::I(_)))
+        {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let Some(lb) = self.loc(ty, b) else {
+            return Ok(false);
+        };
+        let name = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::And => "and",
+            BinOp::Or => "or",
+            BinOp::Xor => "xor",
+            BinOp::Mul if !is_bool => "imul",
+            BinOp::Shl | BinOp::LShr | BinOp::AShr if !is_bool => {
+                // Only a constant count below the width (a larger one is
+                // poison in LLVM IR, but keep the general path for it).
+                match lb {
+                    Loc::I(n) if (0..(8 * bytes as i64)).contains(&n) => {}
+                    _ => return Ok(false),
+                }
+                match op {
+                    BinOp::Shl => "shl",
+                    BinOp::LShr => "shr",
+                    _ => "sar",
+                }
+            }
+            _ => return Ok(false),
+        };
+        let d = dest.reg();
+        let la = self.loc(ty, a);
+        let s = suffix(bytes);
+        // The result register already holds the second operand.
+        if lb == Loc::R(d) && la != Some(Loc::R(d)) {
+            let Some(la) = la else {
+                return Ok(false);
+            };
+            if commutative {
+                self.emit_bin_op(name, bytes, la, d);
+            } else if op == BinOp::Sub {
+                // d = a - d = -d + a.
+                self.ins(&format!("neg{s} {}", d.name(bytes)));
+                self.ins(&format!("add{s} {}, {}", la.text(bytes), d.name(bytes)));
+            } else {
+                return Ok(false);
+            }
+        } else if let (Some(Loc::R(ra)), true, true) = (
+            la,
+            matches!(op, BinOp::Add | BinOp::Sub) && matches!(bytes, 4 | 8),
+            la != Some(Loc::R(d)),
+        ) {
+            // Three-operand add with `lea`, which also leaves the flags.
+            let addr = match (op, lb) {
+                (BinOp::Add, Loc::I(x)) => Some(format!("{x}({})", ra.name(8))),
+                (BinOp::Sub, Loc::I(x)) if x != i64::from(i32::MIN) => {
+                    Some(format!("{}({})", -x, ra.name(8)))
+                }
+                (BinOp::Add, Loc::R(rb)) => Some(format!("({},{})", ra.name(8), rb.name(8))),
+                _ => None,
+            };
+            match addr {
+                Some(addr) => self.ins(&format!("lea{s} {addr}, {}", d.name(bytes))),
+                None => {
+                    self.ins(&format!("movq {}, {}", ra.name(8), d.name(8)));
+                    self.emit_bin_op(name, bytes, lb, d);
+                }
+            }
+        } else {
+            if !self.loadable(a) {
+                return Ok(false);
+            }
+            self.load(ty, a, d)?;
+            self.emit_bin_op(name, bytes, lb, d);
+        }
+        if is_bool {
+            self.ins(&format!("andb $1, {}", d.name(1)));
+        }
+        self.finish(dest, bytes);
+        Ok(true)
+    }
+
+    /// `d op= src` at `bytes` bytes.
+    fn emit_bin_op(&mut self, name: &str, bytes: u32, src: Loc, d: Reg) {
+        if name == "imul" {
+            // There is no two-operand 8-bit imul; the low byte of a
+            // 16-bit product is the same.
+            let w = bytes.max(2);
+            let s = suffix(w);
+            match src {
+                Loc::I(x) => self.ins(&format!("imul{s} ${x}, {0}, {0}", d.name(w))),
+                _ => self.ins(&format!("imul{s} {}, {}", src.text(w), d.name(w))),
+            }
+            return;
+        }
+        let s = suffix(bytes);
+        self.ins(&format!("{name}{s} {}, {}", src.text(bytes), d.name(bytes)));
+    }
+
+    /// `cmp` of `a` with `b` on their locations, leaving the flags of
+    /// `a - b`; returns the condition for `pred`, or `None` (nothing
+    /// emitted) when the operands need the general path.
+    pub(super) fn direct_cmp(
+        &mut self,
+        pred: &str,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+    ) -> Result<Option<&'static str>, String> {
+        let Some((bytes, is_bool)) = plain_int(ty) else {
+            return Ok(None);
+        };
+        let mut cc = condition(pred)?;
+        let signed = matches!(cc, "l" | "le" | "g" | "ge");
+        if is_bool && signed {
+            return Ok(None);
+        }
+        let (Some(mut la), Some(mut lb)) = (self.loc(ty, a), self.loc(ty, b)) else {
+            return Ok(None);
+        };
+        if matches!(la, Loc::I(_)) {
+            if matches!(lb, Loc::I(_)) {
+                return Ok(None);
+            }
+            std::mem::swap(&mut la, &mut lb);
+            cc = swap_cc(cc);
+        }
+        let s = suffix(bytes);
+        if let (Loc::M(at), Loc::M(_)) = (la, lb) {
+            self.ins(&format!("movq {at}(%rbp), %r11"));
+            la = Loc::R(Reg::R11);
+        }
+        self.ins(&format!("cmp{s} {}, {}", lb.text(bytes), la.text(bytes)));
+        Ok(Some(cc))
+    }
+
+    fn direct_icmp(
+        &mut self,
+        def: Option<VReg>,
+        pred: &str,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+    ) -> Result<bool, String> {
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        let Some(cc) = self.direct_cmp(pred, ty, a, b)? else {
+            return Ok(false);
+        };
+        match dest {
+            Dest::R(r) => self.ins(&format!("set{cc} {}", r.name(1))),
+            Dest::Slot(at) => self.ins(&format!("set{cc} {at}(%rbp)")),
+        }
+        Ok(true)
+    }
+
+    fn direct_cast(
+        &mut self,
+        def: Option<VReg>,
+        op: CastOp,
+        from: &Ty,
+        a: &Val,
+        to: &Ty,
+    ) -> Result<bool, String> {
+        let (Some((fb, from_bool)), Some((tb, to_bool))) = (plain_int(from), plain_int(to)) else {
+            return Ok(false);
+        };
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        let d = dest.reg();
+        let la = self.loc(from, a);
+        match op {
+            CastOp::Trunc | CastOp::PtrToInt | CastOp::IntToPtr | CastOp::Bitcast if tb <= fb => {
+                if !self.loadable(a) {
+                    return Ok(false);
+                }
+                self.load(from, a, d)?;
+                if to_bool {
+                    self.ins(&format!("andb $1, {}", d.name(1)));
+                }
+            }
+            CastOp::ZExt | CastOp::PtrToInt | CastOp::IntToPtr | CastOp::Bitcast => {
+                if from_bool {
+                    if !self.loadable(a) {
+                        return Ok(false);
+                    }
+                    self.load(from, a, d)?;
+                    self.ins(&format!("andl $1, {}", d.name(4)));
+                } else {
+                    let Some(src @ (Loc::R(_) | Loc::M(_))) = la else {
+                        return Ok(false);
+                    };
+                    match fb {
+                        1 => self.ins(&format!("movzbl {}, {}", src.text(1), d.name(4))),
+                        2 => self.ins(&format!("movzwl {}, {}", src.text(2), d.name(4))),
+                        4 => self.ins(&format!("movl {}, {}", src.text(4), d.name(4))),
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            CastOp::SExt => {
+                if from_bool {
+                    if !self.loadable(a) {
+                        return Ok(false);
+                    }
+                    self.load(from, a, d)?;
+                    self.ins(&format!("andl $1, {}", d.name(4)));
+                    self.ins(&format!("negl {}", d.name(4)));
+                    if tb == 8 {
+                        self.ins(&format!("movslq {}, {}", d.name(4), d.name(8)));
+                    }
+                } else {
+                    let Some(src @ (Loc::R(_) | Loc::M(_))) = la else {
+                        return Ok(false);
+                    };
+                    let text = match (fb, tb == 8) {
+                        (1, false) => format!("movsbl {}, {}", src.text(1), d.name(4)),
+                        (1, true) => format!("movsbq {}, {}", src.text(1), d.name(8)),
+                        (2, false) => format!("movswl {}, {}", src.text(2), d.name(4)),
+                        (2, true) => format!("movswq {}, {}", src.text(2), d.name(8)),
+                        (4, true) => format!("movslq {}, {}", src.text(4), d.name(8)),
+                        _ => return Ok(false),
+                    };
+                    self.ins(&text);
+                }
+            }
+            _ => return Ok(false),
+        }
+        self.finish(dest, tb);
+        Ok(true)
+    }
+
+    fn direct_select(
+        &mut self,
+        def: Option<VReg>,
+        ty: &Ty,
+        cond: &Val,
+        a: &Val,
+        b: &Val,
+    ) -> Result<bool, String> {
+        let Some((bytes, _)) = plain_int(ty) else {
+            return Ok(false);
+        };
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        let d = dest.reg();
+        let lc = match self.loc(&Ty::Int(1), cond) {
+            Some(l @ (Loc::R(_) | Loc::M(_))) => l,
+            _ => return Ok(false),
+        };
+        if lc == Loc::R(d) {
+            return Ok(false);
+        }
+        let (Some(la), Some(lb)) = (self.loc(ty, a), self.loc(ty, b)) else {
+            return Ok(false);
+        };
+        let w = if bytes == 8 { 8 } else { 4 };
+        let s = suffix(w);
+        // A cmov source is a register or memory; an immediate goes
+        // through %r10 first (a move leaves the flags alone).
+        let source = |gen: &mut Self, l: Loc| -> Loc {
+            if let Loc::I(x) = l {
+                gen.ins(&format!("movq ${x}, %r10"));
+                Loc::R(Reg::R10)
+            } else {
+                l
+            }
+        };
+        if lb == Loc::R(d) && la != Loc::R(d) {
+            let src = source(self, la);
+            self.ins(&format!("testb $1, {}", lc.text(1)));
+            self.ins(&format!("cmovne{s} {}, {}", src.text(w), d.name(w)));
+        } else {
+            if la != Loc::R(d) {
+                if !self.loadable(a) {
+                    return Ok(false);
+                }
+                self.load(ty, a, d)?;
+            }
+            let src = source(self, lb);
+            self.ins(&format!("testb $1, {}", lc.text(1)));
+            self.ins(&format!("cmove{s} {}, {}", src.text(w), d.name(w)));
+        }
+        self.finish(dest, move_width(ty)?);
+        Ok(true)
+    }
+
+    fn direct_ptroff(
+        &mut self,
+        def: Option<VReg>,
+        base: &Val,
+        offset: i64,
+    ) -> Result<bool, String> {
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        if !self.loadable(base) || i32::try_from(offset).is_err() {
+            return Ok(false);
+        }
+        let d = dest.reg();
+        match self.loc(&Ty::Ptr, base) {
+            Some(Loc::R(rb)) if rb != d => {
+                if offset == 0 {
+                    self.ins(&format!("movq {}, {}", rb.name(8), d.name(8)));
+                } else {
+                    self.ins(&format!("leaq {offset}({}), {}", rb.name(8), d.name(8)));
+                }
+            }
+            _ => {
+                if let Val::Reg(v) = base {
+                    if let Some(at) = self.frame.fixed.get(v) {
+                        // An alloca's address plus a constant is one lea.
+                        if let Some(at) =
+                            at.checked_add(offset).filter(|x| i32::try_from(*x).is_ok())
+                        {
+                            self.ins(&format!("leaq {at}(%rbp), {}", d.name(8)));
+                            self.finish(dest, 8);
+                            return Ok(true);
+                        }
+                    }
+                }
+                self.load(&Ty::Ptr, base, d)?;
+                self.add_offset(d, offset);
+            }
+        }
+        self.finish(dest, 8);
+        Ok(true)
+    }
+
+    fn direct_ptrindex(
+        &mut self,
+        def: Option<VReg>,
+        base: &Val,
+        index_ty: &Ty,
+        index: &Val,
+        scale: i64,
+    ) -> Result<bool, String> {
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        let Some((bytes, false)) = plain_int(index_ty) else {
+            return Ok(false);
+        };
+        let li = match self.loc(index_ty, index) {
+            Some(l @ (Loc::R(_) | Loc::M(_))) => l,
+            _ => return Ok(false),
+        };
+        if !self.loadable(base) {
+            return Ok(false);
+        }
+        let pow2 = matches!(scale, 1 | 2 | 4 | 8);
+        if !pow2 && i32::try_from(scale).is_err() {
+            return Ok(false);
+        }
+        let d = dest.reg();
+        let lbase = self.loc(&Ty::Ptr, base);
+        if let (8, Loc::R(ri), Some(Loc::R(rb)), true) = (bytes, li, lbase, pow2) {
+            self.ins(&format!(
+                "leaq ({},{},{scale}), {}",
+                rb.name(8),
+                ri.name(8),
+                d.name(8)
+            ));
+            self.finish(dest, 8);
+            return Ok(true);
+        }
+        // The sign-extended index in %r11.
+        let text = match bytes {
+            1 => format!("movsbq {}, %r11", li.text(1)),
+            2 => format!("movswq {}, %r11", li.text(2)),
+            4 => format!("movslq {}, %r11", li.text(4)),
+            _ => format!("movq {}, %r11", li.text(8)),
+        };
+        self.ins(&text);
+        let sc = if pow2 {
+            scale
+        } else {
+            self.ins(&format!("imulq ${scale}, %r11, %r11"));
+            1
+        };
+        let rb = match lbase {
+            Some(Loc::R(rb)) => rb,
+            _ => {
+                // %r11 holds the index; the base goes to the result
+                // register, or %r10 when the result is computed in %r11.
+                let tmp = if d == Reg::R11 { Reg::R10 } else { d };
+                self.load(&Ty::Ptr, base, tmp)?;
+                tmp
+            }
+        };
+        self.ins(&format!("leaq ({},%r11,{sc}), {}", rb.name(8), d.name(8)));
+        self.finish(dest, 8);
+        Ok(true)
+    }
+
+    fn direct_load(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val) -> Result<bool, String> {
+        let Some((bytes, is_bool)) = plain_int(ty) else {
+            return Ok(false);
+        };
+        if mem_bytes(ty)? != bytes {
+            return Ok(false);
+        }
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        let d = dest.reg();
+        let mem = match self.folded_addr(ptr) {
+            Some(m) => m.operand(),
+            None => {
+                if !self.loadable(ptr) {
+                    return Ok(false);
+                }
+                self.load(&Ty::Ptr, ptr, d)?;
+                format!("({})", d.name(8))
+            }
+        };
+        match bytes {
+            8 => self.ins(&format!("movq {mem}, {}", d.name(8))),
+            4 => self.ins(&format!("movl {mem}, {}", d.name(4))),
+            2 => self.ins(&format!("movzwl {mem}, {}", d.name(4))),
+            _ => self.ins(&format!("movzbl {mem}, {}", d.name(4))),
+        }
+        if is_bool {
+            self.ins(&format!("andl $1, {}", d.name(4)));
+        }
+        self.finish(dest, bytes);
+        Ok(true)
+    }
+
+    fn direct_store(&mut self, ty: &Ty, val: &Val, ptr: &Val) -> Result<bool, String> {
+        let Some((bytes, _)) = plain_int(ty) else {
+            return Ok(false);
+        };
+        if mem_bytes(ty)? != bytes {
+            return Ok(false);
+        }
+        let lv = self.loc(ty, val);
+        if lv.is_none() && !self.loadable(val) {
+            return Ok(false);
+        }
+        let mem = match self.folded_addr(ptr) {
+            Some(m) => m.operand(),
+            None => {
+                if !self.loadable(ptr) {
+                    return Ok(false);
+                }
+                self.load(&Ty::Ptr, ptr, Reg::R11)?;
+                "(%r11)".to_string()
+            }
+        };
+        let s = suffix(bytes);
+        let src = match lv {
+            Some(l @ (Loc::R(_) | Loc::I(_))) => l,
+            _ => {
+                self.load(ty, val, Reg::R10)?;
+                Loc::R(Reg::R10)
+            }
+        };
+        self.ins(&format!("mov{s} {}, {mem}", src.text(bytes)));
+        Ok(true)
+    }
+}
