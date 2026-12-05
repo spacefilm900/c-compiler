@@ -325,6 +325,11 @@ fn m12_isel() {
 }
 
 #[test]
+fn m14_isel() {
+    check_units_with(&["m14_isel.c"], "gnu11", &[]);
+}
+
+#[test]
 fn m13_nextrand() {
     check_units_with(&["m13_nextrand.c"], "c11", &[]);
 }
