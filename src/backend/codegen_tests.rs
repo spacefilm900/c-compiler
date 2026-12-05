@@ -1130,3 +1130,90 @@ fn folded_base_is_not_overwritten_before_its_use() {
         }
     }
 }
+
+#[test]
+fn register_aware_selection_at_o1() {
+    // M14 (src/backend/direct.rs): operations run on the allocated
+    // homes, not through %rax/%rcx; -O0 keeps the M1 patterns.
+    use super::{compile, compile_with, opt::Passes};
+    let o1 = |body: &str| {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let o0 = |body: &str| compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
+    let body_of = |text: &str| -> String {
+        // The lines between the first block label and `leave`.
+        let start = text.find(".LBB0_0:").expect("first block");
+        let end = text[start..]
+            .find("leave")
+            .map_or(text.len(), |e| start + e);
+        text[start..end].to_string()
+    };
+
+    // b - a with the result in b's register would need a copy; with the
+    // result in a's register it is neg + add. Either way no %eax/%ecx
+    // round trip before the return move.
+    let sub = "define i32 @s(i32 %a, i32 %b) {\nentry:\n  %m = mul i32 %a, 3\n  %r = sub i32 %b, %m\n  ret i32 %r\n}\n";
+    let text = o1(sub);
+    let body = body_of(&text);
+    assert!(body.contains("imull $3, %e"), "{text}");
+    assert!(!body.contains("%ecx"), "{text}");
+    assert!(o0(sub).contains("imull %ecx, %eax"), "-O0 changed");
+
+    // A variable shift puts only the count in %cl.
+    let shl = "define i32 @f(i32 %x, i32 %n) {\nentry:\n  %r = shl i32 %x, %n\n  %s = add i32 %r, 1\n  ret i32 %s\n}\n";
+    let text = o1(shl);
+    let body = body_of(&text);
+    assert!(
+        body.lines()
+            .any(|l| l.starts_with("\tshll %cl, %e") && !l.ends_with("%eax")),
+        "{text}"
+    );
+
+    // A byte load used only by its zero-extension is one movzbl from
+    // memory into the extension's home.
+    let ext = "define i32 @g(ptr %p) {\nentry:\n  %v = load i8, ptr %p\n  %z = zext i8 %v to i32\n  %t = add i32 %z, 7\n  ret i32 %t\n}\n";
+    let text = o1(ext);
+    let body = body_of(&text);
+    assert!(body.contains("movzbl (%rdi), %e"), "{text}");
+    assert_eq!(body.matches("movzbl").count(), 1, "{text}");
+
+    // Stores of a constant use an immediate; a 64-bit constant that does
+    // not fit goes through %r10.
+    let st = "define void @h(ptr %p) {\nentry:\n  store i64 -5, ptr %p\n  %q = getelementptr i64, ptr %p, i64 1\n  store i64 1099511627776, ptr %q\n  ret void\n}\n";
+    let text = o1(st);
+    assert!(text.contains("movq $-5, (%rdi)"), "{text}");
+    assert!(text.contains("movabsq $1099511627776, %r10"), "{text}");
+    assert!(text.contains("movq %r10, 8(%rdi)"), "{text}");
+
+    // A compare against zero is a test; the branch falls through to the
+    // next block instead of jumping over a jmp.
+    let br = "define i32 @z(i64 %x) {\nentry:\n  %c = icmp eq i64 %x, 0\n  br i1 %c, label %t, label %e\nt:\n  ret i32 1\ne:\n  ret i32 2\n}\n";
+    let text = o1(br);
+    assert!(text.contains("testq %rdi, %rdi\n\tjne .LBB0_2\n"), "{text}");
+
+    // A select is a test of the condition and a cmov into the home.
+    let sel = "define i64 @c(i1 %c, i64 %a, i64 %b) {\nentry:\n  %r = select i1 %c, i64 %a, i64 %b\n  %s = add i64 %r, 1\n  ret i64 %s\n}\n";
+    let text = o1(sel);
+    let body = body_of(&text);
+    assert!(body.contains("testb $1, %dil"), "{text}");
+    assert!(body.contains("cmov"), "{text}");
+    assert!(!body.contains("%rcx") && !body.contains("%rdx"), "{text}");
+}
+
+#[test]
+fn scratch_use_detection() {
+    use super::direct::uses_scratch;
+    assert!(!uses_scratch("\tmovq %rdi, %rsi\n\taddl $1, %esi\n"));
+    assert!(!uses_scratch(
+        "\taddsd %xmm2, %xmm3\n\tdivsd %xmm4, %xmm3\n"
+    ));
+    assert!(uses_scratch("\tmovq %rdi, %rax\n"));
+    assert!(uses_scratch("\tshll %cl, %esi\n"));
+    assert!(uses_scratch("\tcqto\n"));
+    assert!(uses_scratch("\tidivq %rsi\n"));
+    assert!(uses_scratch("\tcall memcpy@PLT\n"));
+    assert!(uses_scratch("\trep stosb\n"));
+    assert!(uses_scratch("\timulq %rsi\n"));
+    assert!(uses_scratch("#APP\n\tnop\n#NO_APP\n"));
+    assert!(uses_scratch("\tlock cmpxchgq %rsi, (%rdi)\n"));
+}

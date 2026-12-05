@@ -247,11 +247,13 @@ impl Gen<'_> {
             BinOp::Xor => "xor",
             BinOp::Mul if !is_bool => "imul",
             BinOp::Shl | BinOp::LShr | BinOp::AShr if !is_bool => {
-                // Only a constant count below the width (a larger one is
-                // poison in LLVM IR, but keep the general path for it).
+                // A constant count below the width (a larger one is
+                // poison in LLVM IR, but keep the general path for it),
+                // or a count that can be put in %cl.
                 match lb {
                     Loc::I(n) if (0..(8 * bytes as i64)).contains(&n) => {}
-                    _ => return Ok(false),
+                    Loc::I(_) => return Ok(false),
+                    _ => return self.direct_shift_cl(def, op, ty, a, b, lb),
                 }
                 match op {
                     BinOp::Shl => "shl",
@@ -318,6 +320,55 @@ impl Gen<'_> {
         if is_bool {
             self.ins(&format!("andb $1, {}", d.name(1)));
         }
+        self.finish(dest, bytes);
+        Ok(true)
+    }
+
+    /// A shift by a variable count: the count goes to `%cl` (the only
+    /// count register, Intel SDM vol. 2, "SAL/SAR/SHL/SHR") when `%rcx`
+    /// holds no other live value, and the shift runs in the result's
+    /// home, so `%rax` is not used.
+    fn direct_shift_cl(
+        &mut self,
+        def: Option<VReg>,
+        op: BinOp,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+        lb: Loc,
+    ) -> Result<bool, String> {
+        let Some((bytes, _)) = plain_int(ty) else {
+            return Ok(false);
+        };
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        let d = dest.reg();
+        let la = self.loc(ty, a);
+        if d == Reg::Cx || la == Some(Loc::R(Reg::Cx)) || lb == Loc::R(d) || !self.loadable(a) {
+            return Ok(false);
+        }
+        let operand = |v: VReg| *a == Val::Reg(v) || *b == Val::Reg(v);
+        let pos = self.pos;
+        let busy = self.alloc.intervals.iter().any(|iv| {
+            iv.start < pos
+                && iv.end >= pos
+                && !operand(iv.reg)
+                && self.alloc.home_at(iv.reg, pos) == Some(Reg::Cx)
+        });
+        if busy {
+            return Ok(false);
+        }
+        if lb != Loc::R(Reg::Cx) {
+            self.ins(&format!("movq {}, %rcx", lb.text(8)));
+        }
+        self.load(ty, a, d)?;
+        let name = match op {
+            BinOp::Shl => "shl",
+            BinOp::LShr => "shr",
+            _ => "sar",
+        };
+        self.ins(&format!("{name}{} %cl, {}", suffix(bytes), d.name(bytes)));
         self.finish(dest, bytes);
         Ok(true)
     }
