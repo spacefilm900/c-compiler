@@ -726,3 +726,46 @@ and operations that need a fixed register, which M15 and M16 are for.
 Clang `-O2` on the C sources remains essentially the same speed as
 Clang `-O2` on hcc's IR, so hcc's IR is still not obviously weak once
 LLVM's `-O2` optimiser has run.
+
+## M15 results (after)
+
+### Executed instructions, library calls and branches
+
+Counted with callgrind as for M14 (`tools/prof`, the same six programs
+and workloads, own `-O1` only), against M14. Instructions are billions
+executed in the program and the C library together, since the calls
+M15 removes ran in the library. "memcpy/memmove calls" are millions of
+calls to glibc's shared `memcpy`/`memmove` code (both names reach the
+same routine in this glibc build); conditional branches are billions.
+
+| Workload | Instr. M14 | Instr. M15 | M15 / M14 | memcpy/memmove calls M14 | M15 | Cond. branches M14 | M15 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| awk/mixed | 5.21 | 5.20 | 1.00 | 3.0 | 1.3 | 0.367 | 0.364 |
+| doom/freedoom2-demo1 | 45.81 | 39.58 | 0.86 | 346.4 | 0.4 | 3.257 | 3.257 |
+| lua/benchmarks | 28.72 | 26.61 | 0.93 | 133.7 | 1.6 | 1.614 | 1.624 |
+| lua/closures | 2.14 | 1.96 | 0.91 | 9.6 | 0.0 | 0.084 | 0.084 |
+| lua/coroutines | 1.46 | 1.35 | 0.92 | 6.3 | 0.5 | 0.077 | 0.066 |
+| lua/format | 1.57 | 1.54 | 0.98 | 3.1 | 1.1 | 0.041 | 0.040 |
+| lua/gc | 4.38 | 4.28 | 0.98 | 9.2 | 2.9 | 0.195 | 0.201 |
+| lua/math | 23.29 | 22.83 | 0.98 | 28.4 | 0.0 | 1.200 | 1.207 |
+| lua/objects | 5.07 | 4.74 | 0.93 | 18.2 | 0.0 | 0.270 | 0.270 |
+| lua/strings | 1.04 | 1.00 | 0.97 | 1.4 | 0.6 | 0.089 | 0.068 |
+| lua/tables | 64.50 | 55.97 | 0.87 | 569.2 | 0.6 | 3.628 | 3.628 |
+| qjs/mixed | 12.84 | 10.22 | 0.80 | 124.6 | 3.8 | 1.448 | 0.884 |
+| sqlite/bench | 9.28 | 7.20 | 0.78 | 4.8 | 4.8 | 1.490 | 0.394 |
+| zlib/deflate-inflate | 14.42 | 14.41 | 1.00 | 0.8 | 0.7 | 1.461 | 1.461 |
+
+Small struct copies were the bulk of the library calls: hcc writes a
+structure assignment as `llvm.memmove`, and Lua copies its 16-byte
+`TValue` that way 569 million times in `tables.lua`, the DOOM demo 346
+million times. All but 0.4–3.8 million of those calls are gone, and
+the instructions they ran in the library with them (DOOM 4.88 to 0.04
+billion, `tables.lua` 6.97 to 0.15 billion). The jump tables matter
+where a hot `switch` is dense: SQLite's bytecode interpreter
+(`sqlite3VdbeExec`) and QuickJS's both took a chain of compares per
+opcode, and SQLite now runs 74% fewer conditional branches (1.49 to
+0.39 billion), QuickJS 39% fewer. The cost is indirect branches, which
+mispredict more often than a well-predicted compare chain (SQLite 3.0
+to 19.6 million indirect mispredictions); the run-time table below is
+what decides. zlib and awk have neither pattern and are unchanged.
+
