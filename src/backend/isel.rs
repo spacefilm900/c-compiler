@@ -380,6 +380,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.block = BlockId(b as u32);
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
+        if gen.alloc.wrap.iter().any(|w| w.save == b) {
+            gen.save_callee_saved(Some(b));
+        }
         // Phis share tops[b]; instruction selection treats TEMP homes as
         // not live there, so gen.pos starts at the first instruction
         // position (tops[b] + 1), which is also the terminator of an

@@ -54,6 +54,7 @@ pub mod linear;
 pub mod liveness;
 pub mod slots;
 pub mod split;
+pub mod wrap;
 
 use std::collections::HashSet;
 
@@ -145,6 +146,10 @@ pub struct Alloc {
     /// M16: spilled phis each predecessor writes directly into the phi's
     /// slot, with no incoming slot and no copy at the top of the block.
     pub direct_phi: Vec<bool>,
+    /// M16: callee-saved registers saved at the start of a later block
+    /// instead of in the prologue, and the returns that restore them
+    /// ([`wrap`]).
+    pub wrap: Vec<wrap::Wrapped>,
 }
 
 impl Alloc {
@@ -163,7 +168,10 @@ impl Alloc {
 
     /// Whether a spilled phi is written directly by its predecessors.
     pub fn is_direct_phi(&self, reg: VReg) -> bool {
-        self.direct_phi.get(reg.0 as usize).copied().unwrap_or(false)
+        self.direct_phi
+            .get(reg.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -302,6 +310,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     a.intervals = intervals;
     allocate_xmm(func, &mut a, &calls);
     slots::share(func, &mut a);
+    a.wrap = wrap::shrink_wrap(func, &a);
     a
 }
 

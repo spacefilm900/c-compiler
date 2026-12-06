@@ -237,7 +237,15 @@ impl Gen<'_> {
 
     /// Restore the callee-saved registers the prologue saved.
     pub(super) fn restore_saved(&mut self) {
+        let block = self.block.0 as usize;
         for (reg, at) in self.frame.saved.clone() {
+            // M16: a shrink-wrapped register is restored only by the
+            // returns its save dominates.
+            if let Some(w) = self.alloc.wrap.iter().find(|w| w.reg == reg) {
+                if !w.restore.get(block).copied().unwrap_or(false) {
+                    continue;
+                }
+            }
             self.ins(&format!("movq {at}(%rbp), {}", reg.name(8)));
         }
     }

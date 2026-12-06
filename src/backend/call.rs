@@ -268,6 +268,23 @@ fn arg_moves_conflict(gen: &Gen, moves: &[(Reg, Ty, Val, ArgAttrs)]) -> bool {
 }
 
 impl Gen<'_> {
+    /// Save the callee-saved registers this function uses: with `None`,
+    /// those the prologue saves; with a block, those shrink-wrapped to
+    /// the start of that block (M16).
+    pub(super) fn save_callee_saved(&mut self, block: Option<usize>) {
+        for (reg, at) in self.frame.saved.clone() {
+            let place = self
+                .alloc
+                .wrap
+                .iter()
+                .find(|w| w.reg == reg)
+                .map(|w| w.save);
+            if place == block {
+                self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+            }
+        }
+    }
+
     pub(super) fn prologue(&mut self) -> Result<(), String> {
         self.ins("pushq %rbp");
         self.ins("movq %rsp, %rbp");
@@ -275,9 +292,7 @@ impl Gen<'_> {
             let size = self.frame.size;
             self.ins(&format!("subq ${size}, %rsp"));
         }
-        for (reg, at) in self.frame.saved.clone() {
-            self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
-        }
+        self.save_callee_saved(None);
         let func = self.func;
         let assigned = assign(func.params.iter().map(|p| (&p.ty, &p.attrs)))?;
         if let Some(save) = self.frame.reg_save {

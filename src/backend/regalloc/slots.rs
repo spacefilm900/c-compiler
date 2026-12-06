@@ -39,7 +39,10 @@ use super::{is_fixed_alloca, Alloc};
 /// Whether a value of this type lives in a plain 8-byte slot that a phi
 /// copy or an identity cast moves whole.
 fn eight_byte(ty: &Ty) -> bool {
-    matches!(ty, Ty::Int(1 | 8 | 16 | 32 | 64) | Ty::Ptr | Ty::F32 | Ty::F64) && !is_aggregate(ty)
+    matches!(
+        ty,
+        Ty::Int(1 | 8 | 16 | 32 | 64) | Ty::Ptr | Ty::F32 | Ty::F64
+    ) && !is_aggregate(ty)
 }
 
 /// Fill [`Alloc::slot_class`] and [`Alloc::direct_phi`] for `func`.
@@ -210,14 +213,8 @@ pub fn share(func: &Function, a: &mut Alloc) {
         if rx == ry {
             continue;
         }
-        if !occ.contains_key(&rx) {
-            let o = occupancy(rx, &live);
-            occ.insert(rx, o);
-        }
-        if !occ.contains_key(&ry) {
-            let o = occupancy(ry, &live);
-            occ.insert(ry, o);
-        }
+        occ.entry(rx).or_insert_with(|| occupancy(rx, &live));
+        occ.entry(ry).or_insert_with(|| occupancy(ry, &live));
         let (small, big) = if occ[&rx].len() <= occ[&ry].len() {
             (rx, ry)
         } else {
