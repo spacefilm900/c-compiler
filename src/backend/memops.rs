@@ -84,7 +84,7 @@ pub struct Chunk {
 /// instructions. Below 8 bytes: exact pieces for 1, 2, 3, 4, 5 and 6
 /// bytes, and two overlapping 4-byte halves for 7. Exact pieces matter
 /// because a later load that spans two overlapping stores cannot be
-/// forwarded from them (Intel optimization manual, "Store forwarding").
+/// satisfied by either store alone.
 pub fn chunks(n: u64, wide: Option<u64>) -> Vec<Chunk> {
     let mut out = Vec::new();
     let c = |offset, size| Chunk { offset, size };
