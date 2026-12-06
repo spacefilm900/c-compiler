@@ -918,3 +918,104 @@ work by 3–24%; the largest gain is `tables.lua` (14.4 to 11.0 billion
 instructions), almost all of it in Lua's `index2value` (6.32 to 2.92
 billion), whose common case returns early on a path that needs no
 callee-saved register.
+
+
+### Compile time and `.text` size
+
+| Program | Measure | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 |
+|---|---|---:|---:|---:|---:|---:|
+| lua | compile wall (s) | 0.336 | 1.335 | 0.292 | 1.016 | 0.609 |
+| sqlite | compile wall (s) | 2.863 | 9.077 | 2.113 | 20.03 | 19.64 |
+| doom | compile wall (s) | 0.381 | 0.399 | 0.459 | 0.911 | 0.954 |
+| lua | compile CPU (s) | 1.461 | 2.397 | 1.692 | 4.258 | 3.482 |
+| sqlite | compile CPU (s) | 3.541 | 11.20 | 2.643 | 23.34 | 22.79 |
+| doom | compile CPU (s) | 2.427 | 2.651 | 3.161 | 6.143 | 5.230 |
+| lua | .text bytes | 1,213,448 | 265,792 | 317,760 | 196,312 | 191,265 |
+| sqlite | .text bytes | 7,239,174 | 1,750,692 | 1,886,723 | 1,461,289 | 1,467,355 |
+| doom | .text bytes | 1,231,800 | 324,030 | 348,706 | 248,854 | 247,695 |
+
+own `-O0` `.text` is the same size as M15 on all three programs (and the
+branch compared `-O0` assembly with M15 on 644 C files: no differences).
+own `-O1` `.text` shrank: SQLite 1,750,692 bytes (was 1,848,135, 5%
+smaller), Lua 265,792 (was 267,614), DOOM 324,030 (was 327,822), since
+the copies at the top of each block holding spilled phis, and most edge
+copies, are gone. Compile time at own `-O1` is about the same as M15
+(SQLite 9.08 s wall, was 9.59 s; Lua 1.34 s, was 1.27 s).
+
+### Run time
+
+Wall seconds, median of five interleaved runs. Ratios are own `-O1`
+divided by llvm `-O0` and by llvm `-O2` (smaller is faster). Same
+method, 8 CPUs, 6 December 2026, Europe/London; start load 0.22.
+Compiler `4e0fcb9`.
+
+
+
+CPU seconds (median):
+
+own-O1 divided by llvm-O0 and by llvm-O2 (smaller is faster).
+
+| Workload | own-O0 wall | own-O1 wall | llvm-O0 wall | llvm-O2 wall | clang-O2 wall | own-O1 / llvm-O0 | own-O1 / llvm-O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 31.27 | 1.486 | 2.150 | 0.786 | 0.894 | 0.69× | 1.89× |
+| lua/closures.lua | 1.608 | 0.168 | 0.206 | 0.136 | 0.145 | 0.81× | 1.23× |
+| lua/coroutines.lua | 1.413 | 0.115 | 0.126 | 0.070 | 0.067 | 0.91× | 1.63× |
+| lua/format.lua | 0.758 | 0.110 | 0.121 | 0.087 | 0.086 | 0.91× | 1.27× |
+| lua/gc.lua | 2.720 | 0.308 | 0.332 | 0.196 | 0.195 | 0.93× | 1.57× |
+| lua/math.lua | 27.36 | 1.441 | 2.088 | 0.816 | 0.862 | 0.69× | 1.77× |
+| lua/objects.lua | 4.429 | 0.310 | 0.378 | 0.170 | 0.172 | 0.82× | 1.83× |
+| lua/strings.lua | 0.667 | 0.069 | 0.077 | 0.051 | 0.042 | 0.90× | 1.35× |
+| lua/tables.lua | 53.51 | 2.658 | 3.211 | 1.324 | 1.331 | 0.83× | 2.01× |
+| sqlite (200,000-row script) | 5.252 | 0.423 | 0.461 | 0.233 | 0.234 | 0.92× | 1.82× |
+| doom/freedoom2/demo1 | 42.97 | 2.743 | 2.892 | 1.583 | 1.639 | 0.95× | 1.73× |
+
+CPU seconds (median):
+
+| Workload | own-O0 CPU | own-O1 CPU | llvm-O0 CPU | llvm-O2 CPU | clang-O2 CPU |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 31.27 | 1.486 | 2.149 | 0.786 | 0.894 |
+| lua/closures.lua | 1.607 | 0.167 | 0.206 | 0.136 | 0.145 |
+| lua/coroutines.lua | 1.413 | 0.115 | 0.125 | 0.070 | 0.067 |
+| lua/format.lua | 0.757 | 0.110 | 0.121 | 0.087 | 0.086 |
+| lua/gc.lua | 2.709 | 0.308 | 0.332 | 0.196 | 0.195 |
+| lua/math.lua | 27.35 | 1.441 | 2.088 | 0.816 | 0.861 |
+| lua/objects.lua | 4.428 | 0.309 | 0.378 | 0.169 | 0.171 |
+| lua/strings.lua | 0.666 | 0.068 | 0.076 | 0.051 | 0.042 |
+| lua/tables.lua | 53.50 | 2.656 | 3.211 | 1.323 | 1.330 |
+| sqlite (200,000-row script) | 5.227 | 0.407 | 0.444 | 0.215 | 0.218 |
+| doom/freedoom2/demo1 | 42.97 | 2.742 | 2.891 | 1.583 | 1.638 |
+
+## M15 and M16
+
+own `-O1` wall time in M15 and M16, and its ratios to llvm `-O0` and
+llvm `-O2` in each session:
+
+| Workload | own-O1 M15 (s) | own-O1 M16 (s) | M16 / M15 | vs llvm-O0 M15 | vs llvm-O0 M16 | vs llvm-O2 M15 | vs llvm-O2 M16 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.534 | 1.486 | 0.97 | 0.71× | 0.69× | 1.86× | 1.89× |
+| lua/closures.lua | 0.181 | 0.168 | 0.93 | 0.78× | 0.81× | 1.24× | 1.23× |
+| lua/coroutines.lua | 0.116 | 0.115 | 0.99 | 0.88× | 0.91× | 1.63× | 1.63× |
+| lua/format.lua | 0.141 | 0.110 | 0.78 | 0.99× | 0.91× | 1.28× | 1.27× |
+| lua/gc.lua | 0.324 | 0.308 | 0.95 | 0.94× | 0.93× | 1.49× | 1.57× |
+| lua/math.lua | 1.518 | 1.441 | 0.95 | 0.74× | 0.69× | 1.76× | 1.77× |
+| lua/objects.lua | 0.303 | 0.310 | 1.02 | 0.80× | 0.82× | 1.84× | 1.83× |
+| lua/strings.lua | 0.071 | 0.069 | 0.97 | 0.91× | 0.90× | 1.38× | 1.35× |
+| lua/tables.lua | 3.145 | 2.658 | 0.85 | 0.91× | 0.83× | 2.18× | 2.01× |
+| sqlite (200,000-row script) | 0.589 | 0.423 | 0.72 | 1.18× | 0.92× | 2.42× | 1.82× |
+| doom/freedoom2/demo1 | 2.941 | 2.743 | 0.93 | 0.95× | 0.95× | 1.81× | 1.73× |
+
+The SQLite script is the workload this milestone was aimed at: it is
+28% faster than in M15 (0.589 s to 0.423 s) and now beats llvm `-O0`
+(0.92×, was 1.18×); against llvm `-O2` it went from 2.42× to 1.82×.
+`tables.lua` is 15% faster (3.145 s to 2.658 s; 0.83× llvm `-O0`, 2.01×
+llvm `-O2`), and the DOOM demo 7%. All eleven workloads now match or
+beat llvm `-O0` (0.69–0.95×, was 0.71–1.18× in M15), and against llvm
+`-O2` the range is 1.23–2.01× (was 1.24–2.42×). The box ran somewhat
+faster this session (llvm `-O2` `tables.lua` 1.443 s to 1.324 s, `format.lua`
+0.110 s to 0.087 s), so the ratios to LLVM in the same session are the
+fairer measure; `format.lua`'s 0.78× against M15 is mostly that. The
+ratio of `objects.lua` to llvm `-O0` (0.80× to 0.82×) is within noise.
+
+What remains against llvm `-O2` is now spread out: register pressure
+(five callee-saved registers and values spilled around calls), not
+copies between slots.
