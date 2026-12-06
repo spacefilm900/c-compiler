@@ -1,7 +1,8 @@
 //! The own back end's program tests (docs/BACKEND_DESIGN.md, sections 13
 //! and 14): each `tests/backend/*.c` built with `hcc --backend=own --link`
 //! must behave exactly like the same program built by the system C
-//! compiler (`$HCC_CC`, else `cc`), a black-box oracle. A few programs
+//! compiler (`$HCC_CC`, else `cc`), a black-box oracle, and like the
+//! LLVM-path build of the same program (the default back end). A few programs
 //! written directly in LLVM IR check what C code does not reach easily.
 //!
 //! The tests need an x86-64 Linux host with a C compiler; elsewhere they
@@ -98,13 +99,21 @@ fn check_units_with(files: &[&str], std: &str, extra: &[&str]) {
         .expect("run cc");
     assert!(oracle.success(), "{name}: the oracle failed to build it");
     let want = run(&reference);
+    // The LLVM path (hcc's default back end) builds the same program;
+    // it must agree with the oracle too (PLAN.md step 18, "every test
+    // program is checked against the LLVM-path build").
     // Each optimisation level (section 13, item 7): -O0 is the
     // spill-everything baseline, -O1 runs the optimisations.
-    for level in ["-O0", "-O1"] {
+    for level in ["llvm", "-O0", "-O1"] {
         let ours = dir.join(&format!("ours{level}"));
-        let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .arg(format!("-std={std}"))
-            .args(["--backend=own", level, "--link"])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg(format!("-std={std}"));
+        if level == "llvm" {
+            cmd.arg("--link");
+        } else {
+            cmd.args(["--backend=own", level, "--link"]);
+        }
+        let build = cmd
             .args(&srcs)
             .arg("-o")
             .arg(&ours)
@@ -113,7 +122,7 @@ fn check_units_with(files: &[&str], std: &str, extra: &[&str]) {
             .expect("run hcc");
         assert!(
             build.status.success(),
-            "{name} {level}: hcc --backend=own failed: {}",
+            "{name} {level}: hcc failed: {}",
             String::from_utf8_lossy(&build.stderr)
         );
         let got = run(&ours);
@@ -478,4 +487,10 @@ fn i1_values_at_the_edges() {
 #[test]
 fn m16_slots() {
     check_units_with(&["m16_slots.c"], "gnu11", &[]);
+}
+
+/// M19: by-value copies and zero stores around the inline limit.
+#[test]
+fn m19_aggregates() {
+    check_units_with(&["m19_aggregates.c"], "gnu11", &[]);
 }

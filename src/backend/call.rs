@@ -766,6 +766,7 @@ impl Gen<'_> {
         };
         for place in places {
             match place {
+                Place::Memory(_, size) if self.byval_inline(*size) => {}
                 Place::Memory(..) => {
                     add(Reg::Si);
                     add(Reg::Di);
@@ -877,6 +878,10 @@ impl Gen<'_> {
                     self.load2(val, Reg::Ax, Reg::Dx)?;
                     self.ins(&format!("movq %rax, {at}(%rsp)"));
                     self.ins(&format!("movq %rdx, {}(%rsp)", at + 8));
+                }
+                Place::Memory(at, size) if self.byval_inline(size) => {
+                    // M19: moves through %r10, %r11 and %xmm0.
+                    self.inline_byval(at, size, val)?;
                 }
                 Place::Memory(at, size) => {
                     // `rep movsb` copies %rcx bytes from (%rsi) to (%rdi).

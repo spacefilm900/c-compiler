@@ -213,6 +213,24 @@ The work is compile time. Instruction selection no longer rescans the whole func
 
 The local gates pinned `CC_UNDER_TEST` to the M18 binary, not the `cc-backend` checkout's `build/hcc`, because that checkout was on another branch and its binary was stale.
 
+**M19: inline small `rep movsb`/`rep stosb` at `-O1` ([PR #112](https://github.com/spacefilm900/c-compiler/pull/112), branch `backend-m19`, compiler `74ec523`).** The owner approved this milestone on 2026-12-06 after M17. At own `-O1`, a `byval` argument copy and an aggregate `zeroinitializer` store of at most 128 bytes become 16-byte `movdqu` and 8/4/2/1-byte moves instead of `rep movsb` and `rep stosb`; larger and volatile ones keep `rep`. The 128-byte limit follows a microbenchmark on this box (`rep` costs 2.3–3.4 ns up to 128 bytes and 8.3–8.8 ns from 129; the inline form 0.3–1.4 ns up to 128), and Clang `-O2` also inlines copies and zeroes up to 128 bytes. `-O0` assembly is byte-identical to M18 (`cc37c09`) on 744 files (701 compiled by both and identical, 43 rejected by both). `-O1` differs on 193 of the files: of the 423 differing functions, 403 contained a `rep` in the M18 output; in the other 20 only the `mov` pieces of an inline copy changed (exact tails instead of overlapping stores).
+
+The two emission sites were the `byval` copy in call setup (`call.rs`) and the aggregate zero store (`Op::MemZero` in `isel.rs`). The inline forms live in `memops.rs` and reuse the M15 piece splitter, now with exact pieces wherever that takes no more instructions, so a later load is not spanned by two overlapping stores. The `byval` copy uses only `%r10`, `%r11` and `%xmm0`, so argument values that die at the call stay in their registers. A zero store uses `pxor` and immediate `mov $0`, and clobbers no home.
+
+- QuickJS (the program the M17 profile pointed at: 37 million `rep`s on `JSValue`-sized objects) own `-O1` wall, median of 9 interleaved samples on one pinned CPU, 6 December 2026 (Europe/London): 0.815 s against 0.985 s at M18 (0.83×); llvm `-O0` 0.854 s, llvm `-O2` 0.229 s. `rep movsb`/`rep stosb` in its own `-O1` assembly fall from 3,218 to 1. zlib and awk are unchanged within noise (2.049 s against 2.032 s, and 0.461 s against 0.459 s).
+- Lua compile time does not regress. Two 7-round interleaved luawall runs, 8 jobs, start load about 1.7: M18 own `-O1` 0.333 s and 0.341 s; M19 0.356 s and 0.341 s; llvm `-O2` 1.10–1.16 s in the same runs (the M18 quiet-box figure was 0.340 s against 1.096 s). The `own_big_bench` compile table, this session: Lua own `-O1` 0.317 s against llvm `-O2` 1.126 s (M18 in this session, at a higher 1-minute load of 3.74: 0.344 s against 1.115 s; the published M18 table was 0.327 s against 1.021 s). SQLite 3.477 s against 20.57 s (M18 this session 3.772 s against 21.45 s). DOOM 0.370 s against 0.990 s (M18 this session 0.396 s against 0.928 s). Lua and SQLite own `-O1` `.text` is the same size as M18; DOOM is 16 bytes smaller (324,014 against 324,030).
+- Run time of the 11 `own_big_bench` workloads (Lua, SQLite, DOOM) is unchanged within session noise (M19/M18 = 0.91–1.03; in-session ratios 0.69–0.96× llvm `-O0` and 1.28–2.00× llvm `-O2`). The gain is on QuickJS, above. Tables in [docs/BACKEND_PERF.md](docs/BACKEND_PERF.md).
+- Harness: 231/231 at own `-O0`, own `-O1` and on the LLVM path.
+- GCC torture execute: own `-O0` 1,413 passed, 333 known, 0 unexpected; own `-O1` 1,415 passed, 331 known, 0 unexpected (1,746 executed).
+- Csmith CI (`harness/run_csmith.py`): own `-O0` and own `-O1` each 34 passed, 6 known, 0 unexpected, 40 seeds.
+- `csmith_campaign.py --backend own-O1`, 1,000 seeds, passed `--compiler` with the M19 binary (`csmith_campaign.py` does not honour `CC_UNDER_TEST`): 909 agreement, 91 `reference-crash`, and no wrong output, crash, rejection or timeout (the same as M7–M18).
+- `abi_fuzz.py --int128 --backend own --own-opt O1`: 1,000 of 1,000 seeds agree.
+- `constfold_fuzz.py --backend own`, 2,000 seeds, passed `--compiler` with the M19 binary (`constfold_fuzz.py` also ignores `CC_UNDER_TEST`): 1,266 agree, 734 discarded as invalid, none wrong.
+- Lua, SQLite and DOOM all pass at own `-O1` (Lua: three suite modes, 9/9 workloads, `luac -s` 42/42; SQLite: 10/10 scripts, database bytes included; DOOM: 39,209/39,209 frames on eight Freedoom demos).
+- `-O0` assembly compared with M18 (`cc37c09`) on 744 files (701 identical, 43 rejected by both): no differences. The scaling guard (`src/backend/scaling_tests.rs`) still passes.
+
+The local gates pinned `CC_UNDER_TEST` to the M19 binary, not the `cc-backend` checkout's `build/hcc`, because that checkout was on another branch and its binary was stale.
+
 ## Coding standards
 
 [CODING_STANDARDS.md](CODING_STANDARDS.md) records the rules already

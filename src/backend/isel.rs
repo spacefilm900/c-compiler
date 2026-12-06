@@ -1196,6 +1196,12 @@ impl Gen<'_> {
                 self.load_any(ty, val)?;
                 self.store_ptr(ty, ptr)?;
             }
+            Op::MemZero {
+                ptr,
+                size,
+                volatile,
+                ..
+            } if self.zero_inline(*size, *volatile) => self.inline_zero(ptr, *size)?,
             Op::MemZero { ptr, size, .. } => {
                 // `rep stosb` stores %al to (%rdi), %rcx times; the direction
                 // flag is clear by the ABI (psABI 3.2.1).
