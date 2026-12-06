@@ -376,6 +376,10 @@ fn candidate(
 /// dominators, a copy of the function and a check.
 const CARRY_MAX: usize = 16;
 
+/// Carried-phi threading is skipped in functions with more blocks than this:
+/// each attempt copies and verifies the whole function.
+const CARRY_BLOCKS_MAX: usize = 300;
+
 /// Where each use of the registers in `regs` is: the block holding the
 /// instruction or terminator, or for a phi operand the incoming block,
 /// with the phi's block. Returns `(reg, site, Some(phi block))`.
@@ -482,7 +486,7 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
             .collect();
         let extra = !carried.is_empty();
         if extra {
-            if carried_budget == 0 {
+            if carried_budget == 0 || func.blocks.len() > CARRY_BLOCKS_MAX {
                 continue;
             }
             carried_budget -= 1;
