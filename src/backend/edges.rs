@@ -57,6 +57,16 @@ impl Gen<'_> {
                         if !same {
                             xmm_moves.push((home, ty.clone(), val));
                         }
+                    } else if self.alloc.is_direct_phi(def) {
+                        // M16: written straight into the phi's slot; a
+                        // value already sharing that slot needs no copy.
+                        let class = self.alloc.slot_class(def);
+                        let same = class.is_some()
+                            && matches!(&val, Val::Reg(v) if self.alloc.slot_class(*v) == class);
+                        if !same {
+                            let slot = self.slot(def)?;
+                            copies.push((ty.clone(), val, slot));
+                        }
                     } else {
                         copies.push((ty.clone(), val, self.frame.phi_in[&def]));
                     }
@@ -227,7 +237,15 @@ impl Gen<'_> {
 
     /// Restore the callee-saved registers the prologue saved.
     pub(super) fn restore_saved(&mut self) {
+        let block = self.block.0 as usize;
         for (reg, at) in self.frame.saved.clone() {
+            // M16: a shrink-wrapped register is restored only by the
+            // returns its save dominates.
+            if let Some(w) = self.alloc.wrap.iter().find(|w| w.reg == reg) {
+                if !w.restore.get(block).copied().unwrap_or(false) {
+                    continue;
+                }
+            }
             self.ins(&format!("movq {at}(%rbp), {}", reg.name(8)));
         }
     }

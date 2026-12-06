@@ -170,7 +170,7 @@ fn gp_arg_regs(args: &[(Ty, ArgAttrs, Val)]) -> Vec<(VReg, Reg)> {
     out
 }
 
-fn is_identity_cast(op: &CastOp, from: &Ty, to: &Ty) -> bool {
+pub(super) fn is_identity_cast(op: &CastOp, from: &Ty, to: &Ty) -> bool {
     matches!(op, CastOp::Bitcast | CastOp::PtrToInt | CastOp::IntToPtr)
         && fits_register(from)
         && fits_register(to)
@@ -372,7 +372,7 @@ fn interfere(
 /// copied to `%i`) still do not interfere there. An unused call result
 /// has no uses, but must still interfere at the call with values live
 /// across it.
-fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> {
+pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> {
     let mut live = vec![HashSet::new(); n];
     if n == 0 || func.blocks.is_empty() {
         return live;

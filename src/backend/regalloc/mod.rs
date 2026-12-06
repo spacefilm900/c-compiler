@@ -52,7 +52,9 @@
 pub mod coalesce;
 pub mod linear;
 pub mod liveness;
+pub mod slots;
 pub mod split;
+pub mod wrap;
 
 use std::collections::HashSet;
 
@@ -137,6 +139,17 @@ pub struct Alloc {
     /// For each ABI call in emission order, the [`xmm_saved`] registers
     /// live across that call.
     pub xmm_call_saves: Vec<Vec<Xmm>>,
+    /// M16: values that share a frame slot. Each value in a class has
+    /// the class's representative here; a value not listed keeps a slot
+    /// of its own ([`slots`]).
+    pub slot_class: Vec<Option<u32>>,
+    /// M16: spilled phis each predecessor writes directly into the phi's
+    /// slot, with no incoming slot and no copy at the top of the block.
+    pub direct_phi: Vec<bool>,
+    /// M16: callee-saved registers saved at the start of a later block
+    /// instead of in the prologue, and the returns that restore them
+    /// ([`wrap`]).
+    pub wrap: Vec<wrap::Wrapped>,
 }
 
 impl Alloc {
@@ -146,6 +159,19 @@ impl Alloc {
 
     pub fn xmm_home(&self, reg: VReg) -> Option<Xmm> {
         self.xmm_home.get(reg.0 as usize).copied().flatten()
+    }
+
+    /// The slot-sharing class of a spilled value, if it has one (M16).
+    pub fn slot_class(&self, reg: VReg) -> Option<u32> {
+        self.slot_class.get(reg.0 as usize).copied().flatten()
+    }
+
+    /// Whether a spilled phi is written directly by its predecessors.
+    pub fn is_direct_phi(&self, reg: VReg) -> bool {
+        self.direct_phi
+            .get(reg.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -188,6 +214,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
             xmm_home: vec![None; n],
             xmm_saved: Vec::new(),
             xmm_call_saves: Vec::new(),
+            ..Alloc::default()
         };
     }
     let mut candidate: Vec<bool> = func.vreg_types.iter().map(fits_register).collect();
@@ -282,6 +309,8 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     fill_call_saves(&mut a, &intervals, &calls);
     a.intervals = intervals;
     allocate_xmm(func, &mut a, &calls);
+    slots::share(func, &mut a);
+    a.wrap = wrap::shrink_wrap(func, &a);
     a
 }
 

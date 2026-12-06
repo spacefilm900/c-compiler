@@ -334,6 +334,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
             xmm_home: vec![None; func.vreg_types.len()],
             xmm_saved: Vec::new(),
             xmm_call_saves: Vec::new(),
+            ..Alloc::default()
         }
     };
     let mut gen = Gen {
@@ -379,6 +380,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.block = BlockId(b as u32);
         gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
+        if gen.alloc.wrap.iter().any(|w| w.save == b) {
+            gen.save_callee_saved(Some(b));
+        }
         // Phis share tops[b]; instruction selection treats TEMP homes as
         // not live there, so gen.pos starts at the first instruction
         // position (tops[b] + 1), which is also the terminator of an
@@ -392,7 +396,10 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 if is_aggregate(ty) {
                     return Err("a phi of an aggregate value is not supported".into());
                 }
-                if gen.alloc.home(def).is_some() || gen.alloc.xmm_home(def).is_some() {
+                if gen.alloc.home(def).is_some()
+                    || gen.alloc.xmm_home(def).is_some()
+                    || gen.alloc.is_direct_phi(def)
+                {
                     continue;
                 }
                 let from = gen.frame.phi_in[&def];
