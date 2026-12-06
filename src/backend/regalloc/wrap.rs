@@ -24,7 +24,7 @@
 use super::super::bir::*;
 use super::super::isel::Reg;
 use super::super::verify::{dominates, dominators, predecessors};
-use super::coalesce::live_for_coalesce;
+use super::coalesce::PosSet;
 use super::liveness::number_positions;
 use super::{Alloc, POOL};
 
@@ -42,12 +42,11 @@ pub struct Wrapped {
 /// The callee-saved registers whose save leaves the prologue. A register
 /// in [`Alloc::used`] and not listed here is saved in the prologue and
 /// restored by every return, as before.
-pub fn shrink_wrap(func: &Function, a: &Alloc) -> Vec<Wrapped> {
+pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> {
     let nb = func.blocks.len();
     if a.used.is_empty() || nb < 2 {
         return Vec::new();
     }
-    let n = func.vreg_types.len();
     let pool_of = |v: usize| {
         a.home
             .get(v)
@@ -73,7 +72,6 @@ pub fn shrink_wrap(func: &Function, a: &Alloc) -> Vec<Wrapped> {
             entry[index(r)] = true;
         }
     }
-    let live = live_for_coalesce(func, n);
     for (v, places) in live.iter().enumerate() {
         let Some(r) = pool_of(v) else { continue };
         let i = index(r);

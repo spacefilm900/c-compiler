@@ -74,17 +74,16 @@ pub fn prefer(allow: &mut Vec<Reg>, hints: &[Reg]) {
 /// not interfere. `allow[v]` is the physical set linear scan considered
 /// for `v`. Rebuilds [`Alloc::used`] from the resulting homes; the
 /// caller refreshes call-site saves.
-pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
+pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosSet]) {
     let n = a.home.len();
     if n == 0 {
         return;
     }
-    let live = live_for_coalesce(func, n);
     let mut pairs: Vec<((VReg, VReg), bool)> =
         copy_pairs(func).into_iter().map(|p| (p, false)).collect();
     pairs.extend(op_pairs(func).into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
-    let mut members = Members::new(&a.home, &live);
+    let mut members = Members::new(&a.home, live);
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -125,7 +124,7 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
                 }
                 // Including `from` and its group: a copy pair may still
                 // be live at the same time, and must not share a register.
-                if interfere(to, w, &live, &exclude) {
+                if interfere(to, w, live, &exclude) {
                     return false;
                 }
             }
@@ -356,7 +355,7 @@ fn copy_positions(func: &Function) -> FastMap<(u32, u32), Vec<u32>> {
 /// position, and two sets are compared in time proportional to their runs
 /// (M18; a hash set of positions made coalescing quadratic).
 #[derive(Clone, Default, Debug)]
-pub(super) struct PosSet {
+pub struct PosSet {
     runs: Vec<(u32, u32)>,
 }
 
@@ -393,17 +392,17 @@ impl PosSet {
         self.runs = out;
     }
 
-    pub(super) fn runs(&self) -> &[(u32, u32)] {
+    pub fn runs(&self) -> &[(u32, u32)] {
         &self.runs
     }
 
-    pub(super) fn contains(&self, p: u32) -> bool {
+    pub fn contains(&self, p: u32) -> bool {
         let i = self.runs.partition_point(|r| r.1 < p);
         self.runs.get(i).is_some_and(|r| r.0 <= p)
     }
 
     /// Add `p` to a normalised set.
-    pub(super) fn insert(&mut self, p: u32) {
+    pub fn insert(&mut self, p: u32) {
         let i = self.runs.partition_point(|r| r.1 < p);
         if self.runs.get(i).is_some_and(|r| r.0 <= p) {
             return;

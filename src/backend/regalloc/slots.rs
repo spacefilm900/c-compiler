@@ -34,7 +34,7 @@ use super::super::fasthash::FastMap;
 
 use super::super::bir::*;
 use super::super::frame::is_aggregate;
-use super::coalesce::{is_identity_cast, live_for_coalesce, PosSet};
+use super::coalesce::{is_identity_cast, PosSet};
 use super::liveness::number_positions;
 use super::{is_fixed_alloca, Alloc};
 
@@ -48,7 +48,7 @@ fn eight_byte(ty: &Ty) -> bool {
 }
 
 /// Fill [`Alloc::slot_class`] and [`Alloc::direct_phi`] for `func`.
-pub fn share(func: &Function, a: &mut Alloc) {
+pub fn share(func: &Function, a: &mut Alloc, shared: &[PosSet]) {
     let n = func.vreg_types.len();
     a.slot_class = vec![None; n];
     a.direct_phi = vec![false; n];
@@ -98,7 +98,7 @@ pub fn share(func: &Function, a: &mut Alloc) {
         return;
     }
     let (_top, bottom) = number_positions(func);
-    let mut live = live_for_coalesce(func, n);
+    let mut live: Vec<PosSet> = shared.to_vec();
     // A fused compare reads its operands after the edge copies.
     for (b, block) in func.blocks.iter().enumerate() {
         let Term::CondBr(Val::Reg(c), _, _) = &block.term else {
