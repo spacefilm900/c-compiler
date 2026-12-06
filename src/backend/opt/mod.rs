@@ -37,6 +37,7 @@ pub mod mem2reg;
 use std::collections::{HashMap, HashSet};
 
 use super::bir::*;
+use super::phase::{self, Column};
 use super::verify::verify_function;
 
 /// Which passes run.
@@ -123,7 +124,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     }
     // Only dead-code removal deletes blocks, so only it needs the labels.
     let taken = if passes.dce {
-        address_taken_blocks(module)
+        phase::time("opt/address-taken", || address_taken_blocks(module))
     } else {
         HashMap::new()
     };
@@ -132,11 +133,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         if func.is_declaration() {
             continue;
         }
-        if passes.mem2reg && mem2reg::run(func) {
+        let fname = func.name.clone();
+        if passes.mem2reg
+            && phase::time_func("opt/mem2reg", &fname, Column::Opt, || mem2reg::run(func))
+        {
             check(func, "register promotion")?;
         }
     }
-    if passes.inlining && inline::run(module) {
+    if passes.inlining && phase::time("opt/inline", || inline::run(module)) {
         for func in &module.funcs {
             if !func.is_declaration() {
                 check(func, "inlining")?;
@@ -147,6 +151,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         if func.is_declaration() {
             continue;
         }
+        let fname = func.name.clone();
         let keep = taken.get(&func.name).unwrap_or(&none);
         // Removing blocks can leave a phi with one incoming value, which
         // folding then replaces; a few rounds reach a fixed point in
@@ -154,19 +159,22 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         for _ in 0..4 {
             let mut changed = false;
             if passes.constfold {
-                changed |= constfold::run(func);
+                changed |= phase::time_func("opt/constfold", &fname, Column::Opt, || {
+                    constfold::run(func)
+                });
                 check(func, "constant folding")?;
             }
             if passes.gvn {
-                changed |= gvn::run(func);
+                changed |= phase::time_func("opt/gvn", &fname, Column::Opt, || gvn::run(func));
                 check(func, "value numbering")?;
             }
             if passes.licm {
-                changed |= licm::run(func);
+                changed |= phase::time_func("opt/licm", &fname, Column::Opt, || licm::run(func));
                 check(func, "loop-invariant motion")?;
             }
             if passes.dce {
-                changed |= dce::run(func, keep);
+                changed |=
+                    phase::time_func("opt/dce", &fname, Column::Opt, || dce::run(func, keep));
                 check(func, "dead-code removal")?;
             }
             if !(changed && (passes.constfold || passes.gvn || passes.licm) && passes.dce) {
@@ -178,7 +186,10 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
 }
 
 fn check(func: &Function, pass: &str) -> Result<(), String> {
-    verify_function(func).map_err(|e| format!("@{}: after {pass}: {e}", func.name))
+    phase::time_func("opt/verify", &func.name, Column::Opt, || {
+        verify_function(func)
+    })
+    .map_err(|e| format!("@{}: after {pass}: {e}", func.name))
 }
 
 /// The blocks whose address is taken (GNU `&&label`) in code or in

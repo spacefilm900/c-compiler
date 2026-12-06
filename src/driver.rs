@@ -106,7 +106,8 @@ Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
 
 Other:
   --time-phases   print frontend phase times as JSON on stderr (not with
-                  --link)
+                  --link); with --backend=own also the back end's phases
+                  and the functions that cost most to compile
   --version       print the version, the default target and the targets
   -h, --help      show this help
 
@@ -239,6 +240,10 @@ pub fn run(args: &[String]) -> i32 {
     match compile_source(&options, options.input(), &source) {
         Ok(compiled) => {
             let mut compiled = compiled;
+            if options.time_phases && options.own_backend {
+                crate::backend::phase::reset();
+                crate::backend::phase::enable();
+            }
             let start = std::time::Instant::now();
             let status = if options.own_backend {
                 write_own(&options, &compiled.ir, output)
@@ -248,6 +253,13 @@ pub fn run(args: &[String]) -> i32 {
             compiled.times.write = start.elapsed();
             if options.time_phases {
                 let _ = writeln!(io::stderr(), "time-phases: {}", compiled.times.to_json());
+                if options.own_backend {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "time-phases-backend: {}",
+                        crate::backend::phase::to_json(8)
+                    );
+                }
             }
             status
         }
@@ -263,7 +275,9 @@ fn write_own(options: &Options, ir: &str, output: &str) -> i32 {
         Err(status) => return status,
     };
     match options.own_output {
-        OwnOutput::Object => crate::link_own::assemble(&asm, options.input(), output),
+        OwnOutput::Object => crate::backend::phase::time("assemble", || {
+            crate::link_own::assemble(&asm, options.input(), output)
+        }),
         _ => write_to(Some(output), &asm),
     }
 }
