@@ -353,6 +353,9 @@ jobs:
     # Step 18 (docs/BACKEND_DESIGN.md): only for pull requests into the
     # own-backend branch. Since milestone M6 a failure fails the run (no
     # continue-on-error); the owner makes it a required check on that branch.
+    # workflow_dispatch does not set github.base_ref, so this job is skipped
+    # on a manual run. A docs-only pull request also skips the whole workflow
+    # (paths-ignore above), and then the required check never starts.
     name: own back end (step 18)
     if: github.base_ref == 'own-backend'
     runs-on: ubuntu-24.04

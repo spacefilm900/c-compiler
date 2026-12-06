@@ -21,7 +21,7 @@ is step 16, an improved specification for a fresh rebuild.
 
 ## Experimental own back end (step 18)
 
-Step 18 has started. Its design, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md), was approved by the owner on 2026-11-29 with all seven of its decisions (section 15 of the note). The back end reads the LLVM IR text that hcc already writes, converts it into a form of its own (BIR), and writes x86-64 assembly for Linux (System V ABI), which the system `cc` assembles and links. LLVM stays the default and its path is not changed. The work is on the long-lived `own-backend` branch, one pull request per milestone (M0 to M10); `.coderabbit.yaml` adds that branch to CodeRabbit's automatic reviews. Nothing of the back end is on `main`. Each milestone's gate results will be recorded here.
+Step 18 has started. Its design, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md), was approved by the owner on 2026-11-29 with all seven of its decisions (section 15 of the note). The back end reads the LLVM IR text that hcc already writes, converts it into a form of its own (BIR), and writes x86-64 assembly for Linux (System V ABI), which the system `cc` assembles and links. LLVM stays the default and its path is not changed. The work is on the long-lived `own-backend` branch, one pull request per milestone (M0 to M22); `.coderabbit.yaml` adds that branch to CodeRabbit's automatic reviews. Nothing of the back end is on `main`. Each milestone's gate results will be recorded here.
 
 **M0 (pull request 86, merged into `own-backend`).** The IR reader, verifier and printer, and `--roundtrip-ir`, which reads hcc's IR into BIR and prints it back before LLVM compiles it; the CI job "own back end (step 18)" runs the harness and GCC torture through that round trip.
 
@@ -191,6 +191,8 @@ Gate (design note, section 14: all earlier gates pass at `-O1`, and the fixed be
 - `-O0` assembly compared with M15 on 644 C files: no differences.
 - Executed program instructions (callgrind, own `-O1`) against M15: SQLite 7.12 to 5.45 billion (0.77×), zlib 14.37 to 11.72 billion (0.82×), QuickJS 10.06 to 8.86 billion (0.88×), `tables.lua` 55.82 to 52.43 billion (0.94×), the rest 0.97–0.99×. Copies from one frame slot to another fell from 837 to 8.4 million in SQLite, 1,322 to 0.5 million in zlib and 378 million to almost none in the DOOM demo.
 - Performance against M15 (same method, 8 CPUs, 6 December 2026, Europe/London; tables in [docs/BACKEND_PERF.md](docs/BACKEND_PERF.md)): own `-O1` is 0.69–0.95 times the time of llvm `-O0` (was 0.71–1.18×) and 1.23–2.01 times the time of llvm `-O2` (was 1.24–2.42×). All eleven workloads now match or beat llvm `-O0`; the SQLite script went from 1.18× to 0.92× llvm `-O0` (0.589 s to 0.423 s).
+
+On 2026-12-06, after M16 was merged (`e89e1fa`), the owner approved six further milestones, recorded in `PLAN.md` and [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md): M17 (a fresh callgrind profile at M16), M18 (a Lua compile-time check at `-O1`, before any new optimisation passes), then M19–M22 (loop and branch layout, medium inlining, hotter-loop register allocation, and leftover copy clean-ups). M17 may re-rank M19–M22. Each keeps `-O0` byte-identical, the usual gates, `own_big_bench` against the previous milestone, and a compile-time record.
 
 ## Coding standards
 
