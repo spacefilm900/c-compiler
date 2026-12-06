@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::bir::*;
 use super::super::frame::is_aggregate;
-use super::coalesce::{is_identity_cast, live_for_coalesce};
+use super::coalesce::{is_identity_cast, live_for_coalesce, PosSet};
 use super::liveness::number_positions;
 use super::{is_fixed_alloca, Alloc};
 
@@ -124,8 +124,8 @@ pub fn share(func: &Function, a: &mut Alloc) {
     }
     // Decide which phis are written directly, and record the positions
     // where a value and the phi it is copied into may meet.
-    let mut exclude: HashSet<(u32, u32, u32)> = HashSet::new();
-    let key = |x: u32, y: u32, p: u32| if x < y { (x, y, p) } else { (y, x, p) };
+    let mut exclude: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let key = |x: u32, y: u32| if x < y { (x, y) } else { (y, x) };
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     let mut writes: Vec<(usize, u32)> = Vec::new();
     for (b, block) in func.blocks.iter().enumerate() {
@@ -142,7 +142,7 @@ pub fn share(func: &Function, a: &mut Alloc) {
             }
             let ok = incoming
                 .iter()
-                .all(|(_, from)| !live[di].contains(&bottom[from.0 as usize]));
+                .all(|(_, from)| !live[di].contains(bottom[from.0 as usize]));
             if !ok {
                 continue;
             }
@@ -152,7 +152,7 @@ pub fn share(func: &Function, a: &mut Alloc) {
                 writes.push((di, at));
                 if let Val::Reg(v) = val {
                     if spilled[v.0 as usize] && *v != d {
-                        exclude.insert(key(d.0, v.0, at));
+                        exclude.entry(key(d.0, v.0)).or_default().push(at);
                         pairs.push((d.0, v.0));
                     }
                 }
@@ -191,7 +191,7 @@ pub fn share(func: &Function, a: &mut Alloc) {
                 for v in reads {
                     if let Val::Reg(v) = v {
                         if spilled[d.0 as usize] && spilled[v.0 as usize] && *v != d {
-                            exclude.insert(key(d.0, v.0, pos));
+                            exclude.entry(key(d.0, v.0)).or_default().push(pos);
                         }
                     }
                 }
@@ -211,7 +211,7 @@ pub fn share(func: &Function, a: &mut Alloc) {
                     && spilled[v.0 as usize]
                     && *v != d
                 {
-                    exclude.insert(key(d.0, v.0, pos));
+                    exclude.entry(key(d.0, v.0)).or_default().push(pos);
                     pairs.push((d.0, v.0));
                 }
             }
@@ -227,41 +227,32 @@ pub fn share(func: &Function, a: &mut Alloc) {
         }
         x
     }
-    // For each class root: position -> members live there.
-    let mut occ: HashMap<u32, HashMap<u32, Vec<u32>>> = HashMap::new();
-    let occupancy = |r: u32, live: &[HashSet<u32>]| -> HashMap<u32, Vec<u32>> {
-        live[r as usize].iter().map(|&p| (p, vec![r])).collect()
-    };
+    for list in exclude.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+    // For each class root: the live runs of its members, sorted by start.
+    let mut occ: HashMap<u32, ClassRuns> = HashMap::new();
     for (x, y) in pairs {
         let rx = find(&mut parent, x);
         let ry = find(&mut parent, y);
         if rx == ry {
             continue;
         }
-        occ.entry(rx).or_insert_with(|| occupancy(rx, &live));
-        occ.entry(ry).or_insert_with(|| occupancy(ry, &live));
-        let (small, big) = if occ[&rx].len() <= occ[&ry].len() {
+        occ.entry(rx)
+            .or_insert_with(|| ClassRuns::new(rx, &live[rx as usize]));
+        occ.entry(ry)
+            .or_insert_with(|| ClassRuns::new(ry, &live[ry as usize]));
+        let (small, big) = if occ[&rx].positions <= occ[&ry].positions {
             (rx, ry)
         } else {
             (ry, rx)
         };
-        let clash = {
-            let (s, g) = (&occ[&small], &occ[&big]);
-            s.iter().any(|(p, xs)| {
-                g.get(p).is_some_and(|ys| {
-                    xs.iter()
-                        .any(|&u| ys.iter().any(|&w| !exclude.contains(&key(u, w, *p))))
-                })
-            })
-        };
-        if clash {
+        if occ[&big].clashes_with(&occ[&small], &exclude) {
             continue;
         }
         let s = occ.remove(&small).unwrap_or_default();
-        let g = occ.get_mut(&big).expect("class occupancy");
-        for (p, xs) in s {
-            g.entry(p).or_default().extend(xs);
-        }
+        occ.get_mut(&big).expect("class occupancy").absorb(s);
         parent[small as usize] = big;
     }
     let mut size: HashMap<u32, usize> = HashMap::new();
@@ -278,5 +269,83 @@ pub fn share(func: &Function, a: &mut Alloc) {
         if size[&r] > 1 || a.direct_phi[v as usize] {
             a.slot_class[v as usize] = Some(r);
         }
+    }
+}
+
+/// The runs in which the members of a slot class are live: `(first, last,
+/// member)`, sorted by first position. Members of one class may overlap
+/// only where an excluded position lets them.
+#[derive(Default)]
+struct ClassRuns {
+    runs: Vec<(u32, u32, u32)>,
+    /// `reach[i]` is the largest last position among `runs[..=i]`, to find
+    /// the first run that can overlap a given position.
+    reach: Vec<u32>,
+    /// How many distinct positions the runs cover.
+    positions: u64,
+}
+
+impl ClassRuns {
+    fn new(member: u32, live: &PosSet) -> ClassRuns {
+        let mut c = ClassRuns {
+            runs: live.runs().iter().map(|&(lo, hi)| (lo, hi, member)).collect(),
+            ..ClassRuns::default()
+        };
+        c.refresh();
+        c
+    }
+
+    fn refresh(&mut self) {
+        self.reach.clear();
+        let mut top = 0;
+        for &(_, hi, _) in &self.runs {
+            top = top.max(hi);
+            self.reach.push(top);
+        }
+        // Distinct positions: the union of runs sorted by start.
+        let mut covered = 0u64;
+        let mut next = 0u64;
+        for &(lo, hi, _) in &self.runs {
+            let (lo, hi) = (u64::from(lo), u64::from(hi));
+            let from = lo.max(next);
+            if hi + 1 > from {
+                covered += hi + 1 - from;
+            }
+            next = next.max(hi + 1);
+        }
+        self.positions = covered;
+    }
+
+    fn absorb(&mut self, other: ClassRuns) {
+        self.runs.extend(other.runs);
+        self.runs.sort_unstable();
+        self.refresh();
+    }
+
+    /// Whether some member of `self` and some member of `other` are live
+    /// at the same position that the pair does not exclude.
+    fn clashes_with(&self, other: &ClassRuns, exclude: &HashMap<(u32, u32), Vec<u32>>) -> bool {
+        for &(lo, hi, u) in &other.runs {
+            let mut j = self.reach.partition_point(|&r| r < lo);
+            while let Some(&(blo, bhi, w)) = self.runs.get(j) {
+                if blo > hi {
+                    break;
+                }
+                j += 1;
+                let first = lo.max(blo);
+                let last = hi.min(bhi);
+                if first > last {
+                    continue;
+                }
+                let key = if u < w { (u, w) } else { (w, u) };
+                let skipped = exclude.get(&key).map_or(0, |list| {
+                    list.partition_point(|&p| p <= last) - list.partition_point(|&p| p < first)
+                });
+                if (last - first) as usize + 1 > skipped {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }

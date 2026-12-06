@@ -77,10 +77,25 @@ pub fn shrink_wrap(func: &Function, a: &Alloc) -> Vec<Wrapped> {
     for (v, places) in live.iter().enumerate() {
         let Some(r) = pool_of(v) else { continue };
         let i = index(r);
-        for &p in places {
-            match block_at.get(p as usize) {
-                Some(&b) if b != usize::MAX => touch[i][b] = true,
-                _ => entry[i] = true,
+        for &(lo, hi) in places.runs() {
+            // A block covers a stretch of positions; positions outside
+            // every block (the parameters at 0) need the register on entry.
+            let mut p = lo as usize;
+            while p <= hi as usize {
+                match block_at.get(p) {
+                    Some(&b) if b != usize::MAX => {
+                        touch[i][b] = true;
+                        p = bottom[b] as usize + 1;
+                    }
+                    Some(_) => {
+                        entry[i] = true;
+                        p += 1;
+                    }
+                    None => {
+                        entry[i] = true;
+                        break;
+                    }
+                }
             }
         }
     }

@@ -13,11 +13,11 @@
 //! register, or `%rax` for a returned value (the hint of Wimmer and
 //! Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::super::bir::*;
 use super::super::isel::{Reg, ARG_REGS};
-use super::super::verify::{op_uses, term_uses};
+use super::super::verify::{for_each_op_use, for_each_term_use};
 use super::{fits_register, Alloc};
 
 /// Preferred physical registers for each virtual register, in order.
@@ -82,6 +82,7 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
         copy_pairs(func).into_iter().map(|p| (p, false)).collect();
     pairs.extend(op_pairs(func).into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
+    let mut members = Members::new(&a.home);
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -104,7 +105,7 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
             parent[py] = px;
             continue;
         }
-        let try_recolor = |a: &mut Alloc, to: usize, r: Reg| {
+        let try_recolor = |a: &mut Alloc, members: &mut Members, to: usize, r: Reg| {
             if to >= allow.len() || !allow[to].contains(&r) {
                 return false;
             }
@@ -114,8 +115,8 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
             if strict && a.home[to].is_some_and(pool) && !pool(r) {
                 return false;
             }
-            for (w, home) in a.home.iter().enumerate() {
-                if *home != Some(r) || w == to {
+            for &w in members.of(r) {
+                if w == to {
                     continue;
                 }
                 // Including `from` and its group: a copy pair may still
@@ -124,10 +125,11 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
                     return false;
                 }
             }
+            members.recolor(to, a.home[to], r);
             a.home[to] = Some(r);
             true
         };
-        if try_recolor(a, y, rx) || try_recolor(a, x, ry) {
+        if try_recolor(a, &mut members, y, rx) || try_recolor(a, &mut members, x, ry) {
             let px = find(&mut parent, x);
             let py = find(&mut parent, y);
             parent[py] = px;
@@ -284,23 +286,20 @@ fn op_pairs(func: &Function) -> Vec<(VReg, VReg)> {
 }
 
 /// Every virtual register some instruction, phi or terminator reads.
-fn used_vregs(func: &Function) -> HashSet<VReg> {
-    let mut out = HashSet::new();
+fn used_vregs(func: &Function) -> Vec<bool> {
+    let mut out = vec![false; func.vreg_types.len()];
+    let mut mark = |v: &Val| {
+        if let Val::Reg(r) = v {
+            if let Some(flag) = out.get_mut(r.0 as usize) {
+                *flag = true;
+            }
+        }
+    };
     for block in &func.blocks {
         for inst in &block.insts {
-            let vals: Vec<&Val> = match &inst.op {
-                Op::Phi { incoming, .. } => incoming.iter().map(|(v, _)| v).collect(),
-                op => op_uses(op),
-            };
-            out.extend(vals.into_iter().filter_map(|v| match v {
-                Val::Reg(r) => Some(*r),
-                _ => None,
-            }));
+            for_each_op_use(&inst.op, &mut mark);
         }
-        out.extend(term_uses(&block.term).into_iter().filter_map(|v| match v {
-            Val::Reg(r) => Some(*r),
-            _ => None,
-        }));
+        for_each_term_use(&block.term, &mut mark);
     }
     out
 }
@@ -311,13 +310,10 @@ fn used_vregs(func: &Function) -> HashSet<VReg> {
 /// only at its definition, so sharing would let its write destroy a
 /// source that is still read later. Phi copies are handled by not
 /// marking the dest live at the predecessor bottom.
-fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
-    // (vreg_a, vreg_b, pos) with a < b
-    let mut out = HashSet::new();
-    let mut key = |a: VReg, b: VReg, pos: u32| {
-        let (a, b) = if a < b { (a.0, b.0) } else { (b.0, a.0) };
-        out.insert((a, b, pos));
-    };
+///
+/// The positions of each pair (the smaller register first) are sorted.
+fn copy_positions(func: &Function) -> HashMap<(u32, u32), Vec<u32>> {
+    let mut out: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
     let used = used_vregs(func);
     let (tops, _bottoms) = super::liveness::number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
@@ -327,14 +323,22 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
                 continue;
             }
             pos += 1;
-            if let Some(def) = inst.def.filter(|d| used.contains(d)) {
-                for val in op_uses(&inst.op) {
+            if let Some(def) = inst
+                .def
+                .filter(|d| used.get(d.0 as usize).copied().unwrap_or(false))
+            {
+                for_each_op_use(&inst.op, &mut |val| {
                     if let Val::Reg(v) = val {
-                        key(def, *v, pos);
+                        let key = if def < *v { (def.0, v.0) } else { (v.0, def.0) };
+                        out.entry(key).or_default().push(pos);
                     }
-                }
+                });
             }
         }
+    }
+    for list in out.values_mut() {
+        list.sort_unstable();
+        list.dedup();
     }
     // Phi copies are not excluded: the dest is not marked live at the
     // predecessor bottom, so a simple loop phi and its increment do not
@@ -342,23 +346,158 @@ fn copy_positions(func: &Function) -> HashSet<(u32, u32, u32)> {
     out
 }
 
+/// A set of positions kept as sorted runs `(first, last)` (both
+/// inclusive) that neither overlap nor touch. A value is live over a few
+/// stretches of a function, so this is far smaller than one entry per
+/// position, and two sets are compared in time proportional to their runs
+/// (M18; a hash set of positions made coalescing quadratic).
+#[derive(Clone, Default, Debug)]
+pub(super) struct PosSet {
+    runs: Vec<(u32, u32)>,
+}
+
+impl PosSet {
+    /// Add `p` while building: cheap when positions arrive in order or
+    /// next to the last run. Call [`PosSet::normalize`] before querying.
+    fn push(&mut self, p: u32) {
+        if let Some(last) = self.runs.last_mut() {
+            if p >= last.0 && p <= last.1 {
+                return;
+            }
+            if p + 1 == last.0 {
+                last.0 = p;
+                return;
+            }
+            if p == last.1 + 1 {
+                last.1 = p;
+                return;
+            }
+        }
+        self.runs.push((p, p));
+    }
+
+    /// Sort the runs and merge those that overlap or touch.
+    fn normalize(&mut self) {
+        self.runs.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(self.runs.len());
+        for &(lo, hi) in &self.runs {
+            match out.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => out.push((lo, hi)),
+            }
+        }
+        self.runs = out;
+    }
+
+    pub(super) fn runs(&self) -> &[(u32, u32)] {
+        &self.runs
+    }
+
+    pub(super) fn contains(&self, p: u32) -> bool {
+        let i = self.runs.partition_point(|r| r.1 < p);
+        self.runs.get(i).is_some_and(|r| r.0 <= p)
+    }
+
+    /// Add `p` to a normalised set.
+    pub(super) fn insert(&mut self, p: u32) {
+        let i = self.runs.partition_point(|r| r.1 < p);
+        if self.runs.get(i).is_some_and(|r| r.0 <= p) {
+            return;
+        }
+        let join_prev = i > 0 && self.runs[i - 1].1 + 1 == p;
+        let join_next = self.runs.get(i).is_some_and(|r| p + 1 == r.0);
+        match (join_prev, join_next) {
+            (true, true) => {
+                self.runs[i - 1].1 = self.runs[i].1;
+                self.runs.remove(i);
+            }
+            (true, false) => self.runs[i - 1].1 = p,
+            (false, true) => self.runs[i].0 = p,
+            (false, false) => self.runs.insert(i, (p, p)),
+        }
+    }
+}
+
+/// Which values currently have each register as their home, so a
+/// recolouring tests only the values that could clash with it.
+struct Members {
+    of: Vec<(Reg, Vec<usize>)>,
+}
+
+impl Members {
+    fn new(home: &[Option<Reg>]) -> Members {
+        let mut m = Members { of: Vec::new() };
+        for (v, h) in home.iter().enumerate() {
+            if let Some(r) = h {
+                m.slot(*r).push(v);
+            }
+        }
+        m
+    }
+
+    fn slot(&mut self, r: Reg) -> &mut Vec<usize> {
+        let i = match self.of.iter().position(|(x, _)| *x == r) {
+            Some(i) => i,
+            None => {
+                self.of.push((r, Vec::new()));
+                self.of.len() - 1
+            }
+        };
+        &mut self.of[i].1
+    }
+
+    fn of(&self, r: Reg) -> &[usize] {
+        self.of
+            .iter()
+            .find(|(x, _)| *x == r)
+            .map_or(&[][..], |(_, v)| v.as_slice())
+    }
+
+    fn recolor(&mut self, v: usize, from: Option<Reg>, to: Reg) {
+        if let Some(old) = from {
+            let list = self.slot(old);
+            if let Some(i) = list.iter().position(|&w| w == v) {
+                list.swap_remove(i);
+            }
+        }
+        self.slot(to).push(v);
+    }
+}
+
 fn interfere(
     a: usize,
     b: usize,
-    live: &[HashSet<u32>],
-    exclude: &HashSet<(u32, u32, u32)>,
+    live: &[PosSet],
+    exclude: &HashMap<(u32, u32), Vec<u32>>,
 ) -> bool {
     if a >= live.len() || b >= live.len() {
         return false;
     }
-    let (lo, hi) = if a < b {
+    let key = if a < b {
         (a as u32, b as u32)
     } else {
         (b as u32, a as u32)
     };
-    for pos in live[a].intersection(&live[b]) {
-        if !exclude.contains(&(lo, hi, *pos)) {
-            return true;
+    let excluded = exclude.get(&key).map_or(&[][..], |v| v.as_slice());
+    let (ra, rb) = (live[a].runs(), live[b].runs());
+    let (mut i, mut j) = (0, 0);
+    while i < ra.len() && j < rb.len() {
+        let first = ra[i].0.max(rb[j].0);
+        let last = ra[i].1.min(rb[j].1);
+        if first <= last {
+            // Every position of the overlap that is not excluded is a
+            // clash; the excluded ones inside it are counted by search.
+            let width = (last - first) as usize + 1;
+            let skipped = excluded.partition_point(|&p| p <= last)
+                - excluded.partition_point(|&p| p < first);
+            if width > skipped {
+                return true;
+            }
+        }
+        if ra[i].1 < rb[j].1 {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
     false
@@ -372,14 +511,14 @@ fn interfere(
 /// copied to `%i`) still do not interfere there. An unused call result
 /// has no uses, but must still interfere at the call with values live
 /// across it.
-pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> {
-    let mut live = vec![HashSet::new(); n];
+pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<PosSet> {
+    let mut live = vec![PosSet::default(); n];
     if n == 0 || func.blocks.is_empty() {
         return live;
     }
-    let mark = |live: &mut [HashSet<u32>], r: VReg, pos: u32| {
+    let mark = |live: &mut [PosSet], r: VReg, pos: u32| {
         if (r.0 as usize) < live.len() {
-            live[r.0 as usize].insert(pos);
+            live[r.0 as usize].push(pos);
         }
     };
     let index = |val: &Val| match val {
@@ -410,13 +549,13 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> 
                     }
                 }
                 op => {
-                    for val in op_uses(op) {
+                    for_each_op_use(op, &mut |val| {
                         if let Some(r) = index(val) {
                             if !kill[b].get(r.0 as usize) {
                                 gen[b].set(r.0 as usize);
                             }
                         }
-                    }
+                    });
                     if let Some(d) = inst.def {
                         if (d.0 as usize) < n {
                             kill[b].set(d.0 as usize);
@@ -425,13 +564,13 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> 
                 }
             }
         }
-        for val in term_uses(&block.term) {
+        for_each_term_use(&block.term, &mut |val| {
             if let Some(r) = index(val) {
                 if !kill[b].get(r.0 as usize) {
                     gen[b].set(r.0 as usize);
                 }
             }
-        }
+        });
         if matches!(block.term, Term::Ret(None)) {
             if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
                 if (param.reg.0 as usize) < n && !kill[b].get(param.reg.0 as usize) {
@@ -463,10 +602,12 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> 
             live_out[b] = out;
         }
     }
+    let mut current = Current::new(n);
     for (b, block) in func.blocks.iter().enumerate() {
-        let mut current: HashSet<u32> = live_out[b].ones().map(|i| i as u32).collect();
-        for r in &current {
-            mark(&mut live, VReg(*r), bottom[b]);
+        current.clear();
+        for r in live_out[b].ones() {
+            current.insert(r as u32);
+            mark(&mut live, VReg(r as u32), bottom[b]);
         }
         // Incoming values of successor phis are live at the predecessor
         // bottom (the source of the edge copy). The phi itself is not:
@@ -487,14 +628,14 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> 
                 }
             }
         }
-        for val in term_uses(&block.term) {
+        for_each_term_use(&block.term, &mut |val| {
             if let Some(r) = index(val) {
                 mark(&mut live, r, bottom[b]);
                 // Used at the terminator, so live at earlier instructions
                 // in this block (a phi returned after a call).
                 current.insert(r.0);
             }
-        }
+        });
         if matches!(block.term, Term::Ret(None)) {
             if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
                 mark(&mut live, param.reg, bottom[b]);
@@ -515,15 +656,15 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> 
                 // interferes with other values live here (an unused call
                 // result would otherwise have an empty live set).
                 mark(&mut live, d, p);
-                current.remove(&d.0);
+                current.remove(d.0);
             }
-            for val in op_uses(&inst.op) {
+            for_each_op_use(&inst.op, &mut |val| {
                 if let Some(r) = index(val) {
                     current.insert(r.0);
                 }
-            }
-            for r in &current {
-                mark(&mut live, VReg(*r), p);
+            });
+            for &r in current.items() {
+                mark(&mut live, VReg(r), p);
             }
         }
         for inst in &block.insts {
@@ -538,10 +679,59 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<HashSet<u32>> 
     // Parameters are live at position 0.
     for param in &func.params {
         if (param.reg.0 as usize) < n {
-            live[param.reg.0 as usize].insert(0);
+            live[param.reg.0 as usize].push(0);
         }
     }
+    for set in &mut live {
+        set.normalize();
+    }
     live
+}
+
+/// The values live at the instruction being scanned: a set with cheap
+/// insert, remove and iteration (hashing each one made the scan slow).
+struct Current {
+    at: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Current {
+    fn new(n: usize) -> Current {
+        Current {
+            at: vec![u32::MAX; n],
+            items: Vec::new(),
+        }
+    }
+    fn insert(&mut self, r: u32) {
+        if let Some(slot) = self.at.get_mut(r as usize) {
+            if *slot == u32::MAX {
+                *slot = self.items.len() as u32;
+                self.items.push(r);
+            }
+        }
+    }
+    fn remove(&mut self, r: u32) {
+        let Some(&i) = self.at.get(r as usize) else {
+            return;
+        };
+        if i == u32::MAX {
+            return;
+        }
+        self.items.swap_remove(i as usize);
+        if let Some(&moved) = self.items.get(i as usize) {
+            self.at[moved as usize] = i;
+        }
+        self.at[r as usize] = u32::MAX;
+    }
+    fn clear(&mut self) {
+        for &r in &self.items {
+            self.at[r as usize] = u32::MAX;
+        }
+        self.items.clear();
+    }
+    fn items(&self) -> &[u32] {
+        &self.items
+    }
 }
 
 /// A compact bit set, local to this file so the coalescer can reuse the
@@ -570,9 +760,15 @@ impl Bits {
     }
     fn ones(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(w, &word)| {
-            (0..64)
-                .filter(move |bit| (word >> bit) & 1 == 1)
-                .map(move |bit| w * 64 + bit)
+            let mut rest = word;
+            std::iter::from_fn(move || {
+                if rest == 0 {
+                    return None;
+                }
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                Some(w * 64 + bit)
+            })
         })
     }
 }
