@@ -1322,3 +1322,84 @@ fn stack_slot_sharing_and_shrink_wrapping_at_o1() {
     );
     assert!(text.contains("movq -8(%rbp), %rbx\n"), "{text}");
 }
+
+#[test]
+fn small_byval_copies_and_zero_stores_are_inline_at_o1() {
+    // M19: a `byval` copy and an aggregate zero store of at most
+    // AGGREGATE_MAX bytes are moves at -O1; larger or volatile ones keep
+    // `rep`; -O0 is unchanged.
+    use super::{compile, compile_with, opt::Passes};
+    let o1 = |body: &str| {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let o0 = |body: &str| compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
+    let byval = |n: u64| {
+        format!(
+            "declare void @take(ptr byval([{n} x i8]) align 8, i64)
+\
+             define void @f(ptr %p, i64 %x) {{\nentry:\n  call void @take(ptr byval([{n} x i8]) align 8 %p, i64 %x)\n  ret void\n}}\n"
+        )
+    };
+    let text = o1(&byval(40));
+    let body = &text;
+    assert!(!body.contains("rep movsb"), "{text}");
+    for want in [
+        "movdqu (%rdi), %xmm0\n\tmovdqu %xmm0, 0(%rsp)",
+        "movdqu 16(%rdi), %xmm0\n\tmovdqu %xmm0, 16(%rsp)",
+        "movq 32(%rdi), %r11\n\tmovq %r11, 32(%rsp)",
+    ] {
+        assert!(body.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert!(o0(&byval(40)).contains("rep movsb"), "-O0 changed");
+    // The limit: 128 inline, 129 not.
+    assert!(!o1(&byval(128)).contains("rep movsb"));
+    assert!(o1(&byval(129)).contains("rep movsb"));
+    // Odd sizes: exact pieces, no byte past the object.
+    let text = o1(&byval(12));
+    assert!(
+        text.contains("movq (%rdi), %r11\n\tmovq %r11, 0(%rsp)")
+            && text.contains("movl 8(%rdi), %r11d\n\tmovl %r11d, 8(%rsp)"),
+        "{text}"
+    );
+
+    let zero = |n: u64, volatile: &str| {
+        format!(
+            "define void @z(ptr %p) {{\nentry:\n  store {volatile}[{n} x i8] zeroinitializer, ptr %p\n  ret void\n}}\n"
+        )
+    };
+    let text = o1(&zero(24, ""));
+    let body = &text;
+    assert!(
+        body.contains("pxor %xmm0, %xmm0\n\tmovdqu %xmm0, (%rdi)")
+            && body.contains("movq $0, 16(%rdi)")
+            && !body.contains("rep stosb"),
+        "{text}"
+    );
+    let text = o1(&zero(12, ""));
+    assert!(
+        text.contains("movq $0, (%rdi)") && text.contains("movl $0, 8(%rdi)"),
+        "{text}"
+    );
+    assert!(o1(&zero(128, "")).contains("movdqu %xmm0, 112(%rdi)"));
+    assert!(o1(&zero(129, "")).contains("rep stosb"));
+    assert!(o1(&zero(24, "volatile ")).contains("rep stosb"));
+    assert!(o0(&zero(24, "")).contains("rep stosb"), "-O0 changed");
+
+    // A far symbol offset is added through the other scratch, never
+    // `%rax`, which may hold a live argument.
+    let far = "@g = global [8 x i8] zeroinitializer\n";
+    let text = o1(&format!(
+        "{far}declare void @take(ptr byval([40 x i8]) align 8)\ndefine void @f() {{\nentry:\n  call void @take(ptr byval([40 x i8]) align 8 getelementptr (i8, ptr @g, i64 2147483648))\n  ret void\n}}\n"
+    ));
+    assert!(
+        text.contains("movabsq $2147483648, %r11\n\taddq %r11, %r10") && !text.contains("%rax"),
+        "{text}"
+    );
+    let text = o1(&format!(
+        "{far}define void @f() {{\nentry:\n  store [24 x i8] zeroinitializer, ptr getelementptr (i8, ptr @g, i64 2147483648)\n  ret void\n}}\n"
+    ));
+    assert!(
+        text.contains("movabsq $2147483648, %r10\n\taddq %r10, %r11") && !text.contains("%rax"),
+        "{text}"
+    );
+}

@@ -477,6 +477,13 @@ fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
             Vec::new()
         }
         Op::Call { .. } => CALLER.to_vec(),
+        // An inline zero store (M19) writes no home; `rep stosb` uses
+        // %rdi, %rax and %rcx.
+        Op::MemZero { size, volatile, .. }
+            if !volatile && *size <= super::super::memops::AGGREGATE_MAX =>
+        {
+            Vec::new()
+        }
         Op::MemZero { .. } => vec![Reg::Di, Reg::Ax, Reg::Cx],
         // Pair selects (i128, x86_fp80) load the false arm into %r8:%r9
         // before reading the condition (isel). A struct select uses the

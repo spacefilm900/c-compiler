@@ -31,6 +31,13 @@ pub const MEMCPY_MAX: u64 = 64;
 /// Longest `memmove` copied inline: two 16-byte and three 8-byte
 /// registers, all loaded before the first store.
 pub const MEMMOVE_MAX: u64 = 56;
+/// Longest `byval` argument copy or aggregate zero store done inline
+/// (M19). Measured on this box (docs/BACKEND_PERF.md, "M19 results"):
+/// `rep movsb` and `rep stosb` cost 2.3 to 2.5 ns up to 128 bytes and
+/// 7.7 to 8.2 ns from 160, while the inline form costs 0.25 to 2.1 ns
+/// at those sizes, so the cut follows the point where `rep` itself gets
+/// slower and keeps a copy at 16 or fewer instructions.
+pub const AGGREGATE_MAX: u64 = 128;
 
 /// The library function (`memcpy`, `memmove`, `memset`) and constant
 /// length of an `llvm.mem*` intrinsic that `-O1` copies inline, or
@@ -65,9 +72,14 @@ pub struct Chunk {
 }
 
 /// How `n` bytes are split. With `wide` at most that many 16-byte
-/// chunks come first (`None`: as many as fit), then 8-byte chunks; a
-/// remainder is covered by a last chunk that ends at byte `n` and
-/// overlaps its neighbour. Below 8 bytes, two overlapping halves.
+/// chunks come first (`None`: as many as fit), then 8-byte chunks. A
+/// remainder that is 1, 2 or 4 bytes (or 8 after 16-byte chunks) is one
+/// exact piece; any other remainder is covered by a last chunk that ends
+/// at byte `n` and overlaps its neighbour, which costs no more
+/// instructions. Below 8 bytes: exact pieces for 1, 2, 3, 4, 5 and 6
+/// bytes, and two overlapping 4-byte halves for 7. Exact pieces matter
+/// because a later load that spans two overlapping stores cannot be
+/// forwarded from them (Intel optimization manual, "Store forwarding").
 pub fn chunks(n: u64, wide: Option<u64>) -> Vec<Chunk> {
     let mut out = Vec::new();
     let c = |offset, size| Chunk { offset, size };
@@ -75,15 +87,14 @@ pub fn chunks(n: u64, wide: Option<u64>) -> Vec<Chunk> {
         return out;
     }
     if n < 8 {
-        for size in [4, 2, 1] {
-            if n >= size {
-                out.push(c(0, size));
-                if n > size {
-                    out.push(c(n - size, size));
-                }
-                return out;
-            }
+        match n {
+            3 => out.extend([c(0, 2), c(2, 1)]),
+            5 => out.extend([c(0, 4), c(4, 1)]),
+            6 => out.extend([c(0, 4), c(4, 2)]),
+            7 => out.extend([c(0, 4), c(3, 4)]),
+            _ => out.push(c(0, n)),
         }
+        return out;
     }
     let mut at = 0;
     let mut wide_left = wide.unwrap_or(u64::MAX);
@@ -93,15 +104,23 @@ pub fn chunks(n: u64, wide: Option<u64>) -> Vec<Chunk> {
         wide_left -= 1;
     }
     if at < n && wide.is_none() && at >= 16 {
-        // Only 16-byte chunks: one more that ends at byte n.
-        out.push(c(n - 16, 16));
+        let rest = n - at;
+        if matches!(rest, 1 | 2 | 4 | 8) {
+            out.push(c(at, rest));
+        } else {
+            // One more 16-byte chunk that ends at byte n.
+            out.push(c(n - 16, 16));
+        }
         return out;
     }
     while n - at >= 8 {
         out.push(c(at, 8));
         at += 8;
     }
-    if at < n {
+    let rest = n - at;
+    if matches!(rest, 1 | 2 | 4) {
+        out.push(c(at, rest));
+    } else if rest > 0 {
         out.push(c(n - 8, 8));
     }
     out
@@ -132,9 +151,9 @@ impl Gen<'_> {
         let src = if base == "memset" {
             None
         } else {
-            Some(self.mem_ptr(&args[1].2, Reg::R10, n)?)
+            Some(self.mem_ptr(&args[1].2, Reg::R10, Reg::Ax, n)?)
         };
-        let dst = self.mem_ptr(&args[0].2, Reg::R11, n)?;
+        let dst = self.mem_ptr(&args[0].2, Reg::R11, Reg::Ax, n)?;
         let at = |m: &Mem, off: u64| -> Result<String, String> {
             m.plus(off as i64)
                 .map(|m| m.operand())
@@ -148,7 +167,8 @@ impl Gen<'_> {
                         let byte = (*b as u64) & 0xff;
                         let pattern = byte.wrapping_mul(0x0101_0101_0101_0101);
                         if pattern == 0 {
-                            self.ins("xorl %eax, %eax");
+                            let dst = dst.clone();
+                            return self.zero_pieces(&dst, n);
                         } else {
                             self.ins(&format!("movabsq ${}, %rax", pattern as i64));
                         }
@@ -223,12 +243,81 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Store `n` zero bytes at `dst`: `%xmm0` cleared once for 16-byte
+    /// pieces, and an immediate zero for the narrower ones (Intel SDM
+    /// vol. 2, "MOV", "PXOR"), so no general register is used.
+    fn zero_pieces(&mut self, dst: &Mem, n: u64) -> Result<(), String> {
+        let pieces = chunks(n, None);
+        if pieces.iter().any(|c| c.size == 16) {
+            self.ins("pxor %xmm0, %xmm0");
+        }
+        for c in pieces {
+            let d = dst
+                .plus(c.offset as i64)
+                .map(|m| m.operand())
+                .ok_or_else(|| "internal error: an inline zero offset".to_string())?;
+            if c.size == 16 {
+                self.ins(&format!("movdqu %xmm0, {d}"));
+            } else {
+                self.ins(&format!("mov{} $0, {d}", gpr_suffix(c.size)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether [`Gen::inline_zero`] stores this aggregate zero.
+    pub(super) fn zero_inline(&self, size: u64, volatile: bool) -> bool {
+        self.info.regalloc && !volatile && size <= AGGREGATE_MAX
+    }
+
+    /// An aggregate `zeroinitializer` store of `size` bytes at `ptr`,
+    /// inline (M19). Uses `%r11` for the pointer and `%xmm0`.
+    pub(super) fn inline_zero(&mut self, ptr: &Val, size: u64) -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
+        let dst = self.mem_ptr(ptr, Reg::R11, Reg::R10, size)?;
+        self.zero_pieces(&dst, size)
+    }
+
+    /// Whether [`Gen::inline_byval`] copies a `byval` argument of
+    /// `size` bytes.
+    pub(super) fn byval_inline(&self, size: u64) -> bool {
+        self.info.regalloc && size <= AGGREGATE_MAX
+    }
+
+    /// Copy a `byval` argument of `size` bytes from `src` to `at(%rsp)`,
+    /// inline (M19). Only `%r10` (source pointer), `%r11` (data) and
+    /// `%xmm0` are written, so no argument register or home is.
+    pub(super) fn inline_byval(&mut self, at: u64, size: u64, src: &Val) -> Result<(), String> {
+        let src = self.mem_ptr(src, Reg::R10, Reg::R11, size)?;
+        for c in chunks(size, None) {
+            let s = src
+                .plus(c.offset as i64)
+                .map(|m| m.operand())
+                .ok_or_else(|| "internal error: an inline copy offset".to_string())?;
+            let d = format!("{}(%rsp)", at + c.offset);
+            if c.size == 16 {
+                self.ins(&format!("movdqu {s}, %xmm0"));
+                self.ins(&format!("movdqu %xmm0, {d}"));
+            } else {
+                let r = Reg::R11.name(c.size as u32);
+                let x = gpr_suffix(c.size);
+                self.ins(&format!("mov{x} {s}, {r}"));
+                self.ins(&format!("mov{x} {r}, {d}"));
+            }
+        }
+        Ok(())
+    }
+
     /// The memory operand for the `n` bytes `ptr` points at: in place
     /// when it is a home, a frame address or a local symbol that does not
     /// use `%rax`/`%rcx`/`%rdx` and whose displacement still fits at byte
-    /// `n`, otherwise `ptr` loaded into `scratch`. `%rax` is free here
-    /// (the data moves come after both pointers).
-    fn mem_ptr(&mut self, ptr: &Val, scratch: Reg, n: u64) -> Result<Mem, String> {
+    /// `n`, otherwise `ptr` loaded into `scratch`. `spare` is a register
+    /// free to add a far symbol offset (`%rax` for `llvm.mem*`, where
+    /// the data moves come after both pointers; `%r10` or `%r11` where
+    /// `%rax` may hold a live argument).
+    fn mem_ptr(&mut self, ptr: &Val, scratch: Reg, spare: Reg, n: u64) -> Result<Mem, String> {
         if let Some(m) = self.folded_addr(ptr) {
             let text = m.operand();
             let temp = ["%rax", "%rcx", "%rdx", "%r10", "%r11"];
@@ -241,8 +330,8 @@ impl Gen<'_> {
                 // `load` would add the offset through %r11, which may be
                 // `scratch` or hold the other pointer.
                 self.load(&Ty::Ptr, &Val::Sym(name.clone(), 0), scratch)?;
-                self.ins(&format!("movabsq ${offset}, %rax"));
-                self.ins(&format!("addq %rax, {}", scratch.name(8)));
+                self.ins(&format!("movabsq ${offset}, {}", spare.name(8)));
+                self.ins(&format!("addq {}, {}", spare.name(8), scratch.name(8)));
                 return Mem::sib(0, scratch.name(8))
                     .ok_or_else(|| "internal error: a pointer register".into());
             }
@@ -287,7 +376,36 @@ mod tests {
         assert_eq!(chunks(24, None).len(), 2);
         assert_eq!(
             chunks(3, None),
-            vec![Chunk { offset: 0, size: 2 }, Chunk { offset: 1, size: 2 }]
+            vec![Chunk { offset: 0, size: 2 }, Chunk { offset: 2, size: 1 }]
         );
+    }
+
+    /// Every size up to the inline limit is covered, in range, with no
+    /// more instructions than one 16-byte piece per 16 bytes plus three.
+    #[test]
+    fn chunks_cover_every_size_up_to_the_aggregate_limit() {
+        for n in 0..=AGGREGATE_MAX {
+            let cs = chunks(n, None);
+            assert!(covered(n, &cs), "{n}: {cs:?}");
+            assert!(cs.len() as u64 <= n / 16 + 3, "{n}: {cs:?}");
+            assert!(
+                cs.iter().all(|c| matches!(c.size, 1 | 2 | 4 | 8 | 16)),
+                "{n}: {cs:?}"
+            );
+        }
+    }
+
+    /// Pieces overlap only when an exact split would take more of them.
+    #[test]
+    fn exact_pieces_do_not_overlap() {
+        let overlaps = |cs: &[Chunk]| cs.windows(2).any(|w| w[0].offset + w[0].size > w[1].offset);
+        for n in [
+            1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 24, 40, 56, 72, 104, 120, 128,
+        ] {
+            assert!(!overlaps(&chunks(n, None)), "{n}: {:?}", chunks(n, None));
+        }
+        for n in [7, 11, 13, 14, 15, 23, 31] {
+            assert!(overlaps(&chunks(n, None)), "{n}: {:?}", chunks(n, None));
+        }
     }
 }

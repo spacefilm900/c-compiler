@@ -479,3 +479,9 @@ fn i1_values_at_the_edges() {
 fn m16_slots() {
     check_units_with(&["m16_slots.c"], "gnu11", &[]);
 }
+
+/// M19: by-value copies and zero stores around the inline limit.
+#[test]
+fn m19_aggregates() {
+    check_units_with(&["m19_aggregates.c"], "gnu11", &[]);
+}
