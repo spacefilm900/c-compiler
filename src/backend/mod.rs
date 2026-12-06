@@ -30,6 +30,7 @@ pub mod intrin;
 pub mod isel;
 pub mod layout;
 mod lex;
+pub mod memops;
 pub mod opt;
 pub mod peephole;
 pub mod printer;
@@ -37,6 +38,7 @@ pub mod reader;
 mod reader_func;
 pub mod regalloc;
 pub mod stack;
+pub mod switch;
 pub mod verify;
 pub mod wide;
 

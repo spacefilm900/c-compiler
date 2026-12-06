@@ -344,7 +344,10 @@ fn uses_tls<'a>(vals: impl IntoIterator<Item = &'a Val>, tls: &HashSet<String>) 
 
 /// Whether this operation becomes an ABI call (the callee may clobber
 /// every caller-saved register). Non-volatile `llvm.memcpy` and its
-/// relatives are included: they are emitted as `call memcpy@PLT`.
+/// relatives are included: they are emitted as `call memcpy@PLT`,
+/// except the small constant-length ones copied inline at `-O1`
+/// ([`super::super::memops`]), which use only `%rax`/`%rcx`/`%rdx`,
+/// `%r10`/`%r11` and `%xmm0`/`%xmm1`.
 /// Inline `asm`, other `llvm.*` intrinsics, and volatile memory
 /// operations are not: they either use their own save, or write a known
 /// subset of the leaf homes recorded in [`leaf_clobbers`].
@@ -381,6 +384,7 @@ fn is_mem_libcall(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> bool {
             | "memset.p0.i32"
     ) && args.len() == 4
         && args[3].2 == Val::Int(0)
+        && super::super::memops::inline_len(name, args).is_none()
 }
 
 /// Positions of ABI calls in the numbering [`intervals`] uses.
@@ -446,6 +450,17 @@ fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
         ty.is_float()
     }
     match op {
+        // An inline llvm.mem* (memops.rs) writes no leaf home.
+        Op::Call {
+            callee: Callee::Direct(name),
+            args,
+            ..
+        } if name
+            .strip_prefix("llvm.")
+            .is_some_and(|n| super::super::memops::inline_len(n, args).is_some()) =>
+        {
+            Vec::new()
+        }
         Op::Call { .. } => CALLER.to_vec(),
         Op::MemZero { .. } => vec![Reg::Di, Reg::Ax, Reg::Cx],
         // Pair selects (i128, x86_fp80) load the false arm into %r8:%r9
