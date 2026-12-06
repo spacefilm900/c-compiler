@@ -1008,9 +1008,11 @@ The SQLite script is the workload this milestone was aimed at: it is
 28% faster than in M15 (0.589 s to 0.423 s) and now beats llvm `-O0`
 (0.92×, was 1.18×); against llvm `-O2` it went from 2.42× to 1.82×.
 `tables.lua` is 15% faster (3.145 s to 2.658 s; 0.83× llvm `-O0`, 2.01×
-llvm `-O2`), and the DOOM demo 7%. All eleven workloads now match or
-beat llvm `-O0` (0.69–0.95×, was 0.71–1.18× in M15), and against llvm
-`-O2` the range is 1.23–2.01× (was 1.24–2.42×). The box ran somewhat
+llvm `-O2`), and the DOOM demo 7%. All eleven `own_big_bench` workloads (the Lua scripts, SQLite and DOOM)
+now match or beat llvm `-O0` (0.69–0.95×, was 0.71–1.18× in M15), and
+against llvm `-O2` the range is 1.23–2.01× (was 1.24–2.42×). That set
+does not include zlib or QuickJS, which the M17 profile found slower
+than llvm `-O0` (1.68× and 1.17×); see [docs/BACKEND_PROFILE_M17.md](BACKEND_PROFILE_M17.md). The box ran somewhat
 faster this session (llvm `-O2` `tables.lua` 1.443 s to 1.324 s, `format.lua`
 0.110 s to 0.087 s), so the ratios to LLVM in the same session are the
 fairer measure; `format.lua`'s 0.78× against M15 is mostly that. The

@@ -33,6 +33,7 @@ mod lex;
 pub mod memops;
 pub mod opt;
 pub mod peephole;
+pub mod phase;
 pub mod printer;
 pub mod reader;
 mod reader_func;
@@ -58,10 +59,10 @@ pub fn compile(ir: &str) -> Result<String, String> {
 /// [`compile`], running the optimisations in `passes` on the BIR first
 /// (`-O1` and above run [`opt::Passes::ALL`]).
 pub fn compile_with(ir: &str, passes: opt::Passes) -> Result<String, String> {
-    let mut module = reader::read_module(ir)?;
-    verify::verify_module(&module)?;
-    opt::run(&mut module, passes)?;
-    emit::module(&module, passes)
+    let mut module = phase::time("front/read", || reader::read_module(ir))?;
+    phase::time("front/verify", || verify::verify_module(&module))?;
+    phase::time("opt", || opt::run(&mut module, passes))?;
+    phase::time("emit", || emit::module(&module, passes))
 }
 
 #[cfg(test)]

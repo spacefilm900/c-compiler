@@ -62,6 +62,7 @@ use super::bir::*;
 use super::frame::MAX_ALIGN;
 use super::isel::{Reg, Xmm};
 use super::opt::mem2reg::calls_setjmp;
+use super::phase;
 
 /// Callee-saved registers values may live in, in the order they are
 /// handed out and saved in the prologue.
@@ -240,77 +241,90 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
             }
         }
     }
-    let intervals = liveness::intervals(func, &candidate);
-    let clobbers = liveness::leaf_clobbers(func, thread_locals);
-    let calls = liveness::call_positions(func);
-    let bounds = liveness::boundary_positions(func);
+    let (intervals, clobbers, calls, bounds) = phase::time("regalloc/liveness", || {
+        (
+            liveness::intervals(func, &candidate),
+            liveness::leaf_clobbers(func, thread_locals),
+            liveness::call_positions(func),
+            liveness::boundary_positions(func),
+        )
+    });
     let incoming = incoming_args(func);
-    let hints = coalesce::hints(func);
-    let work: Vec<(liveness::Interval, Vec<Reg>)> = intervals
-        .iter()
-        .copied()
-        .map(|iv| {
-            let mut blocked = liveness::clobbered_in(iv.start, iv.end, &clobbers);
-            // At entry the first integer and pointer arguments already sit
-            // in ARG_REGS. A different value whose interval covers
-            // position 0 must not take one of those registers as a home,
-            // or the copy into the home would overwrite a parameter that
-            // has not yet been moved (tests/backend/m1_pointers.c, `six`).
-            if iv.start == 0 {
-                for (preg, preg_r) in &incoming {
-                    if *preg != iv.reg && !blocked.contains(preg_r) {
-                        blocked.push(*preg_r);
+    let hints = phase::time("regalloc/hints", || coalesce::hints(func));
+    let (work, allow_of) = phase::time("regalloc/allow-sets", || {
+        let work: Vec<(liveness::Interval, Vec<Reg>)> = intervals
+            .iter()
+            .copied()
+            .map(|iv| {
+                let mut blocked = liveness::clobbered_in(iv.start, iv.end, &clobbers);
+                // At entry the first integer and pointer arguments already sit
+                // in ARG_REGS. A different value whose interval covers
+                // position 0 must not take one of those registers as a home,
+                // or the copy into the home would overwrite a parameter that
+                // has not yet been moved (tests/backend/m1_pointers.c, `six`).
+                if iv.start == 0 {
+                    for (preg, preg_r) in &incoming {
+                        if *preg != iv.reg && !blocked.contains(preg_r) {
+                            blocked.push(*preg_r);
+                        }
                     }
                 }
-            }
-            let leaf = LEAF.iter().copied().filter(|r| !blocked.contains(r));
-            // `%rax`/`%rcx`/`%rdx` are standing scratches, evicted around
-            // each instruction, and must not hold a value live at a
-            // block boundary (phi copies and terminators use them too).
-            let temp = if liveness::covers_boundary(iv.start, iv.end, &bounds) {
-                None
-            } else {
-                Some(TEMP.iter().copied().filter(|r| !blocked.contains(r)))
-            };
-            let mut allow = Vec::new();
-            let crossing = liveness::covers_call(iv.start, iv.end, &calls);
-            if crossing {
-                // Prefer callee-saved for values live across a call.
-                allow.extend(POOL.iter().copied());
-                allow.extend(leaf);
-            } else {
-                allow.extend(leaf);
-                allow.extend(POOL.iter().copied());
-            }
-            if let Some(temp) = temp {
-                allow.extend(temp);
-            }
-            if let Some(h) = hints.get(iv.reg.0 as usize) {
-                // A caller-saved hint must not outrank a callee-saved
-                // register for a value live across a call: the prologue
-                // move is cheaper than a save and restore around the call.
-                let h: Vec<Reg> = if crossing {
-                    h.iter().copied().filter(|r| POOL.contains(r)).collect()
+                let leaf = LEAF.iter().copied().filter(|r| !blocked.contains(r));
+                // `%rax`/`%rcx`/`%rdx` are standing scratches, evicted around
+                // each instruction, and must not hold a value live at a
+                // block boundary (phi copies and terminators use them too).
+                let temp = if liveness::covers_boundary(iv.start, iv.end, &bounds) {
+                    None
                 } else {
-                    h.clone()
+                    Some(TEMP.iter().copied().filter(|r| !blocked.contains(r)))
                 };
-                coalesce::prefer(&mut allow, &h);
-            }
-            (iv, allow)
-        })
-        .collect();
-    let mut allow_of: Vec<Vec<Reg>> = vec![Vec::new(); n];
-    for (iv, allow) in &work {
-        allow_of[iv.reg.0 as usize] = allow.clone();
-    }
-    let mut a = linear::scan_in(n, work, &POOL);
-    coalesce::coalesce(func, &mut a, &allow_of);
-    split::split(&mut a, &intervals, &calls, &bounds, &allow_of);
-    fill_call_saves(&mut a, &intervals, &calls);
+                let mut allow = Vec::new();
+                let crossing = liveness::covers_call(iv.start, iv.end, &calls);
+                if crossing {
+                    // Prefer callee-saved for values live across a call.
+                    allow.extend(POOL.iter().copied());
+                    allow.extend(leaf);
+                } else {
+                    allow.extend(leaf);
+                    allow.extend(POOL.iter().copied());
+                }
+                if let Some(temp) = temp {
+                    allow.extend(temp);
+                }
+                if let Some(h) = hints.get(iv.reg.0 as usize) {
+                    // A caller-saved hint must not outrank a callee-saved
+                    // register for a value live across a call: the prologue
+                    // move is cheaper than a save and restore around the call.
+                    let h: Vec<Reg> = if crossing {
+                        h.iter().copied().filter(|r| POOL.contains(r)).collect()
+                    } else {
+                        h.clone()
+                    };
+                    coalesce::prefer(&mut allow, &h);
+                }
+                (iv, allow)
+            })
+            .collect();
+        let mut allow_of: Vec<Vec<Reg>> = vec![Vec::new(); n];
+        for (iv, allow) in &work {
+            allow_of[iv.reg.0 as usize] = allow.clone();
+        }
+        (work, allow_of)
+    });
+    let mut a = phase::time("regalloc/linear-scan", || linear::scan_in(n, work, &POOL));
+    phase::time("regalloc/coalesce", || {
+        coalesce::coalesce(func, &mut a, &allow_of)
+    });
+    phase::time("regalloc/split", || {
+        split::split(&mut a, &intervals, &calls, &bounds, &allow_of)
+    });
+    phase::time("regalloc/call-saves", || {
+        fill_call_saves(&mut a, &intervals, &calls)
+    });
     a.intervals = intervals;
-    allocate_xmm(func, &mut a, &calls);
-    slots::share(func, &mut a);
-    a.wrap = wrap::shrink_wrap(func, &a);
+    phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls));
+    phase::time("regalloc/slots", || slots::share(func, &mut a));
+    a.wrap = phase::time("regalloc/shrink-wrap", || wrap::shrink_wrap(func, &a));
     a
 }
 

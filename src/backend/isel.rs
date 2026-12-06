@@ -51,6 +51,7 @@ use std::fmt::Write;
 use super::bir::*;
 use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
+use super::phase::{self, Column};
 use super::regalloc::liveness::{is_abi_call, number_positions};
 use super::regalloc::{allocate_with, Alloc, TEMP};
 use super::verify::{op_uses, term_and_edge_uses};
@@ -320,9 +321,17 @@ impl Gen<'_> {
 
 /// The body of one function, from its label to its last instruction.
 pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<String, String> {
+    phase::time_func("codegen/function", &func.name, Column::Codegen, || {
+        function_body(func, index, info)
+    })
+}
+
+fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<String, String> {
     let layout = Layout::new(&info.types);
     let alloc = if info.regalloc {
-        allocate_with(func, &info.thread_locals)
+        phase::time("codegen/regalloc", || {
+            allocate_with(func, &info.thread_locals)
+        })
     } else {
         Alloc {
             home: vec![None; func.vreg_types.len()],
@@ -339,12 +348,14 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
     };
     let mut gen = Gen {
         func,
-        frame: plan(
-            func,
-            &layout,
-            &info.thread_locals,
-            info.regalloc.then_some(&alloc),
-        )?,
+        frame: phase::time("codegen/frame-plan", || {
+            plan(
+                func,
+                &layout,
+                &info.thread_locals,
+                info.regalloc.then_some(&alloc),
+            )
+        })?,
         alloc,
         info,
         layout,
@@ -476,7 +487,9 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
         gen.term(BlockId(b as u32), &block.term)?;
     }
     if info.regalloc {
-        Ok(super::peephole::run(&gen.out))
+        Ok(phase::time("codegen/peephole", || {
+            super::peephole::run(&gen.out)
+        }))
     } else {
         Ok(gen.out)
     }
