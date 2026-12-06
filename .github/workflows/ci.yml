@@ -1,34 +1,80 @@
 # Runs once per change: on pull requests, and on pushes to main (merges).
 # A branch push without a pull request does not run CI; open a PR or start
 # it by hand (Actions > ci > Run workflow, or `gh workflow run ci.yml --ref <branch>`).
-# Changes that touch only documentation (Markdown files, docs/, LICENSE) skip CI.
+# Documentation-only changes (Markdown files, docs/, LICENSE) still start the
+# workflow. Heavy jobs are skipped; the required own-backend check completes
+# quickly so a docs-only pull request into own-backend is not left BLOCKED.
+# workflow_dispatch always runs the full suite, including the own-backend job.
 
 name: ci
 
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE'
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Pull requests share a group so a new push cancels the previous run.
+  # Pushes to main use the commit SHA so a later documentation-only
+  # commit cannot cancel an unfinished code run (paths-ignore used to
+  # prevent that).
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: change detection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Detect documentation-only changes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "workflow_dispatch: running the full suite."
+            exit 0
+          fi
+          if [ -z "${BASE_SHA:-}" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "No base SHA; running the full suite."
+            exit 0
+          fi
+          docs_only=true
+          while IFS= read -r -d '' f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              LICENSE|docs|docs/*|*.md) ;;
+              *)
+                docs_only=false
+                break
+                ;;
+            esac
+          done < <(git diff --no-renames -z --name-only "$BASE_SHA" HEAD)
+          echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
+          echo "docs_only=${docs_only}; changed files:"
+          git diff --no-renames --name-only "$BASE_SHA" HEAD
+
   check:
     name: fmt, clippy, tests, harness
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -125,6 +171,8 @@ jobs:
     # MinGW-w64's headers (harness/windows_x64.py). The real MSVC headers,
     # linker and CRT are checked by the manual job in windows.yml.
     name: Windows x64 stand-in (MinGW-w64 and MSVC under Wine)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -166,6 +214,8 @@ jobs:
 
   wacc:
     name: writing-a-c-compiler suite
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -211,6 +261,8 @@ jobs:
 
   csmith:
     name: csmith differential
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -250,6 +302,8 @@ jobs:
 
   onetrueawk:
     name: one true awk
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -309,6 +363,8 @@ jobs:
 
   gcc-torture:
     name: gcc torture execute
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -350,28 +406,45 @@ jobs:
         run: python3 harness/run_cross.py --target x86_64-apple-macos --torture
 
   own-backend:
-    # Step 18 (docs/BACKEND_DESIGN.md): only for pull requests into the
-    # own-backend branch. Since milestone M6 a failure fails the run (no
-    # continue-on-error); the owner makes it a required check on that branch.
-    # workflow_dispatch does not set github.base_ref, so this job is skipped
-    # on a manual run. A docs-only pull request also skips the whole workflow
-    # (paths-ignore above), and then the required check never starts.
+    # Step 18 (docs/BACKEND_DESIGN.md). This job's name is a required check on
+    # own-backend, so it must always report on pull requests into that branch:
+    # a skipped job leaves the pull request BLOCKED. Documentation-only
+    # changes take the short path below and succeed in seconds. The full suite
+    # still runs for code changes, and for every workflow_dispatch (which has
+    # no github.base_ref). Since milestone M6 a failure fails the run (no
+    # continue-on-error).
     name: own back end (step 18)
-    if: github.base_ref == 'own-backend'
+    needs: changes
+    # always() so a failed change-detection job still reports this required
+    # check (as a failure) instead of skipping it.
+    if: always() && (needs.changes.result != 'success' || github.base_ref == 'own-backend' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      - name: Fail if change detection failed
+        if: needs.changes.result != 'success'
+        run: |
+          echo "Change detection did not succeed (result=${{ needs.changes.result }})."
+          exit 1
+
+      - name: Documentation-only change
+        if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.docs_only == 'true'
+        run: echo "Documentation-only change; the required check reports success without running the back-end suite."
+
       - name: Checkout
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.85.1"
 
       - name: Install Clang, LLVM, make, Python, and a C++ compiler
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           scripts/ci-apt-install.sh clang llvm make python3 g++
@@ -382,21 +455,25 @@ jobs:
           fi
 
       - name: Cache the pinned execute tests
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/external/gcc-torture
           key: gcc-torture-5115c7e447fc07457443df874bf57840e8316d5f-${{ runner.os }}
 
       - name: Cache the pinned Csmith build
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/external/csmith
           key: csmith-30dccd73b78652c4719f36572994778a5b233a4e-${{ runner.os }}
 
       - name: Back-end unit tests
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         run: cargo test --release --lib backend
 
       - name: Reader round trip (M0) over the harness and gcc torture
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           scripts/fetch_gcc_torture.sh
@@ -406,6 +483,7 @@ jobs:
           python3 harness/run_gcc_torture.py
 
       - name: Code generation against the system cc, the harness and gcc torture
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           cargo test --release --test backend_programs
@@ -414,6 +492,7 @@ jobs:
           python3 tools/abi_fuzz.py --int128 --backend own --count 200
 
       - name: The same at -O1, with the own back end's optimisations (M7)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           python3 harness/run_tests.py --backend own --own-opt O1
@@ -422,6 +501,7 @@ jobs:
           python3 tools/constfold_fuzz.py --backend own --count 300 --jobs 4 --out "$RUNNER_TEMP/constfold-own"
 
       - name: Fixed Csmith seeds with the own back end
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           scripts/fetch_csmith.sh
@@ -430,6 +510,8 @@ jobs:
 
   perf:
     name: performance numbers
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -479,6 +561,8 @@ jobs:
 
   doom:
     name: doom frame hashes
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -525,6 +609,8 @@ jobs:
 
   lua:
     name: lua test suite and workloads
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -564,6 +650,8 @@ jobs:
 
   quickjs:
     name: quickjs tests and test262
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -605,6 +693,8 @@ jobs:
 
   sqlite:
     name: sqlite shell workloads
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -647,6 +737,8 @@ jobs:
 
   zlib:
     name: zlib tests and round trip
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
