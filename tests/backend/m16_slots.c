@@ -18,7 +18,7 @@ __attribute__((noinline)) unsigned long many(int n) {
 }
 
 /* The old value of a loop phi is used after the loop (the "lost copy"). */
-__attribute__((noinline)) long lost(int n) {
+__attribute__((noinline)) unsigned long lost(int n) {
   long x = 0, y = 0, p0 = 1, p1 = 2, p2 = 3, p3 = 4, p4 = 5, p5 = 6, p6 = 7, p7 = 8, p8 = 9, p9 = 10;
   int i = 0;
   do {
@@ -27,7 +27,8 @@ __attribute__((noinline)) long lost(int n) {
     p0 += p9; p1 ^= p0; p2 += p1; p3 ^= p2; p4 += p3; p5 ^= p4; p6 += p5; p7 ^= p6; p8 += p7; p9 ^= p8;
     i++;
   } while (i < n);
-  return y * 7 + x + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+  /* Unsigned from the first operand on, so the checksum cannot overflow. */
+  return (unsigned long)y * 7 + x + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
 }
 
 /* Spilled values swapped and rotated on the same edge. */
@@ -102,7 +103,7 @@ __attribute__((noinline)) long choose(int k, long a, long b) {
 int main(void) {
   unsigned long t = 0;
   for (int n = 0; n < 40; n += 3) t = t * 31 + many(n);
-  for (int n = 1; n < 30; n += 4) t = t * 31 + (unsigned long)lost(n);
+  for (int n = 1; n < 30; n += 4) t = t * 31 + lost(n);
   for (int n = 0; n < 30; n += 5) t = t * 31 + (unsigned long)swaps(n);
   long v[17];
   for (int i = 0; i < 17; i++) v[i] = (i * 7919) % 31 - 15;
