@@ -291,6 +291,10 @@ pub(super) struct Gen<'a> {
     pub(super) uses: Vec<u32>,
     /// Per-function answers for address folding (M18, `-O1` only).
     pub(super) addr: super::addr::AddrFacts,
+    /// The intervals by home register and by value (M18, `-O1` only).
+    pub(super) homes: super::regalloc::stab::HomeIndex,
+    /// A buffer reused by the position queries on [`Gen::homes`].
+    pub(super) live_buf: Vec<usize>,
     /// Index of the current instruction in its block.
     pub(super) inst_index: usize,
     /// The next instruction was already emitted with this one (M14).
@@ -376,6 +380,8 @@ fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<Str
         folded_ptrs: HashMap::new(),
         uses: Vec::new(),
         addr: Default::default(),
+        homes: Default::default(),
+        live_buf: Vec::new(),
         inst_index: 0,
         skip_next: false,
         volatile_open: false,
@@ -384,6 +390,7 @@ fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<Str
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
         gen.addr = super::addr::AddrFacts::new(func, &tops);
+        gen.homes = super::regalloc::stab::HomeIndex::new(&gen.alloc);
     }
     gen.prologue()?;
     // Record folded addresses before any block is emitted. Inlining
@@ -556,8 +563,11 @@ impl Gen<'_> {
         self.evict_pos = pos;
         self.evict_def = def;
         let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
-        for iv in &self.alloc.intervals {
-            if iv.start < pos && iv.end >= pos {
+        let mut live = std::mem::take(&mut self.live_buf);
+        self.homes.live_across(&TEMP, pos, &mut live);
+        for &i in &live {
+            let iv = &self.alloc.intervals[i];
+            {
                 if let Some(r) = self.alloc.home_at(iv.reg, pos) {
                     if TEMP.contains(&r) {
                         let at = self
@@ -574,6 +584,7 @@ impl Gen<'_> {
                 }
             }
         }
+        self.live_buf = live;
         for (v, r, at) in pending {
             if !self.evicted.iter().any(|(reg, _)| *reg == r) {
                 self.ins(&format!("movq {}, {at}(%rbp)", r.name(8)));
@@ -599,10 +610,12 @@ impl Gen<'_> {
             if def_home == Some(r) {
                 continue;
             }
-            let still = self.alloc.intervals.iter().any(|iv| {
-                self.evac.contains_key(&iv.reg)
-                    && self.alloc.home_at(iv.reg, self.evict_pos) == Some(r)
-                    && iv.end > self.evict_pos
+            let still = self.evac.keys().any(|&v| {
+                self.alloc.home_at(v, self.evict_pos) == Some(r)
+                    && self
+                        .homes
+                        .of_value(v)
+                        .any(|i| self.alloc.intervals[i].end > self.evict_pos)
             });
             if still {
                 self.ins(&format!("movq {at}(%rbp), {}", r.name(8)));

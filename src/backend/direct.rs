@@ -350,12 +350,13 @@ impl Gen<'_> {
         }
         let operand = |v: VReg| *a == Val::Reg(v) || *b == Val::Reg(v);
         let pos = self.pos;
-        let busy = self.alloc.intervals.iter().any(|iv| {
-            iv.start < pos
-                && iv.end >= pos
-                && !operand(iv.reg)
-                && self.alloc.home_at(iv.reg, pos) == Some(Reg::Cx)
+        let mut live = std::mem::take(&mut self.live_buf);
+        self.homes.live_across(&[Reg::Cx], pos, &mut live);
+        let busy = live.iter().any(|&i| {
+            let iv = &self.alloc.intervals[i];
+            !operand(iv.reg) && self.alloc.home_at(iv.reg, pos) == Some(Reg::Cx)
         });
+        self.live_buf = live;
         if busy {
             return Ok(false);
         }

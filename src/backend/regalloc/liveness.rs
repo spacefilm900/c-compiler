@@ -67,11 +67,18 @@ impl Bits {
         }
         changed
     }
+    /// The members in increasing order, skipping empty words.
     fn ones(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(w, &word)| {
-            (0..64)
-                .filter(move |bit| (word >> bit) & 1 == 1)
-                .map(move |bit| w * 64 + bit)
+            let mut rest = word;
+            std::iter::from_fn(move || {
+                if rest == 0 {
+                    return None;
+                }
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                Some(w * 64 + bit)
+            })
         })
     }
 }
@@ -228,10 +235,18 @@ pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
         .collect();
     let mut live_in = gen.clone();
     let mut live_out = phi_out;
+    // Successors before predecessors (postorder), so each pass carries
+    // liveness back as far as the loops allow rather than one block;
+    // the fixed point does not depend on the order.
+    let order: Vec<usize> = program_order(func)
+        .iter()
+        .rev()
+        .map(|b| b.0 as usize)
+        .collect();
     let mut changed = true;
     while changed {
         changed = false;
-        for b in (0..nb).rev() {
+        for &b in &order {
             let mut out = live_out[b].clone();
             for &s in &succs[b] {
                 out.union(&live_in[s]);

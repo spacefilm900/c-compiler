@@ -54,6 +54,7 @@ pub mod linear;
 pub mod liveness;
 pub mod slots;
 pub mod split;
+pub mod stab;
 pub mod wrap;
 
 use std::collections::HashSet;

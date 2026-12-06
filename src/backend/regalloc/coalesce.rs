@@ -116,17 +116,13 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
             if strict && a.home[to].is_some_and(pool) && !pool(r) {
                 return false;
             }
-            // Nothing a member of `r` ever covered overlaps `to`: no clash.
-            let may_clash = members.may_overlap(r, &live[to]);
-            for &w in members.of(r).iter().filter(|_| may_clash) {
-                if w == to {
-                    continue;
-                }
-                // Including `from` and its group: a copy pair may still
-                // be live at the same time, and must not share a register.
-                if interfere(to, w, live, &exclude) {
-                    return false;
-                }
+            // Including `from` and its group: a copy pair may still be
+            // live at the same time, and must not share a register.
+            let clash = members.any_overlapping(r, &live[to], |w| {
+                w != to && interfere(to, w, live, &exclude)
+            });
+            if clash {
+                return false;
             }
             members.recolor(to, a.home[to], r, &live[to]);
             a.home[to] = Some(r);
@@ -421,106 +417,123 @@ impl PosSet {
     }
 }
 
-/// Which values currently have each register as their home, so a
-/// recolouring tests only the values that could clash with it. Alongside,
-/// the positions any value that ever had the register covered (never
-/// shrunk, so a stale entry only costs a closer look): a value that
-/// overlaps none of them cannot clash.
+/// Runs longer than this are kept apart from the short ones, so a search
+/// for the runs near a position looks at a bounded stretch of the short
+/// ones.
+const LONG_RUN: u32 = 512;
+
+/// Which values currently have each register as their home, and the live
+/// runs of those values, so a recolouring tests only the values whose
+/// runs overlap the one being recoloured (M18; testing every value that
+/// shares the register made coalescing quadratic).
 struct Members {
-    of: Vec<(Reg, Vec<usize>, Vec<(u32, u32)>)>,
+    of: Vec<RegMembers>,
+}
+
+struct RegMembers {
+    reg: Reg,
+    /// `(first, last, value)` of each short run, sorted.
+    short: Vec<(u32, u32, usize)>,
+    /// The long runs, in no order.
+    long: Vec<(u32, u32, usize)>,
+}
+
+impl RegMembers {
+    fn add(&mut self, v: usize, set: &PosSet) {
+        for &(lo, hi) in set.runs() {
+            let e = (lo, hi, v);
+            if hi - lo >= LONG_RUN {
+                self.long.push(e);
+            } else {
+                let i = self.short.partition_point(|x| *x < e);
+                self.short.insert(i, e);
+            }
+        }
+    }
+
+    fn remove(&mut self, v: usize, set: &PosSet) {
+        for &(lo, hi) in set.runs() {
+            let e = (lo, hi, v);
+            if hi - lo >= LONG_RUN {
+                if let Some(i) = self.long.iter().position(|x| *x == e) {
+                    self.long.swap_remove(i);
+                }
+            } else if let Ok(i) = self.short.binary_search(&e) {
+                self.short.remove(i);
+            }
+        }
+    }
 }
 
 impl Members {
     fn new(home: &[Option<Reg>], live: &[PosSet]) -> Members {
         let mut m = Members { of: Vec::new() };
         for (v, h) in home.iter().enumerate() {
-            if let Some(r) = h {
-                m.slot(*r).0.push(v);
-                if let Some(set) = live.get(v) {
-                    m.slot(*r).1.extend_from_slice(set.runs());
+            if let (Some(r), Some(set)) = (h, live.get(v)) {
+                let slot = m.slot(*r);
+                for &(lo, hi) in set.runs() {
+                    let e = (lo, hi, v);
+                    if hi - lo >= LONG_RUN {
+                        slot.long.push(e);
+                    } else {
+                        slot.short.push(e);
+                    }
                 }
             }
         }
-        for (_, _, cover) in &mut m.of {
-            *cover = union_runs(std::mem::take(cover));
+        for slot in &mut m.of {
+            slot.short.sort_unstable();
         }
         m
     }
 
-    fn slot(&mut self, r: Reg) -> (&mut Vec<usize>, &mut Vec<(u32, u32)>) {
-        let i = match self.of.iter().position(|(x, _, _)| *x == r) {
+    fn slot(&mut self, r: Reg) -> &mut RegMembers {
+        let i = match self.of.iter().position(|x| x.reg == r) {
             Some(i) => i,
             None => {
-                self.of.push((r, Vec::new(), Vec::new()));
+                self.of.push(RegMembers {
+                    reg: r,
+                    short: Vec::new(),
+                    long: Vec::new(),
+                });
                 self.of.len() - 1
             }
         };
-        let (_, members, cover) = &mut self.of[i];
-        (members, cover)
+        &mut self.of[i]
     }
 
-    fn of(&self, r: Reg) -> &[usize] {
-        self.of
-            .iter()
-            .find(|(x, _, _)| *x == r)
-            .map_or(&[][..], |(_, v, _)| v.as_slice())
-    }
-
-    /// Whether `set` overlaps anything a value in `r` ever covered.
-    fn may_overlap(&self, r: Reg, set: &PosSet) -> bool {
-        let Some((_, _, cover)) = self.of.iter().find(|(x, _, _)| *x == r) else {
+    /// Whether `test` holds for some value in `r` that has a run
+    /// overlapping a run of `set` (a value may be tested more than once;
+    /// the search stops at the first that passes).
+    fn any_overlapping(&self, r: Reg, set: &PosSet, mut test: impl FnMut(usize) -> bool) -> bool {
+        let Some(slot) = self.of.iter().find(|x| x.reg == r) else {
             return false;
         };
-        set.runs().iter().any(|&(lo, hi)| {
-            let i = cover.partition_point(|c| c.1 < lo);
-            cover.get(i).is_some_and(|c| c.0 <= hi)
-        })
+        for &(lo, hi) in set.runs() {
+            // A short run that ends at or after `lo` starts after
+            // `lo - LONG_RUN`.
+            let from = slot.short.partition_point(|e| e.0 + LONG_RUN <= lo);
+            let to = slot.short.partition_point(|e| e.0 <= hi);
+            for e in &slot.short[from..to.max(from)] {
+                if e.1 >= lo && test(e.2) {
+                    return true;
+                }
+            }
+            for e in &slot.long {
+                if e.0 <= hi && e.1 >= lo && test(e.2) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn recolor(&mut self, v: usize, from: Option<Reg>, to: Reg, set: &PosSet) {
         if let Some(old) = from {
-            let list = self.slot(old).0;
-            if let Some(i) = list.iter().position(|&w| w == v) {
-                list.swap_remove(i);
-            }
+            self.slot(old).remove(v, set);
         }
-        let (members, cover) = self.slot(to);
-        members.push(v);
-        *cover = merge_runs(cover, set.runs());
+        self.slot(to).add(v, set);
     }
-}
-
-/// The union of two sorted, merged run lists, in one pass.
-fn merge_runs(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        let next = if j >= b.len() || (i < a.len() && a[i] <= b[j]) {
-            i += 1;
-            a[i - 1]
-        } else {
-            j += 1;
-            b[j - 1]
-        };
-        match out.last_mut() {
-            Some(last) if next.0 <= last.1.saturating_add(1) => last.1 = last.1.max(next.1),
-            _ => out.push(next),
-        }
-    }
-    out
-}
-
-/// Sort runs and merge those that overlap or touch.
-fn union_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    runs.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
-    for (lo, hi) in runs {
-        match out.last_mut() {
-            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
-            _ => out.push((lo, hi)),
-        }
-    }
-    out
 }
 
 fn interfere(
@@ -645,10 +658,18 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<PosSet> {
         .collect();
     let mut live_in = gen.clone();
     let mut live_out = phi_out;
+    // Successors before predecessors (postorder), so each pass carries
+    // liveness back as far as the loops allow rather than one block;
+    // the fixed point does not depend on the order.
+    let order: Vec<usize> = super::liveness::program_order(func)
+        .iter()
+        .rev()
+        .map(|b| b.0 as usize)
+        .collect();
     let mut changed = true;
     while changed {
         changed = false;
-        for b in (0..nb).rev() {
+        for &b in &order {
             let mut out = live_out[b].clone();
             for &s in &succs[b] {
                 out.union(&live_in[s]);

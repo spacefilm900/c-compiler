@@ -445,12 +445,7 @@ impl Gen<'_> {
     /// that is itself dead at `pos`, so the end of the interval is
     /// enough to refuse the fold.
     fn usable_home_at(&self, v: VReg, pos: u32) -> Option<Reg> {
-        if !self
-            .alloc
-            .intervals
-            .iter()
-            .any(|iv| iv.reg == v && iv.start <= pos && pos <= iv.end)
-        {
+        if !self.homes.covers(&self.alloc.intervals, v, pos) {
             return None;
         }
         let r = self.alloc.home_at(v, pos)?;
