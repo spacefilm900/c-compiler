@@ -312,7 +312,13 @@ impl Test {
 /// each value read only by the next, with two distinct targets other
 /// than the block itself. Returns the test, the branch's condition and
 /// the targets.
-fn candidate(func: &Function, uses: &[u32], b: usize) -> Option<(Test, VReg, BlockId, BlockId)> {
+fn candidate(
+    func: &Function,
+    uses: &[u32],
+    b: usize,
+) -> Option<(Test, VReg, BlockId, BlockId, usize)> {
+    // Returns the test, the condition, the targets and the tested phi's
+    // index.
     let block = &func.blocks[b];
     let Term::CondBr(Val::Reg(c), t, f) = &block.term else {
         return None;
@@ -321,48 +327,129 @@ fn candidate(func: &Function, uses: &[u32], b: usize) -> Option<(Test, VReg, Blo
     if uses[c.0 as usize] != 1 || t == f || *t == me || *f == me {
         return None;
     }
-    let test = match block.insts.as_slice() {
-        [phi] => {
-            let (Some(p), Op::Phi { ty: Ty::Int(1), .. }) = (phi.def, &phi.op) else {
-                return None;
-            };
-            if p != *c {
-                return None;
-            }
-            Test::Bool
-        }
-        [phi, cmp] => {
-            let (Some(p), Op::Phi { .. }) = (phi.def, &phi.op) else {
-                return None;
-            };
+    let insts = block.insts.as_slice();
+    let is_phi = |i: &Inst| matches!(i.op, Op::Phi { .. });
+    // Phis other than the tested one carry values through the block.
+    let (test, phis, tested) = match insts.last() {
+        Some(last) if is_phi(last) => (Test::Bool, insts.len(), *c),
+        Some(cmp) => {
             let Op::ICmp { pred, ty, a, b: k } = &cmp.op else {
                 return None;
             };
-            if cmp.def != Some(*c)
-                || uses[p.0 as usize] != 1
-                || matches!(ty, Ty::Int(128) | Ty::Int(256))
-            {
+            if cmp.def != Some(*c) || matches!(ty, Ty::Int(128) | Ty::Int(256)) {
                 return None;
             }
-            let phi_first = *a == Val::Reg(p);
-            let konst = if phi_first { k } else { a };
-            if !is_const(konst) || (!phi_first && *k != Val::Reg(p)) {
+            let (phi_first, konst, p) = match (a, k) {
+                (Val::Reg(p), k) if is_const(k) => (true, k, *p),
+                (k, Val::Reg(p)) if is_const(k) => (false, k, *p),
+                _ => return None,
+            };
+            if uses[p.0 as usize] != 1 {
                 return None;
             }
-            Test::Cmp {
-                pred,
-                ty: ty.clone(),
-                konst: konst.clone(),
-                phi_first,
+            (
+                Test::Cmp {
+                    pred,
+                    ty: ty.clone(),
+                    konst: konst.clone(),
+                    phi_first,
+                },
+                insts.len() - 1,
+                p,
+            )
+        }
+        None => return None,
+    };
+    if !insts[..phis].iter().all(is_phi) {
+        return None;
+    }
+    let at = insts[..phis].iter().position(|i| i.def == Some(tested))?;
+    if let (Test::Bool, Op::Phi { ty, .. }) = (&test, &insts[at].op) {
+        if *ty != Ty::Int(1) {
+            return None;
+        }
+    }
+    Some((test, *c, *t, *f, at))
+}
+
+/// The most blocks with carried phis tried per call: each needs fresh
+/// dominators, a copy of the function and a check.
+const CARRY_MAX: usize = 16;
+
+/// Where each use of the registers in `regs` is: the block holding the
+/// instruction or terminator, or for a phi operand the incoming block,
+/// with the phi's block. Returns `(reg, site, Some(phi block))`.
+fn use_sites(func: &Function, regs: &HashSet<VReg>) -> Vec<(VReg, usize, Option<usize>)> {
+    let mut out = Vec::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Op::Phi { incoming, .. } = &inst.op {
+                for (v, from) in incoming {
+                    if let Val::Reg(r) = v {
+                        if regs.contains(r) {
+                            out.push((*r, from.0 as usize, Some(bi)));
+                        }
+                    }
+                }
+            } else {
+                for_each_op_use(&inst.op, &mut |v| {
+                    if let Val::Reg(r) = v {
+                        if regs.contains(r) {
+                            out.push((*r, bi, None));
+                        }
+                    }
+                });
             }
         }
-        _ => return None,
+        for_each_term_use(&block.term, &mut |v| {
+            if let Val::Reg(r) = v {
+                if regs.contains(r) {
+                    out.push((*r, bi, None));
+                }
+            }
+        });
+    }
+    out
+}
+
+/// Replace `from` by `to` in every use inside the blocks `region` holds,
+/// phi operands counted at their incoming block.
+fn rename_in(func: &mut Function, from: VReg, to: VReg, region: &[bool]) {
+    let swap = |v: &mut Val| {
+        if *v == Val::Reg(from) {
+            *v = Val::Reg(to);
+        }
     };
-    Some((test, *c, *t, *f))
+    let mut subst = std::collections::HashMap::new();
+    subst.insert(from, Val::Reg(to));
+    for (bi, block) in func.blocks.iter_mut().enumerate() {
+        for inst in &mut block.insts {
+            if let Op::Phi { incoming, .. } = &mut inst.op {
+                for (v, b) in incoming.iter_mut() {
+                    if region[b.0 as usize] {
+                        swap(v);
+                    }
+                }
+            } else if region[bi] && inst.def != Some(to) {
+                super::constfold::rewrite_op(&mut inst.op, &subst);
+            }
+        }
+        if region[bi] {
+            super::constfold::rewrite_term(&mut block.term, &subst);
+        }
+    }
 }
 
 /// Rewrite 2: jump threading through boolean phis, and through integer
 /// phis compared with a constant (`x = ok ? 1 : f(); if (x != 0)`).
+///
+/// The block may also hold other phis (`*++p == *++q && ...` carries `p`
+/// and `q` through every `&&`). Their uses must all lie below `T` or `F`;
+/// the first time a predecessor is threaded to a target that the block
+/// alone reached, the target gets a phi for each such value, which takes
+/// it from the threaded predecessors and from the block, and the uses
+/// below the target read that phi instead (SSA construction for the new
+/// join, Cytron et al., TOPLAS 1991, limited to one join point).
 fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
     let mut uses = use_counts(func);
     let cands: Vec<usize> = (1..func.blocks.len())
@@ -371,8 +458,10 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
     if cands.is_empty() {
         return false;
     }
-    let preds = predecessors(func);
-    let idom = dominators(func, &preds);
+    let mut preds = predecessors(func);
+    let mut idom = dominators(func, &preds);
+    let mut fresh = true;
+    let mut carried_budget = CARRY_MAX;
     let mut changed = false;
     // Later blocks first: threading the end of a chain makes the block
     // before it a candidate in the same round, and it is pushed next.
@@ -380,6 +469,29 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
     let mut pushed: HashSet<usize> = HashSet::new();
     while let Some(b) = work.pop() {
         let me = BlockId(b as u32);
+        let Some((test, cond, t, f, at)) = candidate(func, &uses, b) else {
+            continue;
+        };
+        // The carried phis: every phi but the tested one.
+        let carried: Vec<(VReg, Ty)> = func.blocks[b]
+            .insts
+            .iter()
+            .enumerate()
+            .filter(|(i, inst)| *i != at && matches!(inst.op, Op::Phi { .. }))
+            .filter_map(|(_, inst)| inst.def.map(|d| (d, func.vreg_types[d.0 as usize].clone())))
+            .collect();
+        let extra = !carried.is_empty();
+        if extra {
+            if carried_budget == 0 {
+                continue;
+            }
+            carried_budget -= 1;
+            if !fresh {
+                preds = predecessors(func);
+                idom = dominators(func, &preds);
+                fresh = true;
+            }
+        }
         if idom[b].is_none() {
             continue;
         }
@@ -387,86 +499,243 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
         if preds[b].iter().any(|p| dominates(&idom, me, *p)) {
             continue;
         }
-        let Some((test, cond, t, f)) = candidate(func, &uses, b) else {
-            continue;
-        };
-        let incoming = match &func.blocks[b].insts[0].op {
+        let mut sites = Vec::new();
+        if extra {
+            let regs: HashSet<VReg> = carried.iter().map(|(r, _)| *r).collect();
+            sites = use_sites(func, &regs);
+            // Every use below `T` or `F`, or a phi operand on an edge from
+            // the block into `T` or `F`.
+            let ok = sites.iter().all(|&(_, site, phi)| {
+                if site == b {
+                    return phi.is_some_and(|z| z == t.0 as usize || z == f.0 as usize);
+                }
+                dominates(&idom, t, BlockId(site as u32))
+                    || dominates(&idom, f, BlockId(site as u32))
+            });
+            if !ok {
+                continue;
+            }
+        }
+        let incoming = match &func.blocks[b].insts[at].op {
             Op::Phi { incoming, .. } => incoming.clone(),
             _ => continue,
         };
-        let t_vals = phi_values(&func.blocks[t.0 as usize], me);
-        let f_vals = phi_values(&func.blocks[f.0 as usize], me);
+        // A carried value can still end up used where no new phi reaches
+        // (below both targets, say). Rather than prove each case, the
+        // function is checked afterwards and restored if it fails.
+        let saved = extra.then(|| func.clone());
+        // Targets that already have their joins, and the carrier phis made
+        // so far: (region, carried value, carrier).
+        let mut joined: HashSet<BlockId> = HashSet::new();
+        let mut carriers: Vec<(Vec<bool>, VReg, VReg)> = Vec::new();
         let mut gone = Vec::new();
         for (v, p) in incoming {
             if p == me {
                 continue;
             }
             let pi = p.0 as usize;
+            if matches!(func.blocks[pi].term, Term::IndirectBr { .. }) {
+                continue;
+            }
+            let decided = test.decide(&v, cond);
+            let targets: Vec<BlockId> = match decided {
+                Some(yes) => vec![if yes { t } else { f }],
+                None if matches!(v, Val::Reg(_)) && func.blocks[pi].term == Term::Br(me) => {
+                    vec![t, f]
+                }
+                None => continue,
+            };
+            // Carried values used below a target need a join there.
+            let needs =
+                |joined: &HashSet<BlockId>, sites: &[(VReg, usize, Option<usize>)], x: BlockId| {
+                    extra
+                        && !joined.contains(&x)
+                        && sites.iter().any(|&(_, site, _)| {
+                            site != b && dominates(&idom, x, BlockId(site as u32))
+                        })
+                };
+            // A target that needs a join: its present predecessors must
+            // each be the block or below it, so the carried values reach
+            // them. (A join made in one target can put a use below the
+            // other; the check after the block catches what this misses.)
+            let preds_of = |func: &Function, x: BlockId| -> Vec<BlockId> {
+                (0..func.blocks.len())
+                    .filter(|&i| func.blocks[i].term.successors().contains(&x))
+                    .map(|i| BlockId(i as u32))
+                    .collect()
+            };
+            if extra
+                && targets.iter().any(|&x| {
+                    needs(&joined, &sites, x)
+                        && preds_of(func, x).iter().any(|q| {
+                            *q != me && (idom[q.0 as usize].is_none() || !dominates(&idom, me, *q))
+                        })
+                })
+            {
+                continue;
+            }
             let succs = func.blocks[pi].term.successors();
-            if let Some(yes) = test.decide(&v, cond) {
-                let to = if yes { t } else { f };
-                if matches!(func.blocks[pi].term, Term::IndirectBr { .. }) {
+            if decided.is_some() && succs.contains(&targets[0]) {
+                let to = targets[0];
+                // Already an edge: the phis must agree.
+                if needs(&joined, &sites, to) {
                     continue;
                 }
-                let vals = if to == t { &t_vals } else { &f_vals };
-                if succs.contains(&to) {
-                    // Already an edge: the phis must agree.
-                    if phi_values(&func.blocks[to.0 as usize], p) != *vals {
-                        continue;
-                    }
-                } else {
-                    add_incoming(&mut func.blocks[to.0 as usize], p, vals);
+                let vals = through(func, b, p, phi_values(&func.blocks[to.0 as usize], me));
+                if phi_values(&func.blocks[to.0 as usize], p) != vals {
+                    continue;
                 }
-                retarget(&mut func.blocks[pi].term, me, to);
-                gone.push(p);
-            } else if matches!(v, Val::Reg(_)) && func.blocks[pi].term == Term::Br(me) {
+            }
+            // Joins first, until no target has a carried use below it that
+            // its own phis do not cover.
+            for _ in 0..3 {
+                let mut made = false;
+                for &x in &targets {
+                    if needs(&joined, &sites, x) {
+                        let region: Vec<bool> = (0..func.blocks.len())
+                            .map(|z| idom[z].is_some() && dominates(&idom, x, BlockId(z as u32)))
+                            .collect();
+                        let old = preds_of(func, x);
+                        for (r, ty) in &carried {
+                            if !sites
+                                .iter()
+                                .any(|&(u, site, _)| u == *r && site != b && region[site])
+                            {
+                                continue;
+                            }
+                            let y = VReg(func.vreg_types.len() as u32);
+                            func.vreg_types.push(ty.clone());
+                            rename_in(func, *r, y, &region);
+                            // From each present predecessor, the value under
+                            // the name it has there.
+                            let incoming = old
+                                .iter()
+                                .map(|q| {
+                                    // A back edge from below the target itself
+                                    // brings the carrier round.
+                                    if region[q.0 as usize] {
+                                        return (Val::Reg(y), *q);
+                                    }
+                                    let name = carriers
+                                        .iter()
+                                        .find(|(reg, e, _)| *e == *r && reg[q.0 as usize])
+                                        .map_or(*r, |(_, _, c)| *c);
+                                    (Val::Reg(name), *q)
+                                })
+                                .collect();
+                            func.blocks[x.0 as usize].insts.insert(
+                                0,
+                                Inst {
+                                    def: Some(y),
+                                    op: Op::Phi {
+                                        ty: ty.clone(),
+                                        incoming,
+                                    },
+                                },
+                            );
+                            carriers.push((region.clone(), *r, y));
+                        }
+                        joined.insert(x);
+                        made = true;
+                        let regs: HashSet<VReg> = carried.iter().map(|(r, _)| *r).collect();
+                        sites = use_sites(func, &regs);
+                    }
+                }
+                if !made {
+                    break;
+                }
+            }
+            for &x in &targets {
+                if !succs.contains(&x) {
+                    let vals = through(func, b, p, phi_values(&func.blocks[x.0 as usize], me));
+                    add_incoming(&mut func.blocks[x.0 as usize], p, &vals);
+                }
+            }
+            fresh = false;
+            if decided.is_some() {
+                retarget(&mut func.blocks[pi].term, me, targets[0]);
+            } else {
                 let c = match test.op(&v) {
                     // The compare is copied to the end of the predecessor.
                     Some(op) => {
                         let def = VReg(func.vreg_types.len() as u32);
                         func.vreg_types.push(Ty::Int(1));
-                        uses.push(1);
                         func.blocks[pi].insts.push(Inst { def: Some(def), op });
                         Val::Reg(def)
                     }
                     None => v.clone(),
                 };
                 func.blocks[pi].term = Term::CondBr(c, t, f);
-                add_incoming(&mut func.blocks[t.0 as usize], p, &t_vals);
-                add_incoming(&mut func.blocks[f.0 as usize], p, &f_vals);
-                gone.push(p);
-                // `p` may now be a candidate itself.
-                if pi != 0
-                    && candidate(func, &uses, pi).is_some()
-                    && !keep.contains(&func.blocks[pi].name)
-                    && pushed.insert(pi)
-                {
-                    work.push(pi);
-                }
+            }
+            uses = use_counts(func);
+            gone.push(p);
+            // `p` may now be a candidate itself.
+            if decided.is_none()
+                && pi != 0
+                && candidate(func, &uses, pi).is_some()
+                && !keep.contains(&func.blocks[pi].name)
+                && pushed.insert(pi)
+            {
+                work.push(pi);
             }
         }
         if gone.is_empty() {
+            if let Some(saved) = saved {
+                *func = saved;
+            }
             continue;
         }
-        changed = true;
         let block = &mut func.blocks[b];
-        if let Op::Phi { incoming, .. } = &mut block.insts[0].op {
-            incoming.retain(|(_, p)| !gone.contains(p));
-            if incoming.is_empty() {
-                // Nothing reaches the block any more.
-                block.insts.clear();
-                block.term = Term::Unreachable;
-                for to in [t, f] {
-                    for inst in &mut func.blocks[to.0 as usize].insts {
-                        if let Op::Phi { incoming, .. } = &mut inst.op {
-                            incoming.retain(|(_, p)| *p != me);
-                        }
+        let mut dead = true;
+        for inst in &mut block.insts {
+            if let Op::Phi { incoming, .. } = &mut inst.op {
+                incoming.retain(|(_, p)| !gone.contains(p));
+                dead &= incoming.is_empty();
+            }
+        }
+        if dead {
+            // Nothing reaches the block any more.
+            block.insts.clear();
+            block.term = Term::Unreachable;
+            for to in [t, f] {
+                for inst in &mut func.blocks[to.0 as usize].insts {
+                    if let Op::Phi { incoming, .. } = &mut inst.op {
+                        incoming.retain(|(_, p)| *p != me);
                     }
                 }
             }
         }
+        if let Some(saved) = saved {
+            if super::super::verify::verify_function(func).is_err() {
+                *func = saved;
+                uses = use_counts(func);
+                fresh = false;
+                continue;
+            }
+        }
+        changed = true;
     }
     changed
+}
+
+/// `vals`, the incoming values of a target's phis on the edge from block
+/// `b`, as seen from predecessor `p` of `b`: a phi of `b` becomes its
+/// incoming value from `p`.
+fn through(func: &Function, b: usize, p: BlockId, vals: Vec<Option<Val>>) -> Vec<Option<Val>> {
+    vals.into_iter()
+        .map(|v| {
+            let v = v?;
+            let Val::Reg(r) = v else { return Some(v) };
+            let phi = func.blocks[b].insts.iter().find(|i| i.def == Some(r));
+            match phi.map(|i| &i.op) {
+                Some(Op::Phi { incoming, .. }) => incoming
+                    .iter()
+                    .find(|(_, q)| *q == p)
+                    .map(|(w, _)| w.clone()),
+                _ => Some(v),
+            }
+        })
+        .collect()
 }
 
 /// Rewrite 3: a block that holds nothing and jumps on is bypassed; its

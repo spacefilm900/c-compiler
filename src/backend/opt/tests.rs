@@ -1158,3 +1158,26 @@ fn an_integer_phi_compared_with_a_constant_is_threaded() {
     assert!(text.contains("label %good, label %call"), "{text}");
     assert!(text.contains("icmp eq i32 %r"), "{text}");
 }
+
+#[test]
+fn values_carried_through_an_and_chain_get_their_own_joins() {
+    // `do {} while (*++s == *++m && *++s == *++m && s < end)`: the join
+    // blocks carry `s` and `m` as well as the boolean. Threading them
+    // gives the targets their own phis, and the result still verifies.
+    let ir = "define ptr @f(ptr %s0, ptr %m0, ptr %end) {\nentry:\n  br label %top\n\
+         top:\n  %s = phi ptr [ %s0, %entry ], [ %s3, %latch ]\n  %m = phi ptr [ %m0, %entry ], [ %m3, %latch ]\n  \
+         %s1 = getelementptr i8, ptr %s, i64 1\n  %a = load i8, ptr %s1\n  %m1 = getelementptr i8, ptr %m, i64 1\n  \
+         %b = load i8, ptr %m1\n  %c = icmp eq i8 %a, %b\n  br i1 %c, label %rhs, label %no\n\
+         rhs:\n  %s2 = getelementptr i8, ptr %s1, i64 1\n  %d = load i8, ptr %s2\n  %m2 = getelementptr i8, ptr %m1, i64 1\n  \
+         %e = load i8, ptr %m2\n  %g = icmp eq i8 %d, %e\n  br label %join\nno:\n  br label %join\n\
+         join:\n  %p = phi i1 [ %g, %rhs ], [ false, %no ]\n  %s3 = phi ptr [ %s2, %rhs ], [ %s1, %no ]\n  \
+         %m3 = phi ptr [ %m2, %rhs ], [ %m1, %no ]\n  br i1 %p, label %latch, label %out\n\
+         latch:\n  %lt = icmp ult ptr %s3, %end\n  br i1 %lt, label %top, label %out\n\
+         out:\n  %r = phi ptr [ %s3, %join ], [ %s3, %latch ]\n  ret ptr %r\n}\n";
+    let text = after(ir, branch_only());
+    assert!(!text.contains("phi i1"), "{text}");
+    // The latch and the exit each merge the pointers themselves.
+    assert!(text.matches("phi ptr").count() >= 4, "{text}");
+    super::super::compile_with(&format!("{HEAD}{ir}"), Passes::ALL)
+        .unwrap_or_else(|e| panic!("{e}"));
+}
