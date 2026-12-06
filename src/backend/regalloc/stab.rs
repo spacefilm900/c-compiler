@@ -15,15 +15,18 @@
 //! a register holds one live value at a time, give or take the
 //! conservative ends of intervals).
 
+use super::super::bir::VReg;
 use super::super::isel::Reg;
 use super::liveness::Interval;
 use super::Alloc;
-use super::super::bir::VReg;
+
+/// An interval's start, end and index into [`Alloc::intervals`].
+type Leaf = (u32, u32, u32);
 
 /// The intervals homed in one register.
 struct Tree {
     /// Start, end and index into [`Alloc::intervals`], sorted by start.
-    leaves: Vec<(u32, u32, u32)>,
+    leaves: Vec<Leaf>,
     /// A segment tree of the largest end: node `i` has children `2i` and
     /// `2i + 1`; leaf `j` is node `size + j`.
     max_end: Vec<u32>,
@@ -31,7 +34,7 @@ struct Tree {
 }
 
 impl Tree {
-    fn new(mut leaves: Vec<(u32, u32, u32)>) -> Tree {
+    fn new(mut leaves: Vec<Leaf>) -> Tree {
         leaves.sort_unstable();
         let size = leaves.len().next_power_of_two().max(1);
         let mut max_end = vec![0u32; 2 * size];
@@ -102,7 +105,7 @@ impl Default for Tree {
 
 impl HomeIndex {
     pub fn new(a: &Alloc) -> HomeIndex {
-        let mut lists: Vec<(Reg, Vec<(u32, u32, u32)>)> = Vec::new();
+        let mut lists: Vec<(Reg, Vec<Leaf>)> = Vec::new();
         for (i, iv) in a.intervals.iter().enumerate() {
             let Some(r) = a.home(iv.reg) else { continue };
             let leaf = (iv.start, iv.end, i as u32);
@@ -175,7 +178,7 @@ impl HomeIndex {
 mod tests {
     use super::*;
 
-    fn brute(leaves: &[(u32, u32, u32)], last_start: u32, first_end: u32) -> Vec<usize> {
+    fn brute(leaves: &[Leaf], last_start: u32, first_end: u32) -> Vec<usize> {
         let mut v: Vec<usize> = leaves
             .iter()
             .filter(|l| l.0 <= last_start && l.1 >= first_end)
@@ -194,7 +197,7 @@ mod tests {
             x >> 8
         };
         for n in [0usize, 1, 2, 3, 7, 8, 9, 100, 257] {
-            let leaves: Vec<(u32, u32, u32)> = (0..n)
+            let leaves: Vec<Leaf> = (0..n)
                 .map(|i| {
                     let s = next() % 500;
                     (s, s + next() % 60, i as u32)
@@ -205,7 +208,11 @@ mod tests {
                 let mut got = Vec::new();
                 tree.query(pos.saturating_sub(1), pos, &mut got);
                 got.sort_unstable();
-                assert_eq!(got, brute(&leaves, pos.saturating_sub(1), pos), "n={n} pos={pos}");
+                assert_eq!(
+                    got,
+                    brute(&leaves, pos.saturating_sub(1), pos),
+                    "n={n} pos={pos}"
+                );
             }
         }
     }

@@ -342,7 +342,7 @@ impl Gen<'_> {
         // so a value defined after the base dies may share its register.
         // Refuse the fold if any definition between the pointer and its
         // last use writes a register the operand reads.
-        if addr.needs_live_reg() && self.operand_reg_redefined(def, &addr, &uses) {
+        if addr.needs_live_reg() && self.operand_reg_redefined(def, &addr, uses) {
             return false;
         }
         self.folded_ptrs.insert(def, addr);

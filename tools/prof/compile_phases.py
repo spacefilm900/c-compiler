@@ -28,8 +28,8 @@ sys.path.insert(0, str(ROOT / "harness"))
 OPT_PARTS = ["opt/address-taken", "opt/mem2reg", "opt/inline", "opt/constfold", "opt/gvn",
              "opt/licm", "opt/dce", "opt/verify"]
 CODEGEN_PARTS = ["regalloc/liveness", "regalloc/hints", "regalloc/allow-sets",
-                 "regalloc/linear-scan", "regalloc/coalesce", "regalloc/split",
-                 "regalloc/call-saves", "regalloc/xmm", "regalloc/slots",
+                 "regalloc/linear-scan", "regalloc/live-sets", "regalloc/coalesce",
+                 "regalloc/split", "regalloc/call-saves", "regalloc/xmm", "regalloc/slots",
                  "regalloc/shrink-wrap", "codegen/frame-plan", "codegen/peephole"]
 
 

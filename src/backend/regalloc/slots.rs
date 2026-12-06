@@ -290,7 +290,11 @@ struct ClassRuns {
 impl ClassRuns {
     fn new(member: u32, live: &PosSet) -> ClassRuns {
         let mut c = ClassRuns {
-            runs: live.runs().iter().map(|&(lo, hi)| (lo, hi, member)).collect(),
+            runs: live
+                .runs()
+                .iter()
+                .map(|&(lo, hi)| (lo, hi, member))
+                .collect(),
             ..ClassRuns::default()
         };
         c.refresh();

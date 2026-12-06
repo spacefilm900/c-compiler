@@ -1090,7 +1090,9 @@ impl Gen<'_> {
 
     fn inst(&mut self, inst: &Inst) -> Result<(), String> {
         let def = inst.def;
-        self.thread_locals(op_uses(&inst.op))?;
+        if !self.info.thread_locals.is_empty() {
+            self.thread_locals(op_uses(&inst.op))?;
+        }
         match &inst.op {
             Op::Bin { op, ty, a, b } if ty.is_float() || matches!(ty, Ty::Vector(..)) => {
                 self.fbin(def, *op, ty, a, b)?
@@ -1517,7 +1519,9 @@ impl Gen<'_> {
         };
         if direct {
             let labels = self.labels;
-            self.thread_locals(term_and_edge_uses(self.func, here, term))?;
+            if !self.info.thread_locals.is_empty() {
+                self.thread_locals(term_and_edge_uses(self.func, here, term))?;
+            }
             moves = self.edges(here, &targets)?;
             if super::direct::uses_scratch(&self.out[mark..]) {
                 self.out.truncate(mark);
@@ -1530,7 +1534,9 @@ impl Gen<'_> {
             if fused {
                 self.evict_temps(self.pos - 1, None)?;
             }
-            self.thread_locals(term_and_edge_uses(self.func, here, term))?;
+            if !self.info.thread_locals.is_empty() {
+                self.thread_locals(term_and_edge_uses(self.func, here, term))?;
+            }
             moves = self.edges(here, &targets)?;
         }
         let mut tramps = Vec::new();

@@ -69,4 +69,6 @@ pub fn compile_with(ir: &str, passes: opt::Passes) -> Result<String, String> {
 #[cfg(test)]
 mod codegen_tests;
 #[cfg(test)]
+mod scaling_tests;
+#[cfg(test)]
 mod tests;

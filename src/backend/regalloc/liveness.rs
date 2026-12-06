@@ -569,7 +569,10 @@ impl ClobberIndex {
             }
         }
         ClobberIndex {
-            by_reg: lists.into_iter().map(|(r, v)| (r, PosIndex::new(v))).collect(),
+            by_reg: lists
+                .into_iter()
+                .map(|(r, v)| (r, PosIndex::new(v)))
+                .collect(),
         }
     }
 

@@ -536,12 +536,7 @@ impl Members {
     }
 }
 
-fn interfere(
-    a: usize,
-    b: usize,
-    live: &[PosSet],
-    exclude: &FastMap<(u32, u32), Vec<u32>>,
-) -> bool {
+fn interfere(a: usize, b: usize, live: &[PosSet], exclude: &FastMap<(u32, u32), Vec<u32>>) -> bool {
     if a >= live.len() || b >= live.len() {
         return false;
     }

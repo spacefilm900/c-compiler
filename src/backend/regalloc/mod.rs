@@ -333,7 +333,9 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     a.intervals = intervals;
     phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls));
     phase::time("regalloc/slots", || slots::share(func, &mut a, &live));
-    a.wrap = phase::time("regalloc/shrink-wrap", || wrap::shrink_wrap(func, &a, &live));
+    a.wrap = phase::time("regalloc/shrink-wrap", || {
+        wrap::shrink_wrap(func, &a, &live)
+    });
     a
 }
 
