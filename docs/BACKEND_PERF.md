@@ -1138,3 +1138,163 @@ are the fairer measure: 0.71–0.96× llvm `-O0` (was 0.69–0.95×) and
 | lua/tables.lua | 2.658 | 2.737 | 1.03 | 0.83× | 0.83× | 2.01× | 2.00× |
 | sqlite (200,000-row script) | 0.423 | 0.437 | 1.03 | 0.92× | 0.87× | 1.82× | 1.85× |
 | doom/freedoom2/demo1 | 2.743 | 2.757 | 1.01 | 0.95× | 0.96× | 1.73× | 1.73× |
+
+## M19 results (after)
+
+M19 replaces `rep movsb` and `rep stosb` on small by-value copies and
+zero stores with inline moves at own `-O1`. `-O0` assembly is
+byte-identical to M18 (`cc37c09`) on the 744 files compared. Compiler
+`74ec523`, Clang 19.1.7, 8 CPUs, 6 December 2026 (Europe/London).
+
+The 128-byte inline limit is the largest size at which `rep` itself is
+still cheap on this box (ERMS and FSRM). A 60-million-iteration
+microbenchmark of the sequences the back end emits, aligned and then
+with a 3-byte misalignment, and a follow-up with the exact-piece layout
+used in the compiler:
+
+| Bytes | copy `rep movsb` (ns) | copy inline (ns) | zero `rep stosb` (ns) | zero inline (ns) |
+|---:|---:|---:|---:|---:|
+| 1 | 2.76 | 0.27 | 2.43 | 0.26 |
+| 4 | 3.02 | 0.32 | 2.59 | 0.26 |
+| 8 | 2.61 | 0.52 | 2.37 | 0.26 |
+| 12 | 2.59 | 0.30 | 2.36 | 0.27 |
+| 16 | 2.84 | 0.56 | 2.50 | 0.28 |
+| 24 | 2.59 | 0.37 | 2.40 | 0.53 |
+| 32 | 2.95 | 0.32 | 2.39 | 0.54 |
+| 48 | 2.63 | 0.53 | 2.45 | 0.53 |
+| 64 | 2.71 | 0.56 | 2.40 | 0.52 |
+| 96 | 3.40 | 1.39 | 2.38 | 0.80 |
+| 128 | 2.61 | 1.06 | 2.38 | 1.03 |
+| 129 | 8.69 | 1.30 | 8.79 | 1.51 |
+| 160 | 8.39 | 1.38 | 8.29 | 1.31 |
+| 256 | 8.34 | 2.14 | 8.39 | 2.24 |
+
+Clang `-O2`, used only as a black-box comparison of assembly, also
+inlines `movups` copies and zeroes of a 128-byte `byval` argument and
+switches to `rep movsq` (and a `memcpy` call for the copy) at 136
+bytes.
+
+QuickJS is the program this step is for. Median of 9 interleaved
+samples, one pinned CPU. `rep` instructions in its own `-O1` assembly
+fall from 3,218 to 1. zlib and awk have no such `rep`s and do not
+change.
+
+| Workload | M18 own-O1 (s) | M19 own-O1 (s) | M19 / M18 | llvm-O0 (s) | llvm-O2 (s) | M19 / llvm-O0 | M19 / llvm-O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| QuickJS (`qjs_work.js`) | 0.985 | 0.815 | 0.83 | 0.854 | 0.229 | 0.95× | 3.56× |
+| zlib (`zbench` 3) | 2.032 | 2.049 | 1.01 | 1.273 | 0.819 | 1.61× | 2.50× |
+| awk (`awk_work.awk`) | 0.459 | 0.461 | 1.01 | 0.559 | 0.354 | 0.83× | 1.30× |
+
+The M17 profile estimated about 0.13 s of QuickJS's 1.01 s was these
+`rep`s (1.01 s to about 0.89 s). The measured drop is 0.170 s (0.985 s
+to 0.815 s), and QuickJS is now slightly faster than llvm `-O0` on this
+workload (0.95×; it was 1.17× at M17).
+
+### Compile time and `.text` size
+
+Lua compile wall, two 7-round interleaved runs, 8 jobs, start load
+about 1.7. M18 compile time does not regress: the second run is
+identical at 0.341 s, and both stay well below llvm `-O2`.
+
+| Compiler | run | own-O1 wall (s) | llvm-O2 wall (s) | own-O0 wall (s) | llvm-O0 wall (s) | own-O1 CPU (s) | llvm-O2 CPU (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| M18 (`cc37c09`) | 1 | 0.333 | 1.134 | 0.321 | 0.301 | 1.47 | 4.72 |
+| M19 (`74ec523`) | 1 | 0.356 | 1.122 | 0.323 | 0.324 | 1.54 | 4.74 |
+| M18 (`cc37c09`) | 2 | 0.341 | 1.103 | 0.320 | 0.312 | 1.49 | 4.67 |
+| M19 (`74ec523`) | 2 | 0.341 | 1.163 | 0.334 | 0.308 | 1.49 | 4.73 |
+
+The `own_big_bench` compile table (same method as M16 and M18). The M18
+column in this session started at a 1-minute load of 3.74; the M19
+column started at 1.99. In-session ratios to llvm `-O2` are the fairer
+compile-time comparison. Lua and SQLite own `-O1` `.text` is unchanged;
+DOOM is 16 bytes smaller.
+
+| Program | Measure | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 |
+|---|---|---:|---:|---:|---:|---:|
+| lua | compile wall (s) | 0.363 | 0.317 | 0.287 | 1.126 | 0.652 |
+| sqlite | compile wall (s) | 3.108 | 3.477 | 2.087 | 20.57 | 20.87 |
+| doom | compile wall (s) | 0.402 | 0.370 | 0.517 | 0.990 | 0.877 |
+| lua | compile CPU (s) | 1.391 | 1.336 | 1.555 | 4.536 | 3.663 |
+| sqlite | compile CPU (s) | 3.770 | 4.197 | 2.594 | 23.96 | 24.12 |
+| doom | compile CPU (s) | 2.276 | 2.282 | 3.279 | 6.134 | 5.419 |
+| lua | .text bytes | 1,213,448 | 265,792 | 317,760 | 196,312 | 191,265 |
+| sqlite | .text bytes | 7,239,174 | 1,750,692 | 1,886,723 | 1,461,289 | 1,467,355 |
+| doom | .text bytes | 1,231,800 | 324,014 | 348,706 | 248,854 | 247,695 |
+
+M18 in the same session (no Clang oracle; higher load at start):
+
+| Program | Measure | own-O0 | own-O1 | llvm-O0 | llvm-O2 |
+|---|---|---:|---:|---:|---:|
+| lua | compile wall (s) | 0.320 | 0.344 | 0.308 | 1.115 |
+| sqlite | compile wall (s) | 3.908 | 3.772 | 2.366 | 21.45 |
+| doom | compile wall (s) | 0.416 | 0.396 | 0.494 | 0.928 |
+| lua | compile CPU (s) | 1.380 | 1.484 | 1.649 | 4.486 |
+| sqlite | compile CPU (s) | 4.817 | 4.601 | 2.920 | 24.88 |
+| doom | compile CPU (s) | 2.473 | 2.440 | 3.183 | 6.253 |
+
+Lua own `-O1` is 0.317 s against llvm `-O2` 1.126 s (M18 this session
+0.344 s against 1.115 s; the published M18 table was 0.327 s against
+1.021 s). SQLite is 3.477 s against 20.57 s (M18 this session 3.772 s
+against 21.45 s). DOOM is 0.370 s against 0.990 s (M18 this session
+0.396 s against 0.928 s).
+
+### Run time
+
+Wall seconds, median of 5 interleaved samples. Ratios are own `-O1`
+divided by llvm `-O0` and by llvm `-O2`. These 11 workloads are not
+where the small `rep`s ran; own `-O1` against M18 in this session is
+0.91–1.03. Short Lua scripts (strings, closures) have llvm times of a
+few tens of milliseconds that move those ratios more than the own
+`-O1` times themselves.
+
+| Workload | own-O0 wall | own-O1 wall | llvm-O0 wall | llvm-O2 wall | clang-O2 wall | own-O1 / llvm-O0 | own-O1 / llvm-O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 32.01 | 1.533 | 2.211 | 0.819 | 0.912 | 0.69× | 1.87× |
+| lua/closures.lua | 1.596 | 0.156 | 0.226 | 0.112 | 0.157 | 0.69× | 1.40× |
+| lua/coroutines.lua | 1.422 | 0.116 | 0.127 | 0.071 | 0.069 | 0.92× | 1.63× |
+| lua/format.lua | 0.763 | 0.112 | 0.126 | 0.087 | 0.088 | 0.89× | 1.28× |
+| lua/gc.lua | 2.716 | 0.307 | 0.338 | 0.195 | 0.193 | 0.91× | 1.57× |
+| lua/math.lua | 28.23 | 1.480 | 2.085 | 0.828 | 0.898 | 0.71× | 1.79× |
+| lua/objects.lua | 4.491 | 0.309 | 0.391 | 0.172 | 0.167 | 0.79× | 1.79× |
+| lua/strings.lua | 0.662 | 0.069 | 0.078 | 0.051 | 0.042 | 0.89× | 1.35× |
+| lua/tables.lua | 54.20 | 2.707 | 3.302 | 1.354 | 1.393 | 0.82× | 2.00× |
+| sqlite (200,000-row script) | 5.370 | 0.431 | 0.464 | 0.247 | 0.236 | 0.93× | 1.75× |
+| doom/freedoom2/demo1 | 43.71 | 2.778 | 2.905 | 1.614 | 1.694 | 0.96× | 1.72× |
+
+CPU seconds (median):
+
+| Workload | own-O0 CPU | own-O1 CPU | llvm-O0 CPU | llvm-O2 CPU | clang-O2 CPU |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 32.00 | 1.531 | 2.210 | 0.812 | 0.911 |
+| lua/closures.lua | 1.596 | 0.156 | 0.225 | 0.111 | 0.156 |
+| lua/coroutines.lua | 1.422 | 0.116 | 0.127 | 0.071 | 0.068 |
+| lua/format.lua | 0.763 | 0.112 | 0.126 | 0.087 | 0.088 |
+| lua/gc.lua | 2.715 | 0.306 | 0.337 | 0.195 | 0.192 |
+| lua/math.lua | 28.21 | 1.480 | 2.085 | 0.827 | 0.897 |
+| lua/objects.lua | 4.489 | 0.309 | 0.390 | 0.172 | 0.167 |
+| lua/strings.lua | 0.661 | 0.069 | 0.078 | 0.051 | 0.042 |
+| lua/tables.lua | 54.19 | 2.706 | 3.301 | 1.353 | 1.393 |
+| sqlite (200,000-row script) | 5.355 | 0.418 | 0.450 | 0.235 | 0.219 |
+| doom/freedoom2/demo1 | 43.70 | 2.778 | 2.904 | 1.613 | 1.693 |
+
+## M18 and M19
+
+own `-O1` wall time in M18 and M19 in this session, and its ratios to
+llvm `-O0` and llvm `-O2`. The 11 workloads here are unchanged within
+session noise (M19/M18 = 0.91–1.03). In-session ratios to llvm are
+0.69–0.96× llvm `-O0` and 1.28–2.00× llvm `-O2`. The gain is on
+QuickJS, in the table above.
+
+| Workload | own-O1 M18 (s) | own-O1 M19 (s) | M19 / M18 | vs llvm-O0 M18 | vs llvm-O0 M19 | vs llvm-O2 M18 | vs llvm-O2 M19 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.572 | 1.533 | 0.97 | 0.70× | 0.69× | 1.90× | 1.87× |
+| lua/closures.lua | 0.160 | 0.156 | 0.98 | 0.82× | 0.69× | 1.27× | 1.40× |
+| lua/coroutines.lua | 0.128 | 0.116 | 0.91 | 0.93× | 0.92× | 1.70× | 1.63× |
+| lua/format.lua | 0.114 | 0.112 | 0.98 | 0.86× | 0.89× | 1.23× | 1.28× |
+| lua/gc.lua | 0.311 | 0.307 | 0.98 | 0.90× | 0.91× | 1.51× | 1.57× |
+| lua/math.lua | 1.442 | 1.480 | 1.03 | 0.71× | 0.71× | 1.76× | 1.79× |
+| lua/objects.lua | 0.304 | 0.309 | 1.02 | 0.82× | 0.79× | 1.87× | 1.79× |
+| lua/strings.lua | 0.069 | 0.069 | 1.00 | 0.90× | 0.89× | 0.99× | 1.35× |
+| lua/tables.lua | 2.734 | 2.707 | 0.99 | 0.83× | 0.82× | 1.86× | 2.00× |
+| sqlite (200,000-row script) | 0.426 | 0.431 | 1.01 | 0.91× | 0.93× | 1.80× | 1.75× |
+| doom/freedoom2/demo1 | 2.814 | 2.778 | 0.99 | 0.96× | 0.96× | 1.76× | 1.72× |

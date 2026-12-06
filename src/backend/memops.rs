@@ -21,6 +21,11 @@
 //! and `%r11` (destination). Volatile operations keep the `rep movsb`
 //! form in [`super::call`]. `-O0` still calls the library, so its
 //! assembly is unchanged.
+//!
+//! Milestone M19 uses the same pieces for the two other places that
+//! emitted `rep` for small objects: a `byval` argument copy
+//! ([`Gen::inline_byval`]) and an aggregate zero store
+//! ([`Gen::inline_zero`]), up to [`AGGREGATE_MAX`] bytes.
 
 use super::addr::Mem;
 use super::bir::*;
@@ -33,10 +38,10 @@ pub const MEMCPY_MAX: u64 = 64;
 pub const MEMMOVE_MAX: u64 = 56;
 /// Longest `byval` argument copy or aggregate zero store done inline
 /// (M19). Measured on this box (docs/BACKEND_PERF.md, "M19 results"):
-/// `rep movsb` and `rep stosb` cost 2.3 to 2.5 ns up to 128 bytes and
-/// 7.7 to 8.2 ns from 160, while the inline form costs 0.25 to 2.1 ns
-/// at those sizes, so the cut follows the point where `rep` itself gets
-/// slower and keeps a copy at 16 or fewer instructions.
+/// `rep movsb` and `rep stosb` cost 2.3 to 3.4 ns up to 128 bytes and
+/// 8.3 to 8.8 ns from 129, while the inline form costs 0.3 to 1.4 ns up
+/// to 128, so the cut follows the point where `rep` itself gets slower
+/// and keeps a copy at 16 or fewer instructions.
 pub const AGGREGATE_MAX: u64 = 128;
 
 /// The library function (`memcpy`, `memmove`, `memset`) and constant
