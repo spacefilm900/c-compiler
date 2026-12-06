@@ -18,7 +18,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Pull requests share a group so a new push cancels the previous run.
+  # Pushes to main use the commit SHA so a later documentation-only
+  # commit cannot cancel an unfinished code run (paths-ignore used to
+  # prevent that).
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -53,7 +57,7 @@ jobs:
             exit 0
           fi
           docs_only=true
-          while IFS= read -r f; do
+          while IFS= read -r -d '' f; do
             [ -z "$f" ] && continue
             case "$f" in
               LICENSE|docs|docs/*|*.md) ;;
@@ -62,7 +66,7 @@ jobs:
                 break
                 ;;
             esac
-          done < <(git diff --no-renames --name-only "$BASE_SHA" HEAD)
+          done < <(git diff --no-renames -z --name-only "$BASE_SHA" HEAD)
           echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
           echo "docs_only=${docs_only}; changed files:"
           git diff --no-renames --name-only "$BASE_SHA" HEAD
@@ -411,10 +415,18 @@ jobs:
     # continue-on-error).
     name: own back end (step 18)
     needs: changes
-    if: github.base_ref == 'own-backend' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only == 'true'
+    # always() so a failed change-detection job still reports this required
+    # check (as a failure) instead of skipping it.
+    if: always() && (needs.changes.result != 'success' || github.base_ref == 'own-backend' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      - name: Fail if change detection failed
+        if: needs.changes.result != 'success'
+        run: |
+          echo "Change detection did not succeed (result=${{ needs.changes.result }})."
+          exit 1
+
       - name: Documentation-only change
         if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.docs_only == 'true'
         run: echo "Documentation-only change; the required check reports success without running the back-end suite."
