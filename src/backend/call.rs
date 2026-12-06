@@ -785,8 +785,11 @@ impl Gen<'_> {
         }
         let pos = self.pos;
         let mut pending: Vec<(VReg, Reg, i64)> = Vec::new();
-        for iv in &self.alloc.intervals {
-            if iv.start < pos && iv.end >= pos {
+        let mut live = std::mem::take(&mut self.live_buf);
+        self.homes.live_across(&clobbered, pos, &mut live);
+        for &i in &live {
+            let iv = &self.alloc.intervals[i];
+            {
                 if let Some(r) = self.alloc.home_at(iv.reg, pos) {
                     if clobbered.contains(&r) && !self.evac.contains_key(&iv.reg) {
                         let at = self
@@ -803,6 +806,7 @@ impl Gen<'_> {
                 }
             }
         }
+        self.live_buf = live;
         let mut stored: Vec<Reg> = Vec::new();
         for (v, r, at) in pending {
             if !stored.contains(&r) && !self.evac.values().any(|&s| s == at) {

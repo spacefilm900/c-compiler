@@ -14,7 +14,7 @@
 use super::bir::*;
 use super::isel::{is_sse, move_width, suffix, width, Gen, Reg};
 use super::regalloc::TEMP;
-use super::verify::{op_uses, term_and_edge_uses};
+use super::verify::{for_each_op_use, for_each_term_and_edge_use};
 
 /// An x86-64 memory operand in AT&T syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +27,140 @@ pub(super) struct Mem {
     index: Option<(&'static str, i32)>,
     /// A local symbol addressed relatively: `sym+disp(%rip)`.
     rip: Option<String>,
+}
+
+/// Facts about pointer values that [`Gen::fold_away_ptr`] asks about for
+/// every address computation: built once per function, so a query costs
+/// the length of its answer instead of a scan of the whole function (M18;
+/// before, the scans made instruction selection quadratic in the
+/// function's size).
+#[derive(Default)]
+pub(super) struct AddrFacts {
+    /// A value with a use that is not the address of a load or store.
+    other_use: Vec<bool>,
+    /// For each value, its address uses are `use_pos[start[v]..start[v+1]]`
+    /// (positions, in block then instruction order) and `use_block` (the
+    /// blocks they are in).
+    start: Vec<u32>,
+    use_pos: Vec<u32>,
+    use_block: Vec<u32>,
+    /// The block of each value's definition, `u32::MAX` if none.
+    def_block: Vec<u32>,
+    /// Block, index and position of each value's definition by an
+    /// instruction other than a phi (`u32::MAX` block if none).
+    def_at: Vec<(u32, u32, u32)>,
+}
+
+impl AddrFacts {
+    /// `tops` is [`super::regalloc::liveness::number_positions`] of `func`.
+    pub(super) fn new(func: &Function, tops: &[u32]) -> AddrFacts {
+        let n = func.vreg_types.len();
+        let mut f = AddrFacts {
+            other_use: vec![false; n],
+            def_block: vec![u32::MAX; n],
+            def_at: vec![(u32::MAX, 0, 0); n],
+            ..AddrFacts::default()
+        };
+        // (value, position, block), in scan order.
+        let mut found: Vec<(u32, u32, u32)> = Vec::new();
+        for (b, block) in func.blocks.iter().enumerate() {
+            let mut pos = tops[b];
+            for (i, inst) in block.insts.iter().enumerate() {
+                let is_phi = matches!(inst.op, Op::Phi { .. });
+                if let Some(d) = inst.def {
+                    if let Some(slot) = f.def_block.get_mut(d.0 as usize) {
+                        *slot = b as u32;
+                    }
+                    if !is_phi {
+                        if let Some(slot) = f.def_at.get_mut(d.0 as usize) {
+                            *slot = (b as u32, i as u32, pos + 1);
+                        }
+                    }
+                }
+                if is_phi {
+                    // Phi operands are uses on the incoming edges.
+                    continue;
+                }
+                pos += 1;
+                match &inst.op {
+                    Op::Load { ptr, .. } => {
+                        if let Val::Reg(p) = ptr {
+                            found.push((p.0, pos, b as u32));
+                        }
+                    }
+                    Op::Store {
+                        ptr, val, atomic, ..
+                    } => {
+                        if let Val::Reg(w) = val {
+                            f.block_value(*w);
+                        }
+                        if let Val::Reg(p) = ptr {
+                            // atomic_store loads the pointer with the
+                            // generic load, which does not see a folded
+                            // address, so the lea must remain.
+                            if *val == Val::Reg(*p) || atomic.is_some() {
+                                f.block_value(*p);
+                            } else {
+                                found.push((p.0, pos, b as u32));
+                            }
+                        }
+                    }
+                    op => for_each_op_use(op, &mut |val| {
+                        if let Val::Reg(r) = val {
+                            f.block_value(*r);
+                        }
+                    }),
+                }
+            }
+            for_each_term_and_edge_use(func, BlockId(b as u32), &block.term, &mut |val| {
+                if let Val::Reg(r) = val {
+                    f.block_value(*r);
+                }
+            });
+        }
+        // Group by value, keeping the scan order within a value.
+        f.start = vec![0; n + 1];
+        for &(v, _, _) in &found {
+            if let Some(c) = f.start.get_mut(v as usize + 1) {
+                *c += 1;
+            }
+        }
+        for i in 0..n {
+            f.start[i + 1] += f.start[i];
+        }
+        f.use_pos = vec![0; found.len()];
+        f.use_block = vec![0; found.len()];
+        let mut next = f.start.clone();
+        for &(v, pos, b) in &found {
+            if let Some(slot) = next.get_mut(v as usize) {
+                f.use_pos[*slot as usize] = pos;
+                f.use_block[*slot as usize] = b;
+                *slot += 1;
+            }
+        }
+        f
+    }
+
+    fn block_value(&mut self, v: VReg) {
+        if let Some(flag) = self.other_use.get_mut(v.0 as usize) {
+            *flag = true;
+        }
+    }
+
+    fn range(&self, v: usize) -> std::ops::Range<usize> {
+        match (self.start.get(v), self.start.get(v + 1)) {
+            (Some(&lo), Some(&hi)) => lo as usize..hi as usize,
+            _ => 0..0,
+        }
+    }
+
+    fn address_uses(&self, v: usize) -> &[u32] {
+        &self.use_pos[self.range(v)]
+    }
+
+    fn address_blocks(&self, v: usize) -> &[u32] {
+        &self.use_block[self.range(v)]
+    }
 }
 
 impl Mem {
@@ -154,7 +288,7 @@ impl Gen<'_> {
             return true;
         }
         let mut addr = None;
-        for &pos in &uses {
+        for &pos in uses {
             let Some(mut mem) = self.folded_addr_at(base, pos) else {
                 return false;
             };
@@ -208,7 +342,7 @@ impl Gen<'_> {
         // so a value defined after the base dies may share its register.
         // Refuse the fold if any definition between the pointer and its
         // last use writes a register the operand reads.
-        if addr.needs_live_reg() && self.operand_reg_redefined(def, &addr, &uses) {
+        if addr.needs_live_reg() && self.operand_reg_redefined(def, &addr, uses) {
             return false;
         }
         self.folded_ptrs.insert(def, addr);
@@ -217,50 +351,12 @@ impl Gen<'_> {
 
     /// Positions of every load or store that uses `v` as its pointer,
     /// or `None` if `v` has some other use.
-    fn address_only_uses(&self, v: VReg) -> Option<Vec<u32>> {
-        let is_v = |val: &Val| matches!(val, Val::Reg(r) if *r == v);
-        let mut uses = Vec::new();
-        let (tops, _bottoms) = super::regalloc::liveness::number_positions(self.func);
-        for (b, block) in self.func.blocks.iter().enumerate() {
-            let mut pos = tops[b];
-            for inst in &block.insts {
-                if matches!(inst.op, Op::Phi { .. }) {
-                    continue;
-                }
-                pos += 1;
-                let as_addr = match &inst.op {
-                    Op::Load { ptr, .. } if is_v(ptr) => true,
-                    Op::Store {
-                        ptr, val, atomic, ..
-                    } if is_v(ptr) => {
-                        // atomic_store loads the pointer with the
-                        // generic load, which does not see a folded
-                        // address, so the lea must remain.
-                        if is_v(val) || atomic.is_some() {
-                            return None;
-                        }
-                        true
-                    }
-                    op => {
-                        if op_uses(op).iter().copied().any(is_v) {
-                            return None;
-                        }
-                        false
-                    }
-                };
-                if as_addr {
-                    uses.push(pos);
-                }
-            }
-            if term_and_edge_uses(self.func, BlockId(b as u32), &block.term)
-                .iter()
-                .copied()
-                .any(is_v)
-            {
-                return None;
-            }
+    fn address_only_uses(&self, v: VReg) -> Option<&[u32]> {
+        let i = v.0 as usize;
+        if self.addr.other_use.get(i).copied().unwrap_or(false) {
+            return None;
         }
-        Some(uses)
+        Some(self.addr.address_uses(i))
     }
 
     /// True if an instruction after `v`'s definition and up to its last
@@ -274,30 +370,27 @@ impl Gen<'_> {
             let n = r.name(8);
             addr.base == Some(n) || addr.index.is_some_and(|(i, _)| i == n)
         };
-        let (tops, _bottoms) = super::regalloc::liveness::number_positions(self.func);
-        for (b, block) in self.func.blocks.iter().enumerate() {
-            let mut pos = tops[b];
-            let mut after_def = false;
-            for inst in &block.insts {
-                if matches!(inst.op, Op::Phi { .. }) {
-                    continue;
-                }
-                pos += 1;
-                if inst.def == Some(v) {
-                    after_def = true;
-                    continue;
-                }
-                if !after_def || pos > last {
-                    continue;
-                }
-                if let Some(w) = inst.def {
-                    if self.alloc.home_at(w, pos).is_some_and(reads) {
-                        return true;
-                    }
-                }
+        // Only the defining block matters: the scan starts after the
+        // definition and stops at the end of that block.
+        let Some(&(block, index, def_pos)) = self.addr.def_at.get(v.0 as usize) else {
+            return false;
+        };
+        if block == u32::MAX {
+            return false;
+        }
+        let mut pos = def_pos;
+        for inst in &self.func.blocks[block as usize].insts[index as usize + 1..] {
+            if matches!(inst.op, Op::Phi { .. }) {
+                continue;
             }
-            if after_def {
-                return false;
+            pos += 1;
+            if pos > last {
+                break;
+            }
+            if let Some(w) = inst.def {
+                if self.alloc.home_at(w, pos).is_some_and(reads) {
+                    return true;
+                }
             }
         }
         false
@@ -306,25 +399,10 @@ impl Gen<'_> {
     /// True if every load or store that uses `v` as its address is in
     /// the block that defines `v`.
     fn same_block_address_uses(&self, v: VReg) -> bool {
-        let mut def_block = None;
-        let mut use_blocks = Vec::new();
-        for (b, block) in self.func.blocks.iter().enumerate() {
-            for inst in &block.insts {
-                if inst.def == Some(v) {
-                    def_block = Some(b);
-                }
-                let is_v = |val: &Val| matches!(val, Val::Reg(r) if *r == v);
-                match &inst.op {
-                    Op::Load { ptr, .. } | Op::Store { ptr, .. } if is_v(ptr) => {
-                        use_blocks.push(b);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        match def_block {
-            Some(def) => use_blocks.iter().all(|&b| b == def),
-            None => false,
+        let i = v.0 as usize;
+        match self.addr.def_block.get(i) {
+            Some(&def) if def != u32::MAX => self.addr.address_blocks(i).iter().all(|&b| b == def),
+            _ => false,
         }
     }
 
@@ -367,12 +445,7 @@ impl Gen<'_> {
     /// that is itself dead at `pos`, so the end of the interval is
     /// enough to refuse the fold.
     fn usable_home_at(&self, v: VReg, pos: u32) -> Option<Reg> {
-        if !self
-            .alloc
-            .intervals
-            .iter()
-            .any(|iv| iv.reg == v && iv.start <= pos && pos <= iv.end)
-        {
+        if !self.homes.covers(&self.alloc.intervals, v, pos) {
             return None;
         }
         let r = self.alloc.home_at(v, pos)?;
@@ -579,22 +652,7 @@ impl Gen<'_> {
             Op::ICmp { ty, .. } if *ty != Ty::Int(128) && *ty != Ty::Int(256) => {}
             _ => return false,
         }
-        self.vreg_uses(def) == 1
-    }
-
-    fn vreg_uses(&self, v: VReg) -> usize {
-        let is_v = |val: &&Val| matches!(val, Val::Reg(r) if *r == v);
-        let mut n = 0;
-        for (b, block) in self.func.blocks.iter().enumerate() {
-            for inst in &block.insts {
-                n += op_uses(&inst.op).iter().filter(|val| is_v(val)).count();
-            }
-            n += term_and_edge_uses(self.func, BlockId(b as u32), &block.term)
-                .iter()
-                .filter(|val| is_v(val))
-                .count();
-        }
-        n
+        self.uses.get(def.0 as usize) == Some(&1)
     }
 
     /// The `jcc` suffix that jumps when `cc` is false.

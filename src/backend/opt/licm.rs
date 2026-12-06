@@ -18,13 +18,14 @@
 use std::collections::{HashMap, HashSet};
 
 use super::super::bir::*;
-use super::super::verify::{dominates, dominators, op_uses, predecessors};
+use super::super::fasthash::FastSet;
+use super::super::verify::{dominates, dominators, for_each_op_use, predecessors};
 
 /// A natural loop: the header and the blocks that reach a back edge
 /// into it without passing through the header.
 struct Loop {
     header: BlockId,
-    blocks: HashSet<BlockId>,
+    blocks: FastSet<BlockId>,
 }
 
 /// Hoist must-execute loop-invariant instructions to each loop's
@@ -39,9 +40,13 @@ pub fn run(func: &mut Function) -> bool {
     // Innermost first, so a value invariant in a nest rises one
     // preheader at a time.
     loops.sort_by_key(|l| l.blocks.len());
+    // The block that defines each value, kept up to date as code moves
+    // (rebuilding it for every loop made the pass quadratic in the size
+    // of the function, M18).
+    let mut def_of = def_blocks(func);
     let mut changed = false;
     for i in 0..loops.len() {
-        if hoist_one(func, &idom, &mut loops, i) {
+        if hoist_one(func, &idom, &mut loops, i, &mut def_of) {
             changed = true;
         }
     }
@@ -50,7 +55,7 @@ pub fn run(func: &mut Function) -> bool {
 
 fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId>]) -> Vec<Loop> {
     // Union loops that share a header (several back edges into one).
-    let mut by_header: HashMap<BlockId, HashSet<BlockId>> = HashMap::new();
+    let mut by_header: HashMap<BlockId, FastSet<BlockId>> = HashMap::new();
     for (index, block) in func.blocks.iter().enumerate() {
         let src = BlockId(index as u32);
         if idom[src.0 as usize].is_none() {
@@ -59,7 +64,7 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
         for dest in block.term.successors() {
             if idom[dest.0 as usize].is_some() && dominates(idom, dest, src) {
                 let body = by_header.entry(dest).or_insert_with(|| {
-                    let mut s = HashSet::new();
+                    let mut s = FastSet::default();
                     s.insert(dest);
                     s
                 });
@@ -73,7 +78,7 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
         .collect()
 }
 
-fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut HashSet<BlockId>) {
+fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut FastSet<BlockId>) {
     if !body.insert(tail) {
         return;
     }
@@ -90,23 +95,37 @@ fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut 
     }
 }
 
-fn hoist_one(func: &mut Function, idom: &[Option<BlockId>], loops: &mut [Loop], i: usize) -> bool {
+/// The block of each value's defining instruction, `u32::MAX` for a
+/// parameter or an undefined value.
+fn def_blocks(func: &Function) -> Vec<u32> {
+    let mut def_of = vec![u32::MAX; func.vreg_types.len()];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(d) = inst.def {
+                if let Some(slot) = def_of.get_mut(d.0 as usize) {
+                    *slot = bi as u32;
+                }
+            }
+        }
+    }
+    def_of
+}
+
+fn hoist_one(
+    func: &mut Function,
+    idom: &[Option<BlockId>],
+    loops: &mut [Loop],
+    i: usize,
+    def_of: &mut Vec<u32>,
+) -> bool {
     let header = loops[i].header;
     if loops[i].blocks.len() == 1 && !has_self_loop(func, header) {
         return false;
     }
     let lp = &loops[i];
     let exiting = exiting_blocks(func, lp);
-    let mut def_of: HashMap<VReg, BlockId> = HashMap::new();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        for inst in &block.insts {
-            if let Some(d) = inst.def {
-                def_of.insert(d, BlockId(bi as u32));
-            }
-        }
-    }
     let mut hoist: Vec<(BlockId, usize)> = Vec::new();
-    let mut moving: HashSet<VReg> = HashSet::new();
+    let mut moving: FastSet<VReg> = FastSet::default();
     let mut order: Vec<BlockId> = lp.blocks.iter().copied().collect();
     // A definition dominates its uses, so the header (which dominates
     // the body) is visited first, then the other blocks.
@@ -119,7 +138,7 @@ fn hoist_one(func: &mut Function, idom: &[Option<BlockId>], loops: &mut [Loop], 
             if !movable(&inst.op) {
                 continue;
             }
-            if !operands_invariant(&inst.op, &def_of, &lp.blocks, &moving) {
+            if !operands_invariant(&inst.op, def_of, &lp.blocks, &moving) {
                 continue;
             }
             if let Some(d) = inst.def {
@@ -167,6 +186,13 @@ fn hoist_one(func: &mut Function, idom: &[Option<BlockId>], loops: &mut [Loop], 
     // alloca that an invariant GEP uses.
     let pre_block = &mut func.blocks[pre.0 as usize];
     pre_block.insts.extend(insts);
+    // What the preheader now defines (its new phis and the moved code).
+    def_of.resize(func.vreg_types.len(), u32::MAX);
+    for inst in &func.blocks[pre.0 as usize].insts {
+        if let Some(d) = inst.def {
+            def_of[d.0 as usize] = pre.0;
+        }
+    }
     true
 }
 
@@ -248,15 +274,27 @@ fn movable(op: &Op) -> bool {
 
 fn operands_invariant(
     op: &Op,
-    def_of: &HashMap<VReg, BlockId>,
-    loop_blocks: &HashSet<BlockId>,
-    moving: &HashSet<VReg>,
+    def_of: &[u32],
+    loop_blocks: &FastSet<BlockId>,
+    moving: &FastSet<VReg>,
 ) -> bool {
-    op_uses(op).into_iter().all(|v| match v {
-        Val::Reg(r) => moving.contains(r) || def_of.get(r).is_none_or(|b| !loop_blocks.contains(b)),
-        Val::Undef | Val::Poison => false,
-        _ => true,
-    })
+    let mut all = true;
+    for_each_op_use(op, &mut |v| {
+        if !all {
+            return;
+        }
+        all = match v {
+            Val::Reg(r) => {
+                moving.contains(r)
+                    || def_of
+                        .get(r.0 as usize)
+                        .is_none_or(|&b| b == u32::MAX || !loop_blocks.contains(&BlockId(b)))
+            }
+            Val::Undef | Val::Poison => false,
+            _ => true,
+        };
+    });
+    all
 }
 
 /// The unique outside predecessor if it already branches only to the

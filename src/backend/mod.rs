@@ -24,6 +24,7 @@ pub mod data;
 pub mod direct;
 pub mod edges;
 pub mod emit;
+pub mod fasthash;
 pub mod fp;
 pub mod frame;
 pub mod intrin;
@@ -67,5 +68,7 @@ pub fn compile_with(ir: &str, passes: opt::Passes) -> Result<String, String> {
 
 #[cfg(test)]
 mod codegen_tests;
+#[cfg(test)]
+mod scaling_tests;
 #[cfg(test)]
 mod tests;

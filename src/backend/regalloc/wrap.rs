@@ -24,7 +24,7 @@
 use super::super::bir::*;
 use super::super::isel::Reg;
 use super::super::verify::{dominates, dominators, predecessors};
-use super::coalesce::live_for_coalesce;
+use super::coalesce::PosSet;
 use super::liveness::number_positions;
 use super::{Alloc, POOL};
 
@@ -42,12 +42,11 @@ pub struct Wrapped {
 /// The callee-saved registers whose save leaves the prologue. A register
 /// in [`Alloc::used`] and not listed here is saved in the prologue and
 /// restored by every return, as before.
-pub fn shrink_wrap(func: &Function, a: &Alloc) -> Vec<Wrapped> {
+pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> {
     let nb = func.blocks.len();
     if a.used.is_empty() || nb < 2 {
         return Vec::new();
     }
-    let n = func.vreg_types.len();
     let pool_of = |v: usize| {
         a.home
             .get(v)
@@ -73,14 +72,28 @@ pub fn shrink_wrap(func: &Function, a: &Alloc) -> Vec<Wrapped> {
             entry[index(r)] = true;
         }
     }
-    let live = live_for_coalesce(func, n);
     for (v, places) in live.iter().enumerate() {
         let Some(r) = pool_of(v) else { continue };
         let i = index(r);
-        for &p in places {
-            match block_at.get(p as usize) {
-                Some(&b) if b != usize::MAX => touch[i][b] = true,
-                _ => entry[i] = true,
+        for &(lo, hi) in places.runs() {
+            // A block covers a stretch of positions; positions outside
+            // every block (the parameters at 0) need the register on entry.
+            let mut p = lo as usize;
+            while p <= hi as usize {
+                match block_at.get(p) {
+                    Some(&b) if b != usize::MAX => {
+                        touch[i][b] = true;
+                        p = bottom[b] as usize + 1;
+                    }
+                    Some(_) => {
+                        entry[i] = true;
+                        p += 1;
+                    }
+                    None => {
+                        entry[i] = true;
+                        break;
+                    }
+                }
             }
         }
     }
