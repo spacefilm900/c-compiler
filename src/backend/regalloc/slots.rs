@@ -171,6 +171,31 @@ pub fn share(func: &Function, a: &mut Alloc) {
                 continue;
             }
             pos += 1;
+            // An integer operation or an address computation that reads
+            // its last use of an operand may write its result into that
+            // operand's slot: instruction selection reads every operand
+            // before it stores the result (direct patterns compute in
+            // %r11 and store last; the general ones load %rax/%rcx).
+            if let Some(d) = inst.def {
+                let reads: Vec<&Val> = match &inst.op {
+                    Op::Bin {
+                        ty: Ty::Int(1 | 8 | 16 | 32 | 64),
+                        a,
+                        b,
+                        ..
+                    } => vec![a, b],
+                    Op::PtrOff { base, .. } => vec![base],
+                    Op::PtrIndex { base, .. } => vec![base],
+                    _ => Vec::new(),
+                };
+                for v in reads {
+                    if let Val::Reg(v) = v {
+                        if spilled[d.0 as usize] && spilled[v.0 as usize] && *v != d {
+                            exclude.insert(key(d.0, v.0, pos));
+                        }
+                    }
+                }
+            }
             if let (
                 Op::Cast {
                     op,

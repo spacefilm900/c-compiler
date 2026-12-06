@@ -1272,3 +1272,53 @@ fn inline_memory_copies_and_switch_tables_at_o1() {
     );
     assert!(!o0(sw).contains("jmp *%rax"), "-O0 changed");
 }
+
+#[test]
+fn stack_slot_sharing_and_shrink_wrapping_at_o1() {
+    // M16 (regalloc/slots.rs, regalloc/wrap.rs).
+    use super::{compile, compile_with, opt::Passes};
+    let o1 = |body: &str| {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let o0 = |body: &str| compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
+    // A load from one frame slot stored straight to another.
+    let slot_copies = |text: &str| {
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        lines
+            .windows(2)
+            .filter(|w| {
+                let (Some(a), Some(b)) = (w[0].strip_prefix("movq "), w[1].strip_prefix("movq "))
+                else {
+                    return false;
+                };
+                let (Some((src, r1)), Some((r2, dst))) = (a.split_once(", "), b.split_once(", "))
+                else {
+                    return false;
+                };
+                src.ends_with("(%rbp)") && dst.ends_with("(%rbp)") && r1 == r2 && src != dst
+            })
+            .count()
+    };
+    // Twelve values carried round a loop that calls a function: most
+    // live in frame slots, and each is written straight back into its
+    // phi's slot, so the loop has no slot-to-slot copies.
+    let carried = "declare i64 @g(i64)\ndefine i64 @f(i64 %n) {\nentry:\n  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]\n  %p0 = phi i64 [ 0, %entry ], [ %q0, %loop ]\n  %p1 = phi i64 [ 1, %entry ], [ %q1, %loop ]\n  %p2 = phi i64 [ 2, %entry ], [ %q2, %loop ]\n  %p3 = phi i64 [ 3, %entry ], [ %q3, %loop ]\n  %p4 = phi i64 [ 4, %entry ], [ %q4, %loop ]\n  %p5 = phi i64 [ 5, %entry ], [ %q5, %loop ]\n  %p6 = phi i64 [ 6, %entry ], [ %q6, %loop ]\n  %p7 = phi i64 [ 7, %entry ], [ %q7, %loop ]\n  %p8 = phi i64 [ 8, %entry ], [ %q8, %loop ]\n  %p9 = phi i64 [ 9, %entry ], [ %q9, %loop ]\n  %p10 = phi i64 [ 10, %entry ], [ %q10, %loop ]\n  %p11 = phi i64 [ 11, %entry ], [ %q11, %loop ]\n  %t = call i64 @g(i64 %i)\n  %q0 = add i64 %p0, %t\n  %q1 = add i64 %p1, %t\n  %q2 = add i64 %p2, %t\n  %q3 = add i64 %p3, %t\n  %q4 = add i64 %p4, %t\n  %q5 = add i64 %p5, %t\n  %q6 = add i64 %p6, %t\n  %q7 = add i64 %p7, %t\n  %q8 = add i64 %p8, %t\n  %q9 = add i64 %p9, %t\n  %q10 = add i64 %p10, %t\n  %q11 = add i64 %p11, %t\n  %i2 = add i64 %i, 1\n  %k = icmp slt i64 %i2, %n\n  br i1 %k, label %loop, label %exit\nexit:\n  %r0 = xor i64 %i2, %q0\n  %r1 = xor i64 %r0, %q1\n  %r2 = xor i64 %r1, %q2\n  %r3 = xor i64 %r2, %q3\n  %r4 = xor i64 %r3, %q4\n  %r5 = xor i64 %r4, %q5\n  %r6 = xor i64 %r5, %q6\n  %r7 = xor i64 %r6, %q7\n  %r8 = xor i64 %r7, %q8\n  %r9 = xor i64 %r8, %q9\n  %r10 = xor i64 %r9, %q10\n  %r11 = xor i64 %r10, %q11\n  ret i64 %r11\n}\n";
+    let text = o1(carried);
+    assert_eq!(slot_copies(&text), 0, "{text}");
+    assert!(slot_copies(&o0(carried)) > 0, "-O0 changed");
+
+    // Only the path that needs %rbx and %r12 saves and restores them.
+    let wrap = "declare i64 @g(i64)\ndefine i64 @w(i64 %n) {\nentry:\n  %z = icmp eq i64 %n, 0\n  br i1 %z, label %fast, label %slow\nfast:\n  ret i64 7\nslow:\n  %a = call i64 @g(i64 %n)\n  %b = call i64 @g(i64 %a)\n  %c = call i64 @g(i64 %b)\n  %s = add i64 %a, %b\n  %t = add i64 %s, %c\n  ret i64 %t\n}\n";
+    let text = o1(wrap);
+    let prologue = &text[text.find("w:\n").expect("label")..text.find(".LBB1_0:").expect("entry")];
+    assert!(!prologue.contains("%rbx"), "{text}");
+    assert!(
+        text.contains(".LBB1_1:\n\tmovq $7, %rax\n\tleave\n\tret\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(".LBB1_2:\n\tmovq %rbx, -8(%rbp)\n\tmovq %r12, -16(%rbp)\n"),
+        "{text}"
+    );
+    assert!(text.contains("movq -8(%rbp), %rbx\n"), "{text}");
+}

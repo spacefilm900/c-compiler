@@ -474,3 +474,8 @@ fn i1_values_at_the_edges() {
         assert_eq!(code, 3);
     }
 }
+
+#[test]
+fn m16_slots() {
+    check_units_with(&["m16_slots.c"], "gnu11", &[]);
+}
