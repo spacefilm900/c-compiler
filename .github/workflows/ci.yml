@@ -56,16 +56,16 @@ jobs:
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
-              LICENSE|docs|/*|*.md) ;;
+              LICENSE|docs|docs/*|*.md) ;;
               *)
                 docs_only=false
                 break
                 ;;
             esac
-          done < <(git diff --name-only "$BASE_SHA" HEAD)
+          done < <(git diff --no-renames --name-only "$BASE_SHA" HEAD)
           echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
           echo "docs_only=${docs_only}; changed files:"
-          git diff --name-only "$BASE_SHA" HEAD
+          git diff --no-renames --name-only "$BASE_SHA" HEAD
 
   check:
     name: fmt, clippy, tests, harness
