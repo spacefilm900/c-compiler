@@ -54,6 +54,7 @@ pub mod linear;
 pub mod liveness;
 pub mod slots;
 pub mod split;
+pub mod stab;
 pub mod wrap;
 
 use std::collections::HashSet;
@@ -250,13 +251,16 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
         )
     });
     let incoming = incoming_args(func);
+    let clobber_index = liveness::ClobberIndex::new(&clobbers);
+    let call_index = liveness::PosIndex::new(calls.clone());
+    let bound_index = liveness::PosIndex::new(bounds.clone());
     let hints = phase::time("regalloc/hints", || coalesce::hints(func));
     let (work, allow_of) = phase::time("regalloc/allow-sets", || {
         let work: Vec<(liveness::Interval, Vec<Reg>)> = intervals
             .iter()
             .copied()
             .map(|iv| {
-                let mut blocked = liveness::clobbered_in(iv.start, iv.end, &clobbers);
+                let mut blocked = clobber_index.in_range(iv.start, iv.end);
                 // At entry the first integer and pointer arguments already sit
                 // in ARG_REGS. A different value whose interval covers
                 // position 0 must not take one of those registers as a home,
@@ -273,13 +277,13 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                 // `%rax`/`%rcx`/`%rdx` are standing scratches, evicted around
                 // each instruction, and must not hold a value live at a
                 // block boundary (phi copies and terminators use them too).
-                let temp = if liveness::covers_boundary(iv.start, iv.end, &bounds) {
+                let temp = if bound_index.any_in(iv.start, iv.end) {
                     None
                 } else {
                     Some(TEMP.iter().copied().filter(|r| !blocked.contains(r)))
                 };
                 let mut allow = Vec::new();
-                let crossing = liveness::covers_call(iv.start, iv.end, &calls);
+                let crossing = call_index.strictly_inside(iv.start, iv.end);
                 if crossing {
                     // Prefer callee-saved for values live across a call.
                     allow.extend(POOL.iter().copied());
@@ -312,8 +316,13 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
         (work, allow_of)
     });
     let mut a = phase::time("regalloc/linear-scan", || linear::scan_in(n, work, &POOL));
+    // Where each value must keep its register, shared by the three
+    // passes that follow (each used to rebuild it).
+    let live = phase::time("regalloc/live-sets", || {
+        coalesce::live_for_coalesce(func, n)
+    });
     phase::time("regalloc/coalesce", || {
-        coalesce::coalesce(func, &mut a, &allow_of)
+        coalesce::coalesce(func, &mut a, &allow_of, &live)
     });
     phase::time("regalloc/split", || {
         split::split(&mut a, &intervals, &calls, &bounds, &allow_of)
@@ -323,8 +332,10 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     });
     a.intervals = intervals;
     phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls));
-    phase::time("regalloc/slots", || slots::share(func, &mut a));
-    a.wrap = phase::time("regalloc/shrink-wrap", || wrap::shrink_wrap(func, &a));
+    phase::time("regalloc/slots", || slots::share(func, &mut a, &live));
+    a.wrap = phase::time("regalloc/shrink-wrap", || {
+        wrap::shrink_wrap(func, &a, &live)
+    });
     a
 }
 

@@ -67,11 +67,18 @@ impl Bits {
         }
         changed
     }
+    /// The members in increasing order, skipping empty words.
     fn ones(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(w, &word)| {
-            (0..64)
-                .filter(move |bit| (word >> bit) & 1 == 1)
-                .map(move |bit| w * 64 + bit)
+            let mut rest = word;
+            std::iter::from_fn(move || {
+                if rest == 0 {
+                    return None;
+                }
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                Some(w * 64 + bit)
+            })
         })
     }
 }
@@ -228,10 +235,18 @@ pub fn intervals(func: &Function, candidate: &[bool]) -> Vec<Interval> {
         .collect();
     let mut live_in = gen.clone();
     let mut live_out = phi_out;
+    // Successors before predecessors (postorder), so each pass carries
+    // liveness back as far as the loops allow rather than one block;
+    // the fixed point does not depend on the order.
+    let order: Vec<usize> = program_order(func)
+        .iter()
+        .rev()
+        .map(|b| b.0 as usize)
+        .collect();
     let mut changed = true;
     while changed {
         changed = false;
-        for b in (0..nb).rev() {
+        for &b in &order {
             let mut out = live_out[b].clone();
             for &s in &succs[b] {
                 out.union(&live_in[s]);
@@ -501,6 +516,74 @@ fn clobbers_of(op: &Op) -> Vec<super::super::isel::Reg> {
 /// call and still live after it.
 pub fn covers_call(start: u32, end: u32, calls: &[u32]) -> bool {
     calls.iter().any(|&pos| start < pos && end > pos)
+}
+
+/// A sorted list of positions that answers "is there one in this range"
+/// by binary search, so asking for every interval of a large function
+/// costs `log` of the list, not its length (M18).
+#[derive(Default)]
+pub struct PosIndex {
+    sorted: Vec<u32>,
+}
+
+impl PosIndex {
+    pub fn new(mut positions: Vec<u32>) -> PosIndex {
+        positions.sort_unstable();
+        PosIndex { sorted: positions }
+    }
+
+    /// Whether some position `p` has `lo <= p <= hi`.
+    pub fn any_in(&self, lo: u32, hi: u32) -> bool {
+        if lo > hi {
+            return false;
+        }
+        let i = self.sorted.partition_point(|&p| p < lo);
+        self.sorted.get(i).is_some_and(|&p| p <= hi)
+    }
+
+    /// Like [`covers_call`]: some position `p` has `start < p < end`.
+    pub fn strictly_inside(&self, start: u32, end: u32) -> bool {
+        match (start.checked_add(1), end.checked_sub(1)) {
+            (Some(lo), Some(hi)) => self.any_in(lo, hi),
+            _ => false,
+        }
+    }
+}
+
+/// [`clobbered_in`] for many queries: the positions where each register
+/// is clobbered, sorted.
+#[derive(Default)]
+pub struct ClobberIndex {
+    by_reg: Vec<(super::super::isel::Reg, PosIndex)>,
+}
+
+impl ClobberIndex {
+    pub fn new(clobbers: &[(u32, Vec<super::super::isel::Reg>)]) -> ClobberIndex {
+        let mut lists: Vec<(super::super::isel::Reg, Vec<u32>)> = Vec::new();
+        for (pos, regs) in clobbers {
+            for &r in regs {
+                match lists.iter_mut().find(|(x, _)| *x == r) {
+                    Some((_, v)) => v.push(*pos),
+                    None => lists.push((r, vec![*pos])),
+                }
+            }
+        }
+        ClobberIndex {
+            by_reg: lists
+                .into_iter()
+                .map(|(r, v)| (r, PosIndex::new(v)))
+                .collect(),
+        }
+    }
+
+    /// The registers clobbered somewhere in `[start, end]`, in some order.
+    pub fn in_range(&self, start: u32, end: u32) -> Vec<super::super::isel::Reg> {
+        self.by_reg
+            .iter()
+            .filter(|(_, at)| at.any_in(start, end))
+            .map(|(r, _)| *r)
+            .collect()
+    }
 }
 
 /// The leaf homes clobbered at some position inside `[start, end]`.
