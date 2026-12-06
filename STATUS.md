@@ -202,7 +202,16 @@ The work is compile time. Instruction selection no longer rescans the whole func
 - The `own_big_bench` compile table (same method as M16, 8 jobs; this run started at a 1-minute load of 1.73 and warned): Lua own `-O1` 0.327 s against llvm `-O2` 1.021 s (was 1.335 s against 1.016 s); SQLite 3.309 s against 20.06 s (was 9.077 s against 20.03 s); DOOM 0.363 s against 0.963 s (was 0.399 s against 0.911 s). own `-O1` `.text` is the same size as M16 on all three programs.
 - Serial pass times (`tools/prof/compile_phases.py`): Lua 2.498 s to 1.456 s, of which instruction selection is 0.802 s to 0.031 s (`luaV_execute` 0.997 s to 0.058 s). SQLite 12.871 s to 4.464 s, of which instruction selection is 7.597 s to 0.209 s (`sqlite3VdbeExec` 4.326 s to 0.078 s).
 - Run time against M16 is unchanged within session noise (M18/M16 = 0.96–1.06; in-session ratios 0.71–0.96× llvm `-O0` and 1.24–2.00× llvm `-O2`, was 0.69–0.95× and 1.23–2.01×). Tables in [docs/BACKEND_PERF.md](docs/BACKEND_PERF.md).
-- The usual correctness gates are recorded in this pull request once they finish (harness 231 at own `-O0`, own `-O1` and LLVM; torture, Csmith CI and campaign, `abi_fuzz`, `constfold_fuzz`, Lua, SQLite and DOOM at own `-O1`; `-O0`/`-O1` identity against `17724b1`).
+- Harness: 231/231 at own `-O0`, own `-O1` and on the LLVM path.
+- GCC torture execute: own `-O0` 1,413 passed, 333 known, 0 unexpected; own `-O1` 1,415 passed, 331 known, 0 unexpected (1,746 executed).
+- Csmith CI (`harness/run_csmith.py`): own `-O0` and own `-O1` each 34 passed, 6 known, 0 unexpected, 40 seeds.
+- `csmith_campaign.py --backend own-O1`, 1,000 seeds, passed `--compiler` with the M18 binary (`csmith_campaign.py` does not honour `CC_UNDER_TEST`): 909 agreement, 91 `reference-crash`, and no wrong output, crash, rejection or timeout (the same as M7–M16).
+- `abi_fuzz.py --int128 --backend own --own-opt O1`: 1,000 of 1,000 seeds agree.
+- `constfold_fuzz.py --backend own`, 2,000 seeds, passed `--compiler` with the M18 binary (`constfold_fuzz.py` also ignores `CC_UNDER_TEST`): 1,266 agree, 734 discarded as invalid, none wrong.
+- Lua, SQLite and DOOM all pass at own `-O1` (Lua: three suite modes, 9/9 workloads, `luac -s` 42/42; SQLite: 10/10 scripts, database bytes included; DOOM: 39,209/39,209 frames on eight Freedoom demos).
+- `-O0` and `-O1` assembly compared with M17 (`17724b1`) on 1,400 files (1,486 compares; 86 rejected by both): no differences.
+
+The local gates pinned `CC_UNDER_TEST` to the M18 binary, not the `cc-backend` checkout's `build/hcc`, because that checkout was on another branch and its binary was stale.
 
 ## Coding standards
 
