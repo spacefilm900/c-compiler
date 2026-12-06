@@ -323,8 +323,27 @@ impl ClassRuns {
     }
 
     fn absorb(&mut self, other: ClassRuns) {
-        self.runs.extend(other.runs);
-        self.runs.sort_unstable();
+        // Both sides are already sorted by start; merge them in linear
+        // time instead of sorting the combined list after every join.
+        // `share` already absorbs the smaller occupancy into the larger,
+        // so a chain of joins is not quadratic in the sort. `refresh`
+        // still walks the merged runs once to rebuild `reach` and the
+        // coverage count, which is linear in the combined size.
+        let mut merged = Vec::with_capacity(self.runs.len() + other.runs.len());
+        let (left, right) = (&self.runs, &other.runs);
+        let (mut i, mut j) = (0, 0);
+        while i < left.len() && j < right.len() {
+            if left[i] <= right[j] {
+                merged.push(left[i]);
+                i += 1;
+            } else {
+                merged.push(right[j]);
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&left[i..]);
+        merged.extend_from_slice(&right[j..]);
+        self.runs = merged;
         self.refresh();
     }
 
