@@ -24,6 +24,7 @@ pub mod data;
 pub mod direct;
 pub mod edges;
 pub mod emit;
+pub mod fasthash;
 pub mod fp;
 pub mod frame;
 pub mod intrin;

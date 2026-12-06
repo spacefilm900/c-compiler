@@ -13,7 +13,9 @@
 //! register, or `%rax` for a returned value (the hint of Wimmer and
 //! Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use super::super::fasthash::FastMap;
 
 use super::super::bir::*;
 use super::super::isel::{Reg, ARG_REGS};
@@ -82,7 +84,7 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
         copy_pairs(func).into_iter().map(|p| (p, false)).collect();
     pairs.extend(op_pairs(func).into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
-    let mut members = Members::new(&a.home);
+    let mut members = Members::new(&a.home, &live);
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -115,7 +117,9 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
             if strict && a.home[to].is_some_and(pool) && !pool(r) {
                 return false;
             }
-            for &w in members.of(r) {
+            // Nothing a member of `r` ever covered overlaps `to`: no clash.
+            let may_clash = members.may_overlap(r, &live[to]);
+            for &w in members.of(r).iter().filter(|_| may_clash) {
                 if w == to {
                     continue;
                 }
@@ -125,7 +129,7 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>]) {
                     return false;
                 }
             }
-            members.recolor(to, a.home[to], r);
+            members.recolor(to, a.home[to], r, &live[to]);
             a.home[to] = Some(r);
             true
         };
@@ -312,8 +316,8 @@ fn used_vregs(func: &Function) -> Vec<bool> {
 /// marking the dest live at the predecessor bottom.
 ///
 /// The positions of each pair (the smaller register first) are sorted.
-fn copy_positions(func: &Function) -> HashMap<(u32, u32), Vec<u32>> {
-    let mut out: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+fn copy_positions(func: &Function) -> FastMap<(u32, u32), Vec<u32>> {
+    let mut out: FastMap<(u32, u32), Vec<u32>> = FastMap::default();
     let used = used_vregs(func);
     let (tops, _bottoms) = super::liveness::number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
@@ -419,56 +423,112 @@ impl PosSet {
 }
 
 /// Which values currently have each register as their home, so a
-/// recolouring tests only the values that could clash with it.
+/// recolouring tests only the values that could clash with it. Alongside,
+/// the positions any value that ever had the register covered (never
+/// shrunk, so a stale entry only costs a closer look): a value that
+/// overlaps none of them cannot clash.
 struct Members {
-    of: Vec<(Reg, Vec<usize>)>,
+    of: Vec<(Reg, Vec<usize>, Vec<(u32, u32)>)>,
 }
 
 impl Members {
-    fn new(home: &[Option<Reg>]) -> Members {
+    fn new(home: &[Option<Reg>], live: &[PosSet]) -> Members {
         let mut m = Members { of: Vec::new() };
         for (v, h) in home.iter().enumerate() {
             if let Some(r) = h {
-                m.slot(*r).push(v);
+                m.slot(*r).0.push(v);
+                if let Some(set) = live.get(v) {
+                    m.slot(*r).1.extend_from_slice(set.runs());
+                }
             }
+        }
+        for (_, _, cover) in &mut m.of {
+            *cover = union_runs(std::mem::take(cover));
         }
         m
     }
 
-    fn slot(&mut self, r: Reg) -> &mut Vec<usize> {
-        let i = match self.of.iter().position(|(x, _)| *x == r) {
+    fn slot(&mut self, r: Reg) -> (&mut Vec<usize>, &mut Vec<(u32, u32)>) {
+        let i = match self.of.iter().position(|(x, _, _)| *x == r) {
             Some(i) => i,
             None => {
-                self.of.push((r, Vec::new()));
+                self.of.push((r, Vec::new(), Vec::new()));
                 self.of.len() - 1
             }
         };
-        &mut self.of[i].1
+        let (_, members, cover) = &mut self.of[i];
+        (members, cover)
     }
 
     fn of(&self, r: Reg) -> &[usize] {
         self.of
             .iter()
-            .find(|(x, _)| *x == r)
-            .map_or(&[][..], |(_, v)| v.as_slice())
+            .find(|(x, _, _)| *x == r)
+            .map_or(&[][..], |(_, v, _)| v.as_slice())
     }
 
-    fn recolor(&mut self, v: usize, from: Option<Reg>, to: Reg) {
+    /// Whether `set` overlaps anything a value in `r` ever covered.
+    fn may_overlap(&self, r: Reg, set: &PosSet) -> bool {
+        let Some((_, _, cover)) = self.of.iter().find(|(x, _, _)| *x == r) else {
+            return false;
+        };
+        set.runs().iter().any(|&(lo, hi)| {
+            let i = cover.partition_point(|c| c.1 < lo);
+            cover.get(i).is_some_and(|c| c.0 <= hi)
+        })
+    }
+
+    fn recolor(&mut self, v: usize, from: Option<Reg>, to: Reg, set: &PosSet) {
         if let Some(old) = from {
-            let list = self.slot(old);
+            let list = self.slot(old).0;
             if let Some(i) = list.iter().position(|&w| w == v) {
                 list.swap_remove(i);
             }
         }
-        self.slot(to).push(v);
+        let (members, cover) = self.slot(to);
+        members.push(v);
+        *cover = merge_runs(cover, set.runs());
     }
+}
+
+/// The union of two sorted, merged run lists, in one pass.
+fn merge_runs(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let next = if j >= b.len() || (i < a.len() && a[i] <= b[j]) {
+            i += 1;
+            a[i - 1]
+        } else {
+            j += 1;
+            b[j - 1]
+        };
+        match out.last_mut() {
+            Some(last) if next.0 <= last.1.saturating_add(1) => last.1 = last.1.max(next.1),
+            _ => out.push(next),
+        }
+    }
+    out
+}
+
+/// Sort runs and merge those that overlap or touch.
+fn union_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    runs.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
+    for (lo, hi) in runs {
+        match out.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
 }
 
 fn interfere(
     a: usize,
     b: usize,
     live: &[PosSet],
-    exclude: &HashMap<(u32, u32), Vec<u32>>,
+    exclude: &FastMap<(u32, u32), Vec<u32>>,
 ) -> bool {
     if a >= live.len() || b >= live.len() {
         return false;
@@ -478,7 +538,6 @@ fn interfere(
     } else {
         (b as u32, a as u32)
     };
-    let excluded = exclude.get(&key).map_or(&[][..], |v| v.as_slice());
     let (ra, rb) = (live[a].runs(), live[b].runs());
     let (mut i, mut j) = (0, 0);
     while i < ra.len() && j < rb.len() {
@@ -488,8 +547,9 @@ fn interfere(
             // Every position of the overlap that is not excluded is a
             // clash; the excluded ones inside it are counted by search.
             let width = (last - first) as usize + 1;
-            let skipped = excluded.partition_point(|&p| p <= last)
-                - excluded.partition_point(|&p| p < first);
+            let skipped = exclude.get(&key).map_or(0, |list| {
+                list.partition_point(|&p| p <= last) - list.partition_point(|&p| p < first)
+            });
             if width > skipped {
                 return true;
             }

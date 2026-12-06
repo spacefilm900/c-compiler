@@ -30,6 +30,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::super::fasthash::FastMap;
+
 use super::super::bir::*;
 use super::super::frame::is_aggregate;
 use super::coalesce::{is_identity_cast, live_for_coalesce, PosSet};
@@ -124,7 +126,7 @@ pub fn share(func: &Function, a: &mut Alloc) {
     }
     // Decide which phis are written directly, and record the positions
     // where a value and the phi it is copied into may meet.
-    let mut exclude: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut exclude: FastMap<(u32, u32), Vec<u32>> = FastMap::default();
     let key = |x: u32, y: u32| if x < y { (x, y) } else { (y, x) };
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     let mut writes: Vec<(usize, u32)> = Vec::new();
@@ -324,7 +326,7 @@ impl ClassRuns {
 
     /// Whether some member of `self` and some member of `other` are live
     /// at the same position that the pair does not exclude.
-    fn clashes_with(&self, other: &ClassRuns, exclude: &HashMap<(u32, u32), Vec<u32>>) -> bool {
+    fn clashes_with(&self, other: &ClassRuns, exclude: &FastMap<(u32, u32), Vec<u32>>) -> bool {
         for &(lo, hi, u) in &other.runs {
             let mut j = self.reach.partition_point(|&r| r < lo);
             while let Some(&(blo, bhi, w)) = self.runs.get(j) {
