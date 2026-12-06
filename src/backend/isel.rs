@@ -289,6 +289,8 @@ pub(super) struct Gen<'a> {
     pub(super) folded_ptrs: HashMap<VReg, super::addr::Mem>,
     /// Number of uses of each value (M14, `-O1` only; empty at `-O0`).
     pub(super) uses: Vec<u32>,
+    /// Per-function answers for address folding (M18, `-O1` only).
+    pub(super) addr: super::addr::AddrFacts,
     /// Index of the current instruction in its block.
     pub(super) inst_index: usize,
     /// The next instruction was already emitted with this one (M14).
@@ -373,12 +375,15 @@ fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<Str
         block: BlockId(0),
         folded_ptrs: HashMap::new(),
         uses: Vec::new(),
+        addr: Default::default(),
         inst_index: 0,
         skip_next: false,
         volatile_open: false,
     };
+    let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
+        gen.addr = super::addr::AddrFacts::new(func, &tops);
     }
     gen.prologue()?;
     // Record folded addresses before any block is emitted. Inlining
@@ -386,7 +391,6 @@ fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<Str
     // a later block than a use of it, and emitting the use first would
     // miss the fold and also skip the lea.
     gen.prefold_ptrs();
-    let (tops, bottoms) = number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.block = BlockId(b as u32);

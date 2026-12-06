@@ -922,13 +922,9 @@ pub(super) fn use_counts(func: &Function) -> Vec<u32> {
     };
     for (b, block) in func.blocks.iter().enumerate() {
         for inst in &block.insts {
-            for val in super::verify::op_uses(&inst.op) {
-                count(val);
-            }
+            super::verify::for_each_op_use(&inst.op, &mut count);
         }
-        for val in super::verify::term_and_edge_uses(func, BlockId(b as u32), &block.term) {
-            count(val);
-        }
+        super::verify::for_each_term_and_edge_use(func, BlockId(b as u32), &block.term, &mut count);
     }
     n
 }

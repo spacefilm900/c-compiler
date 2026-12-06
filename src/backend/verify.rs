@@ -19,32 +19,98 @@ pub fn verify_module(module: &Module) -> Result<(), String> {
     Ok(())
 }
 
-/// Every register an operation reads.
-pub fn op_uses(op: &Op) -> Vec<&Val> {
+/// Call `f` on every operand an operation reads, in the order
+/// [`op_uses`] lists them. Visiting avoids the allocation that building
+/// the list costs on every instruction of a large function (M18).
+pub fn for_each_op_use<'a>(op: &'a Op, f: &mut impl FnMut(&'a Val)) {
     match op {
-        Op::Bin { a, b, .. } | Op::ICmp { a, b, .. } | Op::FCmp { a, b, .. } => vec![a, b],
-        Op::FNeg { a, .. } | Op::Cast { a, .. } => vec![a],
-        Op::Load { ptr, .. } | Op::MemZero { ptr, .. } => vec![ptr],
-        Op::Store { val, ptr, .. } => vec![val, ptr],
-        Op::Alloca { count, .. } => count.iter().map(|(_, v)| v).collect(),
-        Op::PtrOff { base, .. } => vec![base],
-        Op::PtrIndex { base, index, .. } => vec![base, index],
-        Op::Phi { incoming, .. } => incoming.iter().map(|(v, _)| v).collect(),
-        Op::Select { cond, a, b, .. } => vec![cond, a, b],
-        Op::Call { callee, args, .. } => {
-            let mut out: Vec<&Val> = args.iter().map(|(_, _, v)| v).collect();
-            if let Callee::Indirect(v) = callee {
-                out.push(v);
-            }
-            out
+        Op::Bin { a, b, .. } | Op::ICmp { a, b, .. } | Op::FCmp { a, b, .. } => {
+            f(a);
+            f(b);
         }
-        Op::ExtractValue { agg, .. } => vec![agg],
-        Op::InsertValue { agg, val, .. } => vec![agg, val],
-        Op::AtomicRmw { ptr, val, .. } => vec![ptr, val],
+        Op::FNeg { a, .. } | Op::Cast { a, .. } => f(a),
+        Op::Load { ptr, .. } | Op::MemZero { ptr, .. } => f(ptr),
+        Op::Store { val, ptr, .. } => {
+            f(val);
+            f(ptr);
+        }
+        Op::Alloca { count, .. } => {
+            if let Some((_, v)) = count {
+                f(v);
+            }
+        }
+        Op::PtrOff { base, .. } => f(base),
+        Op::PtrIndex { base, index, .. } => {
+            f(base);
+            f(index);
+        }
+        Op::Phi { incoming, .. } => incoming.iter().for_each(|(v, _)| f(v)),
+        Op::Select { cond, a, b, .. } => {
+            f(cond);
+            f(a);
+            f(b);
+        }
+        Op::Call { callee, args, .. } => {
+            args.iter().for_each(|(_, _, v)| f(v));
+            if let Callee::Indirect(v) = callee {
+                f(v);
+            }
+        }
+        Op::ExtractValue { agg, .. } => f(agg),
+        Op::InsertValue { agg, val, .. } => {
+            f(agg);
+            f(val);
+        }
+        Op::AtomicRmw { ptr, val, .. } => {
+            f(ptr);
+            f(val);
+        }
         Op::CmpXchg {
             ptr, expected, new, ..
-        } => vec![ptr, expected, new],
-        Op::Fence { .. } => Vec::new(),
+        } => {
+            f(ptr);
+            f(expected);
+            f(new);
+        }
+        Op::Fence { .. } => {}
+    }
+}
+
+/// Every register an operation reads.
+pub fn op_uses(op: &Op) -> Vec<&Val> {
+    let mut out = Vec::new();
+    for_each_op_use(op, &mut |v| out.push(v));
+    out
+}
+
+/// Call `f` on the terminator's operands, in the order [`term_uses`]
+/// lists them.
+pub fn for_each_term_use<'a>(term: &'a Term, f: &mut impl FnMut(&'a Val)) {
+    match term {
+        Term::Ret(Some((_, v))) | Term::CondBr(v, ..) => f(v),
+        Term::Switch { val, .. } => f(val),
+        Term::IndirectBr { addr, .. } => f(addr),
+        Term::Ret(None) | Term::Br(_) | Term::Unreachable => {}
+    }
+}
+
+/// Call `f` on what [`term_and_edge_uses`] lists, without building it.
+pub fn for_each_term_and_edge_use<'a>(
+    func: &'a Function,
+    here: BlockId,
+    term: &'a Term,
+    f: &mut impl FnMut(&'a Val),
+) {
+    for_each_term_use(term, f);
+    for to in term.successors() {
+        for inst in &func.blocks[to.0 as usize].insts {
+            if let Op::Phi { incoming, .. } = &inst.op {
+                incoming
+                    .iter()
+                    .filter(|(_, b)| *b == here)
+                    .for_each(|(v, _)| f(v));
+            }
+        }
     }
 }
 
