@@ -875,3 +875,46 @@ What remains against llvm `-O2` is still real: the SQLite script is
 2.42× slower and `tables.lua` is 2.18×. The profile's leftover cost is
 spilled-phi copies between frame slots, which M16 is for.
 
+
+## M16 results (after)
+
+### Executed instructions, slot-to-slot copies and saves
+
+Counted with callgrind as for M14 and M15 (`tools/prof`, the same six
+programs and workloads, own `-O1` only), against M15. "Instr." is
+billions of instructions executed in the program itself (not the C
+library, which M16 does not change). "Slot copies" is millions of
+executed copies from one frame slot to another through a register (a
+load and a store each). "Save/restore" is millions of instructions in
+prologues and epilogues, which include the callee-saved saves and
+restores.
+
+| Workload | Instr. M15 | Instr. M16 | M16 / M15 | Slot copies M15 | M16 | Save/restore M15 | M16 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| awk/mixed | 3.34 | 3.30 | 0.99 | 30.3 | 8.9 | 612 | 590 |
+| doom/freedoom2-demo1 | 39.55 | 38.78 | 0.98 | 378.2 | 0.0 | 520 | 489 |
+| lua/benchmarks | 25.21 | 25.05 | 0.99 | 60.0 | 0.0 | 1,600 | 1,497 |
+| lua/closures | 1.62 | 1.59 | 0.98 | 15.4 | 0.0 | 117 | 100 |
+| lua/coroutines | 1.29 | 1.26 | 0.97 | 14.2 | 9.0 | 234 | 215 |
+| lua/format | 0.65 | 0.63 | 0.97 | 2.8 | 0.6 | 136 | 122 |
+| lua/gc | 3.11 | 3.06 | 0.98 | 14.7 | 0.0 | 740 | 698 |
+| lua/math | 22.41 | 22.25 | 0.99 | 13.3 | 0.0 | 1,527 | 1,337 |
+| lua/objects | 4.33 | 4.25 | 0.98 | 19.6 | 0.0 | 853 | 791 |
+| lua/strings | 0.89 | 0.87 | 0.97 | 8.7 | 2.8 | 218 | 200 |
+| lua/tables | 55.82 | 52.43 | 0.94 | 21.9 | 0.0 | 14,434 | 10,975 |
+| qjs/mixed | 10.06 | 8.86 | 0.88 | 674.3 | 74.1 | 830 | 802 |
+| sqlite/bench | 7.12 | 5.45 | 0.77 | 837.5 | 8.4 | 831 | 811 |
+| zlib/deflate-inflate | 14.37 | 11.72 | 0.82 | 1,321.8 | 0.5 | 25 | 25 |
+
+Slot-to-slot copies were the profile's largest leftover after M15, and
+almost all of them were spilled phis. They are down 99% on SQLite (837
+to 8.4 million), zlib (1,322 to 0.5 million) and the DOOM demo, and 89%
+on QuickJS; SQLite now executes 23% fewer instructions, zlib 18% and
+QuickJS 12% (`sqlite3VdbeExec` alone 3.04 to 1.56 billion). The copies
+that remain are real: an incoming value still needed after the phi is
+written (for example a loop's start value that is used again after the
+loop) cannot share its slot. Shrink-wrapping cuts prologue and epilogue
+work by 3–24%; the largest gain is `tables.lua` (14.4 to 11.0 billion
+instructions), almost all of it in Lua's `index2value` (6.32 to 2.92
+billion), whose common case returns early on a path that needs no
+callee-saved register.
