@@ -1,6 +1,6 @@
 # M17 profile: own -O1 at M16 against LLVM -O0 / -O2 (6 December 2026)
 
-This is the fresh profile milestone M17 of [BACKEND_DESIGN.md](BACKEND_DESIGN.md), taken after M16 was merged. It repeats the profile that led to M14–M16 (hcc `5a024c4`, M13; its numbers are the "was" figures below), re-ranks M19–M22, and times the own back end's compile passes for M18. No compiler output changes in this milestone.
+This is the fresh profile milestone M17 of [BACKEND_DESIGN.md](BACKEND_DESIGN.md), taken after M16 was merged. It repeats the profile that led to M14–M16 (hcc `5a024c4`, M13; its numbers are the "was" figures below), times the own back end's compile passes for M18, and recommended a re-rank of the later speed steps, which the owner approved on 2026-12-06 (new M19, then M20–M23 in execution order). No compiler output changes in this milestone.
 
 - Compiler under test: `own-backend` at `65b4049` (M16 merged, plan PR #107), built fresh, `CC_UNDER_TEST` pinned to that binary. The LLVM columns are hcc's own LLVM IR compiled by Clang 19.1.7 at `-O0` / `-O2`, so only the back end differs. Programs: Lua (9 harness scripts), SQLite (`tools/own_big_bench_sqlite.sql`), DOOM (freedoom2 `demo1`), QuickJS (`tools/prof/qjs_work.js`), zlib (`tools/prof/zbench.c`) and one-true-awk (`tools/prof/awk_work.awk` over the M14 input file, 60,000 lines, sha256 `2ea01951f9fac903…`, reused so counts stay comparable).
 - Method: the box has no hardware counters, so instruction counts come from valgrind callgrind (exact, deterministic, one run per workload and variant); wall times come from `tools/own_big_bench.py` (5 interleaved runs, medians) for Lua, SQLite and DOOM and from `tools/prof/time_small.py` (5 runs, one pinned CPU, medians) for zlib, QuickJS and awk. The scripts are in `tools/prof/` (README there) and the new ones have tests (`tools/prof/test_prof_tools.py`).
@@ -10,7 +10,7 @@ This is the fresh profile milestone M17 of [BACKEND_DESIGN.md](BACKEND_DESIGN.md
 
 1. **Speed against LLVM.** Own `-O1` now executes 1.8–3.4x the instructions of LLVM `-O2` (was 3.3–8.4x) and takes 1.3–4.4x its time (was 1.6–5.7x). Against LLVM `-O0` it is faster on Lua (0.77x), SQLite (0.95x), DOOM (0.89x) and awk (0.83x), but **not on zlib (1.68x) or QuickJS (1.17x)**. The earlier statement that every benchmark beats LLVM `-O0` covers only the 11 `own_big_bench` workloads (Lua, SQLite, DOOM). zlib and QuickJS spend 0.18 and 0.11 ns per instruction against 0.09 and 0.10 for LLVM `-O0`, so instruction counts understate how far behind they are.
 2. **What is left.** The scratch-register shuffling (27–43% of instructions at M13), `switch` compare chains, constants-in-registers and small `memmove` calls are all gone. What remains, by size: stack loads and stores above LLVM `-O2`'s level (5–38% of instructions; zlib 38%, QuickJS 21%, SQLite 21%, Lua 14%), booleans and branch layout (Lua 10%, QuickJS 10%, zlib 16%, DOOM 7%), call overhead and missed inlining (SQLite 11%, QuickJS 9%, Lua 8%) and leftover register copies (6–10% in five programs).
-3. **Recommended order** (this changes the plan order, so it needs the owner's decision): **M18** first as planned, then a small new step, **R** (QuickJS spends about 13% of its time in 37 million `rep movsb`/`rep stosb` on 8–16 byte objects), then **M19**, then **M21 before M20**, then **M22**. Details and numbers are in section 6.
+3. **Approved order** (the owner accepted this re-rank on 2026-12-06; the new step is M19 and later milestones were renumbered in execution order): **M18** first as planned, then **M19** (QuickJS spends about 13% of its time in 37 million `rep movsb`/`rep stosb` on 8–16 byte objects), then **M20** (loop rotation, branch inversion and boolean chains; formerly M19, scope widened), then **M21** (hot-loop registers) before **M22** (medium inlining; formerly M20), then **M23** (leftover clean-ups; formerly M22). Details and numbers are in section 6.
 4. **Compile time (M18).** The hot spot is instruction selection, not an optimisation pass. `fold_away_ptr` (address folding, `addr.rs`) rescans the whole function and rebuilds its block numbering for every pointer-arithmetic instruction, and `icmp_feeds_condbr` rescans the whole function for every compare-and-branch, so selection is quadratic in function size. It is 48–61% of all compiler instructions on `lvm.c` and `sqlite3.c`. One function, `luaV_execute`, is 1.0 s of Lua's 1.24 s of back-end time, so it alone sets Lua's compile wall time (1.36 s against LLVM `-O2` 1.14 s in the same quiet run). Measured only; not fixed here.
 
 ## 2. Time (wall seconds)
@@ -87,36 +87,36 @@ Listings are produced by `cgmix.py annot` (kept in `backend-notes/m17/annot/`, n
 
 ## 6. Gain estimates and re-ranking
 
-Instructions each step could remove, as a percentage of own-O1's executed instructions (`tools/prof/loss_table.py --candidates`; definitions in that script):
+Instructions each step could remove, as a percentage of own-O1's executed instructions (`tools/prof/loss_table.py --candidates`; definitions in that script). Headings use the numbers approved after this profile (that script's labels M19, M20, M21, M22 are now M20, M22, M21, M23). The new M19 (small `rep`) is not a row here; it is a time cost, discussed in the list below.
 
 | Step | lua | sqlite | doom | qjs | zlib | awk |
 |---|---:|---:|---:|---:|---:|---:|
-| M19 | 10.1 | 2.4 | 7.2 | 10.4 | 16.4 | 4.9 |
-| M20 | 8.1 | 11.1 | 0.3 | 9.2 | 0.0 | 3.0 |
+| M20 (was M19) | 10.1 | 2.4 | 7.2 | 10.4 | 16.4 | 4.9 |
+| M22 (was M20) | 8.1 | 11.1 | 0.3 | 9.2 | 0.0 | 3.0 |
 | M21 | 14.1 | 20.5 | 4.7 | 21.1 | 37.6 | 7.4 |
-| M22 | 7.2 | 9.7 | 10.3 | 8.0 | 0.0 | 5.8 |
+| M23 (was M22) | 7.2 | 9.7 | 10.3 | 8.0 | 0.0 | 5.8 |
 
 Model-predicted speed-up of own-O1 time if the whole category were removed (`tools/prof/costmodel.py`, fitted on 42 measured points; **median fit error 18.6%, worst 74.5%, and zlib's measured time is 2.7 times what the model predicts**, because the model does not see dependency chains through stack slots, so treat it as the order of magnitude):
 
 | | Lua | SQLite | DOOM | QuickJS | zlib | awk |
 |---|---:|---:|---:|---:|---:|---:|
-| M19 loops, branches, boolean chains | 1.09x | 1.02x | 1.08x | 1.09x | 1.16x | 1.04x |
-| M20 inline medium functions | 1.08x | 1.11x | 1.00x | 1.09x | 1.00x | 1.03x |
+| M20 loops, branches, boolean chains | 1.09x | 1.02x | 1.08x | 1.09x | 1.16x | 1.04x |
+| M22 inline medium functions | 1.08x | 1.11x | 1.00x | 1.09x | 1.00x | 1.03x |
 | M21 hot-loop registers | 1.19x | 1.33x | 1.06x | 1.33x | 1.89x | 1.05x |
-| M22 leftover copies and constants | 1.18x | 1.24x | 1.28x | 1.18x | 1.00x | 1.12x |
+| M23 leftover copies and constants | 1.18x | 1.24x | 1.28x | 1.18x | 1.00x | 1.12x |
 
-M22's model figures are probably too high: the fit gives a register-to-register move 0.14 ns, but moves are close to free on this CPU, so I would read M22 as 1.03–1.08x.
+M23's model figures are probably too high: the fit gives a register-to-register move 0.14 ns, but moves are close to free on this CPU, so I would read M23 as 1.03–1.08x.
 
-**Recommended order, with reasons:**
+**Approved order, with reasons** (the owner accepted this re-rank on 2026-12-06):
 
 1. **M18 (Lua compile time), unchanged and first.** Cheap, independent, and every later pass adds compile time on top of it.
-2. **New step R: small `rep movsb`/`rep stosb` become inline moves** (by-value copies and zero stores up to 64 bytes, reusing `memops.rs`). QuickJS about 12% faster (1.01 s to about 0.89 s), nothing else changes. A few hours of work, low risk. I suggest doing it with M19 in one pull request or just before it.
-3. **M19 (loops, branches, boolean chains), the cheap and well-understood step.** Bigger than the plan assumed: setcc/xor/and/test chains before a branch are 8.6% of Lua's and 7.7% of QuickJS's instructions, constant-boolean branches 16% of zlib's, unrotated loops 6.7% of DOOM's (all 1.8% or less at `-O2`). Two independent parts: fuse `!(cmp)` and `setcc`-then-test into the plain `cmp; jcc`, with jump threading for branches on constants; and loop rotation. Instructions removed: Lua 10%, QuickJS 10%, zlib 16%, DOOM 7%, awk 5%, SQLite 2%.
-4. **M21 (register allocation), before M20.** It is the biggest pool (stack traffic above `-O2`: zlib 38%, SQLite 21%, QuickJS 21%, Lua 14%, DOOM 5%) and the only step that fixes the programs that are slow per instruction (zlib, QuickJS). The cause is concrete (spill choice) so a first experiment is small. If only one of M19–M22 gets done, do this one. Inlining (M20) raises register pressure, which is a second reason to improve allocation first.
-5. **M20 (inline medium functions), after M21.** Removable: SQLite 11%, QuickJS 9%, Lua 8%, awk 3%, and about 0% for zlib and DOOM. It also costs compile time and code size, so it depends on M18. One cheap part could go earlier: inline a `static` function with a single call site (QuickJS `lre_exec_backtrack` is 2.31G instructions, 26% of QuickJS; it is the only call site, so code size does not grow).
-6. **M22 (leftover clean-ups), last.** 6–10% of instructions in five programs but cheap ones in time. DOOM's loop-invariant `movabs` and global-address reloads belong to M21 once registers are available, so M22 shrinks further.
+2. **M19 (new): small `rep movsb`/`rep stosb` become inline moves** (by-value copies and zero stores up to 64 bytes, reusing `memops.rs`). QuickJS about 12% faster (1.01 s to about 0.89 s), nothing else changes. A few hours of work, low risk.
+3. **M20 (loops, branches, boolean chains; formerly M19), the cheap and well-understood step.** Bigger than the plan assumed: setcc/xor/and/test chains before a branch are 8.6% of Lua's and 7.7% of QuickJS's instructions, constant-boolean branches 16% of zlib's, unrotated loops 6.7% of DOOM's (all 1.8% or less at `-O2`). Two independent parts: fuse `!(cmp)` and `setcc`-then-test into the plain `cmp; jcc`, with jump threading for branches on constants; and loop rotation. Instructions removed: Lua 10%, QuickJS 10%, zlib 16%, DOOM 7%, awk 5%, SQLite 2%.
+4. **M21 (register allocation), before M22.** It is the biggest pool (stack traffic above `-O2`: zlib 38%, SQLite 21%, QuickJS 21%, Lua 14%, DOOM 5%) and the only step that fixes the programs that are slow per instruction (zlib, QuickJS). The cause is concrete (spill choice) so a first experiment is small. If only one of M20–M23 gets done, do this one. Inlining (M22) raises register pressure, which is a second reason to improve allocation first.
+5. **M22 (inline medium functions; formerly M20), after M21.** Removable: SQLite 11%, QuickJS 9%, Lua 8%, awk 3%, and about 0% for zlib and DOOM. It also costs compile time and code size, so it depends on M18. One cheap part could go earlier: inline a `static` function with a single call site (QuickJS `lre_exec_backtrack` is 2.31G instructions, 26% of QuickJS; it is the only call site, so code size does not grow).
+6. **M23 (leftover clean-ups; formerly M22), last.** 6–10% of instructions in five programs but cheap ones in time. DOOM's loop-invariant `movabs` and global-address reloads belong to M21 once registers are available, so M23 shrinks further.
 
-No other new candidate came out of the data above R. Anything that would help zlib/QuickJS time more than instruction count (store-to-load forwarding stalls on loop-carried slots) is covered by M21.
+No other new candidate came out of the data above M19. Anything that would help zlib/QuickJS time more than instruction count (store-to-load forwarding stalls on loop-carried slots) is covered by M21.
 
 ## 7. Compile time of own -O1, pass by pass (for M18)
 

@@ -10,7 +10,7 @@ Run from a checkout that has `tests/external` (Lua, SQLite, DOOM, QuickJS, zlib,
     python3 tools/prof/cgmix.py annot CG EXE FUNC...                       # instructions executed per line (absolute paths)
     python3 tools/prof/report.py PROGRAM; python3 tools/prof/summary.py    # tables
     python3 tools/prof/loss_table.py NEW_DIR [OLD_DIR]                     # loss categories A-H, M, new against old
-    python3 tools/prof/loss_table.py --candidates DIR                      # % of instructions M19-M22 could remove
+    python3 tools/prof/loss_table.py --candidates DIR                      # % of instructions the later speed steps could remove (script labels still use the pre-re-rank names: that M19 is now M20, M20 is M22, M21 is unchanged, M22 is M23)
     python3 tools/prof/costmodel.py                                        # fits ns per instruction class, predicts gains
     python3 tools/prof/time_small.py [repeat]                              # wall time of zlib / qjs / awk
     python3 tools/prof/compile_phases.py lua|sqlite [--runs N]             # pass-by-pass compile time of own -O1 (M17)
