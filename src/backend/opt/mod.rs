@@ -173,11 +173,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 });
                 check(func, "constant folding")?;
             }
-            if passes.branch {
-                changed |= phase::time_func("opt/branch", &fname, Column::Opt, || {
+            if passes.branch
+                && phase::time_func("opt/branch", &fname, Column::Opt, || {
                     branch::run(func, keep)
-                });
+                })
+            {
+                // Checked only when it changed something.
                 check(func, "branch simplification")?;
+                changed = true;
             }
             if passes.gvn {
                 changed |= phase::time_func("opt/gvn", &fname, Column::Opt, || gvn::run(func));

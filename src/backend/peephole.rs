@@ -116,35 +116,39 @@ fn jumps(lines: Vec<String>) -> Vec<String> {
 const ROTATE_MAX: usize = 4;
 
 /// How a block that [`rotate`] may copy ends.
-enum Tail {
+enum Tail<'a> {
     /// Only `jmp L`: jumps to the block go to `L` instead.
-    Jump(String),
-    /// A few instructions, a compare, one or two `jcc`s, then `jmp L` or a
-    /// fall-through into the block labelled `L`.
-    Test(Vec<String>, String),
+    Jump(&'a str),
+    /// Lines `start..end`: a few instructions, a compare and one or two
+    /// `jcc`s; then `jmp L` or a fall-through into the block labelled `L`.
+    Test(usize, usize, &'a str),
 }
 
 /// The block that starts at label line `at`, if [`rotate`] can use it.
-fn tail_of(lines: &[String], at: usize, labels: &HashMap<String, usize>) -> Option<Tail> {
+fn tail_of<'a>(
+    lines: &'a [String],
+    at: usize,
+    labels: &HashMap<&'a str, usize>,
+) -> Option<Tail<'a>> {
     let mut i = at + 1;
     while lines.get(i).is_some_and(|l| is_label(l)) {
         i += 1;
     }
-    let mut body = Vec::new();
+    let start = i;
     loop {
         let line = lines.get(i)?;
         if !is_instruction(line) {
             return None;
         }
         if let Some(to) = jmp(line) {
-            return body.is_empty().then(|| Tail::Jump(to.to_string()));
+            return (i == start).then_some(Tail::Jump(to));
         }
         if jcc(line).is_some() {
             break;
         }
         let t = line.trim();
         let op = t.split_whitespace().next().unwrap_or("");
-        if body.len() == ROTATE_MAX + 1
+        if i - start == ROTATE_MAX + 1
             || t.contains("%rsp")
             || op.starts_with('j')
             || matches!(
@@ -154,140 +158,160 @@ fn tail_of(lines: &[String], at: usize, labels: &HashMap<String, usize>) -> Opti
         {
             return None;
         }
-        body.push(line.clone());
         i += 1;
     }
     // The flags the jumps read must come from the copied block itself.
-    let last = body.last()?.trim();
+    if i == start {
+        return None;
+    }
+    let last = lines[i - 1].trim();
     if !["cmp", "test", "ucomis", "comis"]
         .iter()
         .any(|p| last.starts_with(p))
     {
         return None;
     }
-    let mut jumps = 0;
+    let first_jump = i;
     while lines.get(i).is_some_and(|l| jcc(l).is_some()) {
-        body.push(lines[i].clone());
-        jumps += 1;
         i += 1;
     }
-    if jumps > 2 {
+    if i - first_jump > 2 {
         return None;
     }
     let next = lines.get(i)?;
     if let Some(to) = jmp(next) {
-        return Some(Tail::Test(body, to.to_string()));
+        return Some(Tail::Test(start, i, to));
     }
     let label = next
         .strip_suffix(':')
         .filter(|l| is_label(next) && labels.contains_key(*l))?;
-    Some(Tail::Test(body, label.to_string()))
+    Some(Tail::Test(start, i, label))
 }
 
 fn is_label(line: &str) -> bool {
     line.starts_with(".L") && line.ends_with(':') && !line.contains(' ')
 }
 
-/// M20: loop rotation and jump threading on the emitted text. A `jmp` to
-/// a block of at most [`ROTATE_MAX`] instructions that ends in a compare
-/// and conditional jumps becomes a copy of that block: a loop's latch
-/// then tests the condition itself and branches back to the body, so
-/// each iteration runs one jump fewer, and [`jumps`] turns the copied
-/// `jcc L1; jmp L2; L1:` into one inverted `jcc`. A jump to a block that
-/// only jumps on goes straight to the final target. The copy is the same
-/// instructions with the same registers, run in the same state, so it
-/// computes what the original would; it holds no label, call or stack
-/// adjustment, and inline asm is never copied or rewritten.
 /// Where a jump to `to` ends up after jump-only blocks, a bounded number
 /// of hops (a cycle of them is an empty infinite loop, left alone).
-fn resolve_jump(tails: &HashMap<String, Tail>, to: &str) -> String {
-    let mut to = to.to_string();
+fn resolve_jump<'a>(tails: &HashMap<&'a str, Tail<'a>>, mut to: &'a str) -> &'a str {
     for _ in 0..8 {
-        match tails.get(&to) {
-            Some(Tail::Jump(next)) if *next != to => to = next.clone(),
+        match tails.get(to) {
+            Some(Tail::Jump(next)) if *next != to => to = next,
             _ => break,
         }
     }
     to
 }
 
+/// M20: loop rotation and jump threading on the emitted text. A `jmp` to
+/// a block of at most [`ROTATE_MAX`] instructions that ends in a compare
+/// and conditional jumps becomes a copy of that block when that saves a
+/// jump: a loop's latch then tests the condition itself and branches back
+/// to the body, so each iteration runs one jump fewer, and [`jumps`]
+/// turns the copied `jcc L1; jmp L2; L1:` into one inverted `jcc`. A jump
+/// to a block that only jumps on goes straight to the final target. The
+/// copy is the same instructions with the same registers, run in the
+/// same state, so it computes what the original would; it holds no
+/// label, call or stack adjustment, and inline asm is never copied or
+/// rewritten.
 fn rotate(lines: Vec<String>) -> Vec<String> {
-    let mut labels: HashMap<String, usize> = HashMap::new();
-    let mut in_asm = false;
-    for (i, line) in lines.iter().enumerate() {
-        match line.trim() {
-            "#APP" => in_asm = true,
-            "#NO_APP" => in_asm = false,
-            _ => {}
+    let mut edits: Vec<(usize, Vec<String>)> = Vec::new();
+    {
+        let mut labels: HashMap<&str, usize> = HashMap::new();
+        let mut in_asm = false;
+        for (i, line) in lines.iter().enumerate() {
+            match line.trim() {
+                "#APP" => in_asm = true,
+                "#NO_APP" => in_asm = false,
+                _ => {}
+            }
+            if !in_asm && is_label(line) {
+                labels.insert(&line[..line.len() - 1], i);
+            }
         }
-        if !in_asm && is_label(line) {
-            labels.insert(line[..line.len() - 1].to_string(), i);
+        let mut tails: HashMap<&str, Tail> = HashMap::new();
+        for (name, &at) in &labels {
+            if let Some(tail) = tail_of(&lines, at, &labels) {
+                tails.insert(name, tail);
+            }
+        }
+        if tails.is_empty() {
+            return lines;
+        }
+        let resolve = |to: &'_ str| -> String { resolve_jump(&tails, to).to_string() };
+        let mut in_asm = false;
+        for (i, line) in lines.iter().enumerate() {
+            match line.trim() {
+                "#APP" => in_asm = true,
+                "#NO_APP" => in_asm = false,
+                _ => {}
+            }
+            if in_asm {
+                continue;
+            }
+            let after = lines.get(i + 1).and_then(|l| l.strip_suffix(':'));
+            if let Some((cc, to)) = jcc(line) {
+                let new = resolve_jump(&tails, to);
+                if new != to {
+                    edits.push((i, vec![format!("\tj{cc} {new}")]));
+                }
+                continue;
+            }
+            let Some(to) = jmp(line) else { continue };
+            // A jump to the next label is dropped by [`jumps`]; keep it
+            // pointing there rather than at where that block jumps.
+            if after == Some(to) {
+                continue;
+            }
+            let to = resolve_jump(&tails, to);
+            let falls = after == Some(to);
+            // `jcc X; jmp L; X:` already becomes one inverted jump.
+            let absorbed = i > 0
+                && jcc(&lines[i - 1]).is_some_and(|(_, x)| Some(resolve_jump(&tails, x)) == after);
+            let mut copy = None;
+            if let (false, false, Some(Tail::Test(start, end, next))) =
+                (falls, absorbed, tails.get(to))
+            {
+                let conds: Vec<&str> = lines[*start..*end]
+                    .iter()
+                    .filter_map(|b| jcc(b).map(|(_, l)| resolve_jump(&tails, l)))
+                    .collect();
+                let gains = after.is_some_and(|a| {
+                    resolve_jump(&tails, next) == a || (conds.len() == 1 && conds[0] == a)
+                });
+                if gains {
+                    let mut body: Vec<String> = lines[*start..*end]
+                        .iter()
+                        .map(|b| match jcc(b) {
+                            Some((cc, l)) => format!("\tj{cc} {}", resolve(l)),
+                            None => b.clone(),
+                        })
+                        .collect();
+                    body.push(format!("\tjmp {}", resolve(next)));
+                    copy = Some(body);
+                }
+            }
+            match copy {
+                Some(body) => edits.push((i, body)),
+                None if to != jmp(line).unwrap_or(to) => {
+                    edits.push((i, vec![format!("\tjmp {to}")]))
+                }
+                None => {}
+            }
         }
     }
-    let mut tails: HashMap<String, Tail> = HashMap::new();
-    for (name, &at) in &labels {
-        if let Some(tail) = tail_of(&lines, at, &labels) {
-            tails.insert(name.clone(), tail);
-        }
-    }
-    if tails.is_empty() {
+    if edits.is_empty() {
         return lines;
     }
-    let resolve = |to: &str| resolve_jump(&tails, to);
-    let mut out = Vec::with_capacity(lines.len());
-    let mut in_asm = false;
-    for (i, line) in lines.iter().enumerate() {
-        match line.trim() {
-            "#APP" => in_asm = true,
-            "#NO_APP" => in_asm = false,
-            _ => {}
+    let mut out = Vec::with_capacity(lines.len() + 4 * edits.len());
+    let mut next_edit = edits.into_iter().peekable();
+    for (i, line) in lines.into_iter().enumerate() {
+        if next_edit.peek().is_some_and(|(at, _)| *at == i) {
+            out.extend(next_edit.next().expect("peeked").1);
+        } else {
+            out.push(line);
         }
-        if in_asm {
-            out.push(line.clone());
-            continue;
-        }
-        if let Some(to) = jmp(line) {
-            let to = resolve(to);
-            let falls = lines
-                .get(i + 1)
-                .is_some_and(|l| l.strip_suffix(':') == Some(&to));
-            let after = lines.get(i + 1).and_then(|l| l.strip_suffix(':'));
-            // `jcc X; jmp L; X:` already becomes one inverted jump.
-            let absorbed = out
-                .last()
-                .and_then(|l: &String| jcc(l))
-                .is_some_and(|(_, x)| Some(x) == after);
-            let gains = |body: &[String], next: &str| {
-                let conds: Vec<String> = body
-                    .iter()
-                    .filter_map(|b| jcc(b).map(|(_, l)| resolve(l)))
-                    .collect();
-                after.is_some_and(|a| resolve(next) == a || (conds.len() == 1 && conds[0] == a))
-            };
-            let copy = match tails.get(to.as_str()) {
-                Some(Tail::Test(body, next)) if !falls && !absorbed && gains(body, next) => {
-                    Some((body, next))
-                }
-                _ => None,
-            };
-            if let Some((body, next)) = copy {
-                for b in body {
-                    match jcc(b) {
-                        Some((cc, l)) => out.push(format!("\tj{cc} {}", resolve(l))),
-                        None => out.push(b.clone()),
-                    }
-                }
-                out.push(format!("\tjmp {}", resolve(next)));
-            } else {
-                out.push(format!("\tjmp {to}"));
-            }
-            continue;
-        }
-        if let Some((cc, to)) = jcc(line) {
-            out.push(format!("\tj{cc} {}", resolve(to)));
-            continue;
-        }
-        out.push(line.clone());
     }
     out
 }

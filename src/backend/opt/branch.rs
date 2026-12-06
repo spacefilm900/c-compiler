@@ -8,7 +8,7 @@
 //! condition is stored in an `int` first. Code generation fuses a compare
 //! with the branch only when the branch reads the compare directly, so
 //! each of these shapes otherwise costs a `setcc`, a constant load or an
-//! `xor` and a `test` before every such branch. Two rewrites remove them:
+//! `xor` and a `test` before every such branch. These rewrites remove them:
 //!
 //! 1. **Condition folding.** A `condbr` on `xor i1 %c, true` branches on
 //!    `%c` with its targets swapped; a `condbr` on `icmp ne (zext i1 %c), 0`
@@ -25,8 +25,19 @@
 //!    predecessor, the fused compare-and-branch then follows. A chain of
 //!    `&&` and `||` unravels from the last block back, one predecessor at
 //!    a time, into the branches a hand-written sequence of tests would
-//!    use. This is jump threading in the sense of Mueller and Whalley
-//!    (PLDI 1995), restricted to the blocks that hold nothing to copy.
+//!    use. A block holding an integer phi, its compare with a constant
+//!    and a branch on that is threaded the same way, the compare copied
+//!    into a predecessor with a computed value (`x = ok ? 1 : f();
+//!    if (!x)`). This is jump threading in the sense of Mueller and
+//!    Whalley (PLDI 1995), restricted to blocks with nothing else to copy.
+//! 3. **Negations.** A `xor i1 %c, true` that is stored rather than
+//!    branched on becomes the inverse compare when `%c` is a compare read
+//!    nowhere else (a floating predicate turns into its unordered or
+//!    ordered complement, `olt` into `uge`, so NaN keeps its answer), and
+//!    `!!x` is `x`.
+//! 4. **Empty blocks** that only jump on are bypassed, and a compare that
+//!    a branch reads from another block, or that has other uses, is
+//!    copied to the end of the branch's block so it fuses.
 //!
 //! A loop header is not threaded, so a predecessor outside a loop never
 //! gains an edge into its body and the pass makes no irreducible loop out
@@ -50,7 +61,10 @@ pub fn run(func: &mut Function, keep: &HashSet<String>) -> bool {
     // what a round exposes, and the bound keeps a pathological function
     // linear.
     for _ in 0..4 {
+        // Branches first, so a negation a branch reads swaps the targets
+        // and the compare keeps its predicate.
         let folded = fold_conditions(func);
+        let folded = fold_negations(func) || folded;
         let threaded = thread(func, keep);
         let forwarded = forward_empty(func, keep);
         if !(folded || threaded || forwarded) {
@@ -133,17 +147,28 @@ fn simpler_condition(
             if *ty == Ty::Int(1) {
                 return Some((x.clone(), swap));
             }
-            let Val::Reg(z) = x else { return None };
-            let (zb, zi) = defs[z.0 as usize]?;
-            match &func.blocks[zb].insts[zi].op {
-                Op::Cast {
-                    op: CastOp::ZExt,
-                    from: Ty::Int(1),
-                    a,
-                    ..
-                } => Some((a.clone(), swap)),
-                _ => None,
+            // Through zero- and sign-extensions, which keep a value zero
+            // or non-zero, down to an `i1`.
+            let mut x = x.clone();
+            for _ in 0..4 {
+                let Val::Reg(z) = x else { return None };
+                let (zb, zi) = defs[z.0 as usize]?;
+                match &func.blocks[zb].insts[zi].op {
+                    Op::Cast {
+                        op: CastOp::ZExt | CastOp::SExt,
+                        from,
+                        a,
+                        ..
+                    } if from.is_int() => {
+                        if *from == Ty::Int(1) {
+                            return Some((a.clone(), swap));
+                        }
+                        x = a.clone();
+                    }
+                    _ => return None,
+                }
             }
+            None
         }
         _ => None,
     }
@@ -155,7 +180,7 @@ fn fold_conditions(func: &mut Function) -> bool {
     let mut changed = false;
     for b in 0..func.blocks.len() {
         // Double negations and chains of folds: a few steps at most.
-        for _ in 0..8 {
+        for _ in 0..16 {
             let Term::CondBr(cond, then_to, else_to) = &func.blocks[b].term else {
                 break;
             };
@@ -224,30 +249,122 @@ fn retarget(term: &mut Term, from: BlockId, to: BlockId) {
     }
 }
 
+/// What a block that threading can bypass tests: a boolean phi, or an
+/// integer phi compared with a constant.
+#[derive(Clone)]
+enum Test {
+    Bool,
+    Cmp {
+        pred: &'static str,
+        ty: Ty,
+        konst: Val,
+        phi_first: bool,
+    },
+}
+
+fn is_const(v: &Val) -> bool {
+    matches!(v, Val::Int(_) | Val::Null | Val::Zero)
+}
+
+impl Test {
+    /// The compare `pred v, konst` (or `pred konst, v`).
+    fn op(&self, v: &Val) -> Option<Op> {
+        let Test::Cmp {
+            pred,
+            ty,
+            konst,
+            phi_first,
+        } = self
+        else {
+            return None;
+        };
+        let (a, b) = if *phi_first {
+            (v.clone(), konst.clone())
+        } else {
+            (konst.clone(), v.clone())
+        };
+        Some(Op::ICmp {
+            pred,
+            ty: ty.clone(),
+            a,
+            b,
+        })
+    }
+
+    /// The outcome for a constant incoming value, if it is known.
+    fn decide(&self, v: &Val, def: VReg) -> Option<bool> {
+        match self {
+            Test::Bool => match v {
+                Val::Int(c) => Some(c & 1 == 1),
+                _ => None,
+            },
+            Test::Cmp { .. } if is_const(v) => match super::constfold::fold(&self.op(v)?, def)? {
+                Val::Int(c) => Some(c & 1 == 1),
+                _ => None,
+            },
+            Test::Cmp { .. } => None,
+        }
+    }
+}
+
 /// Whether block `b` is a candidate: only `phi i1` and a `condbr` on it,
-/// the branch being the phi's only use, two distinct targets other than
-/// itself.
-fn candidate(func: &Function, uses: &[u32], b: usize) -> Option<(VReg, BlockId, BlockId)> {
+/// or an integer phi, its compare with a constant and a `condbr` on that,
+/// each value read only by the next, with two distinct targets other
+/// than the block itself. Returns the test, the branch's condition and
+/// the targets.
+fn candidate(func: &Function, uses: &[u32], b: usize) -> Option<(Test, VReg, BlockId, BlockId)> {
     let block = &func.blocks[b];
-    let [inst] = block.insts.as_slice() else {
-        return None;
-    };
-    let (Some(p), Op::Phi { ty: Ty::Int(1), .. }) = (inst.def, &inst.op) else {
-        return None;
-    };
     let Term::CondBr(Val::Reg(c), t, f) = &block.term else {
         return None;
     };
     let me = BlockId(b as u32);
-    if *c != p || uses[p.0 as usize] != 1 || t == f || *t == me || *f == me {
+    if uses[c.0 as usize] != 1 || t == f || *t == me || *f == me {
         return None;
     }
-    Some((p, *t, *f))
+    let test = match block.insts.as_slice() {
+        [phi] => {
+            let (Some(p), Op::Phi { ty: Ty::Int(1), .. }) = (phi.def, &phi.op) else {
+                return None;
+            };
+            if p != *c {
+                return None;
+            }
+            Test::Bool
+        }
+        [phi, cmp] => {
+            let (Some(p), Op::Phi { .. }) = (phi.def, &phi.op) else {
+                return None;
+            };
+            let Op::ICmp { pred, ty, a, b: k } = &cmp.op else {
+                return None;
+            };
+            if cmp.def != Some(*c)
+                || uses[p.0 as usize] != 1
+                || matches!(ty, Ty::Int(128) | Ty::Int(256))
+            {
+                return None;
+            }
+            let phi_first = *a == Val::Reg(p);
+            let konst = if phi_first { k } else { a };
+            if !is_const(konst) || (!phi_first && *k != Val::Reg(p)) {
+                return None;
+            }
+            Test::Cmp {
+                pred,
+                ty: ty.clone(),
+                konst: konst.clone(),
+                phi_first,
+            }
+        }
+        _ => return None,
+    };
+    Some((test, *c, *t, *f))
 }
 
-/// Rewrite 2: jump threading through boolean phis.
+/// Rewrite 2: jump threading through boolean phis, and through integer
+/// phis compared with a constant (`x = ok ? 1 : f(); if (x != 0)`).
 fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
-    let uses = use_counts(func);
+    let mut uses = use_counts(func);
     let cands: Vec<usize> = (1..func.blocks.len())
         .filter(|&b| candidate(func, &uses, b).is_some() && !keep.contains(&func.blocks[b].name))
         .collect();
@@ -270,8 +387,7 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
         if preds[b].iter().any(|p| dominates(&idom, me, *p)) {
             continue;
         }
-        let uses = &uses;
-        let Some((_, t, f)) = candidate(func, uses, b) else {
+        let Some((test, cond, t, f)) = candidate(func, &uses, b) else {
             continue;
         };
         let incoming = match &func.blocks[b].insts[0].op {
@@ -287,11 +403,8 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
             }
             let pi = p.0 as usize;
             let succs = func.blocks[pi].term.successors();
-            let decided = match &v {
-                Val::Int(c) => Some(if c & 1 == 1 { t } else { f }),
-                _ => None,
-            };
-            if let Some(to) = decided {
+            if let Some(yes) = test.decide(&v, cond) {
+                let to = if yes { t } else { f };
                 if matches!(func.blocks[pi].term, Term::IndirectBr { .. }) {
                     continue;
                 }
@@ -307,13 +420,24 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
                 retarget(&mut func.blocks[pi].term, me, to);
                 gone.push(p);
             } else if matches!(v, Val::Reg(_)) && func.blocks[pi].term == Term::Br(me) {
-                func.blocks[pi].term = Term::CondBr(v.clone(), t, f);
+                let c = match test.op(&v) {
+                    // The compare is copied to the end of the predecessor.
+                    Some(op) => {
+                        let def = VReg(func.vreg_types.len() as u32);
+                        func.vreg_types.push(Ty::Int(1));
+                        uses.push(1);
+                        func.blocks[pi].insts.push(Inst { def: Some(def), op });
+                        Val::Reg(def)
+                    }
+                    None => v.clone(),
+                };
+                func.blocks[pi].term = Term::CondBr(c, t, f);
                 add_incoming(&mut func.blocks[t.0 as usize], p, &t_vals);
                 add_incoming(&mut func.blocks[f.0 as usize], p, &f_vals);
                 gone.push(p);
                 // `p` may now be a candidate itself.
                 if pi != 0
-                    && candidate(func, uses, pi).is_some()
+                    && candidate(func, &uses, pi).is_some()
                     && !keep.contains(&func.blocks[pi].name)
                     && pushed.insert(pi)
                 {
@@ -387,7 +511,12 @@ fn forward_empty(func: &mut Function, keep: &HashSet<String>) -> bool {
         let mut left = Vec::new();
         for p in preds[b].clone() {
             let pi = p.0 as usize;
-            if p == me || matches!(func.blocks[pi].term, Term::IndirectBr { .. }) {
+            // An edge from a block with several successors into a block
+            // with phis is critical: its copies would need a block of
+            // their own again, with a jump, and they would no longer
+            // share the empty block's. Such a predecessor keeps it.
+            let critical = !vals.is_empty() && !matches!(func.blocks[pi].term, Term::Br(_));
+            if p == me || critical || matches!(func.blocks[pi].term, Term::IndirectBr { .. }) {
                 left.push(p);
                 continue;
             }
@@ -458,6 +587,127 @@ pub fn sink_compares(func: &mut Function) -> bool {
             }
         }
         changed = true;
+    }
+    changed
+}
+
+/// The predicate that is true exactly when `pred` is false. For a
+/// floating compare the ordered and unordered forms swap, so a NaN
+/// operand still makes exactly one of the two true.
+pub(super) fn inverse(pred: &str) -> Option<&'static str> {
+    Some(match pred {
+        "eq" => "ne",
+        "ne" => "eq",
+        "ugt" => "ule",
+        "ule" => "ugt",
+        "uge" => "ult",
+        "ult" => "uge",
+        "sgt" => "sle",
+        "sle" => "sgt",
+        "sge" => "slt",
+        "slt" => "sge",
+        "oeq" => "une",
+        "une" => "oeq",
+        "ogt" => "ule",
+        "ole" => "ugt",
+        "oge" => "ult",
+        "olt" => "uge",
+        "one" => "ueq",
+        "ueq" => "one",
+        "ord" => "uno",
+        "uno" => "ord",
+        _ => return None,
+    })
+}
+
+/// A `xor i1 %c, true` whose `%c` is a compare read nowhere else becomes
+/// the inverse compare, and `xor i1 (xor i1 %x, true), true` is `%x`
+/// (`!!x`, as `likely` and `unlikely` macros write it), so a negation
+/// costs no instruction even where the value is stored rather than
+/// branched on.
+fn fold_negations(func: &mut Function) -> bool {
+    let defs = def_sites(func);
+    let uses = use_counts(func);
+    let mut subst: std::collections::HashMap<VReg, Val> = std::collections::HashMap::new();
+    let mut changed = false;
+    for b in 0..func.blocks.len() {
+        for i in 0..func.blocks[b].insts.len() {
+            let inst = &func.blocks[b].insts[i];
+            let Op::Bin {
+                op: BinOp::Xor,
+                ty: Ty::Int(1),
+                a,
+                b: c,
+            } = &inst.op
+            else {
+                continue;
+            };
+            let other = if is_true(c) {
+                a
+            } else if is_true(a) {
+                c
+            } else {
+                continue;
+            };
+            let Val::Reg(r) = other else { continue };
+            let Some((db, di)) = defs[r.0 as usize] else {
+                continue;
+            };
+            let Some(me) = inst.def else { continue };
+            let new = match &func.blocks[db].insts[di].op {
+                Op::ICmp { pred, ty, a, b } if uses[r.0 as usize] == 1 => {
+                    inverse(pred).map(|p| Op::ICmp {
+                        pred: p,
+                        ty: ty.clone(),
+                        a: a.clone(),
+                        b: b.clone(),
+                    })
+                }
+                Op::FCmp { pred, ty, a, b } if uses[r.0 as usize] == 1 => {
+                    inverse(pred).map(|p| Op::FCmp {
+                        pred: p,
+                        ty: ty.clone(),
+                        a: a.clone(),
+                        b: b.clone(),
+                    })
+                }
+                Op::Bin {
+                    op: BinOp::Xor,
+                    ty: Ty::Int(1),
+                    a: x,
+                    b: y,
+                } => {
+                    let inner = if is_true(y) {
+                        Some(x)
+                    } else if is_true(x) {
+                        Some(y)
+                    } else {
+                        None
+                    };
+                    if let Some(v) = inner {
+                        subst.insert(me, v.clone());
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(op) = new {
+                func.blocks[b].insts[i].op = op;
+                changed = true;
+            }
+        }
+    }
+    if !subst.is_empty() {
+        changed = true;
+        for block in &mut func.blocks {
+            block
+                .insts
+                .retain(|inst| inst.def.is_none_or(|d| !subst.contains_key(&d)));
+            for inst in &mut block.insts {
+                super::constfold::rewrite_op(&mut inst.op, &subst);
+            }
+            super::constfold::rewrite_term(&mut block.term, &subst);
+        }
     }
     changed
 }

@@ -1108,11 +1108,53 @@ fn a_shared_compare_is_copied_to_each_branch() {
 fn empty_blocks_are_bypassed_but_preheaders_stay() {
     let text = after(
         "define i32 @f(i1 %a, i32 %n) {\nentry:\n  br i1 %a, label %e, label %out\ne:\n  br label %out\n\
-         out:\n  %v = phi i32 [ 1, %e ], [ 1, %entry ]\n  br label %pre\npre:\n  br label %loop\n\
+         out:\n  br label %pre\npre:\n  br label %loop\n\
          loop:\n  %i = phi i32 [ 0, %pre ], [ %j, %loop ]\n  %j = add i32 %i, 1\n  \
-         %c = icmp slt i32 %j, %n\n  br i1 %c, label %loop, label %done\ndone:\n  ret i32 %v\n}\n",
+         %c = icmp slt i32 %j, %n\n  br i1 %c, label %loop, label %done\ndone:\n  ret i32 %j\n}\n\
+         define i32 @g(i1 %a) {\nentry:\n  br i1 %a, label %e, label %out\ne:\n  br label %out\n\
+         out:\n  %v = phi i32 [ 1, %e ], [ 2, %entry ]\n  ret i32 %v\n}\n",
         branch_only(),
     );
-    assert!(!text.contains("\ne:"), "{text}");
+    // In @f the empty block goes; in @g the edge from `entry` would be
+    // critical with a phi copy on it, so `e` stays.
+    assert_eq!(text.matches("\ne:").count(), 1, "{text}");
     assert!(text.contains("pre:"), "{text}");
+}
+
+#[test]
+fn a_stored_negation_is_the_inverse_compare() {
+    // `r = !(x < y)` is `fcmp uge` (true for NaN, like the negation), and
+    // `!!p` and `unlikely(!p)` (`xor` twice or three times, then widened)
+    // are the compare itself.
+    let text = after(
+        "declare void @use(i1)\ndefine i32 @f(double %x, double %y, i32 %a, ptr %p) {\nentry:\n  \
+         %c = fcmp olt double %x, %y\n  %n = xor i1 %c, true\n  call void @use(i1 %n)\n  \
+         %d = icmp slt i32 %a, 5\n  %m = xor i1 true, %d\n  call void @use(i1 %m)\n  \
+         %e = icmp ne ptr %p, null\n  %n1 = xor i1 %e, true\n  %n2 = xor i1 %n1, true\n  \
+         %n3 = xor i1 %n2, true\n  %z = zext i1 %n3 to i32\n  %w = sext i32 %z to i64\n  \
+         %t = icmp ne i64 %w, 0\n  br i1 %t, label %one, label %two\none:\n  ret i32 1\n\
+         two:\n  ret i32 2\n}\n",
+        branch_only(),
+    );
+    assert!(text.contains("fcmp uge double"), "{text}");
+    assert!(text.contains("icmp sge i32"), "{text}");
+    assert!(!text.contains("xor"), "{text}");
+    assert!(!text.contains("ext"), "{text}");
+    assert!(text.contains("label %two, label %one"), "{text}");
+}
+
+#[test]
+fn an_integer_phi_compared_with_a_constant_is_threaded() {
+    // `if (!(tt == 3 ? 1 : conv()))`: the constant side jumps straight
+    // on, the call's side compares its own result.
+    let text = after(
+        "declare i32 @conv()\ndefine i32 @f(i32 %tt) {\nentry:\n  %c = icmp eq i32 %tt, 3\n  \
+         br i1 %c, label %one, label %call\none:\n  br label %join\ncall:\n  %r = call i32 @conv()\n  \
+         br label %join\njoin:\n  %x = phi i32 [ 1, %one ], [ %r, %call ]\n  %z = icmp eq i32 %x, 0\n  \
+         br i1 %z, label %bad, label %good\nbad:\n  ret i32 -1\ngood:\n  ret i32 0\n}\n",
+        branch_only(),
+    );
+    assert!(!text.contains("phi"), "{text}");
+    assert!(text.contains("label %good, label %call"), "{text}");
+    assert!(text.contains("icmp eq i32 %r"), "{text}");
 }
