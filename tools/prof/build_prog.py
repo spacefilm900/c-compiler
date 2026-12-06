@@ -100,8 +100,9 @@ def main() -> int:
         ll = out / "ll" / f"{stem}.ll"
         std = sp["std"]
         sh([HCC, f"-std={std}", *sp["flags"], str(src), "-o", str(ll)])
-        sh([HCC, f"-std={std}", "--backend=own", "-O1", *sp["flags"], "-S", str(src), "-o", str(out / "own-O1" / f"{stem}.s")])
-        sh([HCC, f"-std={std}", "--backend=own", "-O1", *sp["flags"], "-c", str(src), "-o", str(out / "own-O1" / f"{stem}.o")])
+        if "own-O1" in variants:
+            sh([HCC, f"-std={std}", "--backend=own", "-O1", *sp["flags"], "-S", str(src), "-o", str(out / "own-O1" / f"{stem}.s")])
+            sh([HCC, f"-std={std}", "--backend=own", "-O1", *sp["flags"], "-c", str(src), "-o", str(out / "own-O1" / f"{stem}.o")])
         for o in [x[5:] for x in variants if x.startswith("llvm-")]:
             sh([CLANG, f"-{o}", "-w", "-c", str(ll), "-o", str(out / f"llvm-{o}" / f"{stem}.o")])
             sh([CLANG, f"-{o}", "-w", "-S", str(ll), "-o", str(out / f"llvm-{o}" / f"{stem}.s")])

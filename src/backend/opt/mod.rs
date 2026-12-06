@@ -133,7 +133,10 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         if func.is_declaration() {
             continue;
         }
-        if passes.mem2reg && phase::time("opt/mem2reg", || mem2reg::run(func)) {
+        let fname = func.name.clone();
+        if passes.mem2reg
+            && phase::time_func("opt/mem2reg", &fname, Column::Opt, || mem2reg::run(func))
+        {
             check(func, "register promotion")?;
         }
     }

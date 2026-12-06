@@ -77,8 +77,14 @@ def main():
     jobs = [(w, v) for w in wls for v in a.variants]
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         futs = [pool.submit(run_one, a.program, a.build, a.out, w, v) for w, v in jobs]
+        failed = []
         for f in cf.as_completed(futs):
-            print(f.result(), flush=True)
+            res = f.result()
+            print(res, flush=True)
+            if res[2] != 0:
+                failed.append((res[0], res[1], res[2]))
+    if failed:
+        sys.exit("run_cg: failed: " + ", ".join(f"{n}/{v} rc={rc}" for n, v, rc in failed))
 
 
 if __name__ == "__main__":

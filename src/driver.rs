@@ -241,6 +241,7 @@ pub fn run(args: &[String]) -> i32 {
         Ok(compiled) => {
             let mut compiled = compiled;
             if options.time_phases && options.own_backend {
+                crate::backend::phase::reset();
                 crate::backend::phase::enable();
             }
             let start = std::time::Instant::now();

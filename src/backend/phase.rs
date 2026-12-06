@@ -2,9 +2,12 @@
 //! `--time-phases` together with `--backend=own` (M17).
 //!
 //! Every timed region is named `group/step`, for example `opt/gvn` or
-//! `regalloc/liveness`. A region can contain others: `regalloc` includes
-//! `regalloc/liveness`, so only regions that are not prefixes of each
-//! other may be added up. When timing is off (the default) [`time`] is
+//! `regalloc/liveness`. A region can contain others, and the names are
+//! not a complete guide: `regalloc` includes `regalloc/liveness`, but
+//! `codegen/function` also includes `codegen/regalloc`, `codegen/frame-plan`
+//! and `codegen/peephole` even though those names are not prefixes of
+//! each other, and `emit` includes `codegen/function`. Only regions that
+//! do not overlap may be added up. When timing is off (the default) [`time`] is
 //! one relaxed atomic load and a call, and the generated code does not
 //! depend on it in any way.
 //!
