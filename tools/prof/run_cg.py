@@ -39,13 +39,17 @@ def workloads(prog: str):
 def run_one(prog, build, out, wl, variant, extra_args=()):
     name, args, cwd, stdin = wl
     exe = {"lua": "lua", "sqlite": "sqlite3", "doom": "doom", "qjs": "qjs", "zlib": "zbench", "awk": "awk"}[prog]
-    exe_path = Path(build) / variant / exe
+    # Absolute so a relative BUILD_DIR / OUT_DIR still works when the
+    # child runs with cwd set (Lua under harness/lua, DOOM under scratch).
+    build = Path(build).resolve()
+    out = Path(out).resolve()
+    exe_path = build / variant / exe
     scratch = Path(tempfile.mkdtemp(prefix="cg-", dir="/tmp"))
     try:
         args = [a.replace("{scratch}", str(scratch)) for a in args]
         if cwd == "HOME":
             cwd = scratch
-        cgout = Path(out) / f"{name}.{variant}.cg"
+        cgout = out / f"{name}.{variant}.cg"
         cmd = [VG, "--tool=callgrind", "--dump-instr=yes", "--compress-pos=no", "--compress-strings=no",
                "--branch-sim=yes", f"--callgrind-out-file={cgout}", str(exe_path), *args]
         env = dict(os.environ, VALGRIND_LIB=VGLIB, HOME=str(scratch))
@@ -53,13 +57,18 @@ def run_one(prog, build, out, wl, variant, extra_args=()):
         r = subprocess.run(cmd, cwd=cwd, env=env, stdin=open(stdin, "rb") if stdin else subprocess.DEVNULL,
                            capture_output=True)
         dt = time.time() - t0
-        (Path(out) / f"{name}.{variant}.stdout").write_bytes(r.stdout[-4000:])
-        (Path(out) / f"{name}.{variant}.stderr").write_bytes(r.stderr[-4000:])
+        (out / f"{name}.{variant}.stdout").write_bytes(r.stdout[-4000:])
+        (out / f"{name}.{variant}.stderr").write_bytes(r.stderr[-4000:])
+        if r.returncode != 0:
+            return name, variant, r.returncode, 0, 0, dt
         m = subprocess.run([sys.executable, str(HERE / "cgmix.py"), "mix", str(cgout), str(exe_path)],
                            capture_output=True, text=True)
+        if m.returncode != 0:
+            sys.stderr.write(m.stderr)
+            return name, variant, m.returncode, 0, 0, dt
         js = json.loads(m.stdout)
         js.update(workload=name, variant=variant, rc=r.returncode, cg_seconds=dt)
-        (Path(out) / f"{name}.{variant}.json").write_text(json.dumps(js))
+        (out / f"{name}.{variant}.json").write_text(json.dumps(js))
         return name, variant, r.returncode, js["exe_ir"], js["other_ir"], dt
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -72,6 +81,8 @@ def main():
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--variants", nargs="*", default=["own-O1", "llvm-O0", "llvm-O2"])
     a = ap.parse_args()
+    a.build = str(Path(a.build).resolve())
+    a.out = str(Path(a.out).resolve())
     Path(a.out).mkdir(parents=True, exist_ok=True)
     wls = [w for w in workloads(a.program) if not a.only or w[0] in a.only]
     jobs = [(w, v) for w in wls for v in a.variants]
