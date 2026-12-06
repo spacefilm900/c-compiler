@@ -334,6 +334,7 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
             xmm_home: vec![None; func.vreg_types.len()],
             xmm_saved: Vec::new(),
             xmm_call_saves: Vec::new(),
+            ..Alloc::default()
         }
     };
     let mut gen = Gen {
@@ -392,7 +393,10 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
                 if is_aggregate(ty) {
                     return Err("a phi of an aggregate value is not supported".into());
                 }
-                if gen.alloc.home(def).is_some() || gen.alloc.xmm_home(def).is_some() {
+                if gen.alloc.home(def).is_some()
+                    || gen.alloc.xmm_home(def).is_some()
+                    || gen.alloc.is_direct_phi(def)
+                {
                     continue;
                 }
                 let from = gen.frame.phi_in[&def];

@@ -134,6 +134,11 @@ pub fn plan(
         Ty::Int(256) => 32,
         _ => 8,
     };
+    // M16: one slot per slot-sharing class, taken when its first member
+    // is placed; a direct phi has no incoming slot.
+    let class_of = |reg: VReg| alloc.and_then(|a| a.slot_class(reg));
+    let direct = |reg: VReg| alloc.is_some_and(|a| a.is_direct_phi(reg));
+    let mut class_slot: HashMap<u32, i64> = HashMap::new();
     let mut saved = Vec::new();
     for reg in alloc.map(|a| a.used.as_slice()).unwrap_or_default() {
         saved.push((*reg, take(8, 8)?));
@@ -152,7 +157,18 @@ pub fn plan(
             continue;
         }
         let size = value_size(&param.ty);
-        slot[param.reg.0 as usize] = Some(take(size, size.min(16))?);
+        let at = match class_of(param.reg) {
+            Some(c) => match class_slot.get(&c) {
+                Some(&at) => at,
+                None => {
+                    let at = take(8, 8)?;
+                    class_slot.insert(c, at);
+                    at
+                }
+            },
+            None => take(size, size.min(16))?,
+        };
+        slot[param.reg.0 as usize] = Some(at);
     }
     let mut phi_in = HashMap::new();
     let mut alloca = HashMap::new();
@@ -179,13 +195,23 @@ pub fn plan(
             let no_slot = homed(def) || (alloc.is_some() && is_fixed_alloca(&inst.op, index));
             if no_slot {
                 // In a register, or addressed directly.
+            } else if let Some(c) = class_of(def) {
+                let at = match class_slot.get(&c) {
+                    Some(&at) => at,
+                    None => {
+                        let at = take(8, 8)?;
+                        class_slot.insert(c, at);
+                        at
+                    }
+                };
+                slot[def.0 as usize] = Some(at);
             } else if local[def.0 as usize] {
                 shared.push((index, def, size, align));
             } else {
                 slot[def.0 as usize] = Some(take(size, align)?);
             }
             match &inst.op {
-                Op::Phi { ty, .. } if !homed(def) => {
+                Op::Phi { ty, .. } if !homed(def) && !direct(def) => {
                     phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
                 }
                 // Outside the entry block a fixed area would be shared by

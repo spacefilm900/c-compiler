@@ -57,6 +57,16 @@ impl Gen<'_> {
                         if !same {
                             xmm_moves.push((home, ty.clone(), val));
                         }
+                    } else if self.alloc.is_direct_phi(def) {
+                        // M16: written straight into the phi's slot; a
+                        // value already sharing that slot needs no copy.
+                        let class = self.alloc.slot_class(def);
+                        let same = class.is_some()
+                            && matches!(&val, Val::Reg(v) if self.alloc.slot_class(*v) == class);
+                        if !same {
+                            let slot = self.slot(def)?;
+                            copies.push((ty.clone(), val, slot));
+                        }
                     } else {
                         copies.push((ty.clone(), val, self.frame.phi_in[&def]));
                     }

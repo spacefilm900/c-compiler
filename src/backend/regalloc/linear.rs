@@ -93,6 +93,7 @@ pub fn scan_in(n: usize, work: Vec<(Interval, Vec<Reg>)>, used_order: &[Reg]) ->
         xmm_home: vec![None; n],
         xmm_saved: Vec::new(),
         xmm_call_saves: Vec::new(),
+        ..Alloc::default()
     }
 }
 
