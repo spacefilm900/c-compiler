@@ -1418,3 +1418,165 @@ and 1.23–1.80× llvm `-O2`.
 | lua/tables.lua | 3.123 | 2.925 | 0.94 | 0.80× | 0.75× | 1.87× | 1.77× |
 | sqlite (200,000-row script) | 0.494 | 0.493 | 1.00 | 0.87× | 0.83× | 1.73× | 1.74× |
 | doom/freedoom2/demo1 | 3.188 | 3.310 | 1.04 | 0.94× | 0.97× | 1.65× | 1.80× |
+
+## M21 results (after)
+
+M21 changes victim choice for both general and XMM homes at own `-O1`
+(the second chance pass and the caller-saved home rule apply only to
+general registers). Linear scan spills the interval with the lowest
+estimated spill cost instead of the one that ends last; the cost counts each definition and use
+weighted by a static block frequency (equal branch odds, a loop header
+eight times its entry, a loop exit divided by eight per level left;
+Chaitin's spill cost with Wu and Larus's static estimate). The second
+chance after coalescing tests exact live positions, takes the spilled
+values most expensive first, and tries a copy partner's register
+first. A value whose crossed calls, weighted the same way, would cost
+more to save than its spills drops the caller-saved choices. `-O0`
+assembly is byte-identical to M20 (`e1e19ad`) on the 746 files compared
+(703 compiled by both and identical, 43 rejected by both); `-O1`
+differs on 111 of the 703. The gated compiler is `4842e14`, Clang
+19.1.7, 8 CPUs, 7 December 2026 (Europe/London).
+
+Callgrind program `Ir` (the executable, without the C library; DOOM is
+the total `Ir` of the timedemo), own `-O1`, against M20 (`e1e19ad`),
+both measured in this session on the same inputs:
+
+| Program | M20 Ir | M21 Ir | Change |
+|---|---:|---:|---:|
+| Lua (9 workloads) | 98.33G | 97.79G | −0.5% |
+| SQLite | 5.279G | 5.040G | −4.5% |
+| DOOM (total `Ir`, timedemo) | 36.77G | 35.67G | −3.0% |
+| zlib (`zbench` 3) | 8.142G | 5.823G | −28.5% |
+| QuickJS | 7.360G | 7.358G | −0.0% |
+| awk | 2.929G | 2.856G | −2.5% |
+
+Stack loads and stores, net of call, return, push and pop, as a share
+of all `Ir` (llvm `-O2` in brackets): zlib 46.6% to 17.1% (1.0%),
+QuickJS 30.7% to 28.7% (10.1%), SQLite 26.0% to 23.9% (9.5%), Lua
+17.5% to 17.1% (2.2%), awk 10.2% to 8.5% (2.6%).
+
+Most of the zlib gain is `longest_match` (6.34G to 4.38G `Ir`; its
+stack traffic 3.52G to 0.92G), then `deflate_slow`, `deflate_fast`,
+`compress_block`, `inflate_fast` and `crc32_z`: the loop-carried
+pointers and counters, whose intervals end last, used to be spilled
+in favour of short temporaries. The interpreters gain least:
+`luaV_execute` and `JS_CallInternal` dispatch with computed `goto`,
+and their `pc`, stack and base pointers are memory variables that
+`mem2reg` does not promote (see the limit below). A few functions
+get slower because a cheaper value now takes a register that a long
+one had, or the code around a call changes: QuickJS's
+`lre_exec_backtrack` +3.0% (2.081G to 2.142G) and `JS_CallInternal`
++0.8%, Lua's `luaH_getshortstr` +11.7% (0.861G to 0.963G, no change in
+stack traffic) and `moveresults` +9.5%, SQLite's `checkTreePage` +24%
+(46.7M to 57.7M). Lua's `tinsert` falls 23.5% and `luaD_precall`
+3.7%; the Lua and QuickJS totals are about flat.
+
+### What did not pay
+
+Measured on the way and dropped (exe `Ir` against M20):
+
+- Promoting every computed-`goto` variable in `mem2reg` so that its
+  phis could have homes: Lua +86.8%, QuickJS +1.0%. Each dispatch then
+  copies every promoted phi through its incoming slot. Promoting only
+  the 2, 4 or 6 busiest such variables: Lua +2.1%, +6.0%, +12.9%,
+  QuickJS about +1%. Those variables stay in memory, as at M20.
+- Homes for phis of blocks an `indirectbr` reaches (with one parallel
+  move before the jump and shared incoming slots for phis taking the
+  same values): QuickJS −0.9% instead of −0.0%. Removed after review: the move
+  before the jump can overwrite a value that another destination, or
+  another edge copy, still reads, so those phis keep their slots.
+- Nesting-depth weights (each loop level ×8 for every block in it)
+  instead of block frequencies: an interpreter's `switch` arms each
+  counted as hot as the loop header. zlib −10%, against −28% with
+  frequencies.
+- Re-colouring every value by cost after linear scan (a pure
+  priority colouring), spill cost divided by interval length, and
+  allowing no `%rax`/`%rcx`/`%rdx` homes: none better than the
+  shipped rules on all programs.
+
+### Wall time
+
+Median of 9 interleaved samples, one pinned CPU (`taskset -c 7`), on
+the final binary (`4842e14`), 1-minute load about 2 (the host's own
+daemons; nothing of ours was running).
+
+| Workload | M20 own-O1 (s) | M21 own-O1 (s) | M21 / M20 | llvm-O0 (s) | llvm-O2 (s) | M21 / llvm-O0 | M21 / llvm-O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| QuickJS (`qjs_work.js`) | 0.877 | 0.886 | 1.01 | 0.973 | 0.264 | 0.91× | 3.36× |
+| zlib (`zbench` 3) | 2.265 | 1.083 | 0.48 | 1.447 | 0.915 | 0.75× | 1.18× |
+| awk (`awk_work.awk`) | 0.488 | 0.469 | 0.96 | 0.643 | 0.406 | 0.73× | 1.16× |
+
+An earlier 7-sample run on `d897039` (the same code apart from
+`indirectbr` phi homes, with a campaign running) gave zlib 0.49×, awk
+0.96× and QuickJS 0.99×. zlib, which M17 found 1.68× slower than llvm
+`-O0`, is now faster than llvm `-O0` and 1.18× llvm `-O2`. QuickJS
+and awk move with their instruction counts (flat and −2.5%).
+
+### Compile time
+
+Lua compile wall, 7-round interleaved runs, 8 jobs, on the final
+binary (1-minute load 3.9 and 4.9 at the end of the two runs). M21
+stays well below llvm `-O2`.
+
+| Compiler | own-O1 wall (s) | llvm-O2 wall (s) | own-O0 wall (s) | llvm-O0 wall (s) | own-O1 CPU (s) | llvm-O2 CPU (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| M20 (`e1e19ad`) | 0.500 | 1.271 | 0.352 | 0.364 | 1.84 | 5.14 |
+| M21 (`4842e14`) | 0.499 | 1.317 | 0.374 | 0.374 | 1.77 | 5.23 |
+
+The new work is bounded: loop discovery stops after
+`LOOP_WORK_PER_BLOCK` (16) steps per block plus `LOOP_WORK_MAX`
+(4,096), its dominance test is two comparisons on an Euler tour of the
+dominator tree, and depth is capped at 4; the second chance revisits
+at most `SECOND_CHANCE_MAX` (4,096) values per function. The scaling
+guard (`src/backend/scaling_tests.rs`) passes.
+
+The `own_big_bench` compile table (median of 5; the M21 run started at
+a 1-minute load of 4.6, the M20 run at 2.0, and both ran after the
+other work, so the two columns are not under identical load):
+
+| Program | Measure | M20 own-O1 | M21 own-O1 | llvm-O2 (M21 run) |
+|---|---|---:|---:|---:|
+| lua | compile wall (s) | 0.453 | 0.458 | 1.226 |
+| sqlite | compile wall (s) | 3.897 | 4.119 | 23.49 |
+| doom | compile wall (s) | 0.465 | 0.497 | 1.261 |
+| lua | compile CPU (s) | 1.696 | 1.631 | 4.977 |
+| sqlite | compile CPU (s) | 4.952 | 5.272 | 27.61 |
+| doom | compile CPU (s) | 3.035 | 2.972 | 8.230 |
+| lua | `.text` bytes | 250,640 | 244,154 | 196,312 |
+| sqlite | `.text` bytes | 1,667,993 | 1,578,109 | 1,461,289 |
+| doom | `.text` bytes | 308,662 | 305,139 | 248,854 |
+
+Lua compile is unchanged (0.453 to 0.458 s; CPU 1.70 to 1.63 s) and is
+0.37× llvm `-O2`. SQLite compile CPU is 6.5% higher (4.95 to 5.27 s).
+`.text` falls 2.6% (Lua), 5.4% (SQLite) and 1.1% (DOOM).
+
+### Run time of the 11 `own_big_bench` workloads
+
+Median of 5 interleaved samples per build. The M20 and M21 columns
+come from two separate runs of `tools/own_big_bench.py` (M21 first, at a
+higher starting load, then M20), so the ratio M21/M20 carries session
+noise of the order of 5–10%: lua/objects (M20 0.423 s here, 0.304–0.334
+s in earlier M20 sessions) and lua/closures (0.241 s against 0.282 s)
+are the outliers. The ratios to llvm are within the M21 run.
+
+| Workload | own-O1 M20 (s) | own-O1 M21 (s) | M21 / M20 | llvm-O0 (s) | llvm-O2 (s) | M21 / llvm-O0 | M21 / llvm-O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.606 | 1.682 | 1.05 | 2.539 | 0.944 | 0.66× | 1.78× |
+| lua/closures.lua | 0.241 | 0.282 | 1.17 | 0.267 | 0.207 | 1.06× | 1.36× |
+| lua/coroutines.lua | 0.132 | 0.132 | 1.00 | 0.150 | 0.082 | 0.88× | 1.60× |
+| lua/format.lua | 0.119 | 0.128 | 1.08 | 0.147 | 0.103 | 0.87× | 1.24× |
+| lua/gc.lua | 0.338 | 0.345 | 1.02 | 0.429 | 0.290 | 0.81× | 1.19× |
+| lua/math.lua | 1.508 | 1.542 | 1.02 | 2.416 | 0.978 | 0.64× | 1.58× |
+| lua/objects.lua | 0.423 | 0.318 | 0.75 | 0.437 | 0.200 | 0.73× | 1.59× |
+| lua/strings.lua | 0.075 | 0.082 | 1.09 | 0.093 | 0.059 | 0.88× | 1.39× |
+| lua/tables.lua | 3.115 | 3.244 | 1.04 | 4.049 | 1.681 | 0.80× | 1.93× |
+| sqlite (200,000-row script) | 0.497 | 0.451 | 0.91 | 0.566 | 0.268 | 0.80× | 1.68× |
+| doom/freedoom2/demo1 | 3.333 | 2.838 | 0.85 | 3.671 | 1.979 | 0.77× | 1.43× |
+
+SQLite (0.91×) and DOOM (0.85×) are faster. The Lua workloads are flat
+to slightly slower in this run (1.00–1.09×, closures 1.17×), which
+matches their instruction counts (−0.5% in total, with
+`luaH_getshortstr` +11.7% and `moveresults` +9.5% more instructions
+than at M20); lua/objects at 0.75× is mostly an unusually slow M20
+sample. Treat a Lua wall-time regression of up to about 5% as possible.
+All 11 workloads are 0.64–1.06× llvm `-O0` and 1.19–1.93× llvm `-O2`.

@@ -448,6 +448,9 @@ impl Gen<'_> {
         if !self.homes.covers(&self.alloc.intervals, v, pos) {
             return None;
         }
+        if self.alloc.exact_live_at(v, pos) == Some(false) {
+            return None;
+        }
         let r = self.alloc.home_at(v, pos)?;
         if TEMP.contains(&r) {
             return None;

@@ -32,7 +32,13 @@
 //! values the same home when they do not interfere, so a phi, argument
 //! or return move can be dropped. A spilled interval may then get a
 //! register if one is free for its whole range (second chance after
-//! coalescing). Hole-based live-range splitting is implemented but
+//! coalescing). Since M21 the second chance tests exact live positions
+//! rather than intervals, visits the spilled values most expensive
+//! first ([`cost`], frequency-weighted uses), and tries a copy partner's
+//! register first; linear scan spills the cheapest interval instead of
+//! the one that ends last, and a value drops its caller-saved choices
+//! when the calls it crosses, weighted the same way, would cost more
+//! than its spills. Hole-based live-range splitting is implemented but
 //! stays disabled: enabling it miscompiled existing tests.
 //! Inline `asm` that clobbers one already saves it around itself
 //! ([`super::intrin`]). The values that may have a general-purpose home are integers of 1,
@@ -50,6 +56,7 @@
 //! registers to their values at the `setjmp`.
 
 pub mod coalesce;
+pub mod cost;
 pub mod linear;
 pub mod liveness;
 pub mod slots;
@@ -152,11 +159,25 @@ pub struct Alloc {
     /// instead of in the prologue, and the returns that restore them
     /// ([`wrap`]).
     pub wrap: Vec<wrap::Wrapped>,
+    /// M21: the exact live positions of each value whose register
+    /// [`coalesce::second_chance`] shared by exact liveness, so a fold
+    /// can check the value is really live there (empty when none was).
+    pub exact_live: Vec<Option<coalesce::PosSet>>,
 }
 
 impl Alloc {
     pub fn home(&self, reg: VReg) -> Option<Reg> {
         self.home.get(reg.0 as usize).copied().flatten()
+    }
+
+    /// Whether `reg` is known to hold its value at `pos` by exact
+    /// liveness, when its register is shared that way; `None` when the
+    /// interval rule applies.
+    pub fn exact_live_at(&self, reg: VReg, pos: u32) -> Option<bool> {
+        self.exact_live
+            .get(reg.0 as usize)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.contains(pos))
     }
 
     pub fn xmm_home(&self, reg: VReg) -> Option<Xmm> {
@@ -255,6 +276,8 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     let call_index = liveness::PosIndex::new(calls.clone());
     let bound_index = liveness::PosIndex::new(bounds.clone());
     let hints = phase::time("regalloc/hints", || coalesce::hints(func));
+    let costs = phase::time("regalloc/spill-costs", || cost::costs(func));
+    let cost = &costs.spill;
     let (work, allow_of) = phase::time("regalloc/allow-sets", || {
         let work: Vec<(liveness::Interval, Vec<Reg>)> = intervals
             .iter()
@@ -287,13 +310,21 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                 if crossing {
                     // Prefer callee-saved for values live across a call.
                     allow.extend(POOL.iter().copied());
-                    allow.extend(leaf);
+                    // M21: a caller-saved home is saved and restored
+                    // around every call the value crosses; when that costs
+                    // as much as the slot would, only callee-saved homes
+                    // are worth having.
+                    if !costs.caller_saved_loses(iv.reg, iv.start, iv.end) {
+                        allow.extend(leaf);
+                    }
                 } else {
                     allow.extend(leaf);
                     allow.extend(POOL.iter().copied());
                 }
                 if let Some(temp) = temp {
-                    allow.extend(temp);
+                    if !(crossing && costs.caller_saved_loses(iv.reg, iv.start, iv.end)) {
+                        allow.extend(temp);
+                    }
                 }
                 if let Some(h) = hints.get(iv.reg.0 as usize) {
                     // A caller-saved hint must not outrank a callee-saved
@@ -315,7 +346,9 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
         }
         (work, allow_of)
     });
-    let mut a = phase::time("regalloc/linear-scan", || linear::scan_in(n, work, &POOL));
+    let mut a = phase::time("regalloc/linear-scan", || {
+        linear::scan_in(n, work, &POOL, cost)
+    });
     // Where each value must keep its register, shared by the three
     // passes that follow (each used to rebuild it).
     let live = phase::time("regalloc/live-sets", || {
@@ -324,14 +357,20 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     phase::time("regalloc/coalesce", || {
         coalesce::coalesce(func, &mut a, &allow_of, &live)
     });
+    phase::time("regalloc/second-chance", || {
+        coalesce::second_chance(func, &mut a, &allow_of, &live, cost)
+    });
     phase::time("regalloc/split", || {
         split::split(&mut a, &intervals, &calls, &bounds, &allow_of)
+    });
+    phase::time("regalloc/exact-live", || {
+        mark_exact(&mut a, &intervals, &live)
     });
     phase::time("regalloc/call-saves", || {
         fill_call_saves(&mut a, &intervals, &calls)
     });
     a.intervals = intervals;
-    phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls));
+    phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls, cost));
     phase::time("regalloc/slots", || slots::share(func, &mut a, &live));
     a.wrap = phase::time("regalloc/shrink-wrap", || {
         wrap::shrink_wrap(func, &a, &live)
@@ -340,7 +379,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
 }
 
 /// Colour `float`, `double` and `<2 x float>` intervals in [`XMM_POOL`].
-fn allocate_xmm(func: &Function, a: &mut Alloc, calls: &[u32]) {
+fn allocate_xmm(func: &Function, a: &mut Alloc, calls: &[u32], cost: &[u64]) {
     let n = func.vreg_types.len();
     let mut candidate: Vec<bool> = func.vreg_types.iter().map(fits_xmm).collect();
     for (b, block) in func.blocks.iter().enumerate() {
@@ -386,7 +425,7 @@ fn allocate_xmm(func: &Function, a: &mut Alloc, calls: &[u32]) {
             (iv, allow)
         })
         .collect();
-    a.xmm_home = linear::scan_xmm(n, work);
+    a.xmm_home = linear::scan_xmm(n, work, cost);
     fill_xmm_saves(a, &intervals, calls);
 }
 
@@ -457,6 +496,44 @@ fn fill_xmm_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32]
     }
     saved.sort();
     a.xmm_saved = saved;
+}
+
+/// Record [`Alloc::exact_live`] for every value in a register whose
+/// values' intervals overlap: those share it by exact liveness
+/// ([`coalesce::coalesce`], [`coalesce::second_chance`]), so being inside
+/// the interval does not prove the register still holds the value.
+fn mark_exact(a: &mut Alloc, intervals: &[liveness::Interval], live: &[coalesce::PosSet]) {
+    let mut by_reg: Vec<(Reg, Vec<(u32, u32)>)> = Vec::new();
+    for iv in intervals {
+        if let Some(r) = a.home(iv.reg) {
+            match by_reg.iter_mut().find(|(x, _)| *x == r) {
+                Some((_, list)) => list.push((iv.start, iv.end)),
+                None => by_reg.push((r, vec![(iv.start, iv.end)])),
+            }
+        }
+    }
+    let mut shared: Vec<Reg> = Vec::new();
+    for (r, list) in &mut by_reg {
+        list.sort_unstable();
+        let mut end: Option<u32> = None;
+        for &(lo, hi) in list.iter() {
+            if end.is_some_and(|e| lo <= e) {
+                shared.push(*r);
+                break;
+            }
+            end = Some(end.map_or(hi, |e| e.max(hi)));
+        }
+    }
+    a.exact_live = if shared.is_empty() {
+        Vec::new()
+    } else {
+        (0..a.home.len())
+            .map(|v| match a.home[v] {
+                Some(r) if shared.contains(&r) => live.get(v).cloned(),
+                _ => None,
+            })
+            .collect()
+    };
 }
 
 /// Record, for each ABI call, the leaf homes live across it.
