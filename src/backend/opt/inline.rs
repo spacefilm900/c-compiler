@@ -124,6 +124,13 @@ pub fn run(module: &mut Module) -> bool {
                 &mut costs,
                 &mut module_left,
             );
+            // The finished body (allocas hoisted, calls added) is what
+            // later callers copy: judge it again.
+            let name = module.funcs[i].name.clone();
+            match can_inline(&module.funcs[i], &taken) {
+                Some(info) => callees.insert(name, info),
+                None => callees.remove(&name),
+            };
         }
     }
     changed | remove_dead(module)
@@ -153,6 +160,7 @@ fn inline_into(
         always: bool,
         freq: u64,
         cost: usize,
+        growth: usize,
         alloca: u64,
     }
     let mut cands: Vec<Cand> = Vec::new();
@@ -224,6 +232,7 @@ fn inline_into(
                     always: c.always,
                     freq,
                     cost,
+                    growth: growth(inst, callee_fn, cost, c.rets),
                     alloca: c.alloca_bytes,
                 });
             }
@@ -248,8 +257,7 @@ fn inline_into(
         if c.alloca > alloca_left {
             continue;
         }
-        // The call itself goes away.
-        let growth = c.cost.saturating_sub(1);
+        let growth = c.growth;
         if !c.always && (growth > caller_left || growth > *module_left) {
             continue;
         }
@@ -300,6 +308,25 @@ fn inline_into(
     }
     costs[i] = cost(caller);
     true
+}
+
+/// The net size a copy of `callee` (of size `cost`) adds at the call
+/// `inst`, in the units of [`cost`]: the body and the continuation
+/// block, less the call, plus what joining the result of several
+/// returns takes (a phi, or for a struct an extract per return, a phi
+/// and an insert per field).
+fn growth(inst: &Inst, callee: &Function, cost: usize, rets: usize) -> usize {
+    let call = inst_cost(&inst.op);
+    let join = if inst.def.is_none() || rets < 2 {
+        0
+    } else if phi_ok(&callee.ret) {
+        1
+    } else if let Ty::Struct(fields, _) = &callee.ret {
+        fields.len() * (rets + 2)
+    } else {
+        0
+    };
+    (cost + 1 + join).saturating_sub(call)
 }
 
 /// Follow chains in `subst` (a call result replaced by another call's
@@ -541,6 +568,10 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<CalleeInfo> {
         for inst in &block.insts {
             match &inst.op {
                 Op::Call { callee, .. } => match callee {
+                    // A label the template defines would be defined again
+                    // by each copy (and by the original): the assembler
+                    // would reject the duplicates.
+                    Callee::Asm { template, .. } if template.contains(&b':') => return None,
                     Callee::Asm { .. } => {}
                     Callee::Direct(name) if frame_intrinsic(name) => return None,
                     _ => leaf = false,
@@ -548,9 +579,13 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<CalleeInfo> {
                 // Only fixed-size entry-block allocas get a fixed frame
                 // slot; any other is dynamic and would lower %rsp on
                 // each pass through the copy.
+                // An alignment above 16 also reserves up to `align - 16`
+                // spare bytes in the frame (frame.rs).
                 Op::Alloca {
-                    size, count: None, ..
-                } if bi == 0 => alloca_bytes += (*size).max(1),
+                    size,
+                    align,
+                    count: None,
+                } if bi == 0 => alloca_bytes += (*size).max(1) + align.saturating_sub(16),
                 Op::Alloca { .. } => return None,
                 _ => {}
             }
@@ -595,7 +630,7 @@ fn phi_ok(ty: &Ty) -> bool {
 fn result_ok(ty: &Ty, rets: usize) -> bool {
     match ty {
         _ if rets == 1 => true,
-        Ty::Struct(fields, _) if rets > 1 => fields
+        Ty::Struct(fields, _) if rets > 1 && !fields.is_empty() => fields
             .iter()
             .all(|f| matches!(f, Ty::Int(_) | Ty::Ptr | Ty::F32 | Ty::F64 | Ty::F80)),
         _ => rets > 1 && phi_ok(ty),
@@ -641,7 +676,8 @@ fn inst_cost(op: &Op) -> usize {
 }
 
 /// Names referenced other than as the target of a direct call: symbol
-/// operands, data relocations, aliases, constructors and destructors,
+/// and block-address operands, data relocations (block addresses in
+/// static jump tables included), aliases, constructors and destructors,
 /// `llvm.used`.
 fn referenced_otherwise(module: &Module) -> HashSet<String> {
     let mut names = HashSet::new();
@@ -649,13 +685,13 @@ fn referenced_otherwise(module: &Module) -> HashSet<String> {
         for b in &f.blocks {
             for inst in &b.insts {
                 for v in op_uses(&inst.op) {
-                    if let Val::Sym(name, _) = v {
+                    if let Val::Sym(name, _) | Val::BlockAddr(name, _) = v {
                         names.insert(name.clone());
                     }
                 }
             }
             for v in term_uses(&b.term) {
-                if let Val::Sym(name, _) = v {
+                if let Val::Sym(name, _) | Val::BlockAddr(name, _) = v {
                     names.insert(name.clone());
                 }
             }
@@ -664,9 +700,8 @@ fn referenced_otherwise(module: &Module) -> HashSet<String> {
     for g in &module.globals {
         if let Some(init) = &g.init {
             for rel in &init.relocs {
-                if let RelocTarget::Sym(name) = &rel.target {
-                    names.insert(name.clone());
-                }
+                let (RelocTarget::Sym(name) | RelocTarget::Block(name, _)) = &rel.target;
+                names.insert(name.clone());
             }
         }
     }

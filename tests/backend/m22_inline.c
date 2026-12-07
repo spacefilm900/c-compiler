@@ -8,10 +8,13 @@
    alloca (VLA), unprototyped calls, and a static function whose address
    is also taken. Every result is printed and checked against the
    oracle. */
-#include <setjmp.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <string.h>
+int printf(const char *, ...);
+void *memset(void *, int, unsigned long);
+void *memcpy(void *, const void *, unsigned long);
+unsigned long strlen(const char *);
+typedef struct { long buf[64]; } jmp_buf_t;
+int setjmp(void *);
+void longjmp(void *, int);
 
 typedef struct { long tag; union { long i; double d; void *p; } u; } Val;
 typedef struct { double x, y; } Pt;
@@ -92,26 +95,29 @@ static int is_odd(int n);
 static int is_even(int n) { return n == 0 ? 1 : is_odd(n - 1); }
 static int is_odd(int n) { return n == 0 ? 0 : is_even(n - 1); }
 
-static jmp_buf jb;
+static jmp_buf_t jb;
 static void jump_back(int v) {
-  if (v > 3) longjmp(jb, v);
+  if (v > 3) longjmp(&jb, v);
 }
 static int guarded(int v) {
   volatile int tries = 0;
-  int got = setjmp(jb);
-  if (got) return got + 1000 + tries;
-  tries++;
-  jump_back(v);
-  note(1);
-  return v;
+  switch (setjmp(&jb)) {
+  case 0:
+    tries++;
+    jump_back(v);
+    note(1);
+    return v;
+  default:
+    return v + 1000 + tries;
+  }
 }
 
 static int sum_va(int n, ...) {
-  va_list ap;
-  va_start(ap, n);
+  __builtin_va_list ap;
+  __builtin_va_start(ap, n);
   int s = 0;
-  for (int i = 0; i < n; i++) s += va_arg(ap, int);
-  va_end(ap);
+  for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int);
+  __builtin_va_end(ap);
   return s;
 }
 
@@ -206,6 +212,6 @@ int main(void) {
   char s[16];
   memset(s, 0, sizeof s);
   memcpy(s, "inline", 6);
-  printf("%s %zu\n", s, strlen(s));
+  printf("%s %lu\n", s, strlen(s));
   return 0;
 }

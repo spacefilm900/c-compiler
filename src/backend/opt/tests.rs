@@ -1044,13 +1044,13 @@ fn inlining_never_copies_within_a_cycle_of_calls() {
     assert!(!part("even").contains("call i32 @even"), "{text}");
     assert!(part("odd").contains("call i32 @even"), "{text}");
     assert!(!part("odd").contains("call i32 @odd"), "{text}");
-    // In @f the copies keep the recursive calls.
+    // @f gets copies of both (its own code has no compare and no call to
+    // @odd), and the copies keep the recursive calls.
     let f = part("f");
+    assert!(f.contains("icmp eq i32"), "{text}");
     assert!(f.contains("call i32 @self"), "{text}");
-    assert!(
-        f.contains("call i32 @odd") || f.contains("call i32 @even"),
-        "{text}"
-    );
+    assert!(f.contains("call i32 @odd"), "{text}");
+    assert!(!f.contains("call i32 @even"), "{text}");
 }
 
 #[test]
@@ -1477,4 +1477,85 @@ fn inlining_keeps_widely_used_helpers_and_callee_locals_to_hot_sites() {
     assert_eq!(f.matches("call i32 @buf").count(), 1, "{text}");
     let arm = f.split("arm:").nth(1).unwrap();
     assert!(arm.contains("call i32 @buf"), "{text}");
+}
+
+#[test]
+fn inlining_keeps_internal_functions_whose_labels_are_still_taken() {
+    // No call reaches @jt or @kb, but a static table and @f hold
+    // addresses of their blocks: neither may be deleted.
+    let body = concat!(
+        "@tab = internal global [1 x ptr] [ptr blockaddress(@jt, %a)]\n",
+        "define internal i32 @jt(ptr %p) {\nentry:\n  indirectbr ptr %p, [label %a, label %b]\n",
+        "a:\n  ret i32 1\nb:\n  ret i32 2\n}\n",
+        "define internal i32 @kb(ptr %p) {\nentry:\n  indirectbr ptr %p, [label %c]\nc:\n  ret i32 3\n}\n",
+        "define ptr @f() {\nentry:\n  ret ptr blockaddress(@kb, %c)\n}\n",
+        "define ptr @g() {\nentry:\n  ret ptr @tab\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(text.contains("define internal i32 @jt"), "{text}");
+    assert!(text.contains("define internal i32 @kb"), "{text}");
+}
+
+#[test]
+fn inlining_skips_labelled_asm_empty_struct_joins_and_overaligned_locals() {
+    // A label in @lab's asm would be defined twice; @empty's two returns
+    // have nothing to join; @big's one-byte local takes 4 KiB of frame
+    // once its alignment is counted.
+    let body = concat!(
+        "define i32 @lab(i32 %x) {\nentry:\n  call void asm sideeffect \"done:\", \"~{memory}\"()\n  ret i32 %x\n}\n",
+        "define {} @empty(i1 %c) {\nentry:\n  br i1 %c, label %l, label %r\n",
+        "l:\n  ret {} zeroinitializer\nr:\n  ret {} zeroinitializer\n}\n",
+        "declare void @use(ptr)\n",
+        "define i32 @big(i32 %x) {\nentry:\n  %s = alloca i8, align 4096\n  call void @use(ptr %s)\n  ret i32 %x\n}\n",
+        "define i32 @f(i32 %x, i1 %c) {\nentry:\n  %a = call i32 @lab(i32 %x)\n  %e = call {} @empty(i1 %c)\n",
+        "  %b = call i32 @big(i32 %a)\n  ret i32 %b\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f(").nth(1).unwrap();
+    assert!(f.contains("call i32 @lab"), "{text}");
+    assert!(f.contains("call {} @empty"), "{text}");
+    assert!(f.contains("call i32 @big"), "{text}");
+}
+
+#[test]
+fn inlining_judges_a_callee_by_its_finished_body() {
+    // @leaf brings 200 bytes of locals. @mid takes two copies and so
+    // holds 400, over the 256-byte limit for a callee: @f keeps its call.
+    let body = concat!(
+        "declare void @use(ptr)\n",
+        "define i32 @leaf(i32 %x) {\nentry:\n  %s = alloca [200 x i8], align 1\n",
+        "  call void @use(ptr %s)\n  ret i32 %x\n}\n",
+        "define i32 @mid(i32 %x) {\nentry:\n  %a = call i32 @leaf(i32 %x)\n",
+        "  %b = call i32 @leaf(i32 %a)\n  ret i32 %b\n}\n",
+        "define i32 @f(i32 %x) {\nentry:\n  %r = call i32 @mid(i32 %x)\n  ret i32 %r\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let mid = text
+        .split("define i32 @mid(")
+        .nth(1)
+        .unwrap()
+        .split("define")
+        .next()
+        .unwrap();
+    assert!(!mid.contains("call i32 @leaf"), "{text}");
+    let f = text.split("define i32 @f(").nth(1).unwrap();
+    assert!(f.contains("call i32 @mid"), "{text}");
 }
