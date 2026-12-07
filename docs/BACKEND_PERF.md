@@ -1305,15 +1305,20 @@ M20 folds negations and stored conditions into the branch, threads
 `&&`/`||` chains so that no boolean is materialised, and rotates loops
 so that a hot loop falls through, all at own `-O1`. `-O0` assembly is
 byte-identical to M19 (`ec6b207`) on the 745 files compared (702
-compiled by both and identical, 43 rejected by both). Compiler
-`29dafdb`, Clang 19.1.7, 8 CPUs, 7 December 2026 (Europe/London).
+compiled by both and identical, 43 rejected by both). The gated
+compiler is `6dfcd55`, Clang 19.1.7, 8 CPUs, 7 December 2026
+(Europe/London). Full gates were re-run on this head and passed.
 
 Callgrind instruction counts (program `Ir`, own `-O1`) are the clean
-comparison: they do not move with box load. Against M19 (`ec6b207`):
+comparison: they do not move with box load. Against M19 (`ec6b207`).
+Lua, zlib and QuickJS were re-run on `6dfcd55`; SQLite, DOOM and awk
+remain the `29dafdb` figures (zlib and QuickJS were identical on the
+two compilers; Lua was 98.33G against 98.29G). Wall-time and luawall
+tables below were collected on `29dafdb`.
 
 | Program | M19 Ir | M20 Ir | Change |
 |---|---:|---:|---:|
-| Lua (9 workloads) | 111.44G | 98.29G | −11.8% |
+| Lua (9 workloads) | 111.39G | 98.33G | −11.7% |
 | SQLite | 5.449G | 5.279G | −3.1% |
 | DOOM (total `Ir`, timedemo) | 38.82G | 36.77G | −5.3% |
 | zlib (`zbench` 3) | 11.72G | 8.14G | −30.5% |
