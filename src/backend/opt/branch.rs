@@ -30,6 +30,12 @@
 //!    into a predecessor with a computed value (`x = ok ? 1 : f();
 //!    if (!x)`). This is jump threading in the sense of Mueller and
 //!    Whalley (PLDI 1995), restricted to blocks with nothing else to copy.
+//!    The block may also hold phis that carry other values through the
+//!    chain (`*++p == *++q && ...` carries `p` and `q`); the targets then
+//!    get phis of their own for those values. That rewrite copies the
+//!    function so it can verify the result and put the original back, so
+//!    it is limited to 16 blocks per call and to functions of at most 300
+//!    blocks.
 //! 3. **Negations.** A `xor i1 %c, true` that is stored rather than
 //!    branched on becomes the inverse compare when `%c` is a compare read
 //!    nowhere else (a floating predicate turns into its unordered or
