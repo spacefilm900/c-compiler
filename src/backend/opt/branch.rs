@@ -794,6 +794,7 @@ fn forward_empty(func: &mut Function, keep: &HashSet<String>) -> bool {
         }
         let vals = phi_values(&func.blocks[ti], me);
         let mut left = Vec::new();
+        let mut edited = false;
         for p in preds[b].clone() {
             let pi = p.0 as usize;
             // An edge from a block with several successors into a block
@@ -816,6 +817,7 @@ fn forward_empty(func: &mut Function, keep: &HashSet<String>) -> bool {
             }
             retarget(&mut func.blocks[pi].term, me, to);
             changed = true;
+            edited = true;
         }
         if left.is_empty() && !preds[b].is_empty() {
             func.blocks[b].term = Term::Unreachable;
@@ -827,7 +829,7 @@ fn forward_empty(func: &mut Function, keep: &HashSet<String>) -> bool {
             }
         }
         preds[b] = left;
-        if changed {
+        if edited {
             idom = dominators(func, &preds);
         }
     }
