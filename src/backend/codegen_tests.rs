@@ -1403,3 +1403,41 @@ fn small_byval_copies_and_zero_stores_are_inline_at_o1() {
         "{text}"
     );
 }
+
+#[test]
+fn m20_conditions_branch_without_booleans_and_loops_rotate() {
+    use super::{compile, compile_with, opt::Passes};
+    // `if (!(a == 3) || (a > 7 && b < 100)) s += a` inside
+    // `for (i = 0; i < n; i++)`, as the front end writes it.
+    let ir = format!(
+        "{HEAD}define i32 @f(i32 %a, i32 %b, i32 %n) {{\nentry:\n  br label %head\n\
+         head:\n  %i = phi i32 [ 0, %entry ], [ %i1, %latch ]\n  %s = phi i32 [ 0, %entry ], [ %s2, %latch ]\n  \
+         %c = icmp slt i32 %i, %n\n  br i1 %c, label %body, label %out\n\
+         body:\n  %e = icmp eq i32 %a, 3\n  %ne = xor i1 %e, true\n  br i1 %ne, label %yes, label %rhs\n\
+         rhs:\n  %g = icmp sgt i32 %a, 7\n  br i1 %g, label %rhs2, label %no\n\
+         rhs2:\n  %l = icmp slt i32 %b, 100\n  br label %and\nno:\n  br label %and\n\
+         and:\n  %p = phi i1 [ %l, %rhs2 ], [ false, %no ]\n  br label %or\n\
+         yes:\n  br label %or\nor:\n  %q = phi i1 [ true, %yes ], [ %p, %and ]\n  \
+         br i1 %q, label %add, label %latch\nadd:\n  %s1 = add i32 %s, %a\n  br label %latch\n\
+         latch:\n  %s2 = phi i32 [ %s1, %add ], [ %s, %or ]\n  %i1 = add i32 %i, 1\n  br label %head\n\
+         out:\n  ret i32 %s\n}}\n"
+    );
+    let o1 = compile_with(&ir, Passes::ALL).unwrap_or_else(|e| panic!("{e}"));
+    for gone in ["set", "xorb", "testb", "movq $1,"] {
+        assert!(!o1.contains(gone), "{gone} in\n{o1}");
+    }
+    // The latch tests `i < n` itself and jumps back into the body.
+    let body = o1.split("@function\n").nth(1).unwrap_or(&o1);
+    let back = body
+        .lines()
+        .filter(|l| l.trim_start().starts_with("jl "))
+        .count();
+    assert!(back >= 1, "{o1}");
+    assert!(!body.contains("jmp .LBB0_1\n"), "{o1}");
+    // At most the jump on the `b >= 100` side into the latch is left (and
+    // the empty block it bypasses, which nothing reaches).
+    assert!(body.matches("\tjmp ").count() <= 2, "{o1}");
+    // -O0 is unchanged by M20: the booleans are still materialised.
+    let o0 = compile(&ir).unwrap_or_else(|e| panic!("{e}"));
+    assert!(o0.contains("set"), "{o0}");
+}

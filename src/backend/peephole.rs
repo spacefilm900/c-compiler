@@ -6,6 +6,8 @@
 //! a register with its own contents is dropped. `-O0` does not run this
 //! pass, so its assembly stays byte-identical.
 
+use std::collections::HashMap;
+
 /// Instruction selection brackets a volatile access with these lines;
 /// the pass copies what is between them unchanged and drops the markers.
 pub const VOLATILE_START: &str = "#VOLATILE";
@@ -55,7 +57,7 @@ pub fn run(asm: &str) -> String {
         }
         out.push(line.to_string());
     }
-    let out = jumps(out);
+    let out = jumps(rotate(out));
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
         text.push('\n');
@@ -106,6 +108,210 @@ fn jumps(lines: Vec<String>) -> Vec<String> {
         }
         out.push(line.clone());
         i += 1;
+    }
+    out
+}
+
+/// The most instructions before the compare that [`rotate`] copies.
+const ROTATE_MAX: usize = 4;
+
+/// How a block that [`rotate`] may copy ends.
+enum Tail<'a> {
+    /// Only `jmp L`: jumps to the block go to `L` instead.
+    Jump(&'a str),
+    /// Lines `start..end`: a few instructions, a compare and one or two
+    /// `jcc`s; then `jmp L` or a fall-through into the block labelled `L`.
+    Test(usize, usize, &'a str),
+}
+
+/// The block that starts at label line `at`, if [`rotate`] can use it.
+fn tail_of<'a>(
+    lines: &'a [String],
+    at: usize,
+    labels: &HashMap<&'a str, usize>,
+) -> Option<Tail<'a>> {
+    let mut i = at + 1;
+    while lines.get(i).is_some_and(|l| is_label(l)) {
+        i += 1;
+    }
+    let start = i;
+    loop {
+        let line = lines.get(i)?;
+        if !is_instruction(line) {
+            return None;
+        }
+        if let Some(to) = jmp(line) {
+            return (i == start).then_some(Tail::Jump(to));
+        }
+        if jcc(line).is_some() {
+            break;
+        }
+        let t = line.trim();
+        let op = t.split_whitespace().next().unwrap_or("");
+        if i - start == ROTATE_MAX + 1
+            || t.contains("%rsp")
+            || op.starts_with('j')
+            || matches!(
+                op,
+                "call" | "callq" | "ret" | "leave" | "pushq" | "popq" | "syscall"
+            )
+        {
+            return None;
+        }
+        i += 1;
+    }
+    // The flags the jumps read must come from the copied block itself.
+    if i == start {
+        return None;
+    }
+    let last = lines[i - 1].trim();
+    if !["cmp", "test", "ucomis", "comis"]
+        .iter()
+        .any(|p| last.starts_with(p))
+    {
+        return None;
+    }
+    let first_jump = i;
+    while lines.get(i).is_some_and(|l| jcc(l).is_some()) {
+        i += 1;
+    }
+    if i - first_jump > 2 {
+        return None;
+    }
+    let next = lines.get(i)?;
+    if let Some(to) = jmp(next) {
+        return Some(Tail::Test(start, i, to));
+    }
+    let label = next
+        .strip_suffix(':')
+        .filter(|l| is_label(next) && labels.contains_key(*l))?;
+    Some(Tail::Test(start, i, label))
+}
+
+fn is_label(line: &str) -> bool {
+    line.starts_with(".L") && line.ends_with(':') && !line.contains(' ')
+}
+
+/// Where a jump to `to` ends up after jump-only blocks, a bounded number
+/// of hops (a cycle of them is an empty infinite loop, left alone).
+fn resolve_jump<'a>(tails: &HashMap<&'a str, Tail<'a>>, mut to: &'a str) -> &'a str {
+    for _ in 0..8 {
+        match tails.get(to) {
+            Some(Tail::Jump(next)) if *next != to => to = next,
+            _ => break,
+        }
+    }
+    to
+}
+
+/// M20: loop rotation and jump threading on the emitted text. A `jmp` to
+/// a block of at most [`ROTATE_MAX`] instructions that ends in a compare
+/// and conditional jumps becomes a copy of that block when that saves a
+/// jump: a loop's latch then tests the condition itself and branches back
+/// to the body, so each iteration runs one jump fewer, and [`jumps`]
+/// turns the copied `jcc L1; jmp L2; L1:` into one inverted `jcc`. A jump
+/// to a block that only jumps on goes straight to the final target. The
+/// copy is the same instructions with the same registers, run in the
+/// same state, so it computes what the original would; it holds no
+/// label, call or stack adjustment, and inline asm is never copied or
+/// rewritten.
+fn rotate(lines: Vec<String>) -> Vec<String> {
+    let mut edits: Vec<(usize, Vec<String>)> = Vec::new();
+    {
+        let mut labels: HashMap<&str, usize> = HashMap::new();
+        let mut in_asm = false;
+        for (i, line) in lines.iter().enumerate() {
+            match line.trim() {
+                "#APP" => in_asm = true,
+                "#NO_APP" => in_asm = false,
+                _ => {}
+            }
+            if !in_asm && is_label(line) {
+                labels.insert(&line[..line.len() - 1], i);
+            }
+        }
+        let mut tails: HashMap<&str, Tail> = HashMap::new();
+        for (name, &at) in &labels {
+            if let Some(tail) = tail_of(&lines, at, &labels) {
+                tails.insert(name, tail);
+            }
+        }
+        if tails.is_empty() {
+            return lines;
+        }
+        let resolve = |to: &'_ str| -> String { resolve_jump(&tails, to).to_string() };
+        let mut in_asm = false;
+        for (i, line) in lines.iter().enumerate() {
+            match line.trim() {
+                "#APP" => in_asm = true,
+                "#NO_APP" => in_asm = false,
+                _ => {}
+            }
+            if in_asm {
+                continue;
+            }
+            let after = lines.get(i + 1).and_then(|l| l.strip_suffix(':'));
+            if let Some((cc, to)) = jcc(line) {
+                let new = resolve_jump(&tails, to);
+                if new != to {
+                    edits.push((i, vec![format!("\tj{cc} {new}")]));
+                }
+                continue;
+            }
+            let Some(to) = jmp(line) else { continue };
+            // A jump to the next label is dropped by [`jumps`]; keep it
+            // pointing there rather than at where that block jumps.
+            if after == Some(to) {
+                continue;
+            }
+            let to = resolve_jump(&tails, to);
+            let falls = after == Some(to);
+            // `jcc X; jmp L; X:` already becomes one inverted jump.
+            let absorbed = i > 0
+                && jcc(&lines[i - 1]).is_some_and(|(_, x)| Some(resolve_jump(&tails, x)) == after);
+            let mut copy = None;
+            if let (false, false, Some(Tail::Test(start, end, next))) =
+                (falls, absorbed, tails.get(to))
+            {
+                let conds: Vec<&str> = lines[*start..*end]
+                    .iter()
+                    .filter_map(|b| jcc(b).map(|(_, l)| resolve_jump(&tails, l)))
+                    .collect();
+                let gains = after.is_some_and(|a| {
+                    resolve_jump(&tails, next) == a || (conds.len() == 1 && conds[0] == a)
+                });
+                if gains {
+                    let mut body: Vec<String> = lines[*start..*end]
+                        .iter()
+                        .map(|b| match jcc(b) {
+                            Some((cc, l)) => format!("\tj{cc} {}", resolve(l)),
+                            None => b.clone(),
+                        })
+                        .collect();
+                    body.push(format!("\tjmp {}", resolve(next)));
+                    copy = Some(body);
+                }
+            }
+            match copy {
+                Some(body) => edits.push((i, body)),
+                None if to != jmp(line).unwrap_or(to) => {
+                    edits.push((i, vec![format!("\tjmp {to}")]))
+                }
+                None => {}
+            }
+        }
+    }
+    if edits.is_empty() {
+        return lines;
+    }
+    let mut out = Vec::with_capacity(lines.len() + 4 * edits.len());
+    let mut next_edit = edits.into_iter().peekable();
+    for (i, line) in lines.into_iter().enumerate() {
+        if next_edit.peek().is_some_and(|(at, _)| *at == i) {
+            out.extend(next_edit.next().expect("peeked").1);
+        } else {
+            out.push(line);
+        }
     }
     out
 }
@@ -407,6 +613,50 @@ mod tests {
         assert_eq!(run(src), ".LBB0_3:\n\tret\n");
         let src = "\tjmp *%rax\n.LBB0_3:\n";
         assert_eq!(run(src), src);
+    }
+
+    #[test]
+    fn a_loop_latch_gets_a_copy_of_the_header_test() {
+        // M20 loop rotation: the latch's `jmp` to the header becomes the
+        // header's compare and a conditional jump back into the body.
+        let src = ".LBB0_1:\n\tcmpl %esi, %ebx\n\tjge .LBB0_3\n.LBB0_2:\n\taddl $1, %ebx\n\tjmp .LBB0_1\n.LBB0_3:\n\tret\n";
+        assert_eq!(
+            run(src),
+            ".LBB0_1:\n\tcmpl %esi, %ebx\n\tjge .LBB0_3\n.LBB0_2:\n\taddl $1, %ebx\n\tcmpl %esi, %ebx\n\tjl .LBB0_2\n.LBB0_3:\n\tret\n"
+        );
+        // Without a gain (the copy would end in a `jmp` as well), nothing
+        // is copied.
+        let src = ".LBB0_1:\n\tcmpl %esi, %ebx\n\tjge .LBB0_3\n.LBB0_2:\n\taddl $1, %ebx\n\tjmp .LBB0_1\n.LBB0_5:\n\tret\n.LBB0_3:\n\tret\n";
+        assert_eq!(run(src), src);
+    }
+
+    #[test]
+    fn blocks_that_are_not_copied() {
+        // A call, a stack adjustment, a label inside, too many
+        // instructions, no compare right before the jump, or inline asm.
+        for body in [
+            "\tcall g\n\ttestl %eax, %eax\n",
+            "\tsubq $8, %rsp\n\tcmpl %esi, %ebx\n",
+            "\tmovl %eax, %ecx\n.LBB0_9:\n\tcmpl %esi, %ebx\n",
+            "\tmovl %eax, %ecx\n\tmovl %eax, %ecx\n\tmovl %eax, %edx\n\tmovl %eax, %r8d\n\tmovl %eax, %r9d\n\tcmpl %esi, %ebx\n",
+            "\tcmpl %esi, %ebx\n\tmovl $0, %ecx\n",
+            "#APP\n\tcmpl %esi, %ebx\n#NO_APP\n",
+        ] {
+            let src = format!(".LBB0_1:\n{body}\tjge .LBB0_3\n.LBB0_2:\n\taddl $1, %ebx\n\tjmp .LBB0_1\n.LBB0_3:\n\tret\n");
+            assert_eq!(run(&src), src, "{body}");
+        }
+    }
+
+    #[test]
+    fn jumps_to_jumps_go_to_the_final_target() {
+        let src = "\tjne .LBB0_4\n\tret\n.LBB0_4:\n\tjmp .LBB0_6\n.LBB0_5:\n\tjmp .LBB0_4\n.LBB0_6:\n\tret\n";
+        assert_eq!(
+            run(src),
+            "\tjne .LBB0_6\n\tret\n.LBB0_4:\n\tjmp .LBB0_6\n.LBB0_5:\n.LBB0_6:\n\tret\n"
+        );
+        // A cycle of jumps is an empty infinite loop and stays one.
+        let src = ".LBB0_1:\n\tjmp .LBB0_2\n.LBB0_2:\n\tjmp .LBB0_1\n";
+        assert_eq!(run(src), ".LBB0_1:\n.LBB0_2:\n\tjmp .LBB0_1\n");
     }
 
     #[test]

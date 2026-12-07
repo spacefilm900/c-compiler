@@ -58,7 +58,7 @@ Four ways of building the same sources with hcc, plus a Clang `-O2` oracle:
 | Label | How the objects are written |
 |---|---|
 | own-O0 | `hcc --backend=own -O0 -c` (spill everything) |
-| own-O1 | `hcc --backend=own -O1 -c` (constfold, dce, mem2reg, linear-scan regalloc; from M13 also inlining, GVN and LICM; from M14 register-aware instruction selection) |
+| own-O1 | `hcc --backend=own -O1 -c` (constfold, dce, mem2reg, linear-scan regalloc; from M13 also inlining, GVN and LICM; from M14 register-aware instruction selection; from M20 branch simplification and loop rotation) |
 | llvm-O0 | hcc emits LLVM IR; Clang compiles that IR at `-O0` |
 | llvm-O2 | hcc emits LLVM IR; Clang compiles that IR at `-O2` |
 | clang-O2 | Clang compiles the C sources at `-O2` (oracle) |
@@ -1298,3 +1298,123 @@ QuickJS, in the table above.
 | lua/tables.lua | 2.734 | 2.707 | 0.99 | 0.83× | 0.82× | 1.86× | 2.00× |
 | sqlite (200,000-row script) | 0.426 | 0.431 | 1.01 | 0.91× | 0.93× | 1.80× | 1.75× |
 | doom/freedoom2/demo1 | 2.814 | 2.778 | 0.99 | 0.96× | 0.96× | 1.76× | 1.72× |
+
+## M20 results (after)
+
+M20 folds negations and stored conditions into the branch, threads
+`&&`/`||` chains so that no boolean is materialised, and rotates loops
+so that a hot loop falls through, all at own `-O1`. `-O0` assembly is
+byte-identical to M19 (`ec6b207`) on the 745 files compared (702
+compiled by both and identical, 43 rejected by both). The gated
+compiler is `6dfcd55`, Clang 19.1.7, 8 CPUs, 7 December 2026
+(Europe/London). Full gates were re-run on this head and passed.
+
+Callgrind instruction counts (program `Ir`, own `-O1`) are the clean
+comparison: they do not move with box load. Against M19 (`ec6b207`).
+Lua, zlib and QuickJS were re-run on `6dfcd55`; SQLite, DOOM and awk
+remain the `29dafdb` figures (zlib and QuickJS were identical on the
+two compilers; Lua was 98.33G against 98.29G). Wall-time and luawall
+tables below were collected on `29dafdb`.
+
+| Program | M19 Ir | M20 Ir | Change |
+|---|---:|---:|---:|
+| Lua (9 workloads) | 111.39G | 98.33G | −11.7% |
+| SQLite | 5.449G | 5.279G | −3.1% |
+| DOOM (total `Ir`, timedemo) | 38.82G | 36.77G | −5.3% |
+| zlib (`zbench` 3) | 11.72G | 8.14G | −30.5% |
+| QuickJS | 8.31G | 7.36G | −11.4% |
+| awk | 3.30G | 2.93G | −11.3% |
+
+The boolean-chain, constant-boolean-branch and setcc patterns the M17
+profile pointed at drop to zero or near-zero on these programs.
+
+### Wall time
+
+Median of 7 interleaved samples, one pinned CPU, for the three
+programs the profile also named. zlib's wall time is unchanged
+despite 30.5% fewer instructions: the removed work was cheap,
+predictable boolean materialisation and jumps, and the remaining
+deflate/inflate loop still dominates the clock.
+
+| Workload | M19 own-O1 (s) | M20 own-O1 (s) | M20 / M19 | llvm-O0 (s) | llvm-O2 (s) | M20 / llvm-O0 | M20 / llvm-O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| QuickJS (`qjs_work.js`) | 0.905 | 0.805 | 0.89 | 0.936 | 0.253 | 0.86× | 3.19× |
+| zlib (`zbench` 3) | 2.212 | 2.179 | 0.99 | 1.380 | 0.907 | 1.58× | 2.40× |
+| awk (`awk_work.awk`) | 0.509 | 0.468 | 0.92 | 0.627 | 0.397 | 0.75× | 1.18× |
+
+A quieter earlier sample of the same binaries (before the 300-block
+cap on carried-phi threading, which changes only `luaV_execute` by
+0.7% of Lua's instructions) was QuickJS 0.820 s against 0.763 s
+(0.93×), zlib 2.002 s against 2.006 s (1.002×), and awk 0.457 s
+against 0.423 s (0.925×). The same conclusion: QuickJS and awk
+improve, zlib's wall does not.
+
+### Compile time and `.text` size
+
+Lua compile wall, two 7-round interleaved runs, 8 jobs. M20 stays well
+below llvm `-O2`. The first run in each pair started at a 1-minute
+load of about 2.4; the session was noisier than the M19 one.
+
+| Compiler | run | own-O1 wall (s) | llvm-O2 wall (s) | own-O0 wall (s) | llvm-O0 wall (s) | own-O1 CPU (s) | llvm-O2 CPU (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| M19 (`ec6b207`) | 1 | 0.357 | 1.198 | 0.348 | 0.326 | 1.68 | 4.98 |
+| M20 (`29dafdb`) | 1 | 0.365 | 1.215 | 0.346 | 0.335 | 1.57 | 5.01 |
+| M19 (`ec6b207`) | 2 | 0.352 | 1.269 | 0.355 | 0.342 | 1.52 | 4.93 |
+| M20 (`29dafdb`) | 2 | 0.377 | 1.158 | 0.353 | 0.322 | 1.69 | 4.80 |
+
+The `own_big_bench` compile table. The M19 column in this session
+started at a 1-minute load of 4.47; the M20 column started at 1.38.
+In-session ratios to llvm `-O2` are the fairer compile-time
+comparison. Lua, SQLite and DOOM own `-O1` `.text` are all smaller
+(Lua 265,792 to 250,640; SQLite 1,750,692 to 1,667,993; DOOM 324,014
+to 308,662).
+
+| Program | Measure | own-O0 | own-O1 | llvm-O0 | llvm-O2 | clang-O2 |
+|---|---|---:|---:|---:|---:|---:|
+| lua | compile wall (s) | 0.378 | 0.389 | 0.327 | 1.193 | 0.781 |
+| sqlite | compile wall (s) | 3.727 | 3.996 | 2.646 | 23.71 | 23.30 |
+| doom | compile wall (s) | 0.424 | 0.442 | 0.693 | 1.128 | 1.020 |
+| lua | compile CPU (s) | 1.691 | 1.634 | 1.936 | 5.121 | 4.169 |
+| sqlite | compile CPU (s) | 4.699 | 4.967 | 3.274 | 28.20 | 26.84 |
+| doom | compile CPU (s) | 2.746 | 2.833 | 4.622 | 7.647 | 7.063 |
+| lua | .text bytes | 1,213,448 | 250,640 | 317,760 | 196,312 | 191,265 |
+| sqlite | .text bytes | 7,239,174 | 1,667,993 | 1,886,723 | 1,461,289 | 1,467,355 |
+| doom | .text bytes | 1,231,800 | 308,662 | 348,706 | 248,854 | 247,695 |
+
+| Program | own-O1 M19 (s) | own-O1 M20 (s) | M20 / M19 | llvm-O2 M19 (s) | llvm-O2 M20 (s) |
+|---|---:|---:|---:|---:|---:|
+| lua | 0.359 | 0.389 | 1.09 | 1.103 | 1.193 |
+| sqlite | 3.637 | 3.996 | 1.10 | 23.22 | 23.71 |
+| doom | 0.391 | 0.442 | 1.13 | 1.023 | 1.128 |
+
+Lua own `-O1` wall is 0.389 s against llvm `-O2` 1.193 s (0.33×). The
++9–13% against M19 in this table is box load: Lua compile CPU is
+1.634 s against 1.755 s, and the quieter luawall runs above are
++2% and +7%. The `branch` pass adds work; a cap of 300 blocks on
+carried-phi threading keeps `luaV_execute` from paying for a
+copy-and-verify of a huge function (without it, `lvm.c` spent 35 ms
+in that path and Lua compile wall rose about 12%).
+
+### Run time of the 11 `own_big_bench` workloads
+
+own `-O1` wall time in M19 and M20 in this session, and its ratios to
+llvm `-O0` and llvm `-O2`. The ratios M20/M19 are 0.78–1.08. The
+outliers (lua/objects 0.78, lua/closures 1.08, DOOM 1.04) move with
+session noise: a quieter earlier run of the same programs, on the
+binary before the 300-block cap, was 0.86–1.01, with DOOM 1.01 and
+closures 0.86. In-session ratios to llvm are 0.62–0.99× llvm `-O0`
+and 1.23–1.80× llvm `-O2`.
+
+| Workload | own-O1 M19 (s) | own-O1 M20 (s) | M20 / M19 | vs llvm-O0 M19 | vs llvm-O0 M20 | vs llvm-O2 M19 | vs llvm-O2 M20 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.736 | 1.679 | 0.97 | 0.68× | 0.62× | 1.94× | 1.72× |
+| lua/closures.lua | 0.228 | 0.246 | 1.08 | 1.01× | 0.99× | 1.42× | 1.41× |
+| lua/coroutines.lua | 0.122 | 0.125 | 1.03 | 0.84× | 0.88× | 1.57× | 1.64× |
+| lua/format.lua | 0.136 | 0.121 | 0.89 | 0.88× | 0.78× | 1.29× | 1.23× |
+| lua/gc.lua | 0.340 | 0.344 | 1.01 | 0.85× | 0.90× | 1.25× | 1.48× |
+| lua/math.lua | 1.787 | 1.603 | 0.90 | 0.72× | 0.68× | 1.82× | 1.73× |
+| lua/objects.lua | 0.425 | 0.334 | 0.78 | 0.91× | 0.65× | 1.53× | 1.69× |
+| lua/strings.lua | 0.085 | 0.076 | 0.90 | 0.91× | 0.90× | 1.36× | 1.32× |
+| lua/tables.lua | 3.123 | 2.925 | 0.94 | 0.80× | 0.75× | 1.87× | 1.77× |
+| sqlite (200,000-row script) | 0.494 | 0.493 | 1.00 | 0.87× | 0.83× | 1.73× | 1.74× |
+| doom/freedoom2/demo1 | 3.188 | 3.310 | 1.04 | 0.94× | 0.97× | 1.65× | 1.80× |

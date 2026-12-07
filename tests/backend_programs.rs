@@ -494,3 +494,10 @@ fn m16_slots() {
 fn m19_aggregates() {
     check_units_with(&["m19_aggregates.c"], "gnu11", &[]);
 }
+
+/// M20: branches on `!`, `&&`, `||` and stored conditions, threading and
+/// loop rotation, with side effects, volatile, NaN, switch and goto.
+#[test]
+fn m20_branches() {
+    check_units_with(&["m20_branches.c"], "gnu11", &[]);
+}

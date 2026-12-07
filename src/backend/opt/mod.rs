@@ -12,6 +12,9 @@
 //! 3. then, on each function, up to four rounds of:
 //!    - [`constfold`]: operations on constants computed at compile time,
 //!      and branches on constants turned into jumps;
+//!    - [`branch`]: branches on booleans computed from a compare (`!`,
+//!      `&&`, `||`) turned into branches on the compare, with jump
+//!      threading through phis of constant booleans (M20);
 //!    - [`gvn`]: common-subexpression elimination and global value
 //!      numbering of pure integer and pointer operations (Alpern, Wegman
 //!      and Zadeck, POPL 1988; Click, PLDI 1995);
@@ -27,6 +30,7 @@
 //! that breaks the SSA rules is an ordinary error naming the pass, not a
 //! miscompile.
 
+pub mod branch;
 pub mod constfold;
 pub mod dce;
 pub mod gvn;
@@ -43,6 +47,7 @@ use super::verify::verify_function;
 /// Which passes run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Passes {
+    pub branch: bool,
     pub constfold: bool,
     pub dce: bool,
     pub gvn: bool,
@@ -55,6 +60,7 @@ pub struct Passes {
 impl Passes {
     /// No pass: the spill-everything baseline.
     pub const NONE: Passes = Passes {
+        branch: false,
         constfold: false,
         dce: false,
         gvn: false,
@@ -65,6 +71,7 @@ impl Passes {
     };
     /// Every pass implemented so far.
     pub const ALL: Passes = Passes {
+        branch: true,
         constfold: true,
         dce: true,
         gvn: true,
@@ -99,6 +106,7 @@ impl Passes {
                         "'{name}' stands alone in --own-passes; it cannot be part of a list"
                     ))
                 }
+                "branch" => passes.branch = true,
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
                 "gvn" => passes.gvn = true,
@@ -108,7 +116,7 @@ impl Passes {
                 "regalloc" => passes.regalloc = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use mem2reg, constfold, dce, gvn, licm, inline, regalloc, all or none"
+                        "unknown own back end pass '{name}'; use mem2reg, constfold, branch, dce, gvn, licm, inline, regalloc, all or none"
                     ))
                 }
             }
@@ -122,8 +130,9 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     if passes == Passes::NONE {
         return Ok(());
     }
-    // Only dead-code removal deletes blocks, so only it needs the labels.
-    let taken = if passes.dce {
+    // Dead-code removal deletes blocks and branch threading bypasses
+    // them, so those two need the labels.
+    let taken = if passes.dce || passes.branch {
         phase::time("opt/address-taken", || address_taken_blocks(module))
     } else {
         HashMap::new()
@@ -164,6 +173,15 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 });
                 check(func, "constant folding")?;
             }
+            if passes.branch
+                && phase::time_func("opt/branch", &fname, Column::Opt, || {
+                    branch::run(func, keep)
+                })
+            {
+                // Checked only when it changed something.
+                check(func, "branch simplification")?;
+                changed = true;
+            }
             if passes.gvn {
                 changed |= phase::time_func("opt/gvn", &fname, Column::Opt, || gvn::run(func));
                 check(func, "value numbering")?;
@@ -177,8 +195,22 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                     phase::time_func("opt/dce", &fname, Column::Opt, || dce::run(func, keep));
                 check(func, "dead-code removal")?;
             }
-            if !(changed && (passes.constfold || passes.gvn || passes.licm) && passes.dce) {
+            if !(changed
+                && (passes.constfold || passes.branch || passes.gvn || passes.licm)
+                && passes.dce)
+            {
                 break;
+            }
+        }
+        if passes.branch
+            && phase::time_func("opt/branch", &fname, Column::Opt, || {
+                branch::sink_compares(func)
+            })
+        {
+            check(func, "compare sinking")?;
+            if passes.dce {
+                phase::time_func("opt/dce", &fname, Column::Opt, || dce::run(func, keep));
+                check(func, "dead-code removal")?;
             }
         }
     }

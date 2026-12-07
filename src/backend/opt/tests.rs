@@ -55,7 +55,7 @@ fn levels_and_pass_lists() {
         })
     );
     assert_eq!(
-        Passes::parse("mem2reg,constfold,dce,gvn,licm,inline,regalloc"),
+        Passes::parse("mem2reg,constfold,branch,dce,gvn,licm,inline,regalloc"),
         Ok(Passes::ALL)
     );
     assert!(Passes::parse("foo").unwrap_err().contains("unknown"));
@@ -988,4 +988,231 @@ fn inlining_rewrites_a_phi_on_the_call_blocks_self_edge() {
     );
     let f = text.split("define i32 @f").nth(1).unwrap();
     assert!(!f.contains("call i32 @inc"), "{text}");
+}
+
+fn branch_only() -> Passes {
+    Passes {
+        branch: true,
+        dce: true,
+        ..Passes::NONE
+    }
+}
+
+#[test]
+fn a_negated_condition_swaps_the_targets() {
+    // `!(a == 3)` and `!(x < y)`: the branch reads the compare and the
+    // targets swap. The floating predicate is kept, so a NaN operand
+    // still goes to the "not less" side.
+    let text = after(
+        "define i32 @f(i32 %a, double %x, double %y) {\nentry:\n  %c = icmp eq i32 %a, 3\n  \
+         %n = xor i1 %c, true\n  br i1 %n, label %one, label %two\none:\n  \
+         %d = fcmp olt double %x, %y\n  %m = xor i1 true, %d\n  br i1 %m, label %three, label %two\n\
+         two:\n  ret i32 2\nthree:\n  ret i32 3\n}\n",
+        branch_only(),
+    );
+    assert!(!text.contains("xor"), "{text}");
+    assert!(text.contains("br i1 %r3, label %two, label %one"), "{text}");
+    assert!(text.contains("fcmp olt double"), "{text}");
+    assert!(text.contains("label %two, label %three"), "{text}");
+}
+
+#[test]
+fn a_stored_condition_is_tested_directly() {
+    // `int c = a < b; if (c)` and `if (!c)`: icmp ne/eq of a zext of i1.
+    let text = after(
+        "define i32 @f(i32 %a, i32 %b) {\nentry:\n  %c = icmp slt i32 %a, %b\n  \
+         %z = zext i1 %c to i32\n  %t = icmp ne i32 %z, 0\n  br i1 %t, label %one, label %two\n\
+         one:\n  %u = icmp eq i32 0, %z\n  br i1 %u, label %two, label %three\ntwo:\n  ret i32 2\n\
+         three:\n  ret i32 3\n}\n",
+        branch_only(),
+    );
+    assert!(!text.contains("zext"), "{text}");
+    assert!(!text.contains("icmp ne"), "{text}");
+    assert!(text.contains("label %three, label %two"), "{text}");
+}
+
+#[test]
+fn and_and_or_chains_branch_on_the_compares() {
+    // `if (!(a && b))`, then `if (a || b)` as the front end writes them.
+    let text = after(
+        "define i32 @f(i32 %a, i32 %b) {\nentry:\n  %ta = icmp ne i32 %a, 0\n  \
+         br i1 %ta, label %rhs, label %no\nrhs:\n  %tb = icmp ne i32 %b, 0\n  br label %join\n\
+         no:\n  br label %join\njoin:\n  %p = phi i1 [ %tb, %rhs ], [ false, %no ]\n  \
+         %n = xor i1 %p, true\n  br i1 %n, label %four, label %next\nfour:\n  ret i32 4\n\
+         next:\n  %ua = icmp ne i32 %a, 7\n  br i1 %ua, label %yes, label %rhs2\nyes:\n  br label %j2\n\
+         rhs2:\n  %ub = icmp ne i32 %b, 7\n  br label %j2\nj2:\n  %q = phi i1 [ true, %yes ], [ %ub, %rhs2 ]\n  \
+         br i1 %q, label %five, label %zero\nfive:\n  ret i32 5\nzero:\n  ret i32 0\n}\n",
+        branch_only(),
+    );
+    assert!(!text.contains("phi"), "{text}");
+    assert!(!text.contains("xor"), "{text}");
+    for want in [
+        "label %rhs, label %four",
+        "label %next, label %four",
+        "label %five, label %rhs2",
+        "label %five, label %zero",
+    ] {
+        assert!(text.contains(want), "{want} in\n{text}");
+    }
+}
+
+#[test]
+fn a_loop_header_on_a_boolean_phi_is_not_threaded() {
+    // Threading the entry edge would jump into the loop body from
+    // outside it and make the loop irreducible.
+    let text = after(
+        "declare i1 @g()\ndefine void @f() {\nentry:\n  br label %head\nhead:\n  \
+         %p = phi i1 [ true, %entry ], [ %c, %body ]\n  br i1 %p, label %body, label %out\n\
+         body:\n  %c = call i1 @g()\n  br label %head\nout:\n  ret void\n}\n",
+        branch_only(),
+    );
+    assert!(text.contains("phi i1 [ true, %entry ]"), "{text}");
+}
+
+#[test]
+fn a_phi_with_other_uses_or_a_taken_address_stays() {
+    let text = after(
+        "@tab = global ptr blockaddress(@g, %join)\n\
+         define i32 @f(i1 %a, i1 %b) {\nentry:\n  br i1 %a, label %l, label %r\nl:\n  br label %join\n\
+         r:\n  br label %join\njoin:\n  %p = phi i1 [ true, %l ], [ %b, %r ]\n  \
+         br i1 %p, label %y, label %n\ny:\n  %z = zext i1 %p to i32\n  ret i32 %z\nn:\n  ret i32 0\n}\n\
+         define i32 @g(i1 %a) {\nentry:\n  br i1 %a, label %l, label %join\nl:\n  br label %join\n\
+         join:\n  %p = phi i1 [ true, %l ], [ false, %entry ]\n  br i1 %p, label %y, label %n\n\
+         y:\n  ret i32 1\nn:\n  ret i32 0\n}\n",
+        branch_only(),
+    );
+    assert_eq!(text.matches("phi i1").count(), 2, "{text}");
+}
+
+#[test]
+fn a_shared_compare_is_copied_to_each_branch() {
+    // Value numbering leaves one compare for two branches; each branch
+    // gets its own copy as the last instruction of its block so code
+    // generation can fuse compare and jump.
+    let text = after(
+        "declare void @h()\ndefine i32 @f(i32 %a) {\nentry:\n  %c = icmp sgt i32 %a, 1\n  \
+         call void @h()\n  br i1 %c, label %one, label %two\none:\n  call void @h()\n  \
+         br i1 %c, label %two, label %three\ntwo:\n  ret i32 2\nthree:\n  ret i32 3\n}\n",
+        branch_only(),
+    );
+    assert_eq!(text.matches("icmp sgt").count(), 2, "{text}");
+    for block in text.split("\n\n").flat_map(|f| f.split(":\n").skip(1)) {
+        let lines: Vec<&str> = block.lines().map(str::trim).collect();
+        if let Some(i) = lines.iter().position(|l| l.starts_with("br i1")) {
+            assert!(lines[i - 1].contains("icmp sgt"), "{block}");
+        }
+    }
+}
+
+#[test]
+fn a_compare_moved_to_the_end_does_not_steal_the_next_compares_index() {
+    // Two compares in the same block: the first is moved to the end so
+    // it fuses with this block's branch. The second is used by the
+    // successor, which must copy that compare, not the one just moved.
+    let text = after(
+        "define i32 @f(i32 %a, i32 %b) {\nentry:\n  %ca = icmp eq i32 %a, 0\n           %cb = icmp eq i32 %b, 0\n  br i1 %ca, label %t, label %f\n         t:\n  br i1 %cb, label %z, label %f\nz:\n  ret i32 0\nf:\n  ret i32 1\n}\n",
+        branch_only(),
+    );
+    let t = text.split("\nt:\n").nth(1).expect(&text);
+    let before_br = t.split("br i1").next().unwrap();
+    assert!(
+        before_br.contains("icmp eq i32 %r1, 0") || before_br.contains("icmp eq i32 %b, 0"),
+        "{text}"
+    );
+    assert!(
+        !before_br.contains("icmp eq i32 %r0, 0") && !before_br.contains("icmp eq i32 %a, 0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_double_stored_float_negation_is_the_original_compare() {
+    // `!!(x < y)` is two stored xors of `fcmp olt`. Folding the first to
+    // `uge` must invert that with the floating complement (`olt`), not
+    // the integer one (`ult`), so a NaN operand stays false.
+    let text = after(
+        "declare void @use(i1)\ndefine i32 @f(double %x, double %y) {\nentry:\n           %c = fcmp olt double %x, %y\n  %n1 = xor i1 %c, true\n  %n2 = xor i1 %n1, true\n           call void @use(i1 %n2)\n  ret i32 0\n}\n",
+        branch_only(),
+    );
+    assert!(text.contains("fcmp olt double"), "{text}");
+    assert!(!text.contains("fcmp ult"), "{text}");
+    assert!(!text.contains("xor"), "{text}");
+}
+
+#[test]
+fn empty_blocks_are_bypassed_but_preheaders_stay() {
+    let text = after(
+        "define i32 @f(i1 %a, i32 %n) {\nentry:\n  br i1 %a, label %e, label %out\ne:\n  br label %out\n\
+         out:\n  br label %pre\npre:\n  br label %loop\n\
+         loop:\n  %i = phi i32 [ 0, %pre ], [ %j, %loop ]\n  %j = add i32 %i, 1\n  \
+         %c = icmp slt i32 %j, %n\n  br i1 %c, label %loop, label %done\ndone:\n  ret i32 %j\n}\n\
+         define i32 @g(i1 %a) {\nentry:\n  br i1 %a, label %e, label %out\ne:\n  br label %out\n\
+         out:\n  %v = phi i32 [ 1, %e ], [ 2, %entry ]\n  ret i32 %v\n}\n",
+        branch_only(),
+    );
+    // In @f the empty block goes; in @g the edge from `entry` would be
+    // critical with a phi copy on it, so `e` stays.
+    assert_eq!(text.matches("\ne:").count(), 1, "{text}");
+    assert!(text.contains("pre:"), "{text}");
+}
+
+#[test]
+fn a_stored_negation_is_the_inverse_compare() {
+    // `r = !(x < y)` is `fcmp uge` (true for NaN, like the negation), and
+    // `!!p` and `unlikely(!p)` (`xor` twice or three times, then widened)
+    // are the compare itself.
+    let text = after(
+        "declare void @use(i1)\ndefine i32 @f(double %x, double %y, i32 %a, ptr %p) {\nentry:\n  \
+         %c = fcmp olt double %x, %y\n  %n = xor i1 %c, true\n  call void @use(i1 %n)\n  \
+         %d = icmp slt i32 %a, 5\n  %m = xor i1 true, %d\n  call void @use(i1 %m)\n  \
+         %e = icmp ne ptr %p, null\n  %n1 = xor i1 %e, true\n  %n2 = xor i1 %n1, true\n  \
+         %n3 = xor i1 %n2, true\n  %z = zext i1 %n3 to i32\n  %w = sext i32 %z to i64\n  \
+         %t = icmp ne i64 %w, 0\n  br i1 %t, label %one, label %two\none:\n  ret i32 1\n\
+         two:\n  ret i32 2\n}\n",
+        branch_only(),
+    );
+    assert!(text.contains("fcmp uge double"), "{text}");
+    assert!(text.contains("icmp sge i32"), "{text}");
+    assert!(!text.contains("xor"), "{text}");
+    assert!(!text.contains("ext"), "{text}");
+    assert!(text.contains("label %two, label %one"), "{text}");
+}
+
+#[test]
+fn an_integer_phi_compared_with_a_constant_is_threaded() {
+    // `if (!(tt == 3 ? 1 : conv()))`: the constant side jumps straight
+    // on, the call's side compares its own result.
+    let text = after(
+        "declare i32 @conv()\ndefine i32 @f(i32 %tt) {\nentry:\n  %c = icmp eq i32 %tt, 3\n  \
+         br i1 %c, label %one, label %call\none:\n  br label %join\ncall:\n  %r = call i32 @conv()\n  \
+         br label %join\njoin:\n  %x = phi i32 [ 1, %one ], [ %r, %call ]\n  %z = icmp eq i32 %x, 0\n  \
+         br i1 %z, label %bad, label %good\nbad:\n  ret i32 -1\ngood:\n  ret i32 0\n}\n",
+        branch_only(),
+    );
+    assert!(!text.contains("phi"), "{text}");
+    assert!(text.contains("label %good, label %call"), "{text}");
+    assert!(text.contains("icmp eq i32 %r"), "{text}");
+}
+
+#[test]
+fn values_carried_through_an_and_chain_get_their_own_joins() {
+    // `do {} while (*++s == *++m && *++s == *++m && s < end)`: the join
+    // blocks carry `s` and `m` as well as the boolean. Threading them
+    // gives the targets their own phis, and the result still verifies.
+    let ir = "define ptr @f(ptr %s0, ptr %m0, ptr %end) {\nentry:\n  br label %top\n\
+         top:\n  %s = phi ptr [ %s0, %entry ], [ %s3, %latch ]\n  %m = phi ptr [ %m0, %entry ], [ %m3, %latch ]\n  \
+         %s1 = getelementptr i8, ptr %s, i64 1\n  %a = load i8, ptr %s1\n  %m1 = getelementptr i8, ptr %m, i64 1\n  \
+         %b = load i8, ptr %m1\n  %c = icmp eq i8 %a, %b\n  br i1 %c, label %rhs, label %no\n\
+         rhs:\n  %s2 = getelementptr i8, ptr %s1, i64 1\n  %d = load i8, ptr %s2\n  %m2 = getelementptr i8, ptr %m1, i64 1\n  \
+         %e = load i8, ptr %m2\n  %g = icmp eq i8 %d, %e\n  br label %join\nno:\n  br label %join\n\
+         join:\n  %p = phi i1 [ %g, %rhs ], [ false, %no ]\n  %s3 = phi ptr [ %s2, %rhs ], [ %s1, %no ]\n  \
+         %m3 = phi ptr [ %m2, %rhs ], [ %m1, %no ]\n  br i1 %p, label %latch, label %out\n\
+         latch:\n  %lt = icmp ult ptr %s3, %end\n  br i1 %lt, label %top, label %out\n\
+         out:\n  %r = phi ptr [ %s3, %join ], [ %s3, %latch ]\n  ret ptr %r\n}\n";
+    let text = after(ir, branch_only());
+    assert!(!text.contains("phi i1"), "{text}");
+    // The latch and the exit each merge the pointers themselves.
+    assert!(text.matches("phi ptr").count() >= 4, "{text}");
+    super::super::compile_with(&format!("{HEAD}{ir}"), Passes::ALL)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
