@@ -1105,6 +1105,41 @@ fn a_shared_compare_is_copied_to_each_branch() {
 }
 
 #[test]
+fn a_compare_moved_to_the_end_does_not_steal_the_next_compares_index() {
+    // Two compares in the same block: the first is moved to the end so
+    // it fuses with this block's branch. The second is used by the
+    // successor, which must copy that compare, not the one just moved.
+    let text = after(
+        "define i32 @f(i32 %a, i32 %b) {\nentry:\n  %ca = icmp eq i32 %a, 0\n           %cb = icmp eq i32 %b, 0\n  br i1 %ca, label %t, label %f\n         t:\n  br i1 %cb, label %z, label %f\nz:\n  ret i32 0\nf:\n  ret i32 1\n}\n",
+        branch_only(),
+    );
+    let t = text.split("\nt:\n").nth(1).expect(&text);
+    let before_br = t.split("br i1").next().unwrap();
+    assert!(
+        before_br.contains("icmp eq i32 %r1, 0") || before_br.contains("icmp eq i32 %b, 0"),
+        "{text}"
+    );
+    assert!(
+        !before_br.contains("icmp eq i32 %r0, 0") && !before_br.contains("icmp eq i32 %a, 0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_double_stored_float_negation_is_the_original_compare() {
+    // `!!(x < y)` is two stored xors of `fcmp olt`. Folding the first to
+    // `uge` must invert that with the floating complement (`olt`), not
+    // the integer one (`ult`), so a NaN operand stays false.
+    let text = after(
+        "declare void @use(i1)\ndefine i32 @f(double %x, double %y) {\nentry:\n           %c = fcmp olt double %x, %y\n  %n1 = xor i1 %c, true\n  %n2 = xor i1 %n1, true\n           call void @use(i1 %n2)\n  ret i32 0\n}\n",
+        branch_only(),
+    );
+    assert!(text.contains("fcmp olt double"), "{text}");
+    assert!(!text.contains("fcmp ult"), "{text}");
+    assert!(!text.contains("xor"), "{text}");
+}
+
+#[test]
 fn empty_blocks_are_bypassed_but_preheaders_stay() {
     let text = after(
         "define i32 @f(i1 %a, i32 %n) {\nentry:\n  br i1 %a, label %e, label %out\ne:\n  br label %out\n\

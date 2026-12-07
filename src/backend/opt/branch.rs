@@ -496,11 +496,14 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
                 continue;
             }
             carried_budget -= 1;
-            if !fresh {
-                preds = predecessors(func);
-                idom = dominators(func, &preds);
-                fresh = true;
-            }
+        }
+        // Threading a predecessor can make a later candidate a loop
+        // header; use current edges for that test, not the first
+        // snapshot. Cheap when nothing has changed yet.
+        if !fresh {
+            preds = predecessors(func);
+            idom = dominators(func, &preds);
+            fresh = true;
         }
         if idom[b].is_none() {
             continue;
@@ -766,14 +769,14 @@ fn forward_empty(func: &mut Function, keep: &HashSet<String>) -> bool {
         return false;
     }
     let mut preds = predecessors(func);
-    let idom = dominators(func, &preds);
-    // Dominators are not updated as edges move, so the header test can go
-    // stale; that only costs a missed bypass, never a wrong one. The
-    // predecessor lists are kept exact: they decide when a block is dead.
-    let is_header = |preds: &[Vec<BlockId>], b: usize| {
+    let mut idom = dominators(func, &preds);
+    // Predecessor lists are kept exact: they decide when a block is dead.
+    // Dominators are rebuilt after an edge moves, so a block that becomes
+    // a header mid-pass is recognised as one.
+    let is_header = |preds: &[Vec<BlockId>], idom: &[Option<BlockId>], b: usize| {
         preds[b]
             .iter()
-            .any(|p| dominates(&idom, BlockId(b as u32), *p))
+            .any(|p| dominates(idom, BlockId(b as u32), *p))
     };
     let mut changed = false;
     for b in cands {
@@ -782,7 +785,10 @@ fn forward_empty(func: &mut Function, keep: &HashSet<String>) -> bool {
             continue;
         };
         let ti = to.0 as usize;
-        if idom[b].is_none() || idom[ti].is_none() || is_header(&preds, b) || is_header(&preds, ti)
+        if idom[b].is_none()
+            || idom[ti].is_none()
+            || is_header(&preds, &idom, b)
+            || is_header(&preds, &idom, ti)
         {
             continue;
         }
@@ -821,6 +827,9 @@ fn forward_empty(func: &mut Function, keep: &HashSet<String>) -> bool {
             }
         }
         preds[b] = left;
+        if changed {
+            idom = dominators(func, &preds);
+        }
     }
     changed
 }
@@ -833,7 +842,7 @@ fn forward_empty(func: &mut Function, keep: &HashSet<String>) -> bool {
 /// `cmp; jcc` instead of `setcc` at the compare and `test; jcc` at the
 /// branch; the original goes if nothing else reads it.
 pub fn sink_compares(func: &mut Function) -> bool {
-    let defs = def_sites(func);
+    let mut defs = def_sites(func);
     let uses = use_counts(func);
     let mut changed = false;
     for b in 0..func.blocks.len() {
@@ -856,6 +865,12 @@ pub fn sink_compares(func: &mut Function) -> bool {
         if db == b && uses[c.0 as usize] == 1 {
             let inst = func.blocks[b].insts.remove(di);
             func.blocks[b].insts.push(inst);
+            // Indices of later instructions in this block have shifted.
+            for (i, inst) in func.blocks[b].insts.iter().enumerate() {
+                if let Some(d) = inst.def {
+                    defs[d.0 as usize] = Some((b, i));
+                }
+            }
         } else {
             let op = func.blocks[db].insts[di].op.clone();
             let def = VReg(func.vreg_types.len() as u32);
@@ -873,30 +888,43 @@ pub fn sink_compares(func: &mut Function) -> bool {
 /// The predicate that is true exactly when `pred` is false. For a
 /// floating compare the ordered and unordered forms swap, so a NaN
 /// operand still makes exactly one of the two true.
-pub(super) fn inverse(pred: &str) -> Option<&'static str> {
-    Some(match pred {
-        "eq" => "ne",
-        "ne" => "eq",
-        "ugt" => "ule",
-        "ule" => "ugt",
-        "uge" => "ult",
-        "ult" => "uge",
-        "sgt" => "sle",
-        "sle" => "sgt",
-        "sge" => "slt",
-        "slt" => "sge",
-        "oeq" => "une",
-        "une" => "oeq",
-        "ogt" => "ule",
-        "ole" => "ugt",
-        "oge" => "ult",
-        "olt" => "uge",
-        "one" => "ueq",
-        "ueq" => "one",
-        "ord" => "uno",
-        "uno" => "ord",
-        _ => return None,
-    })
+pub(super) fn inverse(pred: &str, fp: bool) -> Option<&'static str> {
+    // Integer and floating complements share some names (`uge` and so on)
+    // but not the same meaning: the floating form of `uge` is also true
+    // for NaN, so its complement is `olt`, not `ult`.
+    if fp {
+        Some(match pred {
+            "oeq" => "une",
+            "une" => "oeq",
+            "ogt" => "ule",
+            "ule" => "ogt",
+            "oge" => "ult",
+            "ult" => "oge",
+            "olt" => "uge",
+            "uge" => "olt",
+            "ole" => "ugt",
+            "ugt" => "ole",
+            "one" => "ueq",
+            "ueq" => "one",
+            "ord" => "uno",
+            "uno" => "ord",
+            _ => return None,
+        })
+    } else {
+        Some(match pred {
+            "eq" => "ne",
+            "ne" => "eq",
+            "ugt" => "ule",
+            "ule" => "ugt",
+            "uge" => "ult",
+            "ult" => "uge",
+            "sgt" => "sle",
+            "sle" => "sgt",
+            "sge" => "slt",
+            "slt" => "sge",
+            _ => return None,
+        })
+    }
 }
 
 /// A `xor i1 %c, true` whose `%c` is a compare read nowhere else becomes
@@ -933,43 +961,42 @@ fn fold_negations(func: &mut Function) -> bool {
                 continue;
             };
             let Some(me) = inst.def else { continue };
-            let new = match &func.blocks[db].insts[di].op {
-                Op::ICmp { pred, ty, a, b } if uses[r.0 as usize] == 1 => {
-                    inverse(pred).map(|p| Op::ICmp {
-                        pred: p,
-                        ty: ty.clone(),
-                        a: a.clone(),
-                        b: b.clone(),
-                    })
-                }
-                Op::FCmp { pred, ty, a, b } if uses[r.0 as usize] == 1 => {
-                    inverse(pred).map(|p| Op::FCmp {
-                        pred: p,
-                        ty: ty.clone(),
-                        a: a.clone(),
-                        b: b.clone(),
-                    })
-                }
-                Op::Bin {
-                    op: BinOp::Xor,
-                    ty: Ty::Int(1),
-                    a: x,
-                    b: y,
-                } => {
-                    let inner = if is_true(y) {
-                        Some(x)
-                    } else if is_true(x) {
-                        Some(y)
-                    } else {
+            let new =
+                match &func.blocks[db].insts[di].op {
+                    Op::ICmp { pred, ty, a, b } if uses[r.0 as usize] == 1 => inverse(pred, false)
+                        .map(|p| Op::ICmp {
+                            pred: p,
+                            ty: ty.clone(),
+                            a: a.clone(),
+                            b: b.clone(),
+                        }),
+                    Op::FCmp { pred, ty, a, b } if uses[r.0 as usize] == 1 => inverse(pred, true)
+                        .map(|p| Op::FCmp {
+                            pred: p,
+                            ty: ty.clone(),
+                            a: a.clone(),
+                            b: b.clone(),
+                        }),
+                    Op::Bin {
+                        op: BinOp::Xor,
+                        ty: Ty::Int(1),
+                        a: x,
+                        b: y,
+                    } => {
+                        let inner = if is_true(y) {
+                            Some(x)
+                        } else if is_true(x) {
+                            Some(y)
+                        } else {
+                            None
+                        };
+                        if let Some(v) = inner {
+                            subst.insert(me, v.clone());
+                        }
                         None
-                    };
-                    if let Some(v) = inner {
-                        subst.insert(me, v.clone());
                     }
-                    None
-                }
-                _ => None,
-            };
+                    _ => None,
+                };
             if let Some(op) = new {
                 func.blocks[b].insts[i].op = op;
                 changed = true;
