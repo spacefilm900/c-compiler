@@ -705,3 +705,101 @@ entry:
     );
     assert!(a.home.iter().all(|h| h.is_none()), "homes={:?}", a.home);
 }
+
+#[test]
+fn m21_the_cheapest_interval_is_spilled() {
+    use super::linear::scan_in;
+    let pool = &POOL[..1];
+    let work = |ivs: Vec<Interval>| ivs.into_iter().map(|i| (i, pool.to_vec())).collect();
+    // %0 is long but used often (a loop value); %1 is short and cheap.
+    // Poletto and Sarkar would spill %0; the cost rule spills %1.
+    let a = scan_in(2, work(vec![iv(0, 0, 10), iv(1, 1, 2)]), pool, &[800, 3]);
+    assert_eq!(a.home, vec![Some(Reg::Bx), None]);
+    // The current interval is spilled when it is the cheaper one ...
+    let a = scan_in(2, work(vec![iv(0, 0, 5), iv(1, 1, 9)]), pool, &[2, 1]);
+    assert_eq!(a.home, vec![Some(Reg::Bx), None]);
+    // ... and evicts the active one when that is cheaper.
+    let a = scan_in(2, work(vec![iv(0, 0, 5), iv(1, 1, 9)]), pool, &[1, 2]);
+    assert_eq!(a.home, vec![None, Some(Reg::Bx)]);
+    // Equal costs fall back to "ends last".
+    let a = scan_in(2, work(vec![iv(0, 0, 10), iv(1, 1, 2)]), pool, &[5, 5]);
+    assert_eq!(a.home, vec![None, Some(Reg::Bx)]);
+}
+
+const M21_LOOP: &str = "declare void @g()\n\
+    define i32 @f(i32 %n, i32 %k) {\nentry:\n  br label %head\n\
+    head:\n  %i = phi i32 [ 0, %entry ], [ %j, %body ]\n  %c = icmp slt i32 %i, %n\n  \
+    br i1 %c, label %body, label %done\n\
+    body:\n  call void @g()\n  %j = add i32 %i, 1\n  br label %head\n\
+    done:\n  %r = add i32 %i, %k\n  ret i32 %r\n}\n";
+
+#[test]
+fn m21_block_frequencies_weight_loops() {
+    use super::cost::{block_freqs, loop_depths, ENTRY_FREQ, LOOP_WEIGHT};
+    let f = func(M21_LOOP);
+    let names: Vec<&str> = f.blocks.iter().map(|b| b.name.as_str()).collect();
+    let at = |n: &str| names.iter().position(|&b| b == n).expect("block");
+    let depth = loop_depths(&f);
+    assert_eq!(depth[at("entry")], 0);
+    assert_eq!(depth[at("head")], 1);
+    assert_eq!(depth[at("body")], 1);
+    assert_eq!(depth[at("done")], 0);
+    let freq = block_freqs(&f, &depth);
+    assert_eq!(freq[at("entry")], ENTRY_FREQ);
+    assert_eq!(freq[at("head")], ENTRY_FREQ * LOOP_WEIGHT);
+    assert!(freq[at("body")] > freq[at("entry")], "freq={freq:?}");
+    assert!(freq[at("done")] < freq[at("head")], "freq={freq:?}");
+}
+
+#[test]
+fn m21_loop_values_cost_more_and_avoid_caller_saved_homes() {
+    use super::cost::costs;
+    let f = func(M21_LOOP);
+    let c = costs(&f);
+    // Registers: %n 0, %k 1, then %j (named by the phi), %i, %c, %r.
+    let (n, k, i) = (0usize, 1usize, 3usize);
+    assert!(c.spill[i] > c.spill[n], "spill={:?}", c.spill);
+    assert!(c.spill[n] > c.spill[k], "spill={:?}", c.spill);
+    // %k is live around the loop and its call but used once after it:
+    // saving a caller-saved home around every call costs more than
+    // spilling it.
+    let candidate: Vec<bool> = f.vreg_types.iter().map(super::fits_register).collect();
+    let list = intervals(&f, &candidate);
+    let get = |r: usize| {
+        *list
+            .iter()
+            .find(|x| x.reg == VReg(r as u32))
+            .expect("interval")
+    };
+    let kv = get(k);
+    assert!(c.calls_inside(kv.start, kv.end) > 0);
+    assert!(c.caller_saved_loses(VReg(k as u32), kv.start, kv.end));
+    // The induction variable is used in the loop as often as the call
+    // runs, so it does not lose its caller-saved choices.
+    let iv_ = get(i);
+    assert!(!c.caller_saved_loses(VReg(i as u32), iv_.start, iv_.end));
+}
+
+#[test]
+fn m21_indirectbr_phis_may_get_a_home() {
+    // A computed-goto loop: %i is a phi in a block only `indirectbr`
+    // reaches. Up to M20 it stayed in memory.
+    let f = func(
+        "define i64 @f(i64 %n) {\nentry:\n  br label %top\n\
+         top:\n  %i = phi i64 [ 0, %entry ], [ %j, %top ]\n  %j = add i64 %i, 1\n  \
+         %c = icmp slt i64 %j, %n\n  %t = select i1 %c, ptr blockaddress(@f, %top), ptr blockaddress(@f, %out)\n  \
+         indirectbr ptr %t, [label %top, label %out]\n\
+         out:\n  ret i64 %j\n}\n",
+    );
+    let a = allocate(&f);
+    let i = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|x| match x.op {
+            Op::Phi { .. } => x.def,
+            _ => None,
+        })
+        .expect("phi");
+    assert!(a.home(i).is_some(), "homes={:?}", a.home);
+}

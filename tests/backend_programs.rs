@@ -501,3 +501,12 @@ fn m19_aggregates() {
 fn m20_branches() {
     check_units_with(&["m20_branches.c"], "gnu11", &[]);
 }
+
+/// M21: hot-loop register allocation at -O1: spill choice by estimated
+/// frequency, values sharing a register by exact liveness, values live
+/// across calls in loops, and computed-goto interpreters whose
+/// variables are now promoted and may live in registers.
+#[test]
+fn m21_regalloc() {
+    check_units_with(&["m21_regalloc.c"], "gnu11", &[]);
+}

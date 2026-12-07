@@ -1,0 +1,296 @@
+//! Spill costs for linear scan (milestone M21).
+//!
+//! Poletto and Sarkar's linear scan ("Linear Scan Register Allocation",
+//! ACM TOPLAS 21(5), 1999, figure 1) spills, when no register is free,
+//! the interval that ends last. In a loop the value that ends last is
+//! usually the one carried round the back edge (an induction variable,
+//! an accumulator, a pointer the loop walks), which is the worst value
+//! to keep in memory. At M21 the victim is instead the interval with the
+//! lowest estimated spill cost, with the interval that ends last breaking
+//! ties.
+//!
+//! The cost of a value is the estimated number of times its definition
+//! and its uses execute, each weighted by the loop nesting depth of the
+//! block they are in: Chaitin, "Register Allocation & Spilling via Graph
+//! Coloring" (SIGPLAN '82 Symposium on Compiler Construction), estimates
+//! spill cost the same way, with each loop level multiplying the count.
+//! Here each level multiplies by [`LOOP_WEIGHT`], up to [`DEPTH_MAX`]
+//! levels. A `phi` operand is used on the edge from its predecessor (the
+//! copy is written at the end of that block), so it counts at the
+//! predecessor's depth.
+//!
+//! Loops are natural loops: a back edge `u -> h` where `h` dominates `u`
+//! (dominators by Cooper, Harvey and Kennedy, "A Simple, Fast Dominance
+//! Algorithm", 2001), whose body is the header and every block that
+//! reaches `u` without passing through `h`. To keep compile time linear
+//! in practice, filling loop bodies stops after [`LOOP_WORK_MAX`] block
+//! visits in all; loops not yet filled then count as depth zero, which
+//! only makes the estimate worse, never the code wrong.
+
+use super::super::bir::*;
+use super::super::verify::{dominates, dominators, for_each_op_use, predecessors, term_uses};
+
+/// Weight of one loop level.
+pub const LOOP_WEIGHT: u64 = 8;
+
+/// Deepest loop level that still raises the weight.
+pub const DEPTH_MAX: u32 = 4;
+
+/// Total block visits allowed when filling loop bodies, per block of the
+/// function, plus a fixed allowance (compile-time cap, like the branch
+/// pass's `CARRY_BLOCKS_MAX`).
+pub const LOOP_WORK_PER_BLOCK: usize = 16;
+pub const LOOP_WORK_MAX: usize = 4096;
+
+/// Loop nesting depth of each block, capped at [`DEPTH_MAX`].
+pub fn loop_depths(func: &Function) -> Vec<u32> {
+    let nb = func.blocks.len();
+    let mut depth = vec![0u32; nb];
+    if nb == 0 {
+        return depth;
+    }
+    let preds = predecessors(func);
+    let idom = dominators(func, &preds);
+    let mut budget = LOOP_WORK_MAX + LOOP_WORK_PER_BLOCK * nb;
+    // Blocks of the current loop, with a stamp per header so a header
+    // with several back edges forms one loop.
+    let mut mark = vec![u32::MAX; nb];
+    let mut stack: Vec<usize> = Vec::new();
+    'headers: for h in 0..nb {
+        if idom[h].is_none() {
+            continue;
+        }
+        let latches: Vec<usize> = preds[h]
+            .iter()
+            .map(|p| p.0 as usize)
+            .filter(|&p| {
+                p < nb
+                    && idom[p].is_some()
+                    && dominates(&idom, BlockId(h as u32), BlockId(p as u32))
+            })
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let stamp = h as u32;
+        mark[h] = stamp;
+        let mut body = vec![h];
+        for &l in &latches {
+            if mark[l] != stamp {
+                mark[l] = stamp;
+                body.push(l);
+                stack.push(l);
+            }
+        }
+        while let Some(b) = stack.pop() {
+            if budget == 0 {
+                break 'headers;
+            }
+            budget -= 1;
+            for p in &preds[b] {
+                let p = p.0 as usize;
+                if p < nb && mark[p] != stamp && idom[p].is_some() {
+                    mark[p] = stamp;
+                    body.push(p);
+                    stack.push(p);
+                }
+            }
+        }
+        for b in body {
+            if depth[b] < DEPTH_MAX {
+                depth[b] += 1;
+            }
+        }
+    }
+    depth
+}
+
+/// Estimated execution frequency of each block, the entry block being
+/// [`ENTRY_FREQ`]: a static profile in the manner of Wu and Larus,
+/// "Static Branch Frequency and Program Profile Analysis" (MICRO 27,
+/// 1994), with every branch direction equally likely. Blocks are visited
+/// in reverse postorder; a block's frequency is the sum over its forward
+/// incoming edges of the predecessor's frequency divided among that
+/// predecessor's successors. A loop header multiplies what enters it by
+/// [`LOOP_WEIGHT`], and an edge that leaves loops divides by
+/// [`LOOP_WEIGHT`] for each level it leaves, so the code after a loop is
+/// not counted as hot as the loop. With equal branch odds, the arms of a
+/// `switch` in an interpreter loop share the loop's frequency instead of
+/// each counting as often as the loop header, which a pure nesting-depth
+/// weight would assume.
+pub fn block_freqs(func: &Function, depth: &[u32]) -> Vec<u64> {
+    let nb = func.blocks.len();
+    let mut freq = vec![0f64; nb];
+    if nb == 0 {
+        return Vec::new();
+    }
+    let order = super::liveness::program_order(func);
+    let mut rank = vec![usize::MAX; nb];
+    for (i, b) in order.iter().enumerate() {
+        rank[b.0 as usize] = i;
+    }
+    let preds = predecessors(func);
+    let nsucc: Vec<f64> = func
+        .blocks
+        .iter()
+        .map(|b| b.term.successors().len().max(1) as f64)
+        .collect();
+    let scale = LOOP_WEIGHT as f64;
+    for (i, b) in order.iter().enumerate() {
+        let b = b.0 as usize;
+        if i == 0 {
+            freq[b] = ENTRY_FREQ as f64;
+            continue;
+        }
+        let mut inflow = 0f64;
+        let mut header = false;
+        for p in &preds[b] {
+            let p = p.0 as usize;
+            if p >= nb || rank[p] == usize::MAX {
+                continue;
+            }
+            if rank[p] >= rank[b] {
+                header = true;
+                continue;
+            }
+            let mut f = freq[p] / nsucc[p];
+            let left = depth[p].saturating_sub(depth[b]);
+            for _ in 0..left {
+                f /= scale;
+            }
+            inflow += f;
+        }
+        // A predecessor list holds a block once per edge, so a `switch`
+        // with several cases to one block counts each case.
+        freq[b] = if header { inflow * scale } else { inflow };
+    }
+    freq.iter()
+        .map(|&f| {
+            if f.is_finite() {
+                (f.round() as u64).clamp(1, FREQ_MAX)
+            } else {
+                FREQ_MAX
+            }
+        })
+        .collect()
+}
+
+/// Frequency of the entry block in [`block_freqs`].
+pub const ENTRY_FREQ: u64 = 1024;
+
+/// Largest frequency [`block_freqs`] reports.
+pub const FREQ_MAX: u64 = 1 << 40;
+
+/// Spill costs, and the depth-weighted ABI calls that a caller-saved
+/// home would have to be saved and restored around.
+#[derive(Debug, Default, Clone)]
+pub struct Costs {
+    /// Depth-weighted count of each value's definition and uses.
+    pub spill: Vec<u64>,
+    /// ABI call positions, sorted, and `prefix[i]` the summed weight of
+    /// the first `i` of them.
+    calls: Vec<u32>,
+    prefix: Vec<u64>,
+}
+
+impl Costs {
+    /// Summed weight of the ABI calls strictly inside `[start, end]`.
+    pub fn calls_inside(&self, start: u32, end: u32) -> u64 {
+        let lo = self.calls.partition_point(|&p| p <= start);
+        let hi = self.calls.partition_point(|&p| p < end);
+        if hi <= lo {
+            0
+        } else {
+            self.prefix[hi] - self.prefix[lo]
+        }
+    }
+
+    /// Whether a caller-saved home is not worth having for a value with
+    /// interval `[start, end]`: saving it before and restoring it after
+    /// each call it crosses costs more than the loads and stores its
+    /// slot would.
+    pub fn caller_saved_loses(&self, reg: VReg, start: u32, end: u32) -> bool {
+        let spill = self.spill.get(reg.0 as usize).copied().unwrap_or(0);
+        self.calls_inside(start, end).saturating_mul(2) > spill
+    }
+}
+
+/// Spill costs of every value and the weights of the calls in `func`.
+pub fn costs(func: &Function) -> Costs {
+    let depth = loop_depths(func);
+    let freq = block_freqs(func, &depth);
+    let spill = spill_costs_with(func, &freq);
+    let (tops, _) = super::liveness::number_positions(func);
+    let mut calls: Vec<(u32, u64)> = Vec::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        let w = freq[b];
+        let mut pos = tops[b];
+        for inst in &block.insts {
+            if matches!(inst.op, Op::Phi { .. }) {
+                continue;
+            }
+            pos += 1;
+            if super::liveness::is_abi_call(&inst.op) {
+                calls.push((pos, w));
+            }
+        }
+    }
+    calls.sort_unstable();
+    let mut prefix = Vec::with_capacity(calls.len() + 1);
+    prefix.push(0u64);
+    for &(_, w) in &calls {
+        let last = *prefix.last().unwrap_or(&0);
+        prefix.push(last.saturating_add(w));
+    }
+    Costs {
+        spill,
+        calls: calls.into_iter().map(|(p, _)| p).collect(),
+        prefix,
+    }
+}
+
+/// Spill cost of each virtual register: the depth-weighted count of its
+/// definition and uses.
+pub fn spill_costs(func: &Function) -> Vec<u64> {
+    let depth = loop_depths(func);
+    spill_costs_with(func, &block_freqs(func, &depth))
+}
+
+fn spill_costs_with(func: &Function, freq: &[u64]) -> Vec<u64> {
+    let n = func.vreg_types.len();
+    let mut cost = vec![0u64; n];
+    if func.blocks.is_empty() {
+        return cost;
+    }
+    let weight = |b: usize| freq.get(b).copied().unwrap_or(1);
+    let add = |cost: &mut Vec<u64>, val: &Val, w: u64| {
+        if let Val::Reg(r) = val {
+            if let Some(c) = cost.get_mut(r.0 as usize) {
+                *c = c.saturating_add(w);
+            }
+        }
+    };
+    for p in &func.params {
+        add(&mut cost, &Val::Reg(p.reg), ENTRY_FREQ);
+    }
+    for (b, block) in func.blocks.iter().enumerate() {
+        let w = weight(b);
+        for inst in &block.insts {
+            if let Some(d) = inst.def {
+                add(&mut cost, &Val::Reg(d), w);
+            }
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, from) in incoming {
+                        add(&mut cost, val, weight(from.0 as usize));
+                    }
+                }
+                op => for_each_op_use(op, &mut |v| add(&mut cost, v, w)),
+            }
+        }
+        for v in term_uses(&block.term) {
+            add(&mut cost, v, w);
+        }
+    }
+    cost
+}

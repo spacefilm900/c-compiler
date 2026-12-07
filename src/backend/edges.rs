@@ -76,6 +76,12 @@ impl Gen<'_> {
                 out.push((*to, moves, xmm_moves));
             }
         }
+        // M21: phis of one `indirectbr` group share an incoming slot and
+        // take the same value here, so one copy serves them all.
+        if copies.len() > 1 {
+            let mut seen: std::collections::HashSet<(i64, Val)> = std::collections::HashSet::new();
+            copies.retain(|(_, val, slot)| seen.insert((*slot, val.clone())));
+        }
         // The slot copies read their sources before any register changes.
         for (ty, val, slot) in copies {
             if self.copy_to_slot_direct(&ty, &val, slot) {

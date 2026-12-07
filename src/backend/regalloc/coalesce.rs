@@ -335,6 +335,57 @@ fn copy_positions(func: &Function) -> FastMap<(u32, u32), Vec<u32>> {
             }
         }
     }
+    // M21: at the end of an `indirectbr` block, each phi of a destination
+    // already holds the value it takes on that edge. A phi and that
+    // value, and two phis taking the same value, hold the same bits
+    // there, so they may share a register at that position.
+    let (_, bottoms) = super::liveness::number_positions(func);
+    let mut budget = super::INDIRECT_PHI_MAX;
+    'blocks: for (b, block) in func.blocks.iter().enumerate() {
+        let Term::IndirectBr { dests, .. } = &block.term else {
+            continue;
+        };
+        let at = bottoms[b];
+        let here = BlockId(b as u32);
+        let mut ds: Vec<u32> = dests.iter().map(|d| d.0).collect();
+        ds.sort_unstable();
+        ds.dedup();
+        // (incoming value, phis taking it on this edge)
+        let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+        for d in ds {
+            for inst in &func.blocks[d as usize].insts {
+                let (Op::Phi { incoming, .. }, Some(p)) = (&inst.op, inst.def) else {
+                    continue;
+                };
+                let Some((Val::Reg(v), _)) = incoming.iter().find(|(_, f)| *f == here) else {
+                    continue;
+                };
+                match groups.iter_mut().find(|(x, _)| *x == v.0) {
+                    Some((_, list)) => list.push(p.0),
+                    None => groups.push((v.0, vec![p.0])),
+                }
+            }
+        }
+        for (v, list) in &groups {
+            let pairs = list.len().saturating_mul(list.len() + 1) / 2;
+            if pairs > budget {
+                break 'blocks;
+            }
+            budget -= pairs;
+            for (i, &p) in list.iter().enumerate() {
+                if p != *v {
+                    let key = if p < *v { (p, *v) } else { (*v, p) };
+                    out.entry(key).or_default().push(at);
+                }
+                for &q in &list[i + 1..] {
+                    if q != p {
+                        let key = if p < q { (p, q) } else { (q, p) };
+                        out.entry(key).or_default().push(at);
+                    }
+                }
+            }
+        }
+    }
     for list in out.values_mut() {
         list.sort_unstable();
         list.dedup();
@@ -350,7 +401,7 @@ fn copy_positions(func: &Function) -> FastMap<(u32, u32), Vec<u32>> {
 /// stretches of a function, so this is far smaller than one entry per
 /// position, and two sets are compared in time proportional to their runs
 /// (M18; a hash set of positions made coalescing quadratic).
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct PosSet {
     runs: Vec<(u32, u32)>,
 }
@@ -751,6 +802,20 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<PosSet> {
             mark(&mut live, VReg(r as u32), top[b]);
         }
     }
+    // M21: a phi of a block an `indirectbr` reaches is written before
+    // that jump, so it occupies its register at the end of every
+    // `indirectbr` predecessor (unlike an edge move after a branch).
+    for (b, block) in func.blocks.iter().enumerate() {
+        if let Term::IndirectBr { dests, .. } = &block.term {
+            for to in dests {
+                for inst in &func.blocks[to.0 as usize].insts {
+                    if let (Op::Phi { .. }, Some(d)) = (&inst.op, inst.def) {
+                        mark(&mut live, d, bottom[b]);
+                    }
+                }
+            }
+        }
+    }
     // Parameters are live at position 0.
     for param in &func.params {
         if (param.reg.0 as usize) < n {
@@ -847,3 +912,120 @@ impl Bits {
         })
     }
 }
+
+/// M21: give spilled values a register their exact live positions leave
+/// free, most expensive first.
+///
+/// Linear scan sees one interval per value, from its first to its last
+/// live position. Where the blocks of a loop are not laid out together,
+/// or a value is live only on some paths, that interval covers many
+/// positions where the value is dead, and a register that is free at
+/// every position the value is really live looks taken. This pass
+/// revisits each spilled value, in decreasing order of spill cost
+/// ([`super::cost`]), and gives it the first register of its allowed set
+/// (preferences first) whose current members are never live at the same
+/// position (the exact sets [`live_for_coalesce`] computes, as in
+/// Chaitin's interference test). It is a greedy priority colouring of
+/// the values linear scan left over (Chow and Hennessy, "The
+/// Priority-Based Coloring Approach to Register Allocation", ACM TOPLAS
+/// 12(4), 1990, order by estimated saving). `%rax`, `%rcx` and `%rdx`
+/// are not offered: their eviction around instructions follows the
+/// linear-scan intervals. At most [`SECOND_CHANCE_MAX`] values are tried
+/// per function, to keep compile time bounded. The members of each
+/// `indirectbr` phi group (`group`, from [`super::indirect_groups`];
+/// empty when there are none) try each other's registers first, then
+/// the registers of their copy partners. Returns how many values got a
+/// register.
+pub fn second_chance(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    cost: &[u64],
+    group: &[Option<u32>],
+) -> usize {
+    let n = a.home.len();
+    let mut todo: Vec<usize> = (0..n)
+        .filter(|&v| {
+            a.home[v].is_none()
+                && allow.get(v).is_some_and(|al| !al.is_empty())
+                && live.get(v).is_some_and(|s| !s.runs().is_empty())
+                && cost.get(v).is_some_and(|&c| c > 0)
+        })
+        .collect();
+    if todo.is_empty() {
+        return 0;
+    }
+    todo.sort_by_key(|&v| (std::cmp::Reverse(cost.get(v).copied().unwrap_or(0)), v));
+    todo.truncate(SECOND_CHANCE_MAX);
+    // Copy-related partners (phi and incoming value, identity cast and
+    // source): a register one of them holds is tried first, so the copy
+    // between them can be dropped.
+    let mut partners: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (x, y) in copy_pairs(func) {
+        let (x, y) = (x.0 as usize, y.0 as usize);
+        if x < n && y < n {
+            partners[x].push(y as u32);
+            partners[y].push(x as u32);
+        }
+    }
+    let exclude = copy_positions(func);
+    // Members of a group: the representative first in each list.
+    let mut group_of: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for (v, g) in group.iter().enumerate() {
+        if let Some(rep) = g {
+            group_of.entry(*rep).or_default().push(v as u32);
+        }
+    }
+    let mut members = Members::new(&a.home, live);
+    let mut given = 0;
+    let mut order: Vec<Reg> = Vec::new();
+    for v in todo {
+        order.clear();
+        if let Some(Some(rep)) = group.get(v) {
+            for &m in group_of.get(rep).map(|l| l.as_slice()).unwrap_or(&[]) {
+                if let Some(r) = a.home[m as usize] {
+                    if allow[v].contains(&r) && !order.contains(&r) {
+                        order.push(r);
+                    }
+                }
+            }
+        }
+        for &p in &partners[v] {
+            if let Some(r) = a.home[p as usize] {
+                if allow[v].contains(&r) && !order.contains(&r) {
+                    order.push(r);
+                }
+            }
+        }
+        for &r in &allow[v] {
+            if !order.contains(&r) {
+                order.push(r);
+            }
+        }
+        for &r in &order {
+            if super::TEMP.contains(&r) {
+                continue;
+            }
+            if members.any_overlapping(r, &live[v], |w| w != v && interfere(v, w, live, &exclude)) {
+                continue;
+            }
+            members.recolor(v, None, r, &live[v]);
+            a.home[v] = Some(r);
+            given += 1;
+            break;
+        }
+    }
+    if given > 0 {
+        let live_regs: Vec<Reg> = a.home.iter().flatten().copied().collect();
+        a.used = super::POOL
+            .iter()
+            .copied()
+            .filter(|r| live_regs.contains(r))
+            .collect();
+    }
+    given
+}
+
+/// Most spilled values [`second_chance`] revisits in one function.
+pub const SECOND_CHANCE_MAX: usize = 4096;
