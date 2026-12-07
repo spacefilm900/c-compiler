@@ -171,7 +171,6 @@ pub fn plan(
         slot[param.reg.0 as usize] = Some(at);
     }
     let mut phi_in = HashMap::new();
-    let mut group_in: HashMap<u32, i64> = HashMap::new();
     let mut alloca = HashMap::new();
     let mut fixed = HashMap::new();
     for (index, block) in func.blocks.iter().enumerate() {
@@ -213,20 +212,7 @@ pub fn plan(
             }
             match &inst.op {
                 Op::Phi { ty, .. } if !homed(def) && !direct(def) => {
-                    // M21: the phis of one `indirectbr` group share it.
-                    let group =
-                        alloc.and_then(|a| a.phi_group.get(def.0 as usize).copied().flatten());
-                    let at = match group.and_then(|g| group_in.get(&g).copied()) {
-                        Some(at) => at,
-                        None => {
-                            let at = take(value_size(ty), value_size(ty).min(16))?;
-                            if let Some(g) = group {
-                                group_in.insert(g, at);
-                            }
-                            at
-                        }
-                    };
-                    phi_in.insert(def, at);
+                    phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
                 }
                 // Outside the entry block a fixed area would be shared by
                 // every execution (a loop), while each must get fresh

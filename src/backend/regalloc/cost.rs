@@ -10,22 +10,25 @@
 //! ties.
 //!
 //! The cost of a value is the estimated number of times its definition
-//! and its uses execute, each weighted by the loop nesting depth of the
-//! block they are in: Chaitin, "Register Allocation & Spilling via Graph
-//! Coloring" (SIGPLAN '82 Symposium on Compiler Construction), estimates
-//! spill cost the same way, with each loop level multiplying the count.
-//! Here each level multiplies by [`LOOP_WEIGHT`], up to [`DEPTH_MAX`]
-//! levels. A `phi` operand is used on the edge from its predecessor (the
-//! copy is written at the end of that block), so it counts at the
-//! predecessor's depth.
+//! and its uses execute: each counts at the estimated frequency of its
+//! block ([`block_freqs`]). Chaitin, "Register Allocation & Spilling via
+//! Graph Coloring" (SIGPLAN '82 Symposium on Compiler Construction),
+//! estimates spill cost the same way, with each loop level multiplying
+//! the count; here loop levels ([`loop_depths`], up to [`DEPTH_MAX`])
+//! multiply a header's frequency by [`LOOP_WEIGHT`] and branches divide
+//! it among their successors. A `phi` operand is used on the edge from
+//! its predecessor (the copy is written at the end of that block), so it
+//! counts at the predecessor's frequency; a parameter is defined at the
+//! entry.
 //!
 //! Loops are natural loops: a back edge `u -> h` where `h` dominates `u`
 //! (dominators by Cooper, Harvey and Kennedy, "A Simple, Fast Dominance
 //! Algorithm", 2001), whose body is the header and every block that
 //! reaches `u` without passing through `h`. To keep compile time linear
-//! in practice, filling loop bodies stops after [`LOOP_WORK_MAX`] block
-//! visits in all; loops not yet filled then count as depth zero, which
-//! only makes the estimate worse, never the code wrong.
+//! in practice, filling loop bodies stops after [`LOOP_WORK_MAX`] plus
+//! [`LOOP_WORK_PER_BLOCK`] block visits per block in all; loops not yet
+//! filled then count as depth zero, which only makes the estimate worse,
+//! never the code wrong.
 
 use super::super::bir::*;
 use super::super::verify::{dominates, dominators, for_each_op_use, predecessors, term_uses};
@@ -52,6 +55,13 @@ pub fn loop_depths(func: &Function) -> Vec<u32> {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut budget = LOOP_WORK_MAX + LOOP_WORK_PER_BLOCK * nb;
+    // A back edge's source never comes before its header in reverse
+    // postorder, so forward edges skip the dominance walk (which climbs
+    // the dominator tree and would make a long acyclic chain quadratic).
+    let mut rank = vec![usize::MAX; nb];
+    for (i, b) in super::liveness::program_order(func).iter().enumerate() {
+        rank[b.0 as usize] = i;
+    }
     // Blocks of the current loop, with a stamp per header so a header
     // with several back edges forms one loop.
     let mut mark = vec![u32::MAX; nb];
@@ -66,6 +76,7 @@ pub fn loop_depths(func: &Function) -> Vec<u32> {
             .filter(|&p| {
                 p < nb
                     && idom[p].is_some()
+                    && rank[p] >= rank[h]
                     && dominates(&idom, BlockId(h as u32), BlockId(p as u32))
             })
             .collect();
@@ -111,9 +122,10 @@ pub fn loop_depths(func: &Function) -> Vec<u32> {
 /// 1994), with every branch direction equally likely. Blocks are visited
 /// in reverse postorder; a block's frequency is the sum over its forward
 /// incoming edges of the predecessor's frequency divided among that
-/// predecessor's successors. A loop header multiplies what enters it by
-/// [`LOOP_WEIGHT`], and an edge that leaves loops divides by
-/// [`LOOP_WEIGHT`] for each level it leaves, so the code after a loop is
+/// predecessor's outgoing edges. An edge that enters loops (into a
+/// header) multiplies by [`LOOP_WEIGHT`] for each level of [`loop_depths`]
+/// it enters, and an edge that leaves loops divides by [`LOOP_WEIGHT`]
+/// for each level it leaves, so the code after a loop is
 /// not counted as hot as the loop. With equal branch odds, the arms of a
 /// `switch` in an interpreter loop share the loop's frequency instead of
 /// each counting as often as the loop header, which a pure nesting-depth
@@ -129,40 +141,35 @@ pub fn block_freqs(func: &Function, depth: &[u32]) -> Vec<u64> {
     for (i, b) in order.iter().enumerate() {
         rank[b.0 as usize] = i;
     }
-    let preds = predecessors(func);
-    let nsucc: Vec<f64> = func
-        .blocks
-        .iter()
-        .map(|b| b.term.successors().len().max(1) as f64)
-        .collect();
     let scale = LOOP_WEIGHT as f64;
+    // What flows into each block along forward edges, pushed from each
+    // predecessor once its own frequency is known (every forward
+    // predecessor comes earlier in reverse postorder). Each edge counts,
+    // so a `switch` with several cases to one block gives it each case's
+    // share.
+    let mut inflow = vec![0f64; nb];
     for (i, b) in order.iter().enumerate() {
         let b = b.0 as usize;
-        if i == 0 {
-            freq[b] = ENTRY_FREQ as f64;
-            continue;
-        }
-        let mut inflow = 0f64;
-        let mut header = false;
-        for p in &preds[b] {
-            let p = p.0 as usize;
-            if p >= nb || rank[p] == usize::MAX {
+        freq[b] = if i == 0 { ENTRY_FREQ as f64 } else { inflow[b] };
+        let succs = func.blocks[b].term.successors();
+        let share = freq[b] / succs.len().max(1) as f64;
+        for to in succs {
+            let t = to.0 as usize;
+            if t >= nb || rank[t] <= rank[b] {
                 continue;
             }
-            if rank[p] >= rank[b] {
-                header = true;
-                continue;
+            // Entering loops multiplies by LOOP_WEIGHT per level entered
+            // (so the depth cap also caps the weight), leaving them
+            // divides per level left.
+            let mut f = share;
+            for _ in 0..depth[t].saturating_sub(depth[b]) {
+                f *= scale;
             }
-            let mut f = freq[p] / nsucc[p];
-            let left = depth[p].saturating_sub(depth[b]);
-            for _ in 0..left {
+            for _ in 0..depth[b].saturating_sub(depth[t]) {
                 f /= scale;
             }
-            inflow += f;
+            inflow[t] += f;
         }
-        // A predecessor list holds a block once per edge, so a `switch`
-        // with several cases to one block counts each case.
-        freq[b] = if header { inflow * scale } else { inflow };
     }
     freq.iter()
         .map(|&f| {

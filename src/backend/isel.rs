@@ -1668,43 +1668,10 @@ impl Gen<'_> {
                 self.goto(*default, &moves, &tramps)?;
             }
             Term::IndirectBr { addr, .. } => {
-                // The slot copies for every destination are already made.
-                // M21: the phis with a home are set here, before the
-                // jump, as one parallel move for all destinations; the
-                // allocator keeps each register to one value and away
-                // from the address (`regalloc::check_indirect`).
+                // The phi copies for every destination are already made
+                // (the phis of an `indirectbr` target have no home).
                 if !moves.is_empty() {
-                    let mut all: Vec<(Reg, Ty, Val)> = Vec::new();
-                    for (_, list, xmm_list) in &moves {
-                        if !xmm_list.is_empty() {
-                            return Err(
-                                "internal error: SSE register moves on an indirectbr edge".into()
-                            );
-                        }
-                        for (r, ty, val) in list {
-                            match all.iter().find(|(x, _, _)| x == r) {
-                                Some((_, _, v)) if v == val => {}
-                                Some(_) => {
-                                    return Err(
-                                        "internal error: conflicting moves on an indirectbr edge"
-                                            .into(),
-                                    )
-                                }
-                                None => all.push((*r, ty.clone(), val.clone())),
-                            }
-                        }
-                    }
-                    if let Val::Reg(v) = addr {
-                        if let Some(h) = self.home(*v) {
-                            if all.iter().any(|(r, _, val)| *r == h && val != addr) {
-                                return Err(
-                                    "internal error: an indirectbr move overwrites the address"
-                                        .into(),
-                                );
-                            }
-                        }
-                    }
-                    self.parallel_move(all)?;
+                    return Err("internal error: register moves on an indirectbr edge".into());
                 }
                 match self.term_loc(&Ty::Ptr, addr) {
                     // M14: jump through the home register or slot.

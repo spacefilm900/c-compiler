@@ -781,9 +781,79 @@ fn m21_loop_values_cost_more_and_avoid_caller_saved_homes() {
 }
 
 #[test]
-fn m21_indirectbr_phis_may_get_a_home() {
-    // A computed-goto loop: %i is a phi in a block only `indirectbr`
-    // reaches. Up to M20 it stayed in memory.
+fn m21_block_frequencies_count_every_switch_edge() {
+    use super::cost::{block_freqs, loop_depths, ENTRY_FREQ, LOOP_WEIGHT};
+    // Three of four switch edges reach %a, one reaches %b.
+    let f = func(
+        "define i32 @f(i32 %x) {\nentry:\n  switch i32 %x, label %a [ i32 1, label %a\n i32 2, label %a\n i32 3, label %b ]\n\
+         a:\n  ret i32 1\nb:\n  ret i32 2\n}\n",
+    );
+    let at = |n: &str| f.blocks.iter().position(|b| b.name == n).expect("block");
+    let freq = block_freqs(&f, &loop_depths(&f));
+    assert_eq!(freq[at("a")], ENTRY_FREQ * 3 / 4, "freq={freq:?}");
+    assert_eq!(freq[at("b")], ENTRY_FREQ / 4, "freq={freq:?}");
+    // Six self-loops one after another: each is one level deep.
+    let mut body = String::from("define void @g(i1 %c) {\nentry:\n  br label %l1\n");
+    for k in 1..=6 {
+        let next = if k == 6 {
+            "done".to_string()
+        } else {
+            format!("l{}", k + 1)
+        };
+        body.push_str(&format!("l{k}:\n  br i1 %c, label %l{k}, label %{next}\n"));
+    }
+    body.push_str("done:\n  ret void\n}\n");
+    let g = func(&body);
+    let at = |n: &str| g.blocks.iter().position(|b| b.name == n).expect("block");
+    let depth = loop_depths(&g);
+    let freq = block_freqs(&g, &depth);
+    assert!(depth.iter().all(|&d| d <= 1), "depth={depth:?}");
+    assert_eq!(freq[at("l1")], ENTRY_FREQ * LOOP_WEIGHT);
+    assert!(freq[at("done")] <= freq[at("l1")], "freq={freq:?}");
+}
+
+#[test]
+fn m21_block_frequency_weight_stops_at_the_depth_cap() {
+    use super::cost::{block_freqs, loop_depths, DEPTH_MAX};
+    // Six properly nested loops h1 > h2 > ... > h6, each with a latch.
+    let n = 6;
+    let mut body = String::from("define void @g(i1 %c) {\nentry:\n  br label %h1\n");
+    for k in 1..=n {
+        let inner = if k == n {
+            format!("x{k}")
+        } else {
+            format!("h{}", k + 1)
+        };
+        body.push_str(&format!("h{k}:\n  br i1 %c, label %{inner}, label %e{k}\n"));
+    }
+    body.push_str(&format!("x{n}:\n  br label %h{n}\n"));
+    for k in (1..=n).rev() {
+        let back = if k == 1 {
+            "done".to_string()
+        } else {
+            format!("h{}", k - 1)
+        };
+        // Leaving loop k returns to the latch of the loop around it.
+        body.push_str(&format!("e{k}:\n  br label %{back}\n"));
+    }
+    body.push_str("done:\n  ret void\n}\n");
+    let g = func(&body);
+    let at = |n: &str| g.blocks.iter().position(|b| b.name == n).expect("block");
+    let depth = loop_depths(&g);
+    assert_eq!(depth[at("h1")], 1, "depth={depth:?}");
+    assert_eq!(depth[at("h6")], DEPTH_MAX, "depth={depth:?}");
+    let freq = block_freqs(&g, &depth);
+    // h5 and h6 are both at the cap: entering h6 adds no weight, so it
+    // gets half of h5 (one of h5's two edges).
+    assert_eq!(depth[at("h5")], DEPTH_MAX);
+    assert_eq!(freq[at("h6")], freq[at("h5")] / 2, "freq={freq:?}");
+}
+
+#[test]
+fn m21_indirectbr_phis_stay_in_memory() {
+    // A computed-goto loop: %i is a phi in a block an `indirectbr`
+    // reaches. Its copy is made before the jump whichever destination
+    // the jump takes, so it keeps a stack slot, as before M21.
     let f = func(
         "define i64 @f(i64 %n) {\nentry:\n  br label %top\n\
          top:\n  %i = phi i64 [ 0, %entry ], [ %j, %top ]\n  %j = add i64 %i, 1\n  \
@@ -801,5 +871,5 @@ fn m21_indirectbr_phis_may_get_a_home() {
             _ => None,
         })
         .expect("phi");
-    assert!(a.home(i).is_some(), "homes={:?}", a.home);
+    assert!(a.home(i).is_none(), "homes={:?}", a.home);
 }

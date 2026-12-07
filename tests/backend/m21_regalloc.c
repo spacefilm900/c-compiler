@@ -1,5 +1,5 @@
 /* M21: register allocation for hot loops at -O1 (regalloc/cost.rs,
-   coalesce.rs second chance, computed-goto phis). Covered: loops with
+   coalesce.rs second chance). Covered: loops with
    more loop-carried values than registers (spill choice by estimated
    frequency), values live across calls in loops (callee-saved homes and
    caller-saved saves), nested loops whose inner body is cold, values
@@ -9,7 +9,10 @@
    switch interpreter, and computed-goto interpreters (GNU labels as
    values) with many variables, several handlers per opcode, a variable
    whose value is passed unchanged, more variables than registers, and
-   calls and floating point in handlers. */
+   calls and floating point in handlers. mem2reg keeps the variables of
+   the computed-goto interpreters in memory (they would need phis in
+   blocks an indirectbr reaches), so those check that the allocator's
+   new choices around them stay correct, not indirectbr phi homes. */
 int printf(const char *, ...);
 
 static unsigned long h = 1469598103934665603ul;

@@ -163,12 +163,6 @@ pub struct Alloc {
     /// [`coalesce::second_chance`] shared by exact liveness, so a fold
     /// can check the value is really live there (empty when none was).
     pub exact_live: Vec<Option<coalesce::PosSet>>,
-    /// M21: phis of `indirectbr` targets that hold the same value at the
-    /// end of every predecessor they share, each with its group's first
-    /// member. Such phis without a home share one incoming slot, so one
-    /// copy before the jump serves every destination
-    /// ([`super::frame`], [`super::edges`]).
-    pub phi_group: Vec<Option<u32>>,
 }
 
 impl Alloc {
@@ -256,24 +250,16 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
             }
         }
     }
-    // The phis of a block an `indirectbr` reaches are written before the
-    // jump, whichever destination it takes. Up to M20 they stayed in
-    // memory. At M21 they may have a home, chosen only by exact
-    // liveness ([`coalesce::second_chance`]), where such a phi counts as
-    // written at the end of every `indirectbr` predecessor
-    // ([`coalesce::live_for_coalesce`]); past [`INDIRECT_PHI_MAX`]
-    // phi-edge pairs they stay in memory.
-    let indirect_phi = indirect_phis(func);
-    let indirect_ok = indirect_phi_pairs(func) <= INDIRECT_PHI_MAX;
-    let phi_group = if indirect_phi.iter().any(|&x| x) {
-        indirect_groups(func, &indirect_phi)
-    } else {
-        Vec::new()
-    };
-    if !indirect_ok {
-        for (v, &ind) in indirect_phi.iter().enumerate() {
-            if ind {
-                candidate[v] = false;
+    // The phis of a block an `indirectbr` reaches are copied before the
+    // jump, whichever destination it takes, so they stay in memory.
+    for block in &func.blocks {
+        if let Term::IndirectBr { dests, .. } = &block.term {
+            for to in dests {
+                for inst in &func.blocks[to.0 as usize].insts {
+                    if let (Op::Phi { .. }, Some(def)) = (&inst.op, inst.def) {
+                        candidate[def.0 as usize] = false;
+                    }
+                }
             }
         }
     }
@@ -360,20 +346,8 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
         }
         (work, allow_of)
     });
-    // Phis of `indirectbr` targets are left to the exact pass: their
-    // intervals cover every `indirectbr` in the function, so linear
-    // scan would give each its own register for the whole function.
-    let scan_work: Vec<(liveness::Interval, Vec<Reg>)> = work
-        .into_iter()
-        .filter(|(iv, _)| {
-            !indirect_phi
-                .get(iv.reg.0 as usize)
-                .copied()
-                .unwrap_or(false)
-        })
-        .collect();
     let mut a = phase::time("regalloc/linear-scan", || {
-        linear::scan_in(n, scan_work, &POOL, cost)
+        linear::scan_in(n, work, &POOL, cost)
     });
     // Where each value must keep its register, shared by the three
     // passes that follow (each used to rebuild it).
@@ -383,18 +357,9 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
     phase::time("regalloc/coalesce", || {
         coalesce::coalesce(func, &mut a, &allow_of, &live)
     });
-    let given = phase::time("regalloc/second-chance", || {
-        coalesce::second_chance(func, &mut a, &allow_of, &live, cost, &phi_group)
+    phase::time("regalloc/second-chance", || {
+        coalesce::second_chance(func, &mut a, &allow_of, &live, cost)
     });
-    if given > 0 && indirect_ok && indirect_phi.iter().any(|&x| x) {
-        // The phis just placed can now be coalesced with the values the
-        // `indirectbr` predecessors pass them.
-        phase::time("regalloc/coalesce", || {
-            coalesce::coalesce(func, &mut a, &allow_of, &live)
-        });
-    }
-    phase::time("regalloc/indirect-check", || check_indirect(func, &mut a));
-    a.phi_group = phi_group;
     phase::time("regalloc/split", || {
         split::split(&mut a, &intervals, &calls, &bounds, &allow_of)
     });
@@ -531,172 +496,6 @@ fn fill_xmm_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32]
     }
     saved.sort();
     a.xmm_saved = saved;
-}
-
-/// Most phi-edge pairs (a phi of an `indirectbr` target, and one
-/// `indirectbr` that reaches it) for which such phis may have a home.
-pub const INDIRECT_PHI_MAX: usize = 200_000;
-
-/// Phis of blocks an `indirectbr` reaches.
-fn indirect_phis(func: &Function) -> Vec<bool> {
-    let mut out = vec![false; func.vreg_types.len()];
-    let mut seen = vec![false; func.blocks.len()];
-    for block in &func.blocks {
-        if let Term::IndirectBr { dests, .. } = &block.term {
-            for to in dests {
-                let t = to.0 as usize;
-                if t >= seen.len() || seen[t] {
-                    continue;
-                }
-                seen[t] = true;
-                for inst in &func.blocks[t].insts {
-                    if let (Op::Phi { .. }, Some(def)) = (&inst.op, inst.def) {
-                        if let Some(x) = out.get_mut(def.0 as usize) {
-                            *x = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Groups of phis of `indirectbr` targets that take the same value on
-/// every edge their blocks share (see [`Alloc::phi_group`]). The phis
-/// are bucketed by the values they take from `indirectbr` blocks; within
-/// a bucket a phi joins the group only if it agrees with every member on
-/// each common predecessor.
-pub fn indirect_groups(func: &Function, indirect_phi: &[bool]) -> Vec<Option<u32>> {
-    use std::collections::HashMap;
-    let n = func.vreg_types.len();
-    let mut out: Vec<Option<u32>> = vec![None; n];
-    let is_ind: Vec<bool> = func
-        .blocks
-        .iter()
-        .map(|b| matches!(b.term, Term::IndirectBr { .. }))
-        .collect();
-    // key: the (indirectbr block, value) list; value: groups, each with
-    // its members and the value it takes from each predecessor.
-    type Group = (Vec<u32>, HashMap<u32, Val>);
-    let mut buckets: HashMap<Vec<(u32, Val)>, Vec<Group>> = HashMap::new();
-    for block in &func.blocks {
-        for inst in &block.insts {
-            let (Op::Phi { incoming, .. }, Some(d)) = (&inst.op, inst.def) else {
-                continue;
-            };
-            if !indirect_phi.get(d.0 as usize).copied().unwrap_or(false) {
-                continue;
-            }
-            let mut key: Vec<(u32, Val)> = incoming
-                .iter()
-                .filter(|(_, f)| is_ind.get(f.0 as usize).copied().unwrap_or(false))
-                .map(|(v, f)| (f.0, v.clone()))
-                .collect();
-            key.sort_by(|a, b| a.0.cmp(&b.0));
-            key.dedup_by(|a, b| a.0 == b.0);
-            let groups = buckets.entry(key).or_default();
-            let mut placed = false;
-            for (members, by_pred) in groups.iter_mut() {
-                let agrees = incoming.iter().all(|(v, f)| match by_pred.get(&f.0) {
-                    Some(w) => w == v,
-                    None => true,
-                });
-                if agrees {
-                    members.push(d.0);
-                    for (v, f) in incoming {
-                        by_pred.entry(f.0).or_insert_with(|| v.clone());
-                    }
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed {
-                let by_pred: HashMap<u32, Val> =
-                    incoming.iter().map(|(v, f)| (f.0, v.clone())).collect();
-                groups.push((vec![d.0], by_pred));
-            }
-        }
-    }
-    for groups in buckets.into_values() {
-        for (members, _) in groups {
-            if members.len() > 1 {
-                let rep = members[0];
-                for m in members {
-                    out[m as usize] = Some(rep);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Number of (phi, `indirectbr`) pairs: the moves the `indirectbr`
-/// blocks would make if every such phi had a home.
-fn indirect_phi_pairs(func: &Function) -> usize {
-    let mut total = 0usize;
-    for block in &func.blocks {
-        if let Term::IndirectBr { dests, .. } = &block.term {
-            let mut ds: Vec<u32> = dests.iter().map(|d| d.0).collect();
-            ds.sort_unstable();
-            ds.dedup();
-            for d in ds {
-                let phis = func.blocks[d as usize]
-                    .insts
-                    .iter()
-                    .filter(|i| matches!(i.op, Op::Phi { .. }))
-                    .count();
-                total = total.saturating_add(phis);
-            }
-        }
-    }
-    total
-}
-
-/// An `indirectbr` makes the register moves of every destination's
-/// phis before it jumps, as one parallel move. Keep only phi homes for
-/// which that is well defined: each register is set from one value, and
-/// not a register the jump address lives in (unless it is set to that
-/// same value). Exact liveness already keeps such phis apart; this is
-/// the check that the moves can be made, and a phi that fails it keeps
-/// its slot.
-fn check_indirect(func: &Function, a: &mut Alloc) {
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let Term::IndirectBr { dests, addr } = &block.term else {
-            continue;
-        };
-        let here = BlockId(bi as u32);
-        let addr_home = match addr {
-            Val::Reg(v) => a.home(*v),
-            _ => None,
-        };
-        let mut set: Vec<(Reg, Val)> = Vec::new();
-        let mut ds: Vec<u32> = dests.iter().map(|d| d.0).collect();
-        ds.sort_unstable();
-        ds.dedup();
-        for d in ds {
-            for inst in &func.blocks[d as usize].insts {
-                let (Op::Phi { incoming, .. }, Some(def)) = (&inst.op, inst.def) else {
-                    continue;
-                };
-                let Some(r) = a.home(def) else { continue };
-                let Some(val) = incoming.iter().find(|(_, b)| *b == here).map(|(v, _)| v) else {
-                    continue;
-                };
-                let ok = match set.iter().find(|(x, _)| *x == r) {
-                    Some((_, v)) => v == val,
-                    None => true,
-                } && (addr_home != Some(r) || val == addr);
-                if ok {
-                    if !set.iter().any(|(x, _)| *x == r) {
-                        set.push((r, val.clone()));
-                    }
-                } else {
-                    a.home[def.0 as usize] = None;
-                }
-            }
-        }
-    }
 }
 
 /// Record [`Alloc::exact_live`] for every value in a register whose

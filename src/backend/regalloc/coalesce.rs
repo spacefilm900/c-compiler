@@ -335,57 +335,6 @@ fn copy_positions(func: &Function) -> FastMap<(u32, u32), Vec<u32>> {
             }
         }
     }
-    // M21: at the end of an `indirectbr` block, each phi of a destination
-    // already holds the value it takes on that edge. A phi and that
-    // value, and two phis taking the same value, hold the same bits
-    // there, so they may share a register at that position.
-    let (_, bottoms) = super::liveness::number_positions(func);
-    let mut budget = super::INDIRECT_PHI_MAX;
-    'blocks: for (b, block) in func.blocks.iter().enumerate() {
-        let Term::IndirectBr { dests, .. } = &block.term else {
-            continue;
-        };
-        let at = bottoms[b];
-        let here = BlockId(b as u32);
-        let mut ds: Vec<u32> = dests.iter().map(|d| d.0).collect();
-        ds.sort_unstable();
-        ds.dedup();
-        // (incoming value, phis taking it on this edge)
-        let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
-        for d in ds {
-            for inst in &func.blocks[d as usize].insts {
-                let (Op::Phi { incoming, .. }, Some(p)) = (&inst.op, inst.def) else {
-                    continue;
-                };
-                let Some((Val::Reg(v), _)) = incoming.iter().find(|(_, f)| *f == here) else {
-                    continue;
-                };
-                match groups.iter_mut().find(|(x, _)| *x == v.0) {
-                    Some((_, list)) => list.push(p.0),
-                    None => groups.push((v.0, vec![p.0])),
-                }
-            }
-        }
-        for (v, list) in &groups {
-            let pairs = list.len().saturating_mul(list.len() + 1) / 2;
-            if pairs > budget {
-                break 'blocks;
-            }
-            budget -= pairs;
-            for (i, &p) in list.iter().enumerate() {
-                if p != *v {
-                    let key = if p < *v { (p, *v) } else { (*v, p) };
-                    out.entry(key).or_default().push(at);
-                }
-                for &q in &list[i + 1..] {
-                    if q != p {
-                        let key = if p < q { (p, q) } else { (q, p) };
-                        out.entry(key).or_default().push(at);
-                    }
-                }
-            }
-        }
-    }
     for list in out.values_mut() {
         list.sort_unstable();
         list.dedup();
@@ -802,20 +751,6 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<PosSet> {
             mark(&mut live, VReg(r as u32), top[b]);
         }
     }
-    // M21: a phi of a block an `indirectbr` reaches is written before
-    // that jump, so it occupies its register at the end of every
-    // `indirectbr` predecessor (unlike an edge move after a branch).
-    for (b, block) in func.blocks.iter().enumerate() {
-        if let Term::IndirectBr { dests, .. } = &block.term {
-            for to in dests {
-                for inst in &func.blocks[to.0 as usize].insts {
-                    if let (Op::Phi { .. }, Some(d)) = (&inst.op, inst.def) {
-                        mark(&mut live, d, bottom[b]);
-                    }
-                }
-            }
-        }
-    }
     // Parameters are live at position 0.
     for param in &func.params {
         if (param.reg.0 as usize) < n {
@@ -931,10 +866,8 @@ impl Bits {
 /// 12(4), 1990, order by estimated saving). `%rax`, `%rcx` and `%rdx`
 /// are not offered: their eviction around instructions follows the
 /// linear-scan intervals. At most [`SECOND_CHANCE_MAX`] values are tried
-/// per function, to keep compile time bounded. The members of each
-/// `indirectbr` phi group (`group`, from [`super::indirect_groups`];
-/// empty when there are none) try each other's registers first, then
-/// the registers of their copy partners. Returns how many values got a
+/// per function, to keep compile time bounded. A register a copy
+/// partner holds is tried first. Returns how many values got a
 /// register.
 pub fn second_chance(
     func: &Function,
@@ -942,7 +875,6 @@ pub fn second_chance(
     allow: &[Vec<Reg>],
     live: &[PosSet],
     cost: &[u64],
-    group: &[Option<u32>],
 ) -> usize {
     let n = a.home.len();
     let mut todo: Vec<usize> = (0..n)
@@ -970,27 +902,11 @@ pub fn second_chance(
         }
     }
     let exclude = copy_positions(func);
-    // Members of a group: the representative first in each list.
-    let mut group_of: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    for (v, g) in group.iter().enumerate() {
-        if let Some(rep) = g {
-            group_of.entry(*rep).or_default().push(v as u32);
-        }
-    }
     let mut members = Members::new(&a.home, live);
     let mut given = 0;
     let mut order: Vec<Reg> = Vec::new();
     for v in todo {
         order.clear();
-        if let Some(Some(rep)) = group.get(v) {
-            for &m in group_of.get(rep).map(|l| l.as_slice()).unwrap_or(&[]) {
-                if let Some(r) = a.home[m as usize] {
-                    if allow[v].contains(&r) && !order.contains(&r) {
-                        order.push(r);
-                    }
-                }
-            }
-        }
         for &p in &partners[v] {
             if let Some(r) = a.home[p as usize] {
                 if allow[v].contains(&r) && !order.contains(&r) {
