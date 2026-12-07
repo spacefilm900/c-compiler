@@ -1421,9 +1421,10 @@ and 1.23–1.80× llvm `-O2`.
 
 ## M21 results (after)
 
-M21 changes only the general-register allocator at own `-O1`. Linear
-scan spills the interval with the lowest estimated spill cost instead
-of the one that ends last; the cost counts each definition and use
+M21 changes victim choice for both general and XMM homes at own `-O1`
+(the second chance pass and the caller-saved home rule apply only to
+general registers). Linear scan spills the interval with the lowest
+estimated spill cost instead of the one that ends last; the cost counts each definition and use
 weighted by a static block frequency (equal branch odds, a loop header
 eight times its entry, a loop exit divided by eight per level left;
 Chaitin's spill cost with Wu and Larus's static estimate). The second
