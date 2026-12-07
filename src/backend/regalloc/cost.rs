@@ -31,7 +31,7 @@
 //! never the code wrong.
 
 use super::super::bir::*;
-use super::super::verify::{dominates, dominators, for_each_op_use, predecessors, term_uses};
+use super::super::verify::{dominators, for_each_op_use, predecessors, term_uses};
 
 /// Weight of one loop level.
 pub const LOOP_WEIGHT: u64 = 8;
@@ -55,9 +55,39 @@ pub fn loop_depths(func: &Function) -> Vec<u32> {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut budget = LOOP_WORK_MAX + LOOP_WORK_PER_BLOCK * nb;
+    // Entry and exit numbers of an Euler tour of the dominator tree, so
+    // "h dominates p" is two comparisons however deep p is (walking up
+    // the tree from each latch candidate would cost its depth, outside
+    // the budget below).
+    let (tin, tout) = {
+        let mut kids: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        for (b, d) in idom.iter().enumerate() {
+            if let Some(d) = d {
+                if d.0 as usize != b {
+                    kids[d.0 as usize].push(b);
+                }
+            }
+        }
+        let (mut tin, mut tout) = (vec![0usize; nb], vec![0usize; nb]);
+        let mut clock = 0;
+        let mut walk: Vec<(usize, usize)> = vec![(0, 0)];
+        tin[0] = clock;
+        clock += 1;
+        while let Some((b, next)) = walk.pop() {
+            if let Some(&k) = kids[b].get(next) {
+                walk.push((b, next + 1));
+                tin[k] = clock;
+                clock += 1;
+                walk.push((k, 0));
+            } else {
+                tout[b] = clock;
+                clock += 1;
+            }
+        }
+        (tin, tout)
+    };
     // A back edge's source never comes before its header in reverse
-    // postorder, so forward edges skip the dominance walk (which climbs
-    // the dominator tree and would make a long acyclic chain quadratic).
+    // postorder, so forward edges skip the dominance test.
     let mut rank = vec![usize::MAX; nb];
     for (i, b) in super::liveness::program_order(func).iter().enumerate() {
         rank[b.0 as usize] = i;
@@ -77,7 +107,8 @@ pub fn loop_depths(func: &Function) -> Vec<u32> {
                 p < nb
                     && idom[p].is_some()
                     && rank[p] >= rank[h]
-                    && dominates(&idom, BlockId(h as u32), BlockId(p as u32))
+                    && tin[h] <= tin[p]
+                    && tout[p] <= tout[h]
             })
             .collect();
         if latches.is_empty() {

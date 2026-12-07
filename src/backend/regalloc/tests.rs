@@ -873,3 +873,25 @@ fn m21_indirectbr_phis_stay_in_memory() {
         .expect("phi");
     assert!(a.home(i).is_none(), "homes={:?}", a.home);
 }
+
+#[test]
+fn m21_loop_depths_find_every_latch_of_a_header() {
+    use super::cost::loop_depths;
+    // One header with three back edges (two `continue`s and the loop's
+    // end), and a block after the loop.
+    let f = func(
+        "define void @f(i1 %a, i1 %b) {\nentry:\n  br label %head\n\
+         head:\n  br i1 %a, label %s1, label %done\n\
+         s1:\n  br i1 %b, label %head, label %s2\n\
+         s2:\n  br i1 %a, label %head, label %s3\n\
+         s3:\n  br label %head\n\
+         done:\n  ret void\n}\n",
+    );
+    let at = |n: &str| f.blocks.iter().position(|b| b.name == n).expect("block");
+    let depth = loop_depths(&f);
+    for n in ["head", "s1", "s2", "s3"] {
+        assert_eq!(depth[at(n)], 1, "{n}: depth={depth:?}");
+    }
+    assert_eq!(depth[at("entry")], 0);
+    assert_eq!(depth[at("done")], 0);
+}
