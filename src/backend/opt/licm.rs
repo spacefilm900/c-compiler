@@ -430,3 +430,190 @@ fn fresh_name(func: &Function, hint: &str) -> String {
         i += 1;
     }
 }
+
+/// Most symbol addresses [`hoist_symbols`] gives one loop.
+pub const SYMBOLS_PER_LOOP: usize = 8;
+
+/// M24: the address of a symbol that may be preempted (a global defined
+/// without internal linkage, or one defined elsewhere) is loaded from the
+/// GOT at every use (`movq sym@GOTPCREL(%rip), %reg`; the linker may
+/// relax it to `movq $sym, %reg` or `leaq`, ELF x86-64 psABI, appendix B,
+/// "GOTPCRELX"). Inside a loop that load repeats every iteration, though
+/// the address cannot change while the program runs. For each outermost
+/// natural loop, up to [`SYMBOLS_PER_LOOP`] such addresses used in it
+/// (the most used first) are computed once in the preheader and the
+/// uses inside the loop read that value instead, which the register
+/// allocator can keep in a register; spilled, a use costs one load from
+/// the frame instead of one from the GOT. A symbol in the module that
+/// binds locally (`local`) needs no GOT load (`sym(%rip)` folds into the
+/// instruction), and a thread-local one is never moved (its address
+/// depends on the thread and is computed per use). Inline `asm` keeps
+/// its operands. Returns whether anything changed.
+pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet<String>) -> bool {
+    let preds = predecessors(func);
+    let idom = dominators(func, &preds);
+    let mut loops = natural_loops(func, &preds, &idom);
+    if loops.is_empty() {
+        return false;
+    }
+    // Outermost first; a loop inside one already done finds no symbol
+    // operands left.
+    loops.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
+    let movable_sym = |name: &str| !local.contains(name) && !tls.contains(name);
+    let mut changed = false;
+    for i in 0..loops.len() {
+        let mut counts: HashMap<(String, i64), usize> = HashMap::new();
+        {
+            let lp = &loops[i];
+            for &b in &lp.blocks {
+                let block = &func.blocks[b.0 as usize];
+                for inst in &block.insts {
+                    if is_asm(&inst.op) {
+                        continue;
+                    }
+                    for_each_sym(&inst.op, &lp.blocks, &mut |name, off| {
+                        if movable_sym(name) {
+                            *counts.entry((name.to_string(), off)).or_default() += 1;
+                        }
+                    });
+                }
+                if let Some(Val::Sym(name, off)) = term_sym(&block.term) {
+                    if movable_sym(name) {
+                        *counts.entry((name.clone(), *off)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        if counts.is_empty() {
+            continue;
+        }
+        let mut chosen: Vec<((String, i64), usize)> = counts.into_iter().collect();
+        chosen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        chosen.truncate(SYMBOLS_PER_LOOP);
+        let header = loops[i].header;
+        let Some((pre, fresh)) = ensure_preheader(func, &loops[i]) else {
+            continue;
+        };
+        if fresh {
+            for loop_j in loops.iter_mut() {
+                if loop_j.header != header && loop_j.blocks.contains(&header) {
+                    loop_j.blocks.insert(pre);
+                }
+            }
+        }
+        let mut map: HashMap<(String, i64), VReg> = HashMap::new();
+        for ((name, off), _) in &chosen {
+            let r = VReg(func.vreg_types.len() as u32);
+            func.vreg_types.push(Ty::Ptr);
+            func.blocks[pre.0 as usize].insts.push(Inst {
+                def: Some(r),
+                op: Op::PtrOff {
+                    base: Val::Sym(name.clone(), *off),
+                    offset: 0,
+                },
+            });
+            map.insert((name.clone(), *off), r);
+        }
+        let blocks: Vec<BlockId> = loops[i].blocks.iter().copied().collect();
+        for b in blocks {
+            let inside = loops[i].blocks.clone();
+            let block = &mut func.blocks[b.0 as usize];
+            for inst in &mut block.insts {
+                if is_asm(&inst.op) {
+                    continue;
+                }
+                replace_syms(&mut inst.op, &inside, &map);
+            }
+            replace_term_sym(&mut block.term, &map);
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn is_asm(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Call {
+            callee: Callee::Asm { .. },
+            ..
+        }
+    )
+}
+
+fn term_sym(term: &Term) -> Option<&Val> {
+    match term {
+        Term::Ret(Some((_, v))) | Term::CondBr(v, ..) => Some(v),
+        Term::Switch { val, .. } => Some(val),
+        Term::IndirectBr { addr, .. } => Some(addr),
+        Term::Ret(None) | Term::Br(_) | Term::Unreachable => None,
+    }
+    .filter(|v| matches!(v, Val::Sym(..)))
+}
+
+fn replace_term_sym(term: &mut Term, map: &HashMap<(String, i64), VReg>) {
+    let v = match term {
+        Term::Ret(Some((_, v))) | Term::CondBr(v, ..) => v,
+        Term::Switch { val, .. } => val,
+        Term::IndirectBr { addr, .. } => addr,
+        Term::Ret(None) | Term::Br(_) | Term::Unreachable => return,
+    };
+    swap_sym(v, map);
+}
+
+fn swap_sym(v: &mut Val, map: &HashMap<(String, i64), VReg>) {
+    if let Val::Sym(name, off) = v {
+        if let Some(&r) = map.get(&(name.clone(), *off)) {
+            *v = Val::Reg(r);
+        }
+    }
+}
+
+/// The operands of `op` that may read a symbol, with phi entries only
+/// from blocks in `inside`.
+fn op_vals_mut<'a>(op: &'a mut Op, inside: &FastSet<BlockId>) -> Vec<&'a mut Val> {
+    match op {
+        Op::Bin { a, b, .. } | Op::ICmp { a, b, .. } | Op::FCmp { a, b, .. } => vec![a, b],
+        Op::FNeg { a, .. } | Op::Cast { a, .. } => vec![a],
+        Op::Load { ptr, .. } | Op::MemZero { ptr, .. } => vec![ptr],
+        Op::Store { val, ptr, .. } => vec![val, ptr],
+        Op::Alloca { count, .. } => count.iter_mut().map(|(_, v)| v).collect(),
+        Op::PtrOff { base, .. } => vec![base],
+        Op::PtrIndex { base, index, .. } => vec![base, index],
+        Op::Phi { incoming, .. } => incoming
+            .iter_mut()
+            .filter(|(_, b)| inside.contains(b))
+            .map(|(v, _)| v)
+            .collect(),
+        Op::Select { cond, a, b, .. } => vec![cond, a, b],
+        Op::Call { callee, args, .. } => {
+            let mut out: Vec<&mut Val> = args.iter_mut().map(|(_, _, v)| v).collect();
+            if let Callee::Indirect(v) = callee {
+                out.push(v);
+            }
+            out
+        }
+        Op::ExtractValue { agg, .. } => vec![agg],
+        Op::InsertValue { agg, val, .. } => vec![agg, val],
+        Op::AtomicRmw { ptr, val, .. } => vec![ptr, val],
+        Op::CmpXchg {
+            ptr, expected, new, ..
+        } => vec![ptr, expected, new],
+        Op::Fence { .. } => Vec::new(),
+    }
+}
+
+fn for_each_sym(op: &Op, inside: &FastSet<BlockId>, f: &mut impl FnMut(&str, i64)) {
+    let mut copy = op.clone();
+    for v in op_vals_mut(&mut copy, inside) {
+        if let Val::Sym(name, off) = v {
+            f(name, *off);
+        }
+    }
+}
+
+fn replace_syms(op: &mut Op, inside: &FastSet<BlockId>, map: &HashMap<(String, i64), VReg>) {
+    for v in op_vals_mut(op, inside) {
+        swap_sym(v, map);
+    }
+}

@@ -203,6 +203,16 @@ fn remove_unused(func: &mut Function) -> bool {
             }
         }
         if !more {
+            // Phis that feed only each other (round a loop) are dead too,
+            // though each has a use (M24).
+            for (bi, ii) in dead_phi_webs(func, &dead) {
+                if dead.insert((bi, ii)) {
+                    count(op_uses(&func.blocks[bi].insts[ii].op), &mut uses, -1);
+                    more = true;
+                }
+            }
+        }
+        if !more {
             break;
         }
     }
@@ -217,4 +227,63 @@ fn remove_unused(func: &mut Function) -> bool {
         });
     }
     true
+}
+
+/// Phis not yet in `dead` that no live instruction or terminator reaches
+/// through a chain of phis: marked from the real uses, as in a
+/// mark-and-sweep dead-code pass (Cytron et al., "Efficiently Computing
+/// Static Single Assignment Form and the Control Dependence Graph", 1991,
+/// section 7.1).
+fn dead_phi_webs(func: &Function, dead: &HashSet<(usize, usize)>) -> Vec<(usize, usize)> {
+    let n = func.vreg_types.len();
+    let mut phi_at: Vec<Option<(usize, usize)>> = vec![None; n];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if let (Op::Phi { .. }, Some(d)) = (&inst.op, inst.def) {
+                if !dead.contains(&(bi, ii)) {
+                    if let Some(slot) = phi_at.get_mut(d.0 as usize) {
+                        *slot = Some((bi, ii));
+                    }
+                }
+            }
+        }
+    }
+    let mut live = vec![false; n];
+    let mut work: Vec<usize> = Vec::new();
+    let mark = |v: &Val, live: &mut Vec<bool>, work: &mut Vec<usize>| {
+        if let Val::Reg(r) = v {
+            let i = r.0 as usize;
+            if phi_at.get(i).copied().flatten().is_some() && !live[i] {
+                live[i] = true;
+                work.push(i);
+            }
+        }
+    };
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if matches!(inst.op, Op::Phi { .. }) || dead.contains(&(bi, ii)) {
+                continue;
+            }
+            for v in op_uses(&inst.op) {
+                mark(v, &mut live, &mut work);
+            }
+        }
+        for v in term_uses(&block.term) {
+            mark(v, &mut live, &mut work);
+        }
+    }
+    while let Some(i) = work.pop() {
+        if let Some((bi, ii)) = phi_at[i] {
+            for v in op_uses(&func.blocks[bi].insts[ii].op) {
+                mark(v, &mut live, &mut work);
+            }
+        }
+    }
+    let mut out: Vec<(usize, usize)> = phi_at
+        .iter()
+        .enumerate()
+        .filter_map(|(i, at)| at.filter(|_| !live[i]))
+        .collect();
+    out.sort_unstable();
+    out
 }

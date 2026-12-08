@@ -26,54 +26,8 @@ use super::opt::Passes;
 /// `regalloc`.
 pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
     let fall_through = passes.dce;
-    let local: HashSet<String> = module
-        .funcs
-        .iter()
-        // Only an internal definition is known to bind here: an external
-        // one without `dso_local` (hcc writes none) may be preempted by a
-        // shared library, so it is reached through the PLT or the GOT.
-        .filter(|f| {
-            !f.is_declaration()
-                && (matches!(f.linkage, Linkage::Internal | Linkage::Private) || local_copy(f))
-        })
-        .map(|f| f.name.clone())
-        .chain(
-            module
-                .globals
-                .iter()
-                .filter(|g| {
-                    g.init.is_some() && matches!(g.linkage, Linkage::Internal | Linkage::Private)
-                })
-                .map(|g| g.name.clone()),
-        )
-        .chain(
-            module
-                .aliases
-                .iter()
-                .filter(|a| matches!(a.linkage, Linkage::Internal | Linkage::Private))
-                .map(|a| a.name.clone()),
-        )
-        .collect();
-    let mut thread_locals: HashSet<String> = module
-        .globals
-        .iter()
-        .filter(|g| g.thread_local)
-        .map(|g| g.name.clone())
-        .collect();
-    // An alias of a thread-local variable (or of such an alias) is itself
-    // a TLS symbol: only TLS relocations may refer to it (ELF TLS
-    // specification), so it is addressed the same way.
-    loop {
-        let before = thread_locals.len();
-        for alias in &module.aliases {
-            if thread_locals.contains(&alias.target) {
-                thread_locals.insert(alias.name.clone());
-            }
-        }
-        if thread_locals.len() == before {
-            break;
-        }
-    }
+    let local = local_symbols(module);
+    let thread_locals = thread_local_symbols(module);
     let mut block_labels = HashMap::new();
     for (index, func) in module.funcs.iter().enumerate() {
         for (b, block) in func.blocks.iter().enumerate() {
@@ -181,6 +135,65 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
 /// `always_inline`): no other unit need define it. Sites the inliner
 /// does not take still need a body in this unit, so the function is
 /// emitted as a local symbol that those calls reach directly.
+/// Symbols known to bind in this module: internal definitions (and
+/// `available_externally` `alwaysinline` copies), reached `%rip`-relative
+/// rather than through the GOT.
+pub(super) fn local_symbols(module: &Module) -> HashSet<String> {
+    module
+        .funcs
+        .iter()
+        // Only an internal definition is known to bind here: an external
+        // one without `dso_local` (hcc writes none) may be preempted by a
+        // shared library, so it is reached through the PLT or the GOT.
+        .filter(|f| {
+            !f.is_declaration()
+                && (matches!(f.linkage, Linkage::Internal | Linkage::Private) || local_copy(f))
+        })
+        .map(|f| f.name.clone())
+        .chain(
+            module
+                .globals
+                .iter()
+                .filter(|g| {
+                    g.init.is_some() && matches!(g.linkage, Linkage::Internal | Linkage::Private)
+                })
+                .map(|g| g.name.clone()),
+        )
+        .chain(
+            module
+                .aliases
+                .iter()
+                .filter(|a| matches!(a.linkage, Linkage::Internal | Linkage::Private))
+                .map(|a| a.name.clone()),
+        )
+        .collect()
+}
+
+/// Thread-local symbols, including aliases of them.
+pub(super) fn thread_local_symbols(module: &Module) -> HashSet<String> {
+    let mut thread_locals: HashSet<String> = module
+        .globals
+        .iter()
+        .filter(|g| g.thread_local)
+        .map(|g| g.name.clone())
+        .collect();
+    // An alias of a thread-local variable (or of such an alias) is itself
+    // a TLS symbol: only TLS relocations may refer to it (ELF TLS
+    // specification), so it is addressed the same way.
+    loop {
+        let before = thread_locals.len();
+        for alias in &module.aliases {
+            if thread_locals.contains(&alias.target) {
+                thread_locals.insert(alias.name.clone());
+            }
+        }
+        if thread_locals.len() == before {
+            break;
+        }
+    }
+    thread_locals
+}
+
 fn local_copy(func: &Function) -> bool {
     func.linkage == Linkage::AvailableExternally && func.attrs.iter().any(|a| a == "alwaysinline")
 }

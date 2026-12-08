@@ -105,6 +105,7 @@ pub fn run(func: &mut Function) -> bool {
     let nv = vars.len();
     let mut stores = vec![vec![false; n]; nv];
     let mut exposed = vec![vec![false; n]; nv];
+    let mut loads: Vec<Vec<usize>> = vec![Vec::new(); nv];
     for (b, block) in func.blocks.iter().enumerate() {
         for inst in &block.insts {
             match &inst.op {
@@ -114,6 +115,9 @@ pub fn run(func: &mut Function) -> bool {
                     if let Some(&v) = index.get(p) {
                         if !stores[v][b] {
                             exposed[v][b] = true;
+                        }
+                        if loads[v].last() != Some(&b) {
+                            loads[v].push(b);
                         }
                     }
                 }
@@ -161,6 +165,7 @@ pub fn run(func: &mut Function) -> bool {
                 .any(|p| matches!(func.blocks[p.0 as usize].term, Term::IndirectBr { .. }))
         })
         .collect();
+    let mut dispatch = Dispatch::new(func);
     let mut new_phis: Vec<Vec<(usize, VReg)>> = vec![Vec::new(); n];
     for (v, (alloca, var)) in vars.iter().enumerate() {
         let mut work: Vec<usize> = (0..n).filter(|&b| stores[v][b] && reachable(b)).collect();
@@ -184,6 +189,20 @@ pub fn run(func: &mut Function) -> bool {
             }
         }
         if blocks.iter().any(|&f| computed_target[f]) {
+            index.remove(alloca);
+            continue;
+        }
+        // A phi in a shared computed-goto dispatch block
+        // ([`super::dispatch`]) is copied at the end of every handler.
+        // Worth it for the interpreter's own state (program counter,
+        // frame base, current instruction), which most handlers read;
+        // not for a handler's local that is live round the loop only
+        // because the liveness here cannot see that the paths reading it
+        // first never run.
+        if blocks
+            .iter()
+            .any(|&f| !dispatch.widely_used(f, &loads[v], &idom))
+        {
             index.remove(alloca);
             continue;
         }
@@ -417,4 +436,80 @@ fn candidates(func: &Function) -> Vec<(VReg, Var)> {
         }
     }
     out
+}
+
+/// The dispatch blocks of a function: blocks ending in an `indirectbr`
+/// with at least [`DISPATCH_MIN_DESTS`] destinations.
+struct Dispatch {
+    /// For each dispatch block, its destinations (block indices).
+    dests: HashMap<usize, Vec<usize>>,
+    /// Memo of the region (nearest dominating destination) of each block,
+    /// per dispatch block.
+    region: HashMap<usize, Vec<Option<Option<usize>>>>,
+}
+
+/// Fewest destinations for which [`Dispatch`] applies its use test.
+const DISPATCH_MIN_DESTS: usize = 8;
+
+impl Dispatch {
+    fn new(func: &Function) -> Dispatch {
+        let mut dests = HashMap::new();
+        for (b, block) in func.blocks.iter().enumerate() {
+            if let Term::IndirectBr { dests: d, .. } = &block.term {
+                let mut u: Vec<usize> = d.iter().map(|t| t.0 as usize).collect();
+                u.sort_unstable();
+                u.dedup();
+                if u.len() >= DISPATCH_MIN_DESTS {
+                    dests.insert(b, u);
+                }
+            }
+        }
+        Dispatch {
+            dests,
+            region: HashMap::new(),
+        }
+    }
+
+    /// Whether a variable loaded in `loads` may have a phi in block `f`:
+    /// always unless `f` is a dispatch block; then the loads must lie in
+    /// the dominator subtrees of at least a quarter of its destinations.
+    fn widely_used(&mut self, f: usize, loads: &[usize], idom: &[Option<BlockId>]) -> bool {
+        let Some(dests) = self.dests.get(&f) else {
+            return true;
+        };
+        let need = (dests.len() / 4).max(2);
+        let n = idom.len();
+        let memo = self.region.entry(f).or_insert_with(|| vec![None; n]);
+        let mut hit: Vec<usize> = Vec::new();
+        for &b in loads {
+            // Walk up the dominator tree to the nearest destination.
+            let mut path = Vec::new();
+            let mut x = b;
+            let found = loop {
+                if let Some(r) = memo[x] {
+                    break r;
+                }
+                if dests.binary_search(&x).is_ok() {
+                    break Some(x);
+                }
+                path.push(x);
+                match idom[x] {
+                    Some(up) if up.0 as usize != x => x = up.0 as usize,
+                    _ => break None,
+                }
+            };
+            for p in path {
+                memo[p] = Some(found);
+            }
+            if let Some(r) = found {
+                if !hit.contains(&r) {
+                    hit.push(r);
+                    if hit.len() >= need {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
