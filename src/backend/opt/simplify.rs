@@ -35,9 +35,10 @@
 //!    wraps, so `x == k` exactly when `x + c == k + c`). In
 //!    `while (n--)` the old `n` then dies at the subtraction and the
 //!    register allocator can give `n` and `n - 1` one register, which
-//!    removes the copy on the loop's back edge. Only a sum that has
-//!    uses of its own is a target, so the rewrite never keeps alive a
-//!    sum that dead-code elimination would otherwise delete.
+//!    removes the copy on the loop's back edge. Only a sum that is live
+//!    on its own (it reaches a terminator, an edge or an instruction
+//!    with a side effect through its uses) is a target, so the rewrite
+//!    never keeps alive a sum that dead-code elimination would delete.
 //!
 //! 5. *A sum moves below the other uses of its operand* in its block
 //!    ([`sink_sums`]), for the same reason.
@@ -56,9 +57,9 @@ pub fn run(func: &mut Function) -> bool {
     let mut subst: HashMap<VReg, Val> = HashMap::new();
     let mut nonneg: HashSet<VReg> = HashSet::new();
     let mut changed = false;
-    // Use counts before any rewrite: a compare is only rebased onto a sum
+    // Liveness before any rewrite: a compare is only rebased onto a sum
     // the function already needs.
-    let used = use_counts(func);
+    let live = live_values(func);
     for b in reverse_postorder(func) {
         let old = std::mem::take(&mut func.blocks[b.0 as usize].insts);
         let mut insts = Vec::with_capacity(old.len());
@@ -70,7 +71,7 @@ pub fn run(func: &mut Function) -> bool {
                 changed = true;
             }
             if let (Some(def), Some((x, c))) = (inst.def, offset_of(&inst.op)) {
-                if used.get(def.0 as usize).is_some_and(|&n| n > 0) {
+                if live.get(def.0 as usize).copied().unwrap_or(false) {
                     sums.entry(x).or_insert((def, c));
                 }
             }
@@ -202,6 +203,54 @@ fn sink_sums(func: &mut Function) -> bool {
         }
     }
     changed
+}
+
+/// Which vregs of `func` are live: used, directly or through other
+/// live values, by a terminator, an edge or an instruction that
+/// dead-code elimination keeps whether or not its result is used.
+fn live_values(func: &Function) -> Vec<bool> {
+    let n = func.vreg_types.len();
+    let mut def_op: Vec<Option<&Op>> = vec![None; n];
+    let mut live = vec![false; n];
+    let mut stack: Vec<VReg> = Vec::new();
+    let mark = |val: &Val, live: &mut [bool], stack: &mut Vec<VReg>| {
+        if let Val::Reg(v) = val {
+            if let Some(l) = live.get_mut(v.0 as usize) {
+                if !*l {
+                    *l = true;
+                    stack.push(*v);
+                }
+            }
+        }
+    };
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match inst.def {
+                Some(d) if super::dce::removable(&inst.op) => {
+                    if let Some(slot) = def_op.get_mut(d.0 as usize) {
+                        *slot = Some(&inst.op);
+                    }
+                }
+                _ => super::super::verify::for_each_op_use(&inst.op, &mut |v: &Val| {
+                    mark(v, &mut live, &mut stack)
+                }),
+            }
+        }
+        super::super::verify::for_each_term_and_edge_use(
+            func,
+            BlockId(b as u32),
+            &block.term,
+            &mut |v: &Val| mark(v, &mut live, &mut stack),
+        );
+    }
+    while let Some(v) = stack.pop() {
+        if let Some(op) = def_op[v.0 as usize] {
+            super::super::verify::for_each_op_use(op, &mut |u: &Val| {
+                mark(u, &mut live, &mut stack)
+            });
+        }
+    }
+    live
 }
 
 /// How many times each vreg of `func` is used, by instructions,

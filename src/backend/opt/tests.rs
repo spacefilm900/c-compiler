@@ -1619,6 +1619,13 @@ fn compares_move_onto_a_sum_only_when_the_sum_is_used() {
     );
     simplify::run(&mut m.funcs[0]);
     let text = print_module(&m).unwrap_or_else(|e| panic!("{e}"));
+    assert!(text.contains("icmp eq i32 %r0, 5"), "{text}"); // Nor when `%y`'s only use is itself dead.
+    let mut m = module(
+        "define i1 @f(i32 %x) {\nentry:\n  %y = add i32 %x, 3\n  %u = mul i32 %y, 2\n  \
+         %c = icmp eq i32 %x, 5\n  ret i1 %c\n}\n",
+    );
+    simplify::run(&mut m.funcs[0]);
+    let text = print_module(&m).unwrap_or_else(|e| panic!("{e}"));
     assert!(text.contains("icmp eq i32 %r0, 5"), "{text}");
 }
 
