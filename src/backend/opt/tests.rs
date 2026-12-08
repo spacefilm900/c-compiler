@@ -1811,3 +1811,19 @@ fn dce_removes_a_cycle_of_phis_nothing_else_uses() {
     );
     assert_eq!(text.matches(" phi ").count(), 1, "{text}");
 }
+
+#[test]
+fn a_got_address_used_once_per_call_stays_in_the_loop() {
+    let body = SYMBOL_LOOP
+        .replace("define i32 @f", "declare void @g()\ndefine i32 @f")
+        .replace("  store i32 %s3, ptr @ext\n", "  call void @g()\n");
+    let text = after(
+        &body,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    let body = text.split("body:").nth(1).unwrap();
+    assert!(body.contains("load i32, ptr @ext"), "{text}");
+}

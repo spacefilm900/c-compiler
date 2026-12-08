@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::bir::*;
 use super::super::fasthash::FastSet;
+use super::super::regalloc::cost::{block_freqs, loop_depths};
 use super::super::verify::{dominates, dominators, for_each_op_use, predecessors};
 
 /// A natural loop: the header and the blocks that reach a back edge
@@ -441,14 +442,15 @@ pub const SYMBOLS_PER_LOOP: usize = 8;
 /// "GOTPCRELX"). Inside a loop that load repeats every iteration, though
 /// the address cannot change while the program runs. For each outermost
 /// natural loop, up to [`SYMBOLS_PER_LOOP`] such addresses used in it
-/// (the most used first) are computed once in the preheader and the
-/// uses inside the loop read that value instead, which the register
-/// allocator can keep in a register; spilled, a use costs one load from
-/// the frame instead of one from the GOT. A symbol in the module that
-/// binds locally (`local`) needs no GOT load (`sym(%rip)` folds into the
-/// instruction), and a thread-local one is never moved (its address
-/// depends on the thread and is computed per use). Inline `asm` keeps
-/// its operands. Returns whether anything changed.
+/// (the most often run first, by static block frequency) are computed
+/// once in the preheader and the uses inside the loop read that value
+/// instead, which the register allocator can keep in a register. In a
+/// loop that calls, only addresses used more often than the calls run
+/// are moved (see the body). A symbol in the module that binds locally
+/// (`local`) needs no GOT load (`sym(%rip)` folds into the instruction),
+/// and a thread-local one is never moved (its address depends on the
+/// thread and is computed per use). Inline `asm` keeps its operands.
+/// Returns whether anything changed.
 pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet<String>) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
@@ -456,38 +458,62 @@ pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet
     if loops.is_empty() {
         return false;
     }
+    let freq = block_freqs(func, &loop_depths(func));
     // Outermost first; a loop inside one already done finds no symbol
-    // operands left.
+    // operands left, and the call-free inner loops of a loop that calls
+    // still get their own preheader copy.
     loops.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
     let movable_sym = |name: &str| !local.contains(name) && !tls.contains(name);
     let mut changed = false;
     for i in 0..loops.len() {
-        let mut counts: HashMap<(String, i64), usize> = HashMap::new();
+        // Across a call the hoisted address needs a callee-saved
+        // register or a stack slot, and its longer live range adds
+        // pressure; a reload from the frame is no cheaper than the GOT
+        // load it replaces. In a loop that calls, an address is hoisted
+        // only if its uses are estimated to run more often than the calls
+        // (static block frequencies, as for spill costs).
+        let call_freq: u64 = loops[i]
+            .blocks
+            .iter()
+            .map(|b| {
+                let n = func.blocks[b.0 as usize]
+                    .insts
+                    .iter()
+                    .filter(|inst| is_real_call(&inst.op))
+                    .count() as u64;
+                n.saturating_mul(freq.get(b.0 as usize).copied().unwrap_or(0))
+            })
+            .fold(0u64, u64::saturating_add);
+        let mut counts: HashMap<(String, i64), u64> = HashMap::new();
         {
             let lp = &loops[i];
             for &b in &lp.blocks {
                 let block = &func.blocks[b.0 as usize];
+                let w = freq.get(b.0 as usize).copied().unwrap_or(0).max(1);
                 for inst in &block.insts {
                     if is_asm(&inst.op) {
                         continue;
                     }
                     for_each_sym(&inst.op, &lp.blocks, &mut |name, off| {
                         if movable_sym(name) {
-                            *counts.entry((name.to_string(), off)).or_default() += 1;
+                            let c = counts.entry((name.to_string(), off)).or_default();
+                            *c = c.saturating_add(w);
                         }
                     });
                 }
                 if let Some(Val::Sym(name, off)) = term_sym(&block.term) {
                     if movable_sym(name) {
-                        *counts.entry((name.clone(), *off)).or_default() += 1;
+                        let c = counts.entry((name.clone(), *off)).or_default();
+                        *c = c.saturating_add(w);
                     }
                 }
             }
         }
+        counts.retain(|_, w| *w > call_freq);
         if counts.is_empty() {
             continue;
         }
-        let mut chosen: Vec<((String, i64), usize)> = counts.into_iter().collect();
+        let mut chosen: Vec<((String, i64), u64)> = counts.into_iter().collect();
         chosen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         chosen.truncate(SYMBOLS_PER_LOOP);
         let header = loops[i].header;
@@ -529,6 +555,19 @@ pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet
         changed = true;
     }
     changed
+}
+
+/// A call that stays a call: not inline `asm` and not an `llvm.*`
+/// intrinsic, which is expanded in line.
+fn is_real_call(op: &Op) -> bool {
+    match op {
+        Op::Call { callee, .. } => match callee {
+            Callee::Direct(name) => !name.starts_with("llvm."),
+            Callee::Indirect(_) => true,
+            Callee::Asm { .. } => false,
+        },
+        _ => false,
+    }
 }
 
 fn is_asm(op: &Op) -> bool {
