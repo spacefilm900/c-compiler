@@ -94,8 +94,7 @@ Tried and rejected: irreducible-loop depth for spill costs (SCC depth in
 
 The profile picks **(1) computed-goto dispatch** (largest single cause on the
 largest program, cheap, also helps QuickJS) and **(4) GOT address hoisting**
-(DOOM's single biggest cheap cause). Results are in the next section and in
-`NOTES.md`; benchmarks against M23 are in `docs/BACKEND_PERF.md`.
+(DOOM's single biggest cheap cause). Results are in the next section; benchmarks against M23 are in `docs/BACKEND_PERF.md`.
 
 ## Results of M24 (callgrind program Ir, own `-O1`)
 

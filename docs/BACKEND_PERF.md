@@ -1928,8 +1928,13 @@ Geometric mean of own `-O1` against llvm `-O2`: **1.33×** (M23 session
 workloads that run the interpreter loop hard (`benchmarks`, `math`,
 `objects`) improve most; `tables.lua` (dominated by `lua_geti`,
 `lua_seti` and the unfused `index2value`, not by dispatch) is
-unchanged. Separate sessions differ by a few percent either way, so only
-the large entries (benchmarks, DOOM) are clearly more than noise.
+unchanged. Separate sessions differ by a few percent either way (the llvm `-O2`
+times of the two sessions differ by up to about 14%), so the ratio
+columns across sessions are not measured gains. Only `lua/benchmarks` is
+backed by an interleaved measurement (Lua wall −7.6%). The DOOM ratio
+fell from 1.28× to 1.14× mostly because its llvm `-O2` time differs
+between the sessions: its own `-O1` time went from 2.271 s to 2.304 s
+(no change within noise), and DOOM's evidence is its −5.8% `Ir`.
 
 ### Code size and compile time
 

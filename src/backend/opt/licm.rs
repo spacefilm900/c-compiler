@@ -440,8 +440,10 @@ pub const SYMBOLS_PER_LOOP: usize = 8;
 /// GOT at every use (`movq sym@GOTPCREL(%rip), %reg`; the linker may
 /// relax it to `movq $sym, %reg` or `leaq`, ELF x86-64 psABI, appendix B,
 /// "GOTPCRELX"). Inside a loop that load repeats every iteration, though
-/// the address cannot change while the program runs. For each outermost
-/// natural loop, up to [`SYMBOLS_PER_LOOP`] such addresses used in it
+/// the address cannot change while the program runs. For each natural
+/// loop, outermost first (an inner loop is considered too, so an address
+/// an outer loop's calls kept in place can still leave a call-free inner
+/// loop), up to [`SYMBOLS_PER_LOOP`] such addresses used in it
 /// (the most often run first, by static block frequency) are computed
 /// once in the preheader and the uses inside the loop read that value
 /// instead, which the register allocator can keep in a register. In a
@@ -494,10 +496,12 @@ pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet
                     if is_asm(&inst.op) {
                         continue;
                     }
-                    for_each_sym(&inst.op, &lp.blocks, &mut |name, off| {
+                    for_each_sym(&inst.op, &lp.blocks, &mut |name, off, from| {
                         if movable_sym(name) {
+                            let at = from
+                                .map_or(w, |p| freq.get(p.0 as usize).copied().unwrap_or(0).max(1));
                             let c = counts.entry((name.to_string(), off)).or_default();
-                            *c = c.saturating_add(w);
+                            *c = c.saturating_add(at);
                         }
                     });
                 }
@@ -541,14 +545,14 @@ pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet
             map.insert((name.clone(), *off), r);
         }
         let blocks: Vec<BlockId> = loops[i].blocks.iter().copied().collect();
+        let inside = &loops[i].blocks;
         for b in blocks {
-            let inside = loops[i].blocks.clone();
             let block = &mut func.blocks[b.0 as usize];
             for inst in &mut block.insts {
                 if is_asm(&inst.op) {
                     continue;
                 }
-                replace_syms(&mut inst.op, &inside, &map);
+                replace_syms(&mut inst.op, inside, &map);
             }
             replace_term_sym(&mut block.term, &map);
         }
@@ -642,11 +646,27 @@ fn op_vals_mut<'a>(op: &'a mut Op, inside: &FastSet<BlockId>) -> Vec<&'a mut Val
     }
 }
 
-fn for_each_sym(op: &Op, inside: &FastSet<BlockId>, f: &mut impl FnMut(&str, i64)) {
+/// Calls `f` for each symbol operand of `op` that [`op_vals_mut`] would
+/// list, with the block a phi entry comes from (`None` for any other
+/// operand): a phi entry runs when its incoming block does, not when the
+/// phi's block does.
+fn for_each_sym(
+    op: &Op,
+    inside: &FastSet<BlockId>,
+    f: &mut impl FnMut(&str, i64, Option<BlockId>),
+) {
+    if let Op::Phi { incoming, .. } = op {
+        for (v, b) in incoming {
+            if let (Val::Sym(name, off), true) = (v, inside.contains(b)) {
+                f(name, *off, Some(*b));
+            }
+        }
+        return;
+    }
     let mut copy = op.clone();
     for v in op_vals_mut(&mut copy, inside) {
         if let Val::Sym(name, off) = v {
-            f(name, *off);
+            f(name, *off, None);
         }
     }
 }
@@ -654,5 +674,49 @@ fn for_each_sym(op: &Op, inside: &FastSet<BlockId>, f: &mut impl FnMut(&str, i64
 fn replace_syms(op: &mut Op, inside: &FastSet<BlockId>, map: &HashMap<(String, i64), VReg>) {
     for v in op_vals_mut(op, inside) {
         swap_sym(v, map);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phi_symbol_is_reported_with_its_incoming_block() {
+        let phi = Op::Phi {
+            ty: Ty::Ptr,
+            incoming: vec![
+                (Val::Sym("ext".to_string(), 0), BlockId(1)),
+                (Val::Sym("other".to_string(), 8), BlockId(2)),
+                (Val::Sym("outside".to_string(), 0), BlockId(9)),
+            ],
+        };
+        let inside: FastSet<BlockId> = [BlockId(1), BlockId(2)].into_iter().collect();
+        let mut seen = Vec::new();
+        for_each_sym(&phi, &inside, &mut |name, off, from| {
+            seen.push((name.to_string(), off, from));
+        });
+        // Entries from outside the loop are skipped; the others carry
+        // the block they come from.
+        assert_eq!(
+            seen,
+            vec![
+                ("ext".to_string(), 0, Some(BlockId(1))),
+                ("other".to_string(), 8, Some(BlockId(2))),
+            ]
+        );
+        // Any other operand carries no block.
+        let load = Op::Load {
+            ty: Ty::Int(32),
+            ptr: Val::Sym("ext".to_string(), 0),
+            align: 4,
+            volatile: false,
+            atomic: None,
+        };
+        let mut seen = Vec::new();
+        for_each_sym(&load, &inside, &mut |name, _, from| {
+            seen.push((name.to_string(), from));
+        });
+        assert_eq!(seen, vec![("ext".to_string(), None)]);
     }
 }
