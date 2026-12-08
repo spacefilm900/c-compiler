@@ -1814,9 +1814,13 @@ binaries run one after the other on the same box, 11:41–11:42): M23
 0.505 s against M22 0.475 s (+6.3%; CPU 1.82 s against 1.72 s); llvm
 `-O2` 1.198 s and 1.210 s in the two runs, so Lua's own `-O1` compile
 is about 0.42× llvm `-O2`. Part of the difference may be noise, because
-the two runs were not interleaved; the new pass is linear in the size
-of each block (the sinking window is 64 instructions), and the scaling
-guard (`src/backend/scaling_tests.rs`) still passes. `own_big_bench`
+the two runs were not interleaved. Sum sinking looks at most 64
+instructions ahead, but the pass as a whole is not proved linear: its
+liveness and use counts visit each successor's phis once per incoming
+edge (the same helper other passes use), so a large block with many
+predecessors costs more than its size. The scaling guard
+(`src/backend/scaling_tests.rs`) still passes, but it does not cover
+that shape. `own_big_bench`
 compile walls, M22 → M23 (separate sessions): Lua 0.535 → 0.465 s,
 SQLite 4.814 → 4.576 s, DOOM 0.458 → 0.427 s (llvm `-O2` in the M23
 session: 1.128 s, 21.45 s, 1.029 s).

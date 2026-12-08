@@ -1,6 +1,7 @@
 /* M23: copy and constant clean-ups at own -O1.
    - division and remainder by powers of two (signed and unsigned,
-     32 and 64 bits, every shift count) against the general division;
+     32 and 64 bits, shift counts 1-4, 7, 8, 15, 16, 30-33, 62 and 63)
+     against the general division;
    - identities with a constant (x + 0, x | 0, x * 1, x & -1, ...);
    - 64-bit constants that do not fit a 32-bit immediate, as the second
      operand of add, sub, and, or, xor, mul and compares;
