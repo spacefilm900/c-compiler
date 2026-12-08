@@ -1694,3 +1694,139 @@ Compile time. Lua own `-O1` (7-round interleaved luawall, 8 jobs, same sitting):
   still leaves the loads and stores. Scalar replacement of aggregates
   would let more of that go, and is not part of M22.
 - No profile feedback: the frequencies are static guesses.
+
+## M23 results (after)
+
+M23 removes leftover copies and constants loaded into registers before
+use, at own `-O1` only: 64-bit immediates go straight to `%r10` in the
+direct patterns, a new `simplify` pass (identities, power-of-two
+division and remainder, `sext` of non-negative values as `zext`,
+`icmp` rebased onto `x+c`, `x±c` sunk to its first use), block-local
+copy propagation in the peephole, and no copy of an unused call result
+([docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M23 as built). `-O0`
+assembly is byte-identical to M22 (`46666a4`) on the 748 files compared
+(705 identical, 43 rejected by both); `-O1` differs on 510. The gated
+compiler is `e7c572a`, Clang 19.1.7, 8 CPUs, 8 December 2026
+(Europe/London).
+
+### What the profile pointed at
+
+A callgrind profile of the M22 executables against LLVM `-O2` (same
+method as M17) showed these M23-scope losses: `movslq` of values that
+are never negative (1.4% of Lua's instructions), 64-bit constants
+built in a register and then copied (1.9% of DOOM, mostly the FNV hash
+in `DG_DrawFrame`), division by a power of two through `idiv` (34
+million divisions in QuickJS), copies between registers that already
+held the same value (0.7% of Lua) and identity operations such as
+`x+0` (0.2% of QuickJS). Frame-pointer set-up (about 1.7% of Lua),
+`imul` by 16 instead of an addressing mode and the interpreters'
+dispatch-loop registers are left for M24.
+
+### Instructions
+
+Callgrind program `Ir` (the executable, without the C library; DOOM is
+the total `Ir` of the timedemo), own `-O1`, against M22 (`46666a4`):
+
+| Program | M22 Ir | M23 Ir | Change |
+|---|---:|---:|---:|
+| DOOM (total `Ir`, timedemo) | 35.662G | 33.800G | −5.2% |
+| QuickJS | 7.271G | 7.026G | −3.4% |
+| Lua (9 workloads) | 96.11G | 93.92G | −2.3% |
+| SQLite | 4.665G | 4.620G | −1.0% |
+| awk | 2.794G | 2.784G | −0.4% |
+| zlib (`zbench` 3) | 5.823G | 5.809G | −0.2% |
+
+An intermediate build without the compare rebasing and sum sinking had
+SQLite at −1.2%; with them it is −1.0%, while DOOM, QuickJS, zlib and
+awk improve. The SQLite difference is in `sqlite3BtreeTableMoveto`'s
+varint loop, where a register copy moved from one path to a hotter
+one; it was kept as a register-assignment side effect.
+
+### Wall time
+
+Median of 9 interleaved runs of each build on one pinned CPU
+(`taskset -c 7`), 8 December 2026, 10:45–10:48 (Europe/London), with
+no other benchmark or gate running (1-minute load 0.41 at 10:17, about
+2 at 10:48 from a host daemon on other CPUs). Earlier milestones
+saw up to about ±4% between runs of the same two binaries; treat
+changes under 2% as noise.
+
+| Program | M22 | M23 | Change | Fastest run change | CPU change |
+|---|---:|---:|---:|---:|---:|
+| QuickJS | 0.818 s | 0.774 s | −5.4% | −5.4% | −5.4% |
+| Lua (all harness scripts) | 6.898 s | 6.754 s | −2.1% | −2.4% | −2.1% |
+| zlib | 1.076 s | 1.061 s | −1.5% | −1.2% | −1.5% |
+| SQLite | 0.382 s | 0.376 s | −1.3% | −1.6% | −1.2% |
+| awk | 0.461 s | 0.458 s | −0.7% | +1.3% | −1.5% |
+
+QuickJS and Lua are faster, in line with their `Ir`; zlib, SQLite and
+awk are within noise.
+
+### own_big_bench
+
+Median of 5 runs per build, 8 jobs, 8 December 10:48–11:42 (Europe/London;
+1-minute load about 2 from a host daemon). M22 is the run recorded for
+M22 (8 December 01:10), so the two are separate sessions; the last
+column divides M23/M22 by the geometric mean of the session ratios of
+the four builds M23 does not change (own `-O0`, llvm `-O0` and `-O2`,
+clang `-O2`), as for M22.
+
+| Workload | M22 own -O1 (s) | M23 own -O1 (s) | M23/M22 | M23 vs llvm -O0 | M23 vs llvm -O2 | Normalised |
+|---|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.580 | 1.463 | 0.93 | 0.62× | 1.65× | 1.00 |
+| lua/closures.lua | 0.192 | 0.182 | 0.95 | 0.57× | 1.28× | 0.94 |
+| lua/coroutines.lua | 0.114 | 0.122 | 1.06 | 0.83× | 1.50× | 1.03 |
+| lua/format.lua | 0.114 | 0.122 | 1.07 | 0.87× | 1.24× | 1.11 |
+| lua/gc.lua | 0.302 | 0.308 | 1.02 | 0.76× | 1.31× | 1.03 |
+| lua/math.lua | 1.448 | 1.404 | 0.97 | 0.61× | 1.57× | 0.99 |
+| lua/objects.lua | 0.298 | 0.291 | 0.98 | 0.68× | 1.57× | 1.04 |
+| lua/strings.lua | 0.072 | 0.071 | 0.98 | 0.85× | 1.29× | 1.07 |
+| lua/tables.lua | 2.860 | 2.924 | 1.02 | 0.79× | 1.92× | 1.04 |
+| sqlite/own_big_bench_sqlite.sql | 0.415 | 0.417 | 1.01 | 0.66× | 1.54× | 0.96 |
+| doom/freedoom2/demo1 | 2.260 | 2.271 | 1.00 | 0.71× | 1.28× | 0.99 |
+
+Across sessions this shows no change: the geometric mean of M23/M22 is
+1.00 raw and 1.02 normalised, and the short Lua workloads (0.07–0.3 s)
+move by up to 11% either way between sessions. The pinned, interleaved
+runs above are the better measure of the M23 change. Within this
+session, own `-O1` is 1.24–1.92× llvm `-O2` (geometric mean 1.45×;
+the M22 session gave 1.42×) and 0.57–0.87× llvm `-O0`.
+
+### Code size and compile time
+
+`.text` of the own `-O1` executables (`readelf`), against M22:
+
+| Program | M22 | M23 | Change |
+|---|---:|---:|---:|
+| Lua | 258,956 | 255,119 | −1.5% |
+| QuickJS | 1,568,494 | 1,555,054 | −0.9% |
+| awk | 108,597 | 107,666 | −0.9% |
+| SQLite | 1,715,646 | 1,702,462 | −0.8% |
+| DOOM | 305,086 | 302,814 | −0.7% |
+| zlib | 72,562 | 72,055 | −0.7% |
+
+Static `div`/`idiv` instructions fall from 107 to 38 (Lua), 249 to 127
+(QuickJS), 300 to 167 (DOOM), 595 to 447 (SQLite), 24 to 11 (awk) and
+21 to 15 (zlib); register-to-register `mov`s fall 3–6%.
+
+Compile time. Lua own `-O1` (7-round luawall, 8 jobs, the M23 and M22
+binaries run one after the other on the same box, 11:41–11:42): M23
+0.505 s against M22 0.475 s (+6.3%; CPU 1.82 s against 1.72 s); llvm
+`-O2` 1.198 s and 1.210 s in the two runs, so Lua's own `-O1` compile
+is about 0.42× llvm `-O2`. Part of the difference may be noise, because
+the two runs were not interleaved; the new pass is linear in the size
+of each block (the sinking window is 64 instructions), and the scaling
+guard (`src/backend/scaling_tests.rs`) still passes. `own_big_bench`
+compile walls, M22 → M23 (separate sessions): Lua 0.535 → 0.465 s,
+SQLite 4.814 → 4.576 s, DOOM 0.458 → 0.427 s (llvm `-O2` in the M23
+session: 1.128 s, 21.45 s, 1.029 s).
+
+### Limits
+
+- No frame-pointer omission, no addressing-mode selection for scaled
+  indices and no return-value register hints; these are M24 candidates.
+- The IR reader drops `exact` on `sdiv`, so pointer differences still
+  use the bias form (one extra add and shift each).
+- The copy propagation is block-local and tracks only 64-bit
+  general-purpose registers; live-range splitting (`split.rs`) is
+  still disabled.
