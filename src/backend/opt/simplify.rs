@@ -35,7 +35,9 @@
 //!    wraps, so `x == k` exactly when `x + c == k + c`). In
 //!    `while (n--)` the old `n` then dies at the subtraction and the
 //!    register allocator can give `n` and `n - 1` one register, which
-//!    removes the copy on the loop's back edge.
+//!    removes the copy on the loop's back edge. Only a sum that has
+//!    uses of its own is a target, so the rewrite never keeps alive a
+//!    sum that dead-code elimination would otherwise delete.
 //!
 //! 5. *A sum moves below the other uses of its operand* in its block
 //!    ([`sink_sums`]), for the same reason.
@@ -54,6 +56,9 @@ pub fn run(func: &mut Function) -> bool {
     let mut subst: HashMap<VReg, Val> = HashMap::new();
     let mut nonneg: HashSet<VReg> = HashSet::new();
     let mut changed = false;
+    // Use counts before any rewrite: a compare is only rebased onto a sum
+    // the function already needs.
+    let used = use_counts(func);
     for b in reverse_postorder(func) {
         let old = std::mem::take(&mut func.blocks[b.0 as usize].insts);
         let mut insts = Vec::with_capacity(old.len());
@@ -65,7 +70,9 @@ pub fn run(func: &mut Function) -> bool {
                 changed = true;
             }
             if let (Some(def), Some((x, c))) = (inst.def, offset_of(&inst.op)) {
-                sums.entry(x).or_insert((def, c));
+                if used.get(def.0 as usize).is_some_and(|&n| n > 0) {
+                    sums.entry(x).or_insert((def, c));
+                }
             }
             if let (Some(def), Some(val)) = (inst.def, identity(&inst.op)) {
                 subst.insert(def, val);
@@ -128,25 +135,7 @@ const SINK_WINDOW: usize = 64;
 /// edge. The sum has no side effect, so moving it later in its block
 /// changes nothing else. Returns whether anything moved.
 fn sink_sums(func: &mut Function) -> bool {
-    let mut uses = vec![0u32; func.vreg_types.len()];
-    for (b, block) in func.blocks.iter().enumerate() {
-        let mut count = |val: &Val| {
-            if let Val::Reg(v) = val {
-                if let Some(c) = uses.get_mut(v.0 as usize) {
-                    *c += 1;
-                }
-            }
-        };
-        for inst in &block.insts {
-            super::super::verify::for_each_op_use(&inst.op, &mut count);
-        }
-        super::super::verify::for_each_term_and_edge_use(
-            func,
-            BlockId(b as u32),
-            &block.term,
-            &mut count,
-        );
-    }
+    let uses = use_counts(func);
     let mut changed = false;
     for block in &mut func.blocks {
         let insts = &mut block.insts;
@@ -200,10 +189,11 @@ fn sink_sums(func: &mut Function) -> bool {
                 });
             match target {
                 Some(j) => {
-                    let inst = insts.remove(i);
-                    insts.insert(j, inst);
-                    moved.remove(i);
-                    moved.insert(j, true);
+                    // Rotate rather than remove and insert, so a move
+                    // costs its distance and not the rest of the block.
+                    insts[i..=j].rotate_left(1);
+                    moved[i..=j].rotate_left(1);
+                    moved[j] = true;
                     changed = true;
                     // The instruction now at `i` has not been looked at.
                 }
@@ -212,6 +202,31 @@ fn sink_sums(func: &mut Function) -> bool {
         }
     }
     changed
+}
+
+/// How many times each vreg of `func` is used, by instructions,
+/// terminators and edges.
+fn use_counts(func: &Function) -> Vec<u32> {
+    let mut uses = vec![0u32; func.vreg_types.len()];
+    for (b, block) in func.blocks.iter().enumerate() {
+        let mut count = |val: &Val| {
+            if let Val::Reg(v) = val {
+                if let Some(c) = uses.get_mut(v.0 as usize) {
+                    *c += 1;
+                }
+            }
+        };
+        for inst in &block.insts {
+            super::super::verify::for_each_op_use(&inst.op, &mut count);
+        }
+        super::super::verify::for_each_term_and_edge_use(
+            func,
+            BlockId(b as u32),
+            &block.term,
+            &mut count,
+        );
+    }
+    uses
 }
 
 /// The register operand `x` of `x + c`, `x - c` or a constant pointer

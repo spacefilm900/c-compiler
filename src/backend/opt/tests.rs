@@ -1592,11 +1592,34 @@ fn identities_with_a_constant_go() {
         assert!(!text.contains(gone), "{gone} in\n{text}");
     }
     assert!(text.contains("sext i32 0 to i64"), "{text}");
-    // `0 - x` and `x / 0` are not identities.
+    // `0 - x` and `x / 3` are not identities.
     let mut m = module(
         "define i32 @f(i32 %x) {\nentry:\n  %a = sub i32 0, %x\n  %b = udiv i32 %a, 3\n  ret i32 %b\n}\n",
     );
     assert!(!simplify::run(&mut m.funcs[0]));
+    // Division and remainder by zero are left alone.
+    let mut m = module(
+        "define i32 @f(i32 %x) {\nentry:\n  %a = udiv i32 %x, 0\n  %b = sdiv i32 %a, 0\n  \
+         %c = urem i32 %b, 0\n  %d = srem i32 %c, 0\n  ret i32 %d\n}\n",
+    );
+    assert!(!simplify::run(&mut m.funcs[0]));
+}
+
+#[test]
+fn compares_move_onto_a_sum_only_when_the_sum_is_used() {
+    // `%y` is used by the return, so `%x == 5` becomes `%y == 8`.
+    let text = simplified(
+        "define i32 @f(i32 %x) {\nentry:\n  %y = add i32 %x, 3\n  %c = icmp eq i32 %x, 5\n  \
+         %z = zext i1 %c to i32\n  %r = add i32 %y, %z\n  ret i32 %r\n}\n",
+    );
+    assert!(text.contains("icmp eq i32 %r1, 8"), "{text}");
+    // An unused `%y` stays dead: the compare keeps testing `%x`.
+    let mut m = module(
+        "define i1 @f(i32 %x) {\nentry:\n  %y = add i32 %x, 3\n  %c = icmp eq i32 %x, 5\n  ret i1 %c\n}\n",
+    );
+    simplify::run(&mut m.funcs[0]);
+    let text = print_module(&m).unwrap_or_else(|e| panic!("{e}"));
+    assert!(text.contains("icmp eq i32 %r0, 5"), "{text}");
 }
 
 #[test]
