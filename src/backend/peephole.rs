@@ -57,12 +57,130 @@ pub fn run(asm: &str) -> String {
         }
         out.push(line.to_string());
     }
-    let out = jumps(rotate(out));
+    let out = jumps(rotate(copies(out)));
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
         text.push('\n');
     }
     text
+}
+
+/// Instructions that read or write registers their operands do not
+/// name (Intel SDM vol. 2), or several at once; [`copies`] forgets what
+/// it knows at each of them.
+const IMPLICIT: [&str; 34] = [
+    "rep", "div", "idiv", "mul", "cqto", "cltd", "cwtd", "cltq", "cwtl", "cbtw", "cmpxchg", "lock",
+    "xchg", "xadd", "syscall", "cpuid", "rdtsc", "lods", "stos", "scas", "cmps", "loop", "jrcxz",
+    "jecxz", "lahf", "sahf", "xlat", "enter", "leave", "ret", "fnstsw", "fstsw", "jmp", "xgetbv",
+];
+
+/// M23: block-local copy propagation of 64-bit register-to-register
+/// moves. Within a run of instructions with no label in it, `movq %a,
+/// %b` makes `%b` hold the same value as `%a` until either is written
+/// again; a later `movq %a, %b` (or `movq %b, %a`) while that holds is
+/// dropped. This removes, for example, the copy of a parameter back into
+/// its argument register for a call after it was saved in a callee-saved
+/// register. Any label, directive, inline asm, or instruction with
+/// implicit register effects ([`IMPLICIT`]) forgets everything; a `call`
+/// forgets the caller-saved registers (psABI 3.2.1); every other
+/// instruction is assumed to write only its last operand, which is what
+/// AT&T syntax puts the destination in (GNU `as` manual, "AT&T Syntax
+/// versus Intel Syntax").
+fn copies(lines: Vec<String>) -> Vec<String> {
+    const CALLER_SAVED: [usize; 9] = [0, 1, 2, 4, 5, 6, 7, 8, 9];
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    // class[r]: registers with the same class hold the same 64 bits.
+    let mut class = [0u32; 14];
+    let mut next = 0u32;
+    fn fresh(class: &mut [u32; 14], r: usize, next: &mut u32) {
+        *next += 1;
+        class[r] = *next;
+    }
+    fn forget(class: &mut [u32; 14], next: &mut u32) {
+        for c in class.iter_mut() {
+            *next += 1;
+            *c = *next;
+        }
+    }
+    forget(&mut class, &mut next);
+    // The entry block's label (`.LBB<n>_0`) is reached only by falling
+    // through from the prologue: the entry block has no predecessors and
+    // its address cannot be taken (LLVM Language Reference, "Functions"
+    // and "Addresses of Basic Blocks"). Unless something in the function
+    // names it after all, it does not end what is known.
+    let entry = lines.iter().find_map(|l| {
+        let name = l.strip_suffix(':')?;
+        let n = name.strip_prefix(".LBB")?.strip_suffix("_0")?;
+        (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| name.to_string())
+    });
+    let entry = entry.filter(|name| {
+        !lines
+            .iter()
+            .any(|l| !l.ends_with(':') && l.contains(name.as_str()))
+    });
+    let mut in_asm = false;
+    for line in lines {
+        let t = line.trim();
+        if t == "#APP" {
+            in_asm = true;
+        }
+        if !in_asm
+            && entry
+                .as_deref()
+                .is_some_and(|e| line.strip_suffix(':') == Some(e))
+        {
+            out.push(line);
+            continue;
+        }
+        if in_asm || !is_instruction(&line) {
+            if t == "#NO_APP" {
+                in_asm = false;
+            }
+            forget(&mut class, &mut next);
+            out.push(line);
+            continue;
+        }
+        let Some((m, ops)) = split(&line) else {
+            forget(&mut class, &mut next);
+            out.push(line);
+            continue;
+        };
+        if m == "movq" && ops.len() == 2 {
+            if let (Some((a, 8)), Some((b, 8))) = (reg(&ops[0]), reg(&ops[1])) {
+                if class[a] == class[b] {
+                    continue;
+                }
+                class[b] = class[a];
+                out.push(line);
+                continue;
+            }
+        }
+        if m.starts_with("call") {
+            for r in CALLER_SAVED {
+                fresh(&mut class, r, &mut next);
+            }
+        } else if IMPLICIT.iter().any(|p| m.starts_with(p))
+            || (m.starts_with("movs") && ops.is_empty())
+            || (m.starts_with("imul") && ops.len() < 2)
+        {
+            forget(&mut class, &mut next);
+        } else if let Some(last) = ops.last() {
+            match reg(last) {
+                Some((r, _)) => fresh(&mut class, r, &mut next),
+                None if last.starts_with('%')
+                    && !["%xmm", "%ymm", "%st", "%mm", "%rsp", "%esp", "%rbp", "%ebp"]
+                        .iter()
+                        .any(|p| last.starts_with(p)) =>
+                {
+                    // %ah and the like: be safe.
+                    forget(&mut class, &mut next);
+                }
+                None => {}
+            }
+        }
+        out.push(line);
+    }
+    out
 }
 
 /// What [`combine`] does with the second of two instructions.
@@ -669,6 +787,35 @@ mod tests {
         assert_eq!(run(src), "\tmovq %rbx, -8(%rbp)\n\tmovq -8(%rbp), %r12\n");
         let src = "#VOLATILE\n\tmovq %rbx, -8(%rbp)\n#NO_VOLATILE\n#VOLATILE\n\tmovq -8(%rbp), %r12\n#NO_VOLATILE\n";
         assert_eq!(run(src), "\tmovq %rbx, -8(%rbp)\n\tmovq -8(%rbp), %r12\n");
+    }
+
+    #[test]
+    fn copies_of_registers_that_already_agree_are_dropped() {
+        // M23: a parameter saved in %rbx, then passed again.
+        let src = "\tmovq %rdi, %rbx\n\tmovl %esi, %r12d\n\tmovq %rbx, %rdi\n\tcall g\n\tmovq %rbx, %rdi\n";
+        assert_eq!(
+            run(src),
+            "\tmovq %rdi, %rbx\n\tmovl %esi, %r12d\n\tcall g\n\tmovq %rbx, %rdi\n"
+        );
+        // The entry block's label is reached only from the prologue.
+        let src = "f:\n\tmovq %rdi, %rbx\n.LBB3_0:\n\tmovq %rbx, %rdi\n\tret\n";
+        assert_eq!(run(src), "f:\n\tmovq %rdi, %rbx\n.LBB3_0:\n\tret\n");
+        // Kept: a write to either register in between (at any width), a
+        // label, an instruction with implicit effects, a 32-bit copy, and
+        // a jump to the entry label.
+        for src in [
+            "\tmovq %rdi, %rbx\n\taddl $1, %edi\n\tmovq %rbx, %rdi\n",
+            "\tmovq %rdi, %rbx\n\tsetne %bl\n\tmovq %rbx, %rdi\n",
+            "\tmovq %rdi, %rbx\n.LBB0_2:\n\tmovq %rbx, %rdi\n",
+            "\tmovq %rax, %rbx\n\tcqto\n\tmovq %rbx, %rax\n",
+            "\tmovq %rdi, %rbx\n\tcall g\n\tmovq %rbx, %rdi\n",
+            "\tmovq %rax, %rbx\n\tmovb $1, %ah\n\tmovq %rbx, %rax\n",
+            "\tmovl %edi, %ebx\n\tmovq %rbx, %rdi\n",
+            "\tmovq %rdi, %rbx\n#APP\n\tnop\n#NO_APP\n\tmovq %rbx, %rdi\n",
+            "\tmovq %rdi, %rbx\n.LBB1_0:\n\tmovq %rbx, %rdi\n\tjne .LBB1_0\n",
+        ] {
+            assert_eq!(run(src), src, "{src}");
+        }
     }
 
     #[test]

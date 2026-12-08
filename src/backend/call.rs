@@ -985,7 +985,9 @@ impl Gen<'_> {
                 self.ins("andb $1, %al");
             }
         }
-        if let Some(def) = def {
+        // At -O1 a result nothing reads is not copied out of %rax (M23).
+        let unused = |d: VReg| self.info.regalloc && self.uses.get(d.0 as usize) == Some(&0);
+        if let Some(def) = def.filter(|d| !unused(*d)) {
             self.store_def(def, Reg::Ax, bytes);
         }
         self.restore_leaf_for_call(&leaf, keep, None);

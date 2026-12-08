@@ -521,3 +521,13 @@ fn m21_regalloc() {
 fn m22_inline() {
     check_units_with(&["m22_inline.c"], "gnu11", &[]);
 }
+
+/// M23: copy and constant clean-ups at -O1: division and remainder by
+/// every power of two against the general division, identities with a
+/// constant, 64-bit constants that need `movabs`, sign extensions of
+/// non-negative indexes, unused call results and parameters passed on
+/// after a call.
+#[test]
+fn m23_cleanups() {
+    check_units_with(&["m23_cleanups.c"], "gnu11", &[]);
+}

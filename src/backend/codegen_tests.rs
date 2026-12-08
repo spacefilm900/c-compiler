@@ -1441,3 +1441,52 @@ fn m20_conditions_branch_without_booleans_and_loops_rotate() {
     let o0 = compile(&ir).unwrap_or_else(|e| panic!("{e}"));
     assert!(o0.contains("set"), "{o0}");
 }
+
+#[test]
+fn m23_wide_constants_division_and_copies_at_o1() {
+    use super::{compile, compile_with, opt::Passes};
+    let o1 = |ir: &str| {
+        compile_with(&format!("{HEAD}{ir}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let body = |text: &str| text.split("@function\n").nth(1).unwrap_or(text).to_string();
+    // A 64-bit constant that does not fit an immediate goes to %r10 and
+    // the multiply, mask and compare run on the homes, not via %rax/%rcx.
+    let ir = "define i64 @f(i64 %h, i64 %x) {\nentry:\n  %a = xor i64 %h, %x\n  \
+              %m = mul i64 %a, 1099511628211\n  %k = and i64 %m, 2305843009213693951\n  \
+              %c = icmp ult i64 %k, 78187493530\n  %r = select i1 %c, i64 %k, i64 %m\n  ret i64 %r\n}\n";
+    let text = body(&o1(ir));
+    assert!(text.contains("movabsq $1099511628211, %r10"), "{text}");
+    assert!(text.contains("imulq %r10, "), "{text}");
+    assert!(text.contains("andq %r10, "), "{text}");
+    assert!(text.contains("cmpq %r10, "), "{text}");
+    assert!(!text.contains("%rcx"), "{text}");
+    // -O0 keeps the general path.
+    let o0 = compile(&format!("{HEAD}{ir}")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(o0.contains("imulq %rcx, %rax"), "{o0}");
+    // Division by a power of two is a shift, not `idiv`/`div`.
+    let ir = "define i32 @f(i32 %x, i32 %y) {\nentry:\n  %q = sdiv i32 %x, 8\n  \
+              %u = udiv i32 %y, 16\n  %r = urem i32 %y, 4\n  %s = add i32 %q, %u\n  \
+              %t = add i32 %s, %r\n  ret i32 %t\n}\n";
+    let text = body(&o1(ir));
+    assert!(!text.contains("div"), "{text}");
+    assert!(text.contains("sarl $3, "), "{text}");
+    assert!(text.contains("shrl $4, "), "{text}");
+    assert!(text.contains("andl $3, "), "{text}");
+    // A sign extension of a masked value is free after the 32-bit `and`.
+    let ir = "define i64 @f(i32 %x) {\nentry:\n  %s = lshr i32 %x, 7\n  %a = and i32 %s, 255\n  \
+              %e = sext i32 %a to i64\n  ret i64 %e\n}\n";
+    let text = body(&o1(ir));
+    assert!(!text.contains("movslq"), "{text}");
+    // A parameter saved in a callee-saved register is not copied back
+    // into its argument register for the call, and an unused call result
+    // is not copied out of %rax.
+    let ir = "declare i32 @g(ptr, i32)\ndefine i32 @f(ptr %p, i32 %a) {\nentry:\n  \
+              %u = call i32 @g(ptr %p, i32 %a)\n  %v = call i32 @g(ptr %p, i32 1)\n  ret i32 %v\n}\n";
+    let text = body(&o1(ir));
+    let first_call = text.split("call g").next().unwrap_or("");
+    let after_save = first_call.rsplit("movq %rdi, %rbx").next().unwrap_or("");
+    assert!(text.contains("movq %rdi, %rbx"), "{text}");
+    assert!(!after_save.contains("movq %rbx, %rdi"), "{text}");
+    let between = text.split("call g").nth(1).unwrap_or("");
+    assert!(!between.contains("%eax,"), "{text}");
+}

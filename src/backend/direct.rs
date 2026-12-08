@@ -116,6 +116,22 @@ impl Gen<'_> {
         }
     }
 
+    /// An 8-byte integer constant that does not fit a sign-extended
+    /// 32-bit immediate (M23). The patterns below put it in `%r10` with
+    /// one `movabs` (Intel SDM vol. 2, "MOV": the only form with a 64-bit
+    /// immediate) and operate on the homes, instead of taking the general
+    /// path through `%rax` and `%rcx`.
+    fn wide_imm(&self, ty: &Ty, val: &Val) -> Option<i64> {
+        let (bytes, _) = plain_int(ty)?;
+        match val {
+            Val::Int(bits) if bytes == 8 => {
+                let x = signed_imm(*bits, 8);
+                i32::try_from(x).is_err().then_some(x)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether [`Gen::load`] can put `val` in a register touching nothing
     /// but that register (no thread-local address, no `%r11` offset).
     fn loadable(&self, val: &Val) -> bool {
@@ -236,8 +252,21 @@ impl Gen<'_> {
         {
             std::mem::swap(&mut a, &mut b);
         }
-        let Some(lb) = self.loc(ty, b) else {
-            return Ok(false);
+        let wide = match self.loc(ty, b) {
+            Some(_) => None,
+            None => self.wide_imm(ty, b),
+        };
+        let lb = match (self.loc(ty, b), wide) {
+            (Some(lb), _) => lb,
+            (None, Some(_)) if !matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr) => {
+                // The constant goes to %r10 (below, once nothing can
+                // decline); the result is never computed in %r10.
+                if !self.loadable(a) {
+                    return Ok(false);
+                }
+                Loc::R(Reg::R10)
+            }
+            _ => return Ok(false),
         };
         let name = match op {
             BinOp::Add => "add",
@@ -266,6 +295,9 @@ impl Gen<'_> {
         let d = dest.reg();
         let la = self.loc(ty, a);
         let s = suffix(bytes);
+        if let Some(x) = wide {
+            self.ins(&format!("movabsq ${x}, %r10"));
+        }
         // A shift by zero is a copy.
         if lb == Loc::I(0) && matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr) {
             if !self.loadable(a) {
@@ -412,11 +444,18 @@ impl Gen<'_> {
         if is_bool && signed {
             return Ok(None);
         }
-        let (Some(mut la), Some(mut lb)) = (self.loc(ty, a), self.loc(ty, b)) else {
+        // A wide constant (at most one) is compared from %r10, which
+        // `direct_cmp` loads just before the `cmp`.
+        let at = |v: &Val| {
+            self.loc(ty, v)
+                .or_else(|| self.wide_imm(ty, v).map(|_| Loc::R(Reg::R10)))
+        };
+        let (Some(mut la), Some(mut lb)) = (at(a), at(b)) else {
             return Ok(None);
         };
-        if matches!(la, Loc::I(_)) {
-            if matches!(lb, Loc::I(_)) {
+        let constant = |l: Loc| l == Loc::R(Reg::R10) || matches!(l, Loc::I(_));
+        if constant(la) {
+            if constant(lb) {
                 return Ok(None);
             }
             std::mem::swap(&mut la, &mut lb);
@@ -436,6 +475,13 @@ impl Gen<'_> {
             return Ok(None);
         };
         let s = suffix(bytes);
+        if lb == Loc::R(Reg::R10) {
+            let x = self
+                .wide_imm(ty, a)
+                .or_else(|| self.wide_imm(ty, b))
+                .expect("direct_cmp_plan put a wide constant in %r10");
+            self.ins(&format!("movabsq ${x}, %r10"));
+        }
         // A register against zero: `test` sets the same flags as `cmp $0`
         // (CF and OF clear, ZF and SF from the value) and is shorter.
         if let (Loc::R(r), Loc::I(0)) = (la, lb) {
