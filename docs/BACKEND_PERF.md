@@ -1834,3 +1834,144 @@ session: 1.128 s, 21.45 s, 1.029 s).
 - The copy propagation is block-local and tracks only 64-bit
   general-purpose registers; live-range splitting (`split.rs`) is
   still disabled.
+
+## M24 results (after)
+
+M24 profiles the six programs against LLVM `-O2` at M23
+([docs/BACKEND_PROFILE_M24.md](BACKEND_PROFILE_M24.md)) and fixes the two
+causes that were large and cheap: the values of a threaded interpreter's
+dispatch loop kept in memory (Lua, QuickJS), and GOT address loads
+repeated inside loops (DOOM). All changes are at own `-O1`; `-O0`
+assembly is byte-identical to M23 (`5245170`, 748 files compared as for
+M23). The gated compiler is built from `a8a6a9c`; later commits on the
+branch change tests and documents only. Clang 19.1.7, 8 CPUs,
+8 December 2026 (Europe/London).
+
+### Instructions
+
+Callgrind program `Ir` (executable only; DOOM is the timedemo), own
+`-O1`, M23 against M24:
+
+| Program | M23 Ir | M24 Ir | Change |
+|---|---:|---:|---:|
+| DOOM (timedemo) | 33.763G | 31.790G | −5.8% |
+| Lua (9 workloads) | 93.758G | 89.726G | −4.3% |
+| QuickJS | 7.026G | 6.911G | −1.6% |
+| SQLite | 4.620G | 4.618G | −0.0% |
+| zlib | 5.809G | 5.814G | +0.1% |
+| awk | 2.784G | 2.786G | +0.1% |
+
+`luaV_execute` falls from 36.64G to 32.61G (−11%) and QuickJS's
+`JS_CallInternal` by 6%; in DOOM `cmap_to_fb` falls by 5.3% and
+`DG_DrawFrame` by 8.3%. A first version of the address hoisting moved
+addresses in every loop and cost awk +1.7% (`execute`); the final rule
+is described in [docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M24.
+
+### Wall time
+
+Median of 9 interleaved runs of each build on one pinned CPU
+(`taskset -c 7`). Lua and QuickJS were rerun alone at 18:13–18:16
+(1-minute load 1.2–1.9); zlib, SQLite and awk come from an earlier run
+at 16:20–16:29 when a host daemon kept the 1-minute load near 5, so
+they are less reliable. Treat changes under 2–3% as noise.
+
+| Program | M23 | M24 | Change | Fastest run change |
+|---|---:|---:|---:|---:|
+| Lua (all harness scripts) | 7.716 s | 7.129 s | −7.6% | −9.4% |
+| zlib | 1.282 s | 1.248 s | −2.7% | −2.9% |
+| SQLite | 0.518 s | 0.517 s | −0.2% | −0.7% |
+| awk | 0.563 s | 0.563 s | −0.1% | +2.4% |
+| QuickJS | 0.815 s | 0.825 s | +1.2% | −0.1% |
+
+Lua's gain follows its `Ir` and is larger than the 4.3% in instructions
+(fewer loads and stores to the frame, which also cost latency). QuickJS's
+`Ir` fall of 1.6% does not show in wall time (+1.2%, minimum −0.1%).
+An earlier five-run measurement of the dispatch change alone, at 13:16,
+gave Lua −5.1% and QuickJS −4.0%.
+
+**Stalls on this box.** The VM this work ran on was paused for minutes at
+a time, several times. A process running then keeps counting CPU time, so
+a run can last 5 to 20 times as long with the same output. Evidence:
+four independent processes started together all took 284 s instead of
+4 s while the sampling script that watched them did not run either; the
+kernel log shows the system services' watchdogs failing (`Failed with
+result 'watchdog'`) exactly when each slow run ended; and the slow runs
+hit M23's own `-O0` DOOM, M24's, and the LLVM-path DOOM alike. One
+`own_big_bench` DOOM sample (own `-O0`, 1,045 s, the harness limit) was
+killed this way, so that run reports `rc 1`; the medians use the other
+four samples. Medians over several runs tolerate one such stall; a mean
+or a single timing does not.
+
+### own_big_bench
+
+Median of 5 runs per build, 8 jobs, 8 December 16:29–17:34 (own `-O0`
+DOOM: 4 samples, see above). M23 is the run recorded for M23, so the
+sessions differ (the llvm `-O2` times also differ between them); the
+comparable figure is own `-O1` divided by llvm `-O2` within each session.
+
+| Workload | M24 own -O1 (s) | M24 vs llvm -O0 | M24 vs llvm -O2 | M23 vs llvm -O2 |
+|---|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.388 | 0.47× | 1.16× | 1.65× |
+| lua/closures.lua | 0.213 | 0.84× | 1.14× | 1.28× |
+| lua/coroutines.lua | 0.129 | 0.79× | 1.38× | 1.50× |
+| lua/format.lua | 0.138 | 0.87× | 1.26× | 1.24× |
+| lua/gc.lua | 0.316 | 0.75× | 1.32× | 1.31× |
+| lua/math.lua | 1.316 | 0.54× | 1.38× | 1.57× |
+| lua/objects.lua | 0.305 | 0.67× | 1.46× | 1.57× |
+| lua/strings.lua | 0.075 | 0.73× | 1.16× | 1.29× |
+| lua/tables.lua | 3.263 | 0.80× | 1.95× | 1.92× |
+| sqlite/own_big_bench_sqlite.sql | 0.449 | 0.78× | 1.51× | 1.54× |
+| doom/freedoom2/demo1 | 2.304 | 0.59× | 1.14× | 1.28× |
+
+Geometric mean of own `-O1` against llvm `-O2`: **1.33×** (M23 session
+1.45×, M22 session 1.42×); against llvm `-O0` 0.70×. The Lua
+workloads that run the interpreter loop hard (`benchmarks`, `math`,
+`objects`) improve most; `tables.lua` (dominated by `lua_geti`,
+`lua_seti` and the unfused `index2value`, not by dispatch) is
+unchanged. Separate sessions differ by a few percent either way, so only
+the large entries (benchmarks, DOOM) are clearly more than noise.
+
+### Code size and compile time
+
+`.text` of the own `-O1` executables (`readelf`), M23 against M24:
+
+| Program | M23 | M24 | Change |
+|---|---:|---:|---:|
+| Lua | 255,119 | 252,703 | −0.9% |
+| QuickJS | 1,555,054 | 1,550,958 | −0.3% |
+| SQLite | 1,702,462 | 1,702,254 | −0.0% |
+| DOOM | 302,814 | 303,902 | +0.4% |
+| zlib | 72,055 | 72,119 | +0.1% |
+| awk | 107,666 | 109,923 | +2.1% |
+
+awk grows by 2.1 KB, almost all in `yyparse` (+2,114 bytes), whose loops
+use many globals.
+
+Compile time, own `-O1`, one compiler process at a time, 5 interleaved
+runs, median wall: DOOM (all files) 3.392 s to 3.489 s (+2.9%, CPU
+3.330 to 3.450 s); SQLite (`sqlite3.c`) 5.465 s to 5.318 s (−2.7%).
+Lua (7-round luawall, 8 jobs, two interleaved pairs of M23 and M24 runs):
+M23 0.637 and 0.565 s, M24 0.465 and 0.447 s, own `-O0` unchanged
+(0.41 to 0.42 s), so the Lua compile is not slower. The compile walls in
+the `own_big_bench` markdown from this session (SQLite 7.9 s, DOOM
+1.08 s) ran with eight jobs while the box was loaded and stalled and
+should not be compared with M23's.
+
+### Gates
+
+See [STATUS.md](../STATUS.md). The `abi_fuzz` seeds that timed out under
+load (42, 84 and 383, 60 s limits) agree when run alone.
+
+### Limits
+
+- Register pressure is the largest remaining cause (stack loads and
+  stores are 21% of the instruction gap on average): live-range splitting
+  (`split.rs`) is still disabled and `%rbp` is still the frame pointer.
+- `index2value` in Lua and `lre_exec_backtrack` in QuickJS are still
+  not inlined, and there is no frame shrink-wrapping.
+- The dispatch promotion rule (at least a quarter of the destinations,
+  at least 8 destinations) and the 8-symbol cap per loop were chosen on
+  these programs; they are not tuned further.
+- Loop-invariant loads and store-to-load forwarding through memory,
+  scaled-index addressing and aggregate returns in registers remain.
+
