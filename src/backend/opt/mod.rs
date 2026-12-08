@@ -12,6 +12,9 @@
 //! 3. then, on each function, up to four rounds of:
 //!    - [`constfold`]: operations on constants computed at compile time,
 //!      and branches on constants turned into jumps;
+//!    - [`simplify`]: identities such as `x + 0`, division and remainder
+//!      by a power of two as shifts and masks, and sign extensions of
+//!      values known to be non-negative as zero extensions (M23);
 //!    - [`branch`]: branches on booleans computed from a compare (`!`,
 //!      `&&`, `||`) turned into branches on the compare, with jump
 //!      threading through phis of constant booleans (M20);
@@ -37,6 +40,7 @@ pub mod gvn;
 pub mod inline;
 pub mod licm;
 pub mod mem2reg;
+pub mod simplify;
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,6 +59,7 @@ pub struct Passes {
     pub licm: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
+    pub simplify: bool,
 }
 
 impl Passes {
@@ -68,6 +73,7 @@ impl Passes {
         licm: false,
         mem2reg: false,
         regalloc: false,
+        simplify: false,
     };
     /// Every pass implemented so far.
     pub const ALL: Passes = Passes {
@@ -79,6 +85,7 @@ impl Passes {
         licm: true,
         mem2reg: true,
         regalloc: true,
+        simplify: true,
     };
 
     /// The passes for an optimisation level (`-O0` is 0).
@@ -114,9 +121,10 @@ impl Passes {
                 "licm" => passes.licm = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
+                "simplify" => passes.simplify = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use mem2reg, constfold, branch, dce, gvn, licm, inline, regalloc, all or none"
+                        "unknown own back end pass '{name}'; use mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, all or none"
                     ))
                 }
             }
@@ -173,6 +181,12 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 });
                 check(func, "constant folding")?;
             }
+            if passes.simplify
+                && phase::time_func("opt/simplify", &fname, Column::Opt, || simplify::run(func))
+            {
+                check(func, "algebraic simplification")?;
+                changed = true;
+            }
             if passes.branch
                 && phase::time_func("opt/branch", &fname, Column::Opt, || {
                     branch::run(func, keep)
@@ -196,7 +210,11 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 check(func, "dead-code removal")?;
             }
             if !(changed
-                && (passes.constfold || passes.branch || passes.gvn || passes.licm)
+                && (passes.constfold
+                    || passes.simplify
+                    || passes.branch
+                    || passes.gvn
+                    || passes.licm)
                 && passes.dce)
             {
                 break;

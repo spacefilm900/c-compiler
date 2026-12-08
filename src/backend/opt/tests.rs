@@ -6,7 +6,7 @@ use super::super::bir::*;
 use super::super::printer::print_module;
 use super::super::reader::read_module;
 use super::super::verify::verify_module;
-use super::{constfold, dce, run, Passes};
+use super::{constfold, dce, run, simplify, Passes};
 
 const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
 
@@ -55,7 +55,7 @@ fn levels_and_pass_lists() {
         })
     );
     assert_eq!(
-        Passes::parse("mem2reg,constfold,branch,dce,gvn,licm,inline,regalloc"),
+        Passes::parse("mem2reg,constfold,simplify,branch,dce,gvn,licm,inline,regalloc"),
         Ok(Passes::ALL)
     );
     assert!(Passes::parse("foo").unwrap_err().contains("unknown"));
@@ -1558,4 +1558,118 @@ fn inlining_judges_a_callee_by_its_finished_body() {
     assert!(!mid.contains("call i32 @leaf"), "{text}");
     let f = text.split("define i32 @f(").nth(1).unwrap();
     assert!(f.contains("call i32 @mid"), "{text}");
+}
+
+/// `@f`'s body after the M23 simplification pass alone.
+fn simplified(body: &str) -> String {
+    let mut m = module(body);
+    let changed = simplify::run(&mut m.funcs[0]);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}"));
+    let text = print_module(&m).unwrap_or_else(|e| panic!("{e}"));
+    assert!(changed, "{text}");
+    text
+}
+
+#[test]
+fn identities_with_a_constant_go() {
+    let text = simplified(
+        "define i64 @f(i64 %x, i32 %y) {\nentry:\n  %a = add i64 %x, 0\n  %b = or i64 0, %a\n  \
+         %c = mul i64 %b, 1\n  %d = and i64 %c, -1\n  %e = shl i64 %d, 0\n  %f = sdiv i64 %e, 1\n  \
+         %g = xor i64 %f, 0\n  %h = sub i64 %g, 0\n  %z = mul i32 %y, 0\n  %w = srem i32 %y, 1\n  \
+         %s = add i32 %z, %w\n  %t = sext i32 %s to i64\n  %r = add i64 %h, %t\n  ret i64 %r\n}\n",
+    );
+    for gone in [
+        " mul ",
+        " or ",
+        " and ",
+        " shl ",
+        " sdiv ",
+        " xor ",
+        " sub ",
+        " srem ",
+        "add i64 %r0, 0",
+    ] {
+        assert!(!text.contains(gone), "{gone} in\n{text}");
+    }
+    assert!(text.contains("sext i32 0 to i64"), "{text}");
+    // `0 - x` and `x / 3` are not identities.
+    let mut m = module(
+        "define i32 @f(i32 %x) {\nentry:\n  %a = sub i32 0, %x\n  %b = udiv i32 %a, 3\n  ret i32 %b\n}\n",
+    );
+    assert!(!simplify::run(&mut m.funcs[0]));
+    // Division and remainder by zero are left alone.
+    let mut m = module(
+        "define i32 @f(i32 %x) {\nentry:\n  %a = udiv i32 %x, 0\n  %b = sdiv i32 %a, 0\n  \
+         %c = urem i32 %b, 0\n  %d = srem i32 %c, 0\n  ret i32 %d\n}\n",
+    );
+    assert!(!simplify::run(&mut m.funcs[0]));
+}
+
+#[test]
+fn compares_move_onto_a_sum_only_when_the_sum_is_used() {
+    // `%y` is used by the return, so `%x == 5` becomes `%y == 8`.
+    let text = simplified(
+        "define i32 @f(i32 %x) {\nentry:\n  %y = add i32 %x, 3\n  %c = icmp eq i32 %x, 5\n  \
+         %z = zext i1 %c to i32\n  %r = add i32 %y, %z\n  ret i32 %r\n}\n",
+    );
+    assert!(text.contains("icmp eq i32 %r1, 8"), "{text}");
+    // An unused `%y` stays dead: the compare keeps testing `%x`.
+    let mut m = module(
+        "define i1 @f(i32 %x) {\nentry:\n  %y = add i32 %x, 3\n  %c = icmp eq i32 %x, 5\n  ret i1 %c\n}\n",
+    );
+    simplify::run(&mut m.funcs[0]);
+    let text = print_module(&m).unwrap_or_else(|e| panic!("{e}"));
+    assert!(text.contains("icmp eq i32 %r0, 5"), "{text}"); // Nor when `%y`'s only use is itself dead.
+    let mut m = module(
+        "define i1 @f(i32 %x) {\nentry:\n  %y = add i32 %x, 3\n  %u = mul i32 %y, 2\n  \
+         %c = icmp eq i32 %x, 5\n  ret i1 %c\n}\n",
+    );
+    simplify::run(&mut m.funcs[0]);
+    let text = print_module(&m).unwrap_or_else(|e| panic!("{e}"));
+    assert!(text.contains("icmp eq i32 %r0, 5"), "{text}");
+}
+
+#[test]
+fn division_by_a_power_of_two_becomes_shifts() {
+    let text = simplified(
+        "define i32 @f(i32 %x, i64 %y, i8 %z) {\nentry:\n  %a = udiv i32 %x, 16\n  %b = urem i32 %x, 8\n  \
+         %c = sdiv i32 %x, 2\n  %d = srem i64 %y, 1024\n  %e = sdiv i8 %z, 4\n  \
+         %s = add i32 %a, %b\n  %t = add i32 %s, %c\n  ret i32 %t\n}\n",
+    );
+    for want in [
+        "lshr i32 %r0, 4",
+        "and i32 %r0, 7",
+        "lshr i32 %r0, 31",
+        "ashr i64 %r1, 63",
+        "lshr i64 ",
+        "and i64 ",
+        "ashr i8 %r2, 7",
+    ] {
+        assert!(text.contains(want), "{want} missing in\n{text}");
+    }
+    assert!(!text.contains("div ") && !text.contains("rem "), "{text}");
+    // The most negative value is not a positive divisor, and neither is
+    // a non-power of two: those stay divisions.
+    let mut m = module(
+        "define i32 @f(i32 %x) {\nentry:\n  %a = sdiv i32 %x, -2147483648\n  %b = srem i32 %a, 6\n  \
+         %c = sdiv i32 %b, -4\n  ret i32 %c\n}\n",
+    );
+    assert!(!simplify::run(&mut m.funcs[0]));
+}
+
+#[test]
+fn sign_extension_of_a_non_negative_value_is_a_zero_extension() {
+    let text = simplified(
+        "define i64 @f(i32 %x, i8 %b) {\nentry:\n  %s = lshr i32 %x, 7\n  %m = and i32 %s, 255\n  \
+         %e = sext i32 %m to i64\n  %z = zext i8 %b to i32\n  %f = sext i32 %z to i64\n  \
+         %u = urem i32 %x, 100\n  %g = sext i32 %u to i64\n  %r1 = add i64 %e, %f\n  \
+         %r = add i64 %r1, %g\n  ret i64 %r\n}\n",
+    );
+    assert!(!text.contains("sext"), "{text}");
+    // Not when the sign bit may be set.
+    let mut m = module(
+        "define i64 @f(i32 %x) {\nentry:\n  %a = and i32 %x, -256\n  %e = sext i32 %a to i64\n  \
+         %s = ashr i32 %x, 3\n  %g = sext i32 %s to i64\n  %r = add i64 %e, %g\n  ret i64 %r\n}\n",
+    );
+    assert!(!simplify::run(&mut m.funcs[0]));
 }
