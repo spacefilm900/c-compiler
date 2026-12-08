@@ -1580,3 +1580,117 @@ matches their instruction counts (−0.5% in total, with
 than at M20); lua/objects at 0.75× is mostly an unusually slow M20
 sample. Treat a Lua wall-time regression of up to about 5% as possible.
 All 11 workloads are 0.64–1.06× llvm `-O0` and 1.19–1.93× llvm `-O2`.
+
+## M22 results (after)
+
+M22 replaces the M13 small-leaf inliner at own `-O1` with a bottom-up,
+frequency-ranked inliner (callees finished before callers, no inlining
+inside a call cycle, tiny/small/medium/single-site tiers, per-caller
+and per-module growth budgets, callee locals hoisted to the caller's
+entry, struct results joined field by field, unreferenced internal
+functions deleted; [docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M22 as
+built). `-O0` assembly is byte-identical to M21 (`5e7f356`) on the 747
+files compared (704 identical, 43 rejected by both); `-O1` differs on
+270. The gated compiler is `75be70d`, Clang 19.1.7, 8 CPUs, 7–8
+December 2026 (Europe/London).
+
+### Choosing the configuration
+
+The first, wide configuration (medium callees at every warm site, no
+limit on widely used helpers) cut exe `Ir` by 2.2% (Lua), 2.2%
+(QuickJS), 7.6% (SQLite) and 4.3% (awk), but grew `.text` (size(1)) by
+14.2%, 22.9%, 22.3% and 18.7%. QuickJS's growth came from small
+`JSValue` helpers that keep a 16-byte struct in memory and from
+`JS_IsException`-style helpers with hundreds of call sites. Copying a
+callee with locals only to sites at least as hot as the caller's entry,
+copying helpers with more than 32 call sites only there too (unless
+tiny), and keeping medium copies out of callers above 8,000 kept most
+of the wall-time gain for single-digit growth. Forcing the computed-`goto`
+handlers of `JS_CallInternal` (static frequencies 1–5 of 1,024) to count
+as warm made QuickJS slower and bigger, and was dropped.
+
+### Instructions
+
+Callgrind program `Ir` (the executable, without the C library; DOOM is
+the total `Ir` of the timedemo), own `-O1`, against M21 (`5e7f356`):
+
+| Program | M21 Ir | M22 Ir | Change |
+|---|---:|---:|---:|
+| SQLite | 5.040G | 4.665G | −7.4% |
+| awk | 2.856G | 2.794G | −2.2% |
+| Lua (9 workloads) | 97.68G | 96.11G | −1.6% |
+| QuickJS | 7.358G | 7.271G | −1.2% |
+| zlib (`zbench` 3) | 5.823G | 5.823G | −0.0% |
+| DOOM (total `Ir`, timedemo) | 35.666G | 35.662G | −0.0% |
+
+### Wall time
+
+Median of 9 interleaved runs on one pinned CPU (`taskset -c 7`), 8
+December 2026, 01:00 (Europe/London). The 1-minute load was about 2
+throughout, from a host daemon on other CPUs; earlier runs of the same
+two binaries moved by up to about ±4%.
+
+| Program | M21 | M22 | Change | Fastest run change |
+|---|---:|---:|---:|---:|
+| QuickJS | 0.897 s | 0.827 s | −7.7% | −6.7% |
+| Lua (all harness scripts) | 7.349 s | 7.047 s | −4.1% | −1.8% |
+| SQLite | 0.423 s | 0.412 s | −2.7% | −3.2% |
+| zlib | 1.113 s | 1.101 s | −1.0% | −0.2% |
+| awk | 0.459 s | 0.462 s | +0.6% | +0.5% |
+
+Wall time falls more than `Ir` for QuickJS and Lua: a removed call
+also removes its return, argument moves and the stack traffic around
+it, which cost more than their instruction count. An earlier run of the
+review-time binary (same configuration) under heavier load gave
+QuickJS −3.1%, SQLite −4.0%, awk −5.6%, zlib +1.5%, Lua +1.0%; a tuning
+run of the same configuration gave QuickJS −9.7%, SQLite −6.7%, Lua
+−0.8%, awk +0.1%. Treat Lua, zlib and awk as flat within noise, and
+QuickJS and SQLite as faster.
+
+### own_big_bench
+
+Median of 5 runs per build, 8 jobs. The M21 (`5e7f356`) and M22 runs are two separate sessions (7 December 21:30 and 8 December 01:10, Europe/London); in the second, the builds M22 does not change (own `-O0`, llvm `-O0` and `-O2`, clang `-O2`) also ran 2–20% faster, so the last column divides M22/M21 by the geometric mean of those four builds' ratios for the same workload. (One M21 own `-O0` sample of lua/tables took 381.6 s CPU against about 64 s for the others; the median is unaffected.)
+
+| Workload | M21 own -O1 (s) | M22 own -O1 (s) | M22/M21 | M22 vs llvm -O0 | M22 vs llvm -O2 | Normalised |
+|---|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.760 | 1.580 | 0.90 | 0.63× | 1.67× | 0.95 |
+| lua/closures.lua | 0.234 | 0.192 | 0.82 | 0.77× | 1.15× | 1.02 |
+| lua/coroutines.lua | 0.142 | 0.114 | 0.81 | 0.81× | 1.39× | 0.91 |
+| lua/format.lua | 0.154 | 0.114 | 0.74 | 0.72× | 1.19× | 0.91 |
+| lua/gc.lua | 0.396 | 0.302 | 0.76 | 0.76× | 1.32× | 0.80 |
+| lua/math.lua | 1.589 | 1.448 | 0.91 | 0.63× | 1.61× | 0.99 |
+| lua/objects.lua | 0.422 | 0.298 | 0.71 | 0.67× | 1.55× | 0.86 |
+| lua/strings.lua | 0.082 | 0.072 | 0.88 | 0.83× | 1.25× | 0.90 |
+| lua/tables.lua | 3.159 | 2.860 | 0.91 | 0.78× | 1.85× | 0.98 |
+| sqlite/own_big_bench_sqlite.sql | 0.550 | 0.415 | 0.75 | 0.77× | 1.57× | 0.85 |
+| doom/freedoom2/demo1 | 2.772 | 2.260 | 0.82 | 0.70× | 1.27× | 0.91 |
+
+After normalising, SQLite (0.85) and DOOM (0.91) are faster and the Lua workloads flat to faster (0.80–1.02), consistent with the pinned wall-time runs above.
+
+### Code size and compile time
+
+`.text` of the own `-O1` executables (`readelf`), against M21:
+
+| Program | M21 | M22 | Change |
+|---|---:|---:|---:|
+| QuickJS | 1,428,222 | 1,568,494 | +9.8% |
+| SQLite | 1,578,366 | 1,715,646 | +8.7% |
+| Lua | 244,607 | 258,956 | +5.9% |
+| awk | 105,833 | 108,597 | +2.6% |
+| DOOM | 305,966 | 305,086 | −0.3% |
+| zlib | 77,154 | 72,562 | −6.0% |
+
+zlib shrinks because static functions whose only call was inlined are
+deleted.
+
+Compile time. Lua own `-O1` (7-round interleaved luawall, 8 jobs, same sitting): M22 0.520 s against M21 0.478 s (+8.8%; CPU 1.82 s against 1.69 s); llvm `-O2` 1.363 s and 1.236 s in the two runs, so Lua's own `-O1` compile is still about 0.38× llvm `-O2`. `own_big_bench` compile walls, M21 → M22: Lua 0.508 → 0.535 s, SQLite 4.562 → 4.814 s, DOOM 0.563 → 0.458 s (llvm `-O2`: 1.192 s, 24.42 s, 1.238 s). Each function is visited once, the budgets cap growth at a quarter of the module, and the scaling guard (`src/backend/scaling_tests.rs`) still passes.
+
+### Limits
+
+- The interpreters gain least. `luaV_execute` and `JS_CallInternal`
+  dispatch with computed `goto`; the static estimate gives their
+  handlers frequencies far below the entry, so the calls in them stay.
+- QuickJS passes `JSValue` (16 bytes) through memory; inlining a helper
+  still leaves the loads and stores. Scalar replacement of aggregates
+  would let more of that go, and is not part of M22.
+- No profile feedback: the frequencies are static guesses.

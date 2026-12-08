@@ -1,73 +1,482 @@
-//! Inlining of small functions (docs/BACKEND_DESIGN.md, section 11,
-//! milestone M13).
+//! Function inlining at `-O1` (docs/BACKEND_DESIGN.md, section 11;
+//! milestones M13 and M22).
 //!
-//! A direct call to a small defined function is replaced by a copy of
-//! that function's body, as in Ayers, Gottlieb and Schooler,
-//! "Aggressive Inlining", PLDI 1997: small callees are inlined at
-//! every legal site, and growth of each caller is bounded. The first
-//! slice inlines only leaf functions (no calls other than GNU basic
-//! `asm`), so a round does not unfold a chain. `noinline` is honoured;
-//! `alwaysinline` uses a higher size cap. Variadic functions, weak
-//! definitions, any `alloca`, indirect branches, and functions whose
-//! block addresses are taken are left alone. `-O0` does not run the pass.
+//! A direct call to a defined function is replaced by a copy of that
+//! function's body. M13 inlined only small leaf functions; M22 widened
+//! the pass to medium-sized functions, with calls of their own, chosen
+//! by a cost model:
+//!
+//! - functions are visited bottom-up over the call graph of direct calls
+//!   (Tarjan's strongly connected components, SIAM J. Computing 1972), so
+//!   a callee is finished, with its own sites already inlined, before any
+//!   caller copies it, and one level per site is enough; calls within a
+//!   cycle (recursion, direct or through others) are never inlined, though
+//!   a member of a cycle may be copied into a caller outside it;
+//! - a callee qualifies by its estimated size (`cost`) and the site's
+//!   estimated frequency: tiny ones ([`TINY_COST`]) at any site, small
+//!   ([`SMALL_COST`]) and medium ([`MEDIUM_COST`]) ones only at sites that
+//!   are not cold, internal functions with a single call site up to
+//!   [`SINGLE_COST`] (their body is deleted afterwards), and
+//!   `alwaysinline` ones up to [`ALWAYS_MAX`]; a callee with local
+//!   variables in memory, or called from more than [`MANY_SITES`] places
+//!   (unless tiny), only at sites that run at least as often as the
+//!   caller's entry, which keeps code growth in single digits on the test
+//!   programs (docs/BACKEND_PERF.md, M22);
+//! - within a caller the sites are ranked by the static block
+//!   frequencies of the M21 register allocator
+//!   ([`super::super::regalloc::cost::block_freqs`]), then by size, and
+//!   accepted while the caller's and the module's growth budgets last, as
+//!   in Ayers, Gottlieb and Schooler, "Aggressive Inlining", PLDI 1997;
+//! - callees keep their fixed-size `alloca`s: they move to the caller's
+//!   entry block, where the frame gives them a fixed slot.
+//!
+//! Never inlined: `noinline`, `optnone`, `naked` and `returns_twice`
+//! functions, variadic and weak definitions, functions with a `byval`
+//! parameter, a dynamic `alloca`, an indirect branch or a taken block
+//! address, and functions that call `setjmp` (or anything like it) or
+//! read the frame (`llvm.stacksave`, `llvm.returnaddress`, ...). A caller
+//! that calls `setjmp` only gets small leaf functions, as under M13.
+//! Internal functions left without any reference are deleted. `-O0` does
+//! not run the pass.
 
 use std::collections::{HashMap, HashSet};
 
 use super::super::bir::*;
+use super::super::regalloc::cost::{block_freqs, loop_depths, ENTRY_FREQ};
+use super::super::verify::{op_uses, term_uses};
+use super::mem2reg::calls_setjmp;
 
-/// Maximum number of instructions plus terminators in a small callee.
-const MAX_COST: usize = 16;
-/// Cap for `alwaysinline` (still modest: this is not a general inliner).
-const ALWAYS_MAX: usize = 64;
-/// Stop inlining into a caller once this many new instructions have
-/// been added, except for `alwaysinline` sites.
-const MAX_GROWTH: usize = 64;
+/// A tiny callee, no larger than the call it replaces: inlined at any
+/// legal site the budgets allow.
+pub const TINY_COST: usize = 6;
+/// A small callee: inlined where the site is not cold.
+pub const SMALL_COST: usize = 16;
+/// A medium callee: inlined where the site is not cold, unless the
+/// caller is already very large ([`CALLER_MAX`]).
+pub const MEDIUM_COST: usize = 40;
+/// An internal callee with a single call site in the module and its
+/// address never taken: its body goes away once inlined.
+pub const SINGLE_COST: usize = 120;
+/// Cap for `alwaysinline`, which ignores the growth budgets.
+pub const ALWAYS_MAX: usize = 256;
+/// A site is cold when its block runs less often than the caller's entry
+/// divided by this.
+const COLD_DIV: u64 = 8;
+/// A callee called from more than this many places in the module is
+/// copied (unless tiny) only where the site runs at least as often as
+/// the caller's entry: a helper used everywhere would otherwise grow the
+/// code most for the least gain.
+const MANY_SITES: usize = 32;
+/// Each caller may grow by half its own size, but at least this much.
+const CALLER_MIN: usize = 256;
+/// No medium or single-site inlining into a caller already this large:
+/// register pressure and compile time in very large functions (the
+/// interpreter loops) matter more than the calls saved.
+const CALLER_MAX: usize = 8000;
+/// The module may grow by a quarter of its size, but at least this much.
+const MODULE_MIN: usize = 4096;
+/// Bytes of `alloca` a callee may bring along, and a caller may receive.
+const CALLEE_ALLOCA_MAX: u64 = 256;
+const CALLER_ALLOCA_MAX: u64 = 2048;
 
-/// Inline legal small call sites in every function of `module`.
-/// Returns whether any site was inlined.
+#[derive(Clone, Copy)]
+struct CalleeInfo {
+    always: bool,
+    leaf: bool,
+    cold: bool,
+    alloca_bytes: u64,
+    /// Return terminators.
+    rets: usize,
+}
+
+/// Inline legal call sites in every function of `module`.
+/// Returns whether anything changed.
 pub fn run(module: &mut Module) -> bool {
     let taken = taken_labels(module);
-    let mut inlinable: HashMap<String, bool> = HashMap::new();
+    let index: HashMap<String, usize> = module
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.is_declaration())
+        .map(|(i, f)| (f.name.clone(), i))
+        .collect();
+    let (order, scc) = bottom_up(module, &index);
+    let mut callees: HashMap<String, CalleeInfo> = HashMap::new();
     for func in &module.funcs {
-        if let Some(always) = can_inline(func, &taken) {
-            inlinable.insert(func.name.clone(), always);
+        if let Some(c) = can_inline(func, &taken) {
+            callees.insert(func.name.clone(), c);
         }
-    }
-    if inlinable.is_empty() {
-        return false;
     }
     let mut changed = false;
-    for i in 0..module.funcs.len() {
-        if module.funcs[i].is_declaration() {
-            continue;
-        }
-        let caller_name = module.funcs[i].name.clone();
-        let mut growth = 0usize;
-        loop {
-            // Past the growth budget only `alwaysinline` sites are
-            // considered, so an earlier one is still found.
-            let only_always = growth >= MAX_GROWTH;
-            let site = next_site(&module.funcs[i], &caller_name, &inlinable, only_always);
-            let Some((block, inst, callee, _always)) = site else {
-                break;
+    if !callees.is_empty() {
+        let sites = site_counts(module);
+        let mut costs: Vec<usize> = module.funcs.iter().map(cost).collect();
+        let module_cost: usize = costs.iter().sum();
+        let mut module_left = (module_cost / 4).max(MODULE_MIN);
+        for &i in &order {
+            changed |= inline_into(
+                module,
+                i,
+                &index,
+                &scc,
+                &callees,
+                &sites,
+                &mut costs,
+                &mut module_left,
+            );
+            // The finished body (allocas hoisted, calls added) is what
+            // later callers copy: judge it again.
+            let name = module.funcs[i].name.clone();
+            match can_inline(&module.funcs[i], &taken) {
+                Some(info) => callees.insert(name, info),
+                None => callees.remove(&name),
             };
-            let Some(body) = module
-                .funcs
-                .iter()
-                .find(|f| f.name == callee)
-                .map(|f| (f.clone(), cost(f)))
-            else {
-                break;
-            };
-            let (callee_fn, callee_cost) = body;
-            if !inline_site(&mut module.funcs[i], block, inst, &callee_fn) {
-                break;
-            }
-            growth += callee_cost;
-            changed = true;
         }
     }
-    changed
+    changed | remove_dead(module)
+}
+
+/// Decide and perform the inlining into function `i`.
+#[allow(clippy::too_many_arguments)]
+fn inline_into(
+    module: &mut Module,
+    i: usize,
+    index: &HashMap<String, usize>,
+    scc: &[usize],
+    callees: &HashMap<String, CalleeInfo>,
+    sites: &HashMap<String, usize>,
+    costs: &mut [usize],
+    module_left: &mut usize,
+) -> bool {
+    let caller = &module.funcs[i];
+    let setjmp = calls_setjmp(caller);
+    let caller_cost = costs[i];
+    let big = caller_cost > CALLER_MAX;
+    let mut freqs: Option<Vec<u64>> = None;
+    struct Cand {
+        block: usize,
+        inst: usize,
+        callee: usize,
+        always: bool,
+        freq: u64,
+        cost: usize,
+        growth: usize,
+        alloca: u64,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    for (bi, block) in caller.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            let Op::Call {
+                callee: Callee::Direct(name),
+                ..
+            } = &inst.op
+            else {
+                continue;
+            };
+            if *name == caller.name {
+                continue;
+            }
+            let (Some(c), Some(&ci)) = (callees.get(name), index.get(name)) else {
+                continue;
+            };
+            // Never within a cycle of calls (recursion): the copy would
+            // be of a function not yet finished, and could unfold the
+            // cycle once per caller.
+            if scc[ci] == scc[i] {
+                continue;
+            }
+            let callee_fn = &module.funcs[ci];
+            if !site_matches(inst, callee_fn)
+                || (inst.def.is_some() && !result_ok(&callee_fn.ret, c.rets))
+            {
+                continue;
+            }
+            let cost = costs[ci];
+            let small_leaf = c.leaf && c.alloca_bytes == 0 && cost <= SMALL_COST;
+            if setjmp && !small_leaf {
+                continue;
+            }
+            let freq = *freqs
+                .get_or_insert_with(|| block_freqs(caller, &loop_depths(caller)))
+                .get(bi)
+                .unwrap_or(&1);
+            let warm = freq * COLD_DIV >= ENTRY_FREQ;
+            let hot = freq >= ENTRY_FREQ;
+            let many = sites.get(name).copied().unwrap_or(0) > MANY_SITES;
+            let ok = if c.always {
+                cost <= ALWAYS_MAX
+            } else if c.alloca_bytes > 0 && !hot {
+                // The callee's locals stay in memory in the caller too;
+                // copying them pays only where the call is hot.
+                false
+            } else if cost <= TINY_COST {
+                true
+            } else if many && !hot {
+                false
+            } else if cost <= SMALL_COST {
+                warm
+            } else if big || c.cold {
+                false
+            } else if cost <= MEDIUM_COST && warm {
+                true
+            } else {
+                cost <= SINGLE_COST
+                    && sites.get(name) == Some(&1)
+                    && matches!(callee_fn.linkage, Linkage::Internal | Linkage::Private)
+            };
+            if ok {
+                cands.push(Cand {
+                    block: bi,
+                    inst: ii,
+                    callee: ci,
+                    always: c.always,
+                    freq,
+                    cost,
+                    growth: growth(inst, callee_fn, cost, c.rets),
+                    alloca: c.alloca_bytes,
+                });
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    // Rank: alwaysinline first, then hotter sites, then smaller callees,
+    // then program position, so the choice is deterministic.
+    cands.sort_by(|a, b| {
+        b.always
+            .cmp(&a.always)
+            .then(b.freq.cmp(&a.freq))
+            .then(a.cost.cmp(&b.cost))
+            .then((a.block, a.inst).cmp(&(b.block, b.inst)))
+    });
+    let mut caller_left = (caller_cost / 2).max(CALLER_MIN);
+    let mut alloca_left = CALLER_ALLOCA_MAX;
+    let mut chosen: Vec<&Cand> = Vec::new();
+    for c in &cands {
+        if c.alloca > alloca_left {
+            continue;
+        }
+        let growth = c.growth;
+        if !c.always && (growth > caller_left || growth > *module_left) {
+            continue;
+        }
+        if !c.always {
+            caller_left -= growth;
+            *module_left -= growth;
+        }
+        alloca_left -= c.alloca;
+        chosen.push(c);
+    }
+    if chosen.is_empty() {
+        return false;
+    }
+    // Inlining a site moves the instructions after it into a new block
+    // at the end, so going backwards keeps the other sites' positions.
+    chosen.sort_by(|a, b| (b.block, b.inst).cmp(&(a.block, a.inst)));
+    let bodies: HashMap<usize, Function> = chosen
+        .iter()
+        .map(|c| (c.callee, module.funcs[c.callee].clone()))
+        .collect();
+    let caller = &mut module.funcs[i];
+    let mut names: HashSet<String> = caller.blocks.iter().map(|b| b.name.clone()).collect();
+    let mut subst: HashMap<VReg, Val> = HashMap::new();
+    let mut hoisted: Vec<Inst> = Vec::new();
+    for c in &chosen {
+        let body = &bodies[&c.callee];
+        inline_site(
+            caller,
+            BlockId(c.block as u32),
+            c.inst,
+            body,
+            &mut names,
+            &mut subst,
+            &mut hoisted,
+        );
+    }
+    if !subst.is_empty() {
+        resolve(&mut subst);
+        for blk in &mut caller.blocks {
+            for inst in &mut blk.insts {
+                replace_op(&mut inst.op, &subst);
+            }
+            replace_term(&mut blk.term, &subst);
+        }
+    }
+    if !hoisted.is_empty() {
+        caller.blocks[0].insts.splice(0..0, hoisted);
+    }
+    costs[i] = cost(caller);
+    true
+}
+
+/// The net size a copy of `callee` (of size `cost`) adds at the call
+/// `inst`, in the units of [`cost`]: the body and the continuation
+/// block, less the call, plus what joining the result of several
+/// returns takes (a phi, or for a struct an extract per return, a phi
+/// and an insert per field).
+fn growth(inst: &Inst, callee: &Function, cost: usize, rets: usize) -> usize {
+    let call = inst_cost(&inst.op);
+    let join = if inst.def.is_none() || rets < 2 {
+        0
+    } else if phi_ok(&callee.ret) {
+        1
+    } else if let Ty::Struct(fields, _) = &callee.ret {
+        fields.len() * (rets + 2)
+    } else {
+        0
+    };
+    (cost + 1 + join).saturating_sub(call)
+}
+
+/// Follow chains in `subst` (a call result replaced by another call's
+/// result), so one lookup gives the final value.
+fn resolve(subst: &mut HashMap<VReg, Val>) {
+    let keys: Vec<VReg> = subst.keys().copied().collect();
+    for k in keys {
+        let mut v = subst[&k].clone();
+        let mut steps = 0;
+        while let Val::Reg(r) = v {
+            match subst.get(&r) {
+                Some(n) if steps < subst.len() => {
+                    v = n.clone();
+                    steps += 1;
+                }
+                _ => break,
+            }
+        }
+        subst.insert(k, v);
+    }
+}
+
+/// Whether the call's types agree with the callee's definition (an
+/// unprototyped or mismatched call is left alone).
+fn site_matches(inst: &Inst, callee: &Function) -> bool {
+    let Op::Call { ret, sig, args, .. } = &inst.op else {
+        return false;
+    };
+    if sig.is_some() || args.len() != callee.params.len() {
+        return false;
+    }
+    if args.iter().any(|(_, attrs, _)| attrs.byval.is_some()) {
+        return false;
+    }
+    if args
+        .iter()
+        .zip(&callee.params)
+        .any(|((ty, _, _), p)| *ty != p.ty)
+    {
+        return false;
+    }
+    *ret == callee.ret || (inst.def.is_none() && *ret == Ty::Void)
+}
+
+/// Direct call sites per callee name, over the whole module.
+fn site_counts(module: &Module) -> HashMap<String, usize> {
+    let mut n = HashMap::new();
+    for f in &module.funcs {
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Op::Call {
+                    callee: Callee::Direct(name),
+                    ..
+                } = &inst.op
+                {
+                    *n.entry(name.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    // An address taken elsewhere is another way in: never "single".
+    for name in referenced_otherwise(module) {
+        *n.entry(name).or_insert(0) += 2;
+    }
+    n
+}
+
+/// Defined functions in bottom-up order (callees first), and for each
+/// function the number of its strongly connected component in the graph
+/// of direct calls; a function calling itself gets a component of its
+/// own that no other function shares, and its calls to itself are never
+/// inlined because caller and callee then share the component. Tarjan's
+/// algorithm, iterative so deep call graphs cannot overflow the stack.
+fn bottom_up(module: &Module, index: &HashMap<String, usize>) -> (Vec<usize>, Vec<usize>) {
+    let n = module.funcs.len();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, f) in module.funcs.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Op::Call {
+                    callee: Callee::Direct(name),
+                    ..
+                } = &inst.op
+                {
+                    if let Some(&j) = index.get(name) {
+                        if j != i && seen.insert(j) {
+                            succs[i].push(j);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut order = Vec::new();
+    let mut scc = (0..n).collect::<Vec<usize>>();
+    let mut num = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut counter = 0usize;
+    for root in 0..n {
+        if num[root] != usize::MAX || module.funcs[root].is_declaration() {
+            continue;
+        }
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        num[root] = counter;
+        low[root] = counter;
+        counter += 1;
+        stack.push(root);
+        on[root] = true;
+        while let Some(&mut (v, ref mut next)) = work.last_mut() {
+            if *next < succs[v].len() {
+                let w = succs[v][*next];
+                *next += 1;
+                if num[w] == usize::MAX {
+                    num[w] = counter;
+                    low[w] = counter;
+                    counter += 1;
+                    stack.push(w);
+                    on[w] = true;
+                    work.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(num[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(u, _)) = work.last() {
+                low[u] = low[u].min(low[v]);
+            }
+            if low[v] == num[v] {
+                let mut comp = Vec::new();
+                loop {
+                    let w = stack.pop().expect("Tarjan stack");
+                    on[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                for &w in &comp {
+                    scc[w] = v;
+                }
+                comp.sort_unstable();
+                order.extend(comp);
+            }
+        }
+    }
+    (order, scc)
 }
 
 fn taken_labels(module: &Module) -> HashSet<String> {
@@ -80,11 +489,11 @@ fn taken_labels(module: &Module) -> HashSet<String> {
     for func in &module.funcs {
         for block in &func.blocks {
             for inst in &block.insts {
-                for v in super::super::verify::op_uses(&inst.op) {
+                for v in op_uses(&inst.op) {
                     visit(v);
                 }
             }
-            for v in super::super::verify::term_uses(&block.term) {
+            for v in term_uses(&block.term) {
                 visit(v);
             }
         }
@@ -101,8 +510,24 @@ fn taken_labels(module: &Module) -> HashSet<String> {
     names
 }
 
-/// `Some(alwaysinline)` if this function may be inlined as a callee.
-fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<bool> {
+/// Calls a callee must not make: they read or change the frame the
+/// copy would share with its caller.
+fn frame_intrinsic(name: &str) -> bool {
+    [
+        "llvm.stacksave",
+        "llvm.stackrestore",
+        "llvm.returnaddress",
+        "llvm.addressofreturnaddress",
+        "llvm.frameaddress",
+        "llvm.va_start",
+        "llvm.sponentry",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
+}
+
+/// The callee's properties if this function may be inlined at all.
+fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<CalleeInfo> {
     if func.is_declaration() || func.variadic {
         return None;
     }
@@ -113,7 +538,12 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<bool> {
     if taken.contains(&func.name) {
         return None;
     }
-    if func.attrs.iter().any(|a| a == "noinline") {
+    if func.attrs.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "noinline" | "optnone" | "naked" | "returns_twice"
+        )
+    }) {
         return None;
     }
     if func.params.iter().any(|p| p.attrs.byval.is_some()) {
@@ -126,97 +556,225 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<bool> {
     {
         return None;
     }
-    for block in &func.blocks {
-        if matches!(block.term, Term::IndirectBr { .. }) {
+    if calls_setjmp(func) {
+        return None;
+    }
+    let mut leaf = true;
+    let mut alloca_bytes = 0u64;
+    for (bi, block) in func.blocks.iter().enumerate() {
+        if matches!(block.term, Term::IndirectBr { .. }) || term_has_blockaddr(&block.term) {
             return None;
         }
         for inst in &block.insts {
-            if !leaf_and_simple(&inst.op) {
+            match &inst.op {
+                Op::Call { callee, .. } => match callee {
+                    // A label the template defines would be defined again
+                    // by each copy (and by the original): the assembler
+                    // would reject the duplicates.
+                    Callee::Asm { template, .. } if template.contains(&b':') => return None,
+                    Callee::Asm { .. } => {}
+                    Callee::Direct(name) if frame_intrinsic(name) => return None,
+                    _ => leaf = false,
+                },
+                // Only fixed-size entry-block allocas get a fixed frame
+                // slot; any other is dynamic and would lower %rsp on
+                // each pass through the copy.
+                // An alignment above 16 also reserves up to `align - 16`
+                // spare bytes in the frame (frame.rs).
+                Op::Alloca {
+                    size,
+                    align,
+                    count: None,
+                } if bi == 0 => alloca_bytes += (*size).max(1) + align.saturating_sub(16),
+                Op::Alloca { .. } => return None,
+                _ => {}
+            }
+            if op_has_blockaddr(&inst.op) {
                 return None;
             }
         }
-        if term_has_blockaddr(&block.term) {
-            return None;
-        }
+    }
+    if alloca_bytes > CALLEE_ALLOCA_MAX {
+        return None;
     }
     let always = func.attrs.iter().any(|a| a == "alwaysinline");
-    let cap = if always { ALWAYS_MAX } else { MAX_COST };
+    let cold = func.attrs.iter().any(|a| a == "cold");
+    let cap = if always { ALWAYS_MAX } else { SINGLE_COST };
     if cost(func) > cap {
         return None;
     }
-    Some(always)
+    let rets = func
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, Term::Ret(_)))
+        .count();
+    Some(CalleeInfo {
+        rets,
+        always,
+        leaf,
+        cold,
+        alloca_bytes,
+    })
 }
 
-fn leaf_and_simple(op: &Op) -> bool {
-    match op {
-        Op::Call { callee, .. } => matches!(callee, Callee::Asm { .. }),
-        // An alloca copied out of the callee's entry block would sit in
-        // a non-entry block of the caller, which the back end treats as
-        // dynamic: inside a loop it would lower %rsp every iteration.
-        Op::Alloca { .. } => false,
-        _ => !op_has_blockaddr(op),
+/// Types a phi may carry in the back end.
+fn phi_ok(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int(_) | Ty::Ptr | Ty::F32 | Ty::F64 | Ty::F80 | Ty::Vector(..)
+    )
+}
+
+/// Whether a call's result can be joined from `rets` returns: a phi of
+/// the type, or of each field of a flat struct.
+fn result_ok(ty: &Ty, rets: usize) -> bool {
+    match ty {
+        _ if rets == 1 => true,
+        Ty::Struct(fields, _) if rets > 1 && !fields.is_empty() => fields
+            .iter()
+            .all(|f| matches!(f, Ty::Int(_) | Ty::Ptr | Ty::F32 | Ty::F64 | Ty::F80)),
+        _ => rets > 1 && phi_ok(ty),
     }
 }
 
 fn op_has_blockaddr(op: &Op) -> bool {
-    super::super::verify::op_uses(op)
-        .iter()
-        .any(|v| matches!(v, Val::BlockAddr(..)))
+    op_uses(op).iter().any(|v| matches!(v, Val::BlockAddr(..)))
 }
 
 fn term_has_blockaddr(term: &Term) -> bool {
-    super::super::verify::term_uses(term)
+    term_uses(term)
         .iter()
         .any(|v| matches!(v, Val::BlockAddr(..)))
 }
 
+/// The size estimate of a function: one per terminator and per
+/// instruction, except that a call counts two plus one per argument (the
+/// argument moves), a `memcpy`/`memmove`/`memset` intrinsic four (it
+/// becomes several moves), and an `alloca` nothing (a frame slot).
 fn cost(func: &Function) -> usize {
-    func.blocks.iter().map(|b| b.insts.len() + 1).sum()
+    func.blocks
+        .iter()
+        .map(|b| 1 + b.insts.iter().map(|i| inst_cost(&i.op)).sum::<usize>())
+        .sum()
 }
 
-fn next_site(
-    caller: &Function,
-    caller_name: &str,
-    inlinable: &HashMap<String, bool>,
-    only_always: bool,
-) -> Option<(BlockId, usize, String, bool)> {
-    for (bi, block) in caller.blocks.iter().enumerate().rev() {
-        for (ii, inst) in block.insts.iter().enumerate().rev() {
-            let Op::Call {
-                callee: Callee::Direct(name),
-                args,
-                ..
-            } = &inst.op
-            else {
-                continue;
-            };
-            if name == caller_name {
-                continue;
+fn inst_cost(op: &Op) -> usize {
+    match op {
+        Op::Call {
+            callee: Callee::Direct(n),
+            ..
+        } if n.starts_with("llvm.memcpy")
+            || n.starts_with("llvm.memmove")
+            || n.starts_with("llvm.memset") =>
+        {
+            4
+        }
+        Op::Call { args, .. } => 2 + args.len(),
+        Op::Alloca { .. } => 0,
+        _ => 1,
+    }
+}
+
+/// Names referenced other than as the target of a direct call: symbol
+/// and block-address operands, data relocations (block addresses in
+/// static jump tables included), aliases, constructors and destructors,
+/// `llvm.used`.
+fn referenced_otherwise(module: &Module) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for f in &module.funcs {
+        for b in &f.blocks {
+            for inst in &b.insts {
+                for v in op_uses(&inst.op) {
+                    if let Val::Sym(name, _) | Val::BlockAddr(name, _) = v {
+                        names.insert(name.clone());
+                    }
+                }
             }
-            let Some(&always) = inlinable.get(name) else {
-                continue;
-            };
-            if only_always && !always {
-                continue;
+            for v in term_uses(&b.term) {
+                if let Val::Sym(name, _) | Val::BlockAddr(name, _) = v {
+                    names.insert(name.clone());
+                }
             }
-            if args.iter().any(|(_, attrs, _)| attrs.byval.is_some()) {
-                continue;
-            }
-            return Some((BlockId(bi as u32), ii, name.clone(), always));
         }
     }
-    None
+    for g in &module.globals {
+        if let Some(init) = &g.init {
+            for rel in &init.relocs {
+                let (RelocTarget::Sym(name) | RelocTarget::Block(name, _)) = &rel.target;
+                names.insert(name.clone());
+            }
+        }
+    }
+    names.extend(module.aliases.iter().map(|a| a.target.clone()));
+    names.extend(module.ctors.iter().map(|s| s.func.clone()));
+    names.extend(module.dtors.iter().map(|s| s.func.clone()));
+    names.extend(module.used.iter().cloned());
+    names
 }
 
-fn inline_site(caller: &mut Function, block: BlockId, inst: usize, callee: &Function) -> bool {
+/// Delete internal function definitions nothing refers to any more
+/// (their every call was inlined), until none is left. Returns whether
+/// any went.
+fn remove_dead(module: &mut Module) -> bool {
+    let mut removed = false;
+    loop {
+        let mut live = referenced_otherwise(module);
+        let mut asm_text: Vec<String> = Vec::new();
+        for f in &module.funcs {
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let Op::Call { callee, .. } = &inst.op {
+                        match callee {
+                            Callee::Direct(name) => {
+                                // A function's call to itself does not keep it.
+                                if *name != f.name {
+                                    live.insert(name.clone());
+                                }
+                            }
+                            Callee::Asm { template, .. } => {
+                                asm_text.push(String::from_utf8_lossy(template).into_owned())
+                            }
+                            Callee::Indirect(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        let before = module.funcs.len();
+        module.funcs.retain(|f| {
+            f.is_declaration()
+                || !matches!(f.linkage, Linkage::Internal | Linkage::Private)
+                || f.section.is_some()
+                || f.attrs.iter().any(|a| a == "used")
+                || live.contains(&f.name)
+                || asm_text.iter().any(|t| t.contains(f.name.as_str()))
+        });
+        if module.funcs.len() == before {
+            return removed;
+        }
+        removed = true;
+    }
+}
+
+/// Replace the call at `inst` in `block` by a copy of `callee`. The
+/// call's result, when the callee has a single return, is recorded in
+/// `subst` for the caller to rewrite once at the end; the callee's
+/// entry-block allocas are appended to `hoisted` for the caller's entry
+/// block. `names` holds the caller's block names.
+fn inline_site(
+    caller: &mut Function,
+    block: BlockId,
+    inst: usize,
+    callee: &Function,
+    names: &mut HashSet<String>,
+    subst: &mut HashMap<VReg, Val>,
+    hoisted: &mut Vec<Inst>,
+) {
     let call = caller.blocks[block.0 as usize].insts[inst].clone();
     let (def, ret_ty, args) = match call.op {
         Op::Call { ret, args, .. } => (call.def, ret, args),
         _ => unreachable!("site is a call"),
     };
-    if args.len() != callee.params.len() {
-        return false;
-    }
 
     let mut regs: HashMap<VReg, Val> = HashMap::new();
     for (param, (_, _, val)) in callee.params.iter().zip(args) {
@@ -241,15 +799,12 @@ fn inline_site(caller: &mut Function, block: BlockId, inst: usize, callee: &Func
     let cont = BlockId(start + callee.blocks.len() as u32);
 
     let mut new_blocks: Vec<Block> = Vec::new();
-    for src in callee.blocks.iter() {
-        let name = fresh_name(
-            caller,
-            &new_blocks,
-            &format!("{}.{}.{}", callee.name, block.0, src.name),
-        );
-        let mut insts = src.insts.clone();
-        let mut term = src.term.clone();
-        for inst in &mut insts {
+    let mut rets: Vec<(Val, BlockId)> = Vec::new();
+    for (idx, src) in callee.blocks.iter().enumerate() {
+        let name = fresh_name(names, &format!("{}.{}.{}", callee.name, block.0, src.name));
+        let mut insts = Vec::with_capacity(src.insts.len());
+        for inst in &src.insts {
+            let mut inst = inst.clone();
             if let Some(d) = inst.def {
                 if let Some(Val::Reg(r)) = regs.get(&d) {
                     inst.def = Some(*r);
@@ -257,58 +812,45 @@ fn inline_site(caller: &mut Function, block: BlockId, inst: usize, callee: &Func
             }
             replace_op(&mut inst.op, &regs);
             remap_op_blocks(&mut inst.op, &blocks);
-        }
-        replace_term(&mut term, &regs);
-        remap_term_blocks(&mut term, &blocks);
-        new_blocks.push(Block { name, insts, term });
-    }
-
-    // Collect returned values before we consume new_blocks, then
-    // rewrite those Ret terms (already rewritten to Br above — collect first).
-    // Re-do ret rewriting properly: inspect the original callee terms.
-    let mut rets: Vec<(Val, BlockId)> = Vec::new();
-    for (idx, src) in callee.blocks.iter().enumerate() {
-        let id = blocks[&BlockId(idx as u32)];
-        match &src.term {
-            Term::Ret(None) => {
-                new_blocks[idx].term = Term::Br(cont);
+            if idx == 0 && matches!(inst.op, Op::Alloca { count: None, .. }) {
+                hoisted.push(inst);
+            } else {
+                insts.push(inst);
             }
+        }
+        let term = match &src.term {
+            Term::Ret(None) => Term::Br(cont),
             Term::Ret(Some((_, v))) => {
                 let mut val = v.clone();
-                if let Val::Reg(r) = &val {
-                    if let Some(n) = regs.get(r) {
-                        val = n.clone();
-                    }
-                }
-                rets.push((val, id));
-                new_blocks[idx].term = Term::Br(cont);
+                replace_val(&mut val, &regs);
+                rets.push((val, blocks[&BlockId(idx as u32)]));
+                Term::Br(cont)
             }
-            _ => {}
-        }
+            other => {
+                let mut term = other.clone();
+                replace_term(&mut term, &regs);
+                remap_term_blocks(&mut term, &blocks);
+                term
+            }
+        };
+        new_blocks.push(Block { name, insts, term });
     }
 
     let rest: Vec<Inst> = caller.blocks[block.0 as usize].insts.split_off(inst + 1);
     caller.blocks[block.0 as usize].insts.pop(); // the call
-    let mut old_term =
-        std::mem::replace(&mut caller.blocks[block.0 as usize].term, Term::Br(entry));
+    let old_term = std::mem::replace(&mut caller.blocks[block.0 as usize].term, Term::Br(entry));
     let succs = old_term.successors();
     let cont_name = fresh_name(
-        caller,
-        &new_blocks,
+        names,
         &format!("{}.after", caller.blocks[block.0 as usize].name),
     );
     retarget_phi_pred(caller, &succs, block, cont);
 
-    let mut subst: HashMap<VReg, Val> = HashMap::new();
     let mut cont_insts = rest;
     if let Some(r) = def {
         if rets.len() == 1 {
             subst.insert(r, rets[0].0.clone());
-            for inst in &mut cont_insts {
-                replace_op(&mut inst.op, &subst);
-            }
-            replace_term(&mut old_term, &subst);
-        } else if !rets.is_empty() {
+        } else if !rets.is_empty() && phi_ok(&ret_ty) {
             cont_insts.insert(
                 0,
                 Inst {
@@ -319,6 +861,65 @@ fn inline_site(caller: &mut Function, block: BlockId, inst: usize, callee: &Func
                     },
                 },
             );
+        } else if let Ty::Struct(fields, _) = &ret_ty {
+            // The back end keeps no aggregate in a phi: each returning
+            // block takes the fields apart, the continuation joins each
+            // field and puts the struct together again.
+            let mut head = Vec::new();
+            let mut agg = Val::Poison;
+            for (k, fty) in fields.iter().enumerate() {
+                let mut incoming = Vec::new();
+                for (val, from) in &rets {
+                    let part = VReg(caller.vreg_types.len() as u32);
+                    caller.vreg_types.push(fty.clone());
+                    let at = (from.0 - start) as usize;
+                    new_blocks[at].insts.push(Inst {
+                        def: Some(part),
+                        op: Op::ExtractValue {
+                            agg_ty: ret_ty.clone(),
+                            agg: val.clone(),
+                            index: k as u32,
+                        },
+                    });
+                    incoming.push((Val::Reg(part), *from));
+                }
+                let joined = VReg(caller.vreg_types.len() as u32);
+                caller.vreg_types.push(fty.clone());
+                head.insert(
+                    k,
+                    Inst {
+                        def: Some(joined),
+                        op: Op::Phi {
+                            ty: fty.clone(),
+                            incoming,
+                        },
+                    },
+                );
+                let whole = if k + 1 == fields.len() {
+                    r
+                } else {
+                    let v = VReg(caller.vreg_types.len() as u32);
+                    caller.vreg_types.push(ret_ty.clone());
+                    v
+                };
+                head.push(Inst {
+                    def: Some(whole),
+                    op: Op::InsertValue {
+                        agg_ty: ret_ty.clone(),
+                        agg,
+                        val_ty: fty.clone(),
+                        val: Val::Reg(joined),
+                        index: k as u32,
+                    },
+                });
+                agg = Val::Reg(whole);
+            }
+            cont_insts.splice(0..0, head);
+        } else {
+            // The callee never returns: nothing can use the result
+            // (every path reaching a use went through the call), but
+            // keep the register defined for the verifier.
+            subst.insert(r, Val::Undef);
         }
     }
 
@@ -328,39 +929,6 @@ fn inline_site(caller: &mut Function, block: BlockId, inst: usize, callee: &Func
         insts: cont_insts,
         term: old_term,
     });
-
-    if !subst.is_empty() {
-        // The continuation and its successors were rewritten; uses of
-        // the call result in other existing blocks still need the
-        // substitution. The inlined body does not mention that result.
-        for (bi, blk) in caller.blocks.iter_mut().enumerate() {
-            if (bi as u32) >= start && (bi as u32) < cont.0 {
-                continue;
-            }
-            if BlockId(bi as u32) == cont {
-                continue; // already rewritten
-            }
-            if BlockId(bi as u32) == block {
-                // Only its phis can name the result (on a self-edge,
-                // now from the continuation); the insts before the call
-                // cannot.
-                for inst in &mut blk.insts {
-                    if matches!(inst.op, Op::Phi { .. }) {
-                        replace_op(&mut inst.op, &subst);
-                    }
-                }
-                continue;
-            }
-            for inst in &mut blk.insts {
-                replace_op(&mut inst.op, &subst);
-            }
-            replace_term(&mut blk.term, &subst);
-        }
-        // Phi incoming on edges from the continuation was rewritten
-        // with old_term uses, but phi operands live in the successor
-        // blocks, which the loop above covers.
-    }
-    true
 }
 
 fn replace_val(val: &mut Val, map: &HashMap<VReg, Val>) {
@@ -493,19 +1061,13 @@ fn retarget_phi_pred(func: &mut Function, succs: &[BlockId], from: BlockId, to: 
     }
 }
 
-fn fresh_name(caller: &Function, pending: &[Block], hint: &str) -> String {
-    let used = |name: &str| {
-        caller.blocks.iter().any(|b| b.name == name) || pending.iter().any(|b| b.name == name)
-    };
-    if !used(hint) {
-        return hint.to_string();
-    }
+fn fresh_name(names: &mut HashSet<String>, hint: &str) -> String {
+    let mut name = hint.to_string();
     let mut i = 1u32;
-    loop {
-        let name = format!("{hint}.{i}");
-        if !used(&name) {
-            return name;
-        }
+    while names.contains(&name) {
+        name = format!("{hint}.{i}");
         i += 1;
     }
+    names.insert(name.clone());
+    name
 }

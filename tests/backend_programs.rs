@@ -511,3 +511,13 @@ fn m20_branches() {
 fn m21_regalloc() {
     check_units_with(&["m21_regalloc.c"], "gnu11", &[]);
 }
+
+/// M22: medium-size inlining at -O1: non-leaf callees, callee allocas
+/// moved to the caller's entry block, struct, double and long double
+/// results joined from several returns, bottom-up chains, a single-site
+/// static function, and the functions that must stay calls (recursive,
+/// setjmp, variadic, noinline, computed goto, VLA, unprototyped).
+#[test]
+fn m22_inline() {
+    check_units_with(&["m22_inline.c"], "gnu11", &[]);
+}

@@ -890,7 +890,9 @@ fn licm_does_not_hoist_a_division_past_a_call() {
 }
 
 #[test]
-fn inlining_skips_weak_callees_and_allocas() {
+fn inlining_skips_weak_callees_and_dynamic_allocas() {
+    // A weak body may be replaced at link time; an alloca outside the
+    // entry block is dynamic and cannot get a fixed slot in the caller.
     let body = concat!(
         "define weak i32 @w() {\n",
         "entry:\n",
@@ -898,6 +900,8 @@ fn inlining_skips_weak_callees_and_allocas() {
         "}\n",
         "define i32 @a(i32 %x) {\n",
         "entry:\n",
+        "  br label %next\n",
+        "next:\n",
         "  %s = alloca i32\n",
         "  store i32 %x, ptr %s\n",
         "  %v = load i32, ptr %s\n",
@@ -923,30 +927,34 @@ fn inlining_skips_weak_callees_and_allocas() {
     assert!(f.contains("call i32 @a"), "{text}");
 }
 
-#[test]
-fn inlining_finds_an_alwaysinline_site_past_the_budget() {
-    // Five ordinary 16-cost sites after the always-inline one use up the
-    // 64-instruction budget in the reverse scan; the earlier
-    // alwaysinline call must still be inlined.
-    let mut body = String::from("define i32 @big(i32 %x) {\nentry:\n");
-    for k in 0..14 {
-        let prev = if k == 0 {
-            "%x".to_string()
-        } else {
-            format!("%b{}", k - 1)
-        };
+/// `define i32 @NAME(i32 %x)` whose cost (instructions plus
+/// terminators) is `cost`: a chain of adds.
+fn chain(name: &str, attrs: &str, cost: usize) -> String {
+    let mut body = format!("define i32 @{name}(i32 %x) {attrs} {{\nentry:\n");
+    let mut prev = "%x".to_string();
+    for k in 0..cost - 1 {
         body += &format!("  %b{k} = add i32 {prev}, 1\n");
+        prev = format!("%b{k}");
     }
-    body += "  %b14 = add i32 %b13, 1\n  ret i32 %b14\n}\n";
+    body += &format!("  ret i32 {prev}\n}}\n");
+    body
+}
+
+#[test]
+fn inlining_stops_at_the_callers_budget_but_not_for_alwaysinline() {
+    // A caller may grow by half its own size or by 256, whichever is
+    // larger: six medium (40) copies fit, the seventh and eighth do not.
+    // The alwaysinline call ranks first and ignores the budget anyway.
+    let mut body = chain("big", "", 40);
     body +=
         "define i32 @tiny(i32 %x) alwaysinline {\nentry:\n  %y = add i32 %x, 7\n  ret i32 %y\n}\n";
-    body += "define i32 @f(i32 %x) {\nentry:\n  %t = call i32 @tiny(i32 %x)\n";
-    let mut prev = "%t".to_string();
-    for k in 0..6 {
+    body += "define i32 @f(i32 %x) {\nentry:\n";
+    let mut prev = "%x".to_string();
+    for k in 0..8 {
         body += &format!("  %c{k} = call i32 @big(i32 {prev})\n");
         prev = format!("%c{k}");
     }
-    body += &format!("  ret i32 {prev}\n}}\n");
+    body += &format!("  %t = call i32 @tiny(i32 {prev})\n  ret i32 %t\n}}\n");
     let text = after(
         &body,
         Passes {
@@ -956,7 +964,223 @@ fn inlining_finds_an_alwaysinline_site_past_the_budget() {
     );
     let f = text.split("define i32 @f").nth(1).unwrap();
     assert!(!f.contains("call i32 @tiny"), "{text}");
-    assert!(f.contains("call i32 @big"), "{text}");
+    assert_eq!(f.matches("call i32 @big").count(), 2, "{text}");
+}
+
+#[test]
+fn inlining_copies_a_medium_callee_that_calls_others() {
+    let mut body = String::from("declare void @g(i32)\n");
+    body += "define i32 @m(i32 %x) {\nentry:\n  call void @g(i32 %x)\n";
+    let mut prev = "%x".to_string();
+    for k in 0..30 {
+        body += &format!("  %b{k} = mul i32 {prev}, 3\n");
+        prev = format!("%b{k}");
+    }
+    body += &format!("  ret i32 {prev}\n}}\n");
+    body += "define i32 @f(i32 %x) {\nentry:\n  %r = call i32 @m(i32 %x)\n  ret i32 %r\n}\n";
+    let text = after(
+        &body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(!f.contains("call i32 @m"), "{text}");
+    assert!(f.contains("call void @g"), "{text}");
+}
+
+#[test]
+fn inlining_goes_bottom_up_through_a_call_chain() {
+    // f calls b calls c: c is copied into b first, then the finished b
+    // into f, so f ends with neither call.
+    let body = concat!(
+        "define i32 @c(i32 %x) {\nentry:\n  %y = mul i32 %x, 5\n  ret i32 %y\n}\n",
+        "define i32 @f(i32 %x) {\nentry:\n  %r = call i32 @b(i32 %x)\n  ret i32 %r\n}\n",
+        "define i32 @b(i32 %x) {\nentry:\n  %y = call i32 @c(i32 %x)\n  %z = add i32 %y, 1\n  ret i32 %z\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    let f = f.split("define").next().unwrap();
+    assert!(!f.contains("call"), "{text}");
+    assert!(f.contains("mul i32"), "{text}");
+}
+
+#[test]
+fn inlining_never_copies_within_a_cycle_of_calls() {
+    // @self calls itself, @even and @odd call each other: those calls
+    // stay. A caller outside the cycle may still get a copy.
+    let body = concat!(
+        "define i32 @self(i32 %x) {\nentry:\n  %c = icmp eq i32 %x, 0\n  br i1 %c, label %z, label %r\n",
+        "z:\n  ret i32 0\nr:\n  %y = sub i32 %x, 1\n  %v = call i32 @self(i32 %y)\n  ret i32 %v\n}\n",
+        "define i32 @even(i32 %x) {\nentry:\n  %y = sub i32 %x, 1\n  %v = call i32 @odd(i32 %y)\n  ret i32 %v\n}\n",
+        "define i32 @odd(i32 %x) {\nentry:\n  %y = sub i32 %x, 1\n  %v = call i32 @even(i32 %y)\n  ret i32 %v\n}\n",
+        "define i32 @f(i32 %x) {\nentry:\n  %a = call i32 @self(i32 %x)\n  %b = call i32 @even(i32 %a)\n  ret i32 %b\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let part = |name: &str| {
+        text.split(&format!("define i32 @{name}("))
+            .nth(1)
+            .unwrap()
+            .split("define")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(part("self").matches("call i32 @self").count(), 1, "{text}");
+    assert!(part("even").contains("call i32 @odd"), "{text}");
+    assert!(!part("even").contains("call i32 @even"), "{text}");
+    assert!(part("odd").contains("call i32 @even"), "{text}");
+    assert!(!part("odd").contains("call i32 @odd"), "{text}");
+    // @f gets copies of both (its own code has no compare and no call to
+    // @odd), and the copies keep the recursive calls.
+    let f = part("f");
+    assert!(f.contains("icmp eq i32"), "{text}");
+    assert!(f.contains("call i32 @self"), "{text}");
+    assert!(f.contains("call i32 @odd"), "{text}");
+    assert!(!f.contains("call i32 @even"), "{text}");
+}
+
+#[test]
+fn inlining_skips_setjmp_callers_frame_readers_and_mismatched_calls() {
+    let body = concat!(
+        "declare i32 @_setjmp(ptr)\n",
+        "declare ptr @llvm.frameaddress.p0(i32)\n",
+        "define i32 @sj(ptr %b) {\nentry:\n  %r = call i32 @_setjmp(ptr %b)\n  ret i32 %r\n}\n",
+        "define ptr @fa() {\nentry:\n  %r = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %r\n}\n",
+        "define i32 @sq(i32 %x) {\nentry:\n  %y = mul i32 %x, %x\n  ret i32 %y\n}\n",
+        "define i32 @f(ptr %b, i64 %w) {\nentry:\n",
+        "  %a = call i32 @sj(ptr %b)\n",
+        "  %p = call ptr @fa()\n",
+        "  %q = call i32 (i64) @sq(i64 %w)\n",
+        "  %u = add i32 %a, %q\n",
+        "  ret i32 %u\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(f.contains("call i32 @sj"), "{text}");
+    assert!(f.contains("call ptr @fa"), "{text}");
+    assert!(f.contains("@sq"), "{text}");
+}
+
+#[test]
+fn inlining_moves_a_callees_allocas_to_the_callers_entry() {
+    // The callee's buffer is called for in a loop; its alloca must land
+    // in the caller's entry block (a fixed slot), not in the loop.
+    let body = concat!(
+        "declare void @use(ptr)\n",
+        "define i32 @buf(i32 %x) {\nentry:\n  %s = alloca [4 x i32], align 4\n",
+        "  store i32 %x, ptr %s\n  call void @use(ptr %s)\n  %v = load i32, ptr %s\n  ret i32 %v\n}\n",
+        "define i32 @f(i32 %n) {\nentry:\n  br label %loop\n",
+        "loop:\n  %i = phi i32 [ 0, %entry ], [ %j, %loop ]\n  %v = call i32 @buf(i32 %i)\n",
+        "  %j = add i32 %i, %v\n  %c = icmp slt i32 %j, %n\n  br i1 %c, label %loop, label %exit\n",
+        "exit:\n  ret i32 %j\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(!f.contains("call i32 @buf"), "{text}");
+    let entry = f.split("loop:").next().unwrap();
+    assert!(entry.contains("alloca"), "{text}");
+    assert_eq!(f.matches("alloca").count(), 1, "{text}");
+}
+
+#[test]
+fn inlining_joins_a_struct_result_from_several_returns_field_by_field() {
+    let body = concat!(
+        "define { i64, i64 } @pick(i1 %c, i64 %a) {\nentry:\n  br i1 %c, label %l, label %r\n",
+        "l:\n  %x = insertvalue { i64, i64 } poison, i64 %a, 0\n  %y = insertvalue { i64, i64 } %x, i64 1, 1\n  ret { i64, i64 } %y\n",
+        "r:\n  %p = insertvalue { i64, i64 } poison, i64 2, 0\n  %q = insertvalue { i64, i64 } %p, i64 %a, 1\n  ret { i64, i64 } %q\n}\n",
+        "define i64 @f(i1 %c, i64 %a) {\nentry:\n  %v = call { i64, i64 } @pick(i1 %c, i64 %a)\n",
+        "  %m = extractvalue { i64, i64 } %v, 0\n  %n = extractvalue { i64, i64 } %v, 1\n  %s = add i64 %m, %n\n  ret i64 %s\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i64 @f").nth(1).unwrap();
+    assert!(!f.contains("call"), "{text}");
+    assert!(!f.contains("phi { i64, i64 }"), "{text}");
+    assert_eq!(f.matches("phi i64").count(), 2, "{text}");
+}
+
+#[test]
+fn inlining_skips_medium_callees_at_cold_sites() {
+    // Three nested conditions leave the innermost arm an eighth of the
+    // entry or less: a medium callee is not copied there, while the
+    // same callee at the entry is.
+    let mut body = String::from("declare void @g()\n");
+    body += &chain("mid", "", 30);
+    body += concat!(
+        "define i32 @f(i32 %x, i1 %a, i1 %b, i1 %c, i1 %d) {\nentry:\n",
+        "  %h = call i32 @mid(i32 %x)\n  br i1 %a, label %a1, label %out\n",
+        "a1:\n  br i1 %b, label %b1, label %out\n",
+        "b1:\n  br i1 %c, label %c1, label %out\n",
+        "c1:\n  br i1 %d, label %d1, label %out\n",
+        "d1:\n  %k = call i32 @mid(i32 %h)\n  br label %out\n",
+        "out:\n  %r = phi i32 [ %h, %entry ], [ %h, %a1 ], [ %h, %b1 ], [ %h, %c1 ], [ %k, %d1 ]\n  ret i32 %r\n}\n",
+    );
+    let text = after(
+        &body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert_eq!(f.matches("call i32 @mid").count(), 1, "{text}");
+    let d1 = f.split("d1:").nth(1).unwrap();
+    assert!(d1.contains("call i32 @mid"), "{text}");
+}
+
+#[test]
+fn inlining_deletes_internal_functions_left_unreferenced() {
+    let body = concat!(
+        "@tab = global ptr @kept\n",
+        "define internal i32 @gone(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n",
+        "define internal i32 @kept(i32 %x) {\nentry:\n  %y = add i32 %x, 2\n  ret i32 %y\n}\n",
+        "define i32 @ext(i32 %x) {\nentry:\n  %y = add i32 %x, 3\n  ret i32 %y\n}\n",
+        "define i32 @f(i32 %x) {\nentry:\n  %a = call i32 @gone(i32 %x)\n  %b = call i32 @kept(i32 %a)\n",
+        "  %c = call i32 @ext(i32 %b)\n  ret i32 %c\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(!text.contains("@gone("), "{text}");
+    assert!(text.contains("define internal i32 @kept"), "{text}");
+    assert!(text.contains("define i32 @ext"), "{text}");
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert!(!f.contains("call"), "{text}");
 }
 
 #[test]
@@ -1215,4 +1439,123 @@ fn values_carried_through_an_and_chain_get_their_own_joins() {
     assert!(text.matches("phi ptr").count() >= 4, "{text}");
     super::super::compile_with(&format!("{HEAD}{ir}"), Passes::ALL)
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn inlining_keeps_widely_used_helpers_and_callee_locals_to_hot_sites() {
+    // @h (cost 10) is called from 33 places, all behind a condition (half
+    // the entry frequency): it stays a call there, while the tiny @t is
+    // still copied. @buf keeps a local in memory: copied at the entry
+    // (as often as the caller runs), not in the conditional arm.
+    let mut body = chain("h", "", 10);
+    body += "define i32 @t(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n";
+    body += concat!(
+        "declare void @use(ptr)\n",
+        "define i32 @buf(i32 %x) {\nentry:\n  %s = alloca i32, align 4\n",
+        "  store i32 %x, ptr %s\n  call void @use(ptr %s)\n  %v = load i32, ptr %s\n  ret i32 %v\n}\n",
+    );
+    body += "define i32 @f(i32 %x, i1 %c) {\nentry:\n  %e = call i32 @buf(i32 %x)\n  br i1 %c, label %arm, label %out\narm:\n";
+    let mut prev = "%e".to_string();
+    for k in 0..33 {
+        body += &format!("  %h{k} = call i32 @h(i32 {prev})\n");
+        prev = format!("%h{k}");
+    }
+    body += &format!(
+        "  %tt = call i32 @t(i32 {prev})\n  %b2 = call i32 @buf(i32 %tt)\n  br label %out\n"
+    );
+    body += "out:\n  %r = phi i32 [ %e, %entry ], [ %b2, %arm ]\n  ret i32 %r\n}\n";
+    let text = after(
+        &body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f").nth(1).unwrap();
+    assert_eq!(f.matches("call i32 @h").count(), 33, "{text}");
+    assert!(!f.contains("call i32 @t("), "{text}");
+    assert_eq!(f.matches("call i32 @buf").count(), 1, "{text}");
+    let arm = f.split("arm:").nth(1).unwrap();
+    assert!(arm.contains("call i32 @buf"), "{text}");
+}
+
+#[test]
+fn inlining_keeps_internal_functions_whose_labels_are_still_taken() {
+    // No call reaches @jt or @kb, but a static table and @f hold
+    // addresses of their blocks: neither may be deleted.
+    let body = concat!(
+        "@tab = internal global [1 x ptr] [ptr blockaddress(@jt, %a)]\n",
+        "define internal i32 @jt(ptr %p) {\nentry:\n  indirectbr ptr %p, [label %a, label %b]\n",
+        "a:\n  ret i32 1\nb:\n  ret i32 2\n}\n",
+        "define internal i32 @kb(ptr %p) {\nentry:\n  indirectbr ptr %p, [label %c]\nc:\n  ret i32 3\n}\n",
+        "define ptr @f() {\nentry:\n  ret ptr blockaddress(@kb, %c)\n}\n",
+        "define ptr @g() {\nentry:\n  ret ptr @tab\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(text.contains("define internal i32 @jt"), "{text}");
+    assert!(text.contains("define internal i32 @kb"), "{text}");
+}
+
+#[test]
+fn inlining_skips_labelled_asm_empty_struct_joins_and_overaligned_locals() {
+    // A label in @lab's asm would be defined twice; @empty's two returns
+    // have nothing to join; @big's one-byte local takes 4 KiB of frame
+    // once its alignment is counted.
+    let body = concat!(
+        "define i32 @lab(i32 %x) {\nentry:\n  call void asm sideeffect \"done:\", \"~{memory}\"()\n  ret i32 %x\n}\n",
+        "define {} @empty(i1 %c) {\nentry:\n  br i1 %c, label %l, label %r\n",
+        "l:\n  ret {} zeroinitializer\nr:\n  ret {} zeroinitializer\n}\n",
+        "declare void @use(ptr)\n",
+        "define i32 @big(i32 %x) {\nentry:\n  %s = alloca i8, align 4096\n  call void @use(ptr %s)\n  ret i32 %x\n}\n",
+        "define i32 @f(i32 %x, i1 %c) {\nentry:\n  %a = call i32 @lab(i32 %x)\n  %e = call {} @empty(i1 %c)\n",
+        "  %b = call i32 @big(i32 %a)\n  ret i32 %b\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let f = text.split("define i32 @f(").nth(1).unwrap();
+    assert!(f.contains("call i32 @lab"), "{text}");
+    assert!(f.contains("call {} @empty"), "{text}");
+    assert!(f.contains("call i32 @big"), "{text}");
+}
+
+#[test]
+fn inlining_judges_a_callee_by_its_finished_body() {
+    // @leaf brings 200 bytes of locals. @mid takes two copies and so
+    // holds 400, over the 256-byte limit for a callee: @f keeps its call.
+    let body = concat!(
+        "declare void @use(ptr)\n",
+        "define i32 @leaf(i32 %x) {\nentry:\n  %s = alloca [200 x i8], align 1\n",
+        "  call void @use(ptr %s)\n  ret i32 %x\n}\n",
+        "define i32 @mid(i32 %x) {\nentry:\n  %a = call i32 @leaf(i32 %x)\n",
+        "  %b = call i32 @leaf(i32 %a)\n  ret i32 %b\n}\n",
+        "define i32 @f(i32 %x) {\nentry:\n  %r = call i32 @mid(i32 %x)\n  ret i32 %r\n}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            inlining: true,
+            ..Passes::NONE
+        },
+    );
+    let mid = text
+        .split("define i32 @mid(")
+        .nth(1)
+        .unwrap()
+        .split("define")
+        .next()
+        .unwrap();
+    assert!(!mid.contains("call i32 @leaf"), "{text}");
+    let f = text.split("define i32 @f(").nth(1).unwrap();
+    assert!(f.contains("call i32 @mid"), "{text}");
 }
