@@ -1991,8 +1991,9 @@ caller-saved homes once at their definition when that is cheaper, and
 adds a loop-rotation case. All changes are at own `-O1`; `-O0` assembly
 is byte-identical to M24 (`0188cbd`) on 750 files (707 identical, 43
 rejected by both); `-O1` differs on 161. The gated compiler is built from
-`f0634fa`; the measurements were taken with the `ec4271b` binary, whose
-`-O0` and `-O1` assembly is byte-identical (`f0634fa` adds only a range
+`f0634fa`; the measurements were taken with the `ec4271b` binary; on
+the same 750 files (707 compiled by both), `ec4271b` and `f0634fa` emit
+byte-identical assembly at `-O0` and at `-O1` (`f0634fa` adds only a range
 check for frames near the 2 GiB limit and benchmark-script changes). Clang 19.1.7, 8 CPUs, 9 December 2026 (Europe/London).
 
 ### Instructions
@@ -2114,10 +2115,16 @@ Lua (luawall, 7 rounds, 8 jobs, two interleaved pairs): M24 0.416 and
 
 `tools/own_big_bench.py` (and the session scripts that time the
 interleaved runs above) now treat a sample as spoiled by a pause of the
-whole VM when the kernel log gains systemd's `Failed with result
-'watchdog'` line while it runs, when a fixed calibration loop run right
-after it takes more than twice its time at the start, or when the sample
-takes more than twice the median of the same build's earlier samples. A
+whole VM when the kernel log gains a systemd `Failed with result
+'watchdog'` record while it runs (records are compared by their identity,
+not their count, so an overwritten old record cannot hide a new one),
+when a fixed calibration loop run right after it takes more than twice
+its time at the start, or when the sample takes more than twice the
+median of the same build's earlier good samples. If `dmesg` fails or
+cannot be read, the watchdog test is skipped for that sample, so a
+watchdog record can then go undetected unless the calibration or median
+test flags the sample. The median test runs only once two earlier good
+samples exist, so a slow first or second sample is not marked by it. A
 spoiled sample is run again (`--stall-retries`, default 3) and, if still
 spoiled, kept in the JSON, marked and left out of the median. The kernel
 log's `crng reseeded due to virtual machine fork` lines, which on this VM
