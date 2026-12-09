@@ -215,6 +215,12 @@ impl Alloc {
     }
 }
 
+/// M27 experiment switch: `HCC_M27_NOCOLD=1` keeps callee-saved homes
+/// first for values crossing cold calls.
+fn cold_calls_enabled() -> bool {
+    std::env::var_os("HCC_M27_NOCOLD").is_none()
+}
+
 /// M27 experiment switch: `HCC_M27_NOSPLIT=1` turns loop splitting off.
 fn region_split_enabled() -> bool {
     std::env::var_os("HCC_M27_NOSPLIT").is_none()
@@ -332,7 +338,19 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
                 };
                 let mut allow = Vec::new();
                 let crossing = call_index.strictly_inside(iv.start, iv.end);
-                if crossing {
+                // M27: a value that crosses only calls run less often
+                // than the function is entered saves and restores a
+                // caller-saved home around those calls for less than a
+                // callee-saved register costs in the prologue and at
+                // each return, so it tries the caller-saved homes first
+                // (a split of its range around the cold calls).
+                let cold = crossing
+                    && cold_calls_enabled()
+                    && costs.calls_inside(iv.start, iv.end).saturating_mul(2) < cost::ENTRY_FREQ;
+                if cold {
+                    allow.extend(leaf);
+                    allow.extend(pool.iter().copied());
+                } else if crossing {
                     // Prefer callee-saved for values live across a call.
                     allow.extend(pool.iter().copied());
                     // M21: a caller-saved home is saved and restored
@@ -355,7 +373,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
                     // A caller-saved hint must not outrank a callee-saved
                     // register for a value live across a call: the prologue
                     // move is cheaper than a save and restore around the call.
-                    let h: Vec<Reg> = if crossing {
+                    let h: Vec<Reg> = if crossing && !cold {
                         h.iter().copied().filter(|r| POOL.contains(r)).collect()
                     } else {
                         h.clone()
