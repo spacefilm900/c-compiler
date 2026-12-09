@@ -118,7 +118,7 @@ pub fn natural_loops(func: &Function) -> Vec<Loop> {
     // A back edge's source never comes before its header in reverse
     // postorder, so forward edges skip the dominance test.
     let mut rank = vec![usize::MAX; nb];
-    for (i, b) in super::liveness::program_order(func).iter().enumerate() {
+    for (i, b) in super::liveness::plain_order(func).iter().enumerate() {
         rank[b.0 as usize] = i;
     }
     // Blocks of the current loop, with a stamp per header so a header

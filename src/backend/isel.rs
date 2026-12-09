@@ -344,6 +344,11 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
 }
 
 fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<String, String> {
+    // M27: the block order positions follow is computed once per function.
+    super::regalloc::liveness::with_program_order(func, || function_body_fpo(func, index, info))
+}
+
+fn function_body_fpo(func: &Function, index: usize, info: &ModuleInfo) -> Result<String, String> {
     // M25: try without a frame pointer first, and fall back to the usual
     // frame if the text cannot be rewritten ([`super::fpo`]).
     if info.regalloc && super::fpo::eligible(func) {

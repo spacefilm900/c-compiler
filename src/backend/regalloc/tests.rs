@@ -65,21 +65,22 @@ fn intervals_cover_loops_and_phi_copies() {
     let candidate: Vec<bool> = f.vreg_types.iter().map(super::fits_register).collect();
     let list = intervals(&f, &candidate);
     let get = |r: u32| *list.iter().find(|i| i.reg == VReg(r)).expect("interval");
-    // Positions in reverse postorder: param 0; entry top 1, bottom 2;
-    // head top 3, icmp 4, bottom 5; done top 6, bottom 7; body top 8,
-    // add 9, bottom 10. The false successor of the header is numbered
-    // before the latch, so the loop is not a contiguous range and %n's
-    // interval covers done. The reader numbers registers as it first
-    // meets them: %n, then %j (named by the phi), %i, %c.
+    // Positions in loop order (M27): param 0; entry top 1, bottom 2;
+    // head top 3, icmp 4, bottom 5; body top 6, add 7, bottom 8; done
+    // top 9, bottom 10. The loop body is numbered right after its header,
+    // before the exit, so the loop is a contiguous range and %n's interval
+    // ends at the back edge instead of covering done. The reader numbers
+    // registers as it first meets them: %n, then %j (named by the phi),
+    // %i, %c.
     let (n, j, i, c) = (get(0), get(1), get(2), get(3));
-    assert_eq!((n.start, n.end), (0, 10), "%n is live on the back edge");
+    assert_eq!((n.start, n.end), (0, 8), "%n is live on the back edge");
     assert_eq!(
         (i.start, i.end),
         (2, 10),
         "%i: from the entry copy to the ret"
     );
     assert_eq!((c.start, c.end), (4, 5));
-    assert_eq!((j.start, j.end), (9, 10));
+    assert_eq!((j.start, j.end), (7, 8));
     let a = allocate(&f);
     let homes: Vec<_> = (0..4).map(|r| a.home[r]).collect();
     assert!(homes.iter().all(Option::is_some), "{homes:?}");
