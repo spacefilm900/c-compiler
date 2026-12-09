@@ -28,13 +28,17 @@ pauses it for seconds or minutes, and the pause is counted as the
 program's own wall and CPU time) is detected and run again, up to
 `--stall-retries` times (M25). A sample counts as spoiled when the kernel
 log gained a line that marks the end of such a stall while it ran
-(systemd's watchdog firing, "Failed with result 'watchdog'", or the
-random driver reseeding after a virtual machine fork), when a short
+(systemd's watchdog firing, "Failed with result 'watchdog'"), when a short
 fixed calibration loop right after it took more than twice as long as at
 the start, or when its wall time is more than twice the median of the
 same build's earlier samples of that workload. A sample still spoiled
 after the retries is kept in the JSON, marked, and left out of the
-median.
+median. The random driver's "crng reseeded due to virtual machine fork"
+lines are only counted and recorded with each sample ("forks"): on this
+VM they come every few minutes (host snapshots) without the run being
+slowed, so treating them as stalls would throw away most long samples;
+a fork that does pause the machine shows up in the calibration and
+median tests anyway.
 
 Usage: python3 tools/own_big_bench.py [--repeat 5] [--jobs N]
        [--json FILE] [--work DIR] [--markdown FILE] [--resume]
@@ -148,30 +152,36 @@ def run(cmd: list[str], timeout: float, cwd: Path | None = None,
 
 
 # Kernel log lines that mark the end of a stall of the whole VM (M25).
-STALL_MARKERS = (
-    "Failed with result 'watchdog'",
-    "crng reseeded due to virtual machine fork",
-)
+STALL_MARKERS = ("Failed with result 'watchdog'",)
+
+# Kernel log lines recorded for information only (see the module notes).
+FORK_MARKERS = ("crng reseeded due to virtual machine fork",)
 
 # A sample (or calibration) this many times slower than its reference is
 # taken to have been stalled.
 STALL_FACTOR = 2.0
 
 
-def count_stall_marks(log: str) -> int:
-    """How many lines of a kernel log mark the end of a VM stall."""
-    return sum(1 for line in log.splitlines() if any(m in line for m in STALL_MARKERS))
+def count_stall_marks(log: str, markers: tuple[str, ...] = STALL_MARKERS) -> int:
+    """How many lines of a kernel log mark the end of a VM stall (or, with
+    `markers=FORK_MARKERS`, a VM fork)."""
+    return sum(1 for line in log.splitlines() if any(m in line for m in markers))
+
+
+def kernel_marks() -> tuple[int | None, int | None]:
+    """Stall and fork markers in the kernel log now (None if unreadable)."""
+    try:
+        proc = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    if proc.returncode != 0:
+        return None, None
+    return count_stall_marks(proc.stdout), count_stall_marks(proc.stdout, FORK_MARKERS)
 
 
 def stall_marks() -> int | None:
     """The stall markers in the kernel log now, or None if it cannot be read."""
-    try:
-        proc = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=30, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    return count_stall_marks(proc.stdout)
+    return kernel_marks()[0]
 
 
 def calibrate() -> float:
@@ -675,11 +685,15 @@ def main() -> int:
                 earlier = [s["wall"] for s in row["samples"][label]
                            if s.get("wall") is not None and not s.get("stall")]
                 spoiled = []
+                forks = 0
                 for attempt in range(args.stall_retries + 1):
-                    marks_before = stall_marks()
+                    marks_before, forks_before = kernel_marks()
                     res = run_workload(item, exe, scratch, args.timeout)
                     ok = sample_ok(item, res)
-                    reason = stall_reason(marks_before, stall_marks(), calibrate(), cal_base,
+                    marks_after, forks_after = kernel_marks()
+                    if forks_before is not None and forks_after is not None:
+                        forks = forks_after - forks_before
+                    reason = stall_reason(marks_before, marks_after, calibrate(), cal_base,
                                           res["wall"] if ok else None, earlier)
                     if reason is None:
                         break
@@ -696,6 +710,7 @@ def main() -> int:
                     "stderr_tail": res["stderr"].decode(errors="replace")[-400:] if not ok else "",
                     "stall": reason,
                     "spoiled": spoiled,
+                    "forks": forks,
                 })
                 state = "ok" if ok else f"FAIL rc={res['rc']}"
                 print(f"  {label}: wall {res['wall']:.3f}s cpu {res['cpu']:.3f}s {state}", flush=True)

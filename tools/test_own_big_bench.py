@@ -87,7 +87,10 @@ class Stalls(unittest.TestCase):
             "[100.2] CPU Watchdog Timeout (hard): clang.exe\n"
             "[100.3] eth0: link up\n"
         )
-        self.assertEqual(own_big_bench.count_stall_marks(log), 2)
+        # Only the watchdog line marks a stall; a VM fork is counted
+        # separately, for information.
+        self.assertEqual(own_big_bench.count_stall_marks(log), 1)
+        self.assertEqual(own_big_bench.count_stall_marks(log, own_big_bench.FORK_MARKERS), 1)
         self.assertEqual(own_big_bench.count_stall_marks(""), 0)
 
     def test_reasons(self):
