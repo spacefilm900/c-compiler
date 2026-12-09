@@ -36,6 +36,7 @@
 pub mod branch;
 pub mod constfold;
 pub mod dce;
+pub mod dispatch;
 pub mod gvn;
 pub mod inline;
 pub mod licm;
@@ -54,6 +55,7 @@ pub struct Passes {
     pub branch: bool,
     pub constfold: bool,
     pub dce: bool,
+    pub dispatch: bool,
     pub gvn: bool,
     pub inlining: bool,
     pub licm: bool,
@@ -68,6 +70,7 @@ impl Passes {
         branch: false,
         constfold: false,
         dce: false,
+        dispatch: false,
         gvn: false,
         inlining: false,
         licm: false,
@@ -80,6 +83,7 @@ impl Passes {
         branch: true,
         constfold: true,
         dce: true,
+        dispatch: true,
         gvn: true,
         inlining: true,
         licm: true,
@@ -116,6 +120,7 @@ impl Passes {
                 "branch" => passes.branch = true,
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
+                "dispatch" => passes.dispatch = true,
                 "gvn" => passes.gvn = true,
                 "inline" => passes.inlining = true,
                 "licm" => passes.licm = true,
@@ -124,7 +129,7 @@ impl Passes {
                 "simplify" => passes.simplify = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, all or none"
+                        "unknown own back end pass '{name}'; use dispatch, mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, all or none"
                     ))
                 }
             }
@@ -151,6 +156,11 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             continue;
         }
         let fname = func.name.clone();
+        if passes.dispatch
+            && phase::time_func("opt/dispatch", &fname, Column::Opt, || dispatch::run(func))
+        {
+            check(func, "computed-goto dispatch")?;
+        }
         if passes.mem2reg
             && phase::time_func("opt/mem2reg", &fname, Column::Opt, || mem2reg::run(func))
         {
@@ -164,6 +174,8 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
         }
     }
+    let local = super::emit::local_symbols(module);
+    let tls = super::emit::thread_local_symbols(module);
     for func in &mut module.funcs {
         if func.is_declaration() {
             continue;
@@ -230,6 +242,13 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 phase::time_func("opt/dce", &fname, Column::Opt, || dce::run(func, keep));
                 check(func, "dead-code removal")?;
             }
+        }
+        if passes.licm
+            && phase::time_func("opt/licm", &fname, Column::Opt, || {
+                licm::hoist_symbols(func, &local, &tls)
+            })
+        {
+            check(func, "symbol address hoisting")?;
         }
     }
     Ok(())

@@ -55,7 +55,7 @@ fn levels_and_pass_lists() {
         })
     );
     assert_eq!(
-        Passes::parse("mem2reg,constfold,simplify,branch,dce,gvn,licm,inline,regalloc"),
+        Passes::parse("dispatch,mem2reg,constfold,simplify,branch,dce,gvn,licm,inline,regalloc"),
         Ok(Passes::ALL)
     );
     assert!(Passes::parse("foo").unwrap_err().contains("unknown"));
@@ -1672,4 +1672,158 @@ fn sign_extension_of_a_non_negative_value_is_a_zero_extension() {
          %s = ashr i32 %x, 3\n  %g = sext i32 %s to i64\n  %r = add i64 %e, %g\n  ret i64 %r\n}\n",
     );
     assert!(!simplify::run(&mut m.funcs[0]));
+}
+
+/// A loop reading `@ext` (may be preempted: its address comes from the
+/// GOT), `@mine` (internal: `%rip`-relative) and `@tl` (thread-local).
+const SYMBOL_LOOP: &str = concat!(
+    "@ext = external global i32\n",
+    "@mine = internal global i32 0\n",
+    "@tl = external thread_local global i32\n",
+    "define i32 @f(i32 %n) {\n",
+    "entry:\n",
+    "  br label %header\n",
+    "header:\n",
+    "  %i = phi i32 [ 0, %entry ], [ %next, %body ]\n",
+    "  %s = phi i32 [ 0, %entry ], [ %s3, %body ]\n",
+    "  %c = icmp slt i32 %i, %n\n",
+    "  br i1 %c, label %body, label %exit\n",
+    "body:\n",
+    "  %a = load i32, ptr @ext\n",
+    "  %b = load i32, ptr @mine\n",
+    "  %t = load i32, ptr @tl\n",
+    "  %s1 = add i32 %s, %a\n",
+    "  %s2 = add i32 %s1, %b\n",
+    "  %s3 = add i32 %s2, %t\n",
+    "  store i32 %s3, ptr @ext\n",
+    "  %next = add i32 %i, 1\n",
+    "  br label %header\n",
+    "exit:\n",
+    "  ret i32 %s\n",
+    "}\n",
+);
+
+#[test]
+fn licm_hoists_a_got_address_out_of_a_loop() {
+    let text = after(
+        SYMBOL_LOOP,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    let body = text.split("body:").nth(1).unwrap();
+    // `@ext` is read once, before the loop; the loop uses the value.
+    assert!(!body.contains("@ext"), "{text}");
+    let before = text.split("header:").next().unwrap();
+    assert!(before.contains("@ext"), "{text}");
+    // Locally bound and thread-local symbols stay where they were.
+    assert!(body.contains("ptr @mine"), "{text}");
+    assert!(body.contains("ptr @tl"), "{text}");
+}
+
+#[test]
+fn symbol_hoisting_is_off_at_o0() {
+    let text = after(SYMBOL_LOOP, Passes::NONE);
+    let body = text.split("body:").nth(1).unwrap();
+    assert_eq!(body.matches("ptr @ext").count(), 2, "{text}");
+}
+
+/// Two computed gotos over the same labels.
+const TWO_GOTOS: &str = concat!(
+    "@t = global [2 x ptr] [ptr blockaddress(@f, %a), ptr blockaddress(@f, %b)]\n",
+    "define i32 @f(i64 %k, i32 %x) {\n",
+    "entry:\n",
+    "  %p = getelementptr [2 x ptr], ptr @t, i64 0, i64 %k\n",
+    "  %d = load ptr, ptr %p\n",
+    "  indirectbr ptr %d, [label %a, label %b]\n",
+    "a:\n",
+    "  %v = phi i32 [ %x, %entry ], [ %w, %b ]\n",
+    "  %c = icmp eq i32 %v, 0\n",
+    "  br i1 %c, label %done, label %b\n",
+    "b:\n",
+    "  %w = phi i32 [ %x, %entry ], [ %v, %a ], [ %w1, %b ]\n",
+    "  %w1 = add i32 %w, -1\n",
+    "  %e = load ptr, ptr @t\n",
+    "  indirectbr ptr %e, [label %a, label %b]\n",
+    "done:\n",
+    "  ret i32 %v\n",
+    "}\n",
+);
+
+#[test]
+fn computed_gotos_with_one_label_list_share_one_dispatch_block() {
+    let text = after(
+        TWO_GOTOS,
+        Passes {
+            dispatch: true,
+            ..Passes::NONE
+        },
+    );
+    assert_eq!(text.matches("indirectbr").count(), 1, "{text}");
+    assert!(text.contains("hcc.dispatch"), "{text}");
+    // Each label's phi now has one entry from the dispatch block.
+    let a = text.split("\na:").nth(1).unwrap().lines().nth(1).unwrap();
+    assert_eq!(a.matches("%hcc.dispatch").count(), 1, "{text}");
+}
+
+#[test]
+fn a_single_computed_goto_is_left_alone() {
+    let body = TWO_GOTOS
+        .replace(
+            "  %e = load ptr, ptr @t\n  indirectbr ptr %e, [label %a, label %b]\n",
+            "  br label %a\n",
+        )
+        .replace("[ %v, %a ], [ %w1, %b ]", "[ %v, %a ]");
+    let text = after(
+        &body,
+        Passes {
+            dispatch: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(!text.contains("hcc.dispatch"), "{text}");
+}
+
+#[test]
+fn dce_removes_a_cycle_of_phis_nothing_else_uses() {
+    let body = concat!(
+        "define i32 @f(i32 %n) {\n",
+        "entry:\n",
+        "  br label %header\n",
+        "header:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %next, %header ]\n",
+        "  %dead = phi i32 [ 7, %entry ], [ %dead2, %header ]\n",
+        "  %dead2 = phi i32 [ %dead, %header ], [ 1, %entry ]\n",
+        "  %next = add i32 %i, 1\n",
+        "  %c = icmp slt i32 %next, %n\n",
+        "  br i1 %c, label %header, label %exit\n",
+        "exit:\n",
+        "  ret i32 %i\n",
+        "}\n",
+    );
+    let text = after(
+        body,
+        Passes {
+            dce: true,
+            ..Passes::NONE
+        },
+    );
+    assert_eq!(text.matches(" phi ").count(), 1, "{text}");
+}
+
+#[test]
+fn a_got_address_used_once_per_call_stays_in_the_loop() {
+    let body = SYMBOL_LOOP
+        .replace("define i32 @f", "declare void @g()\ndefine i32 @f")
+        .replace("  store i32 %s3, ptr @ext\n", "  call void @g()\n");
+    let text = after(
+        &body,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    let body = text.split("body:").nth(1).unwrap();
+    assert!(body.contains("load i32, ptr @ext"), "{text}");
 }

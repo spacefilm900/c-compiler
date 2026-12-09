@@ -531,3 +531,12 @@ fn m22_inline() {
 fn m23_cleanups() {
     check_units_with(&["m23_cleanups.c"], "gnu11", &[]);
 }
+
+/// M24: computed-goto dispatch sharing one block (several lists, a
+/// handler that falls into another, state carried across handlers) and
+/// loops over external globals whose addresses are hoisted, with a cold
+/// and a hot call in the loop.
+#[test]
+fn m24_dispatch() {
+    check_units_with(&["m24_dispatch.c"], "gnu11", &[]);
+}

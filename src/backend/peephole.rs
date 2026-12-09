@@ -240,6 +240,10 @@ enum Tail<'a> {
     /// Lines `start..end`: a few instructions, a compare and one or two
     /// `jcc`s; then `jmp L` or a fall-through into the block labelled `L`.
     Test(usize, usize, &'a str),
+    /// Only `jmp *OPERAND` at this line (M24: the shared computed-goto
+    /// dispatch block, [`super::opt::dispatch`]): a `jmp` to the block
+    /// becomes a copy of that jump.
+    Indirect(usize),
 }
 
 /// The block that starts at label line `at`, if [`rotate`] can use it.
@@ -265,6 +269,9 @@ fn tail_of<'a>(
             break;
         }
         let t = line.trim();
+        if i == start && t.starts_with("jmp *") && !t.contains("%rsp") {
+            return Some(Tail::Indirect(i));
+        }
         let op = t.split_whitespace().next().unwrap_or("");
         if i - start == ROTATE_MAX + 1
             || t.contains("%rsp")
@@ -388,6 +395,9 @@ fn rotate(lines: Vec<String>) -> Vec<String> {
             let absorbed = i > 0
                 && jcc(&lines[i - 1]).is_some_and(|(_, x)| Some(resolve_jump(&tails, x)) == after);
             let mut copy = None;
+            if let (false, Some(Tail::Indirect(at))) = (falls, tails.get(to)) {
+                copy = Some(vec![lines[*at].clone()]);
+            }
             if let (false, false, Some(Tail::Test(start, end, next))) =
                 (falls, absorbed, tails.get(to))
             {
@@ -730,6 +740,22 @@ mod tests {
         let src = "\tjmp .LBB0_3\n.LBB0_3:\n\tret\n";
         assert_eq!(run(src), ".LBB0_3:\n\tret\n");
         let src = "\tjmp *%rax\n.LBB0_3:\n";
+        assert_eq!(run(src), src);
+    }
+
+    #[test]
+    fn a_jump_to_a_shared_indirect_jump_takes_a_copy() {
+        // M24: a `jmp` to a block that is only `jmp *REG` (the shared
+        // computed-goto dispatch) becomes that indirect jump, so each
+        // handler again ends in its own one (Ertl and Gregg, JILP 2003).
+        let src =
+            ".LBB0_1:\n\tjmp *%rax\n.LBB0_2:\n\taddl $1, %ebx\n\tjmp .LBB0_1\n.LBB0_3:\n\tret\n";
+        let out = run(src);
+        assert_eq!(out.matches("jmp *%rax").count(), 2, "{out}");
+        assert!(!out.contains("jmp .LBB0_1"), "{out}");
+        // A jump through the stack pointer is left alone.
+        let src =
+            ".LBB0_1:\n\tjmp *(%rsp)\n.LBB0_2:\n\taddl $1, %ebx\n\tjmp .LBB0_1\n.LBB0_3:\n\tret\n";
         assert_eq!(run(src), src);
     }
 
