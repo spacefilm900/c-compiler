@@ -282,21 +282,19 @@ pub fn place(objs: &[Obj], from_sp: bool) -> (Vec<u64>, u64) {
     };
     let mut span = vec![(0u64, 0u64); objs.len()];
     // Gaps left by alignment, (lo, hi) counted from the addressing
-    // register, ordered by position. To keep the search bounded, an
-    // object looks at the first [`HOLE_BUDGET`] gaps only and otherwise
-    // goes at the end; past a few thousand objects the budget shrinks.
+    // register, ordered by position. To keep the work bounded in a
+    // function with many objects, only the first [`HOLE_BUDGET`] gaps are
+    // kept there: an object looks at those only and otherwise goes at the
+    // end, and no new gap is recorded once that many are kept, so that
+    // removing or splitting a used gap moves at most that many.
     let mut holes: Vec<(u64, u64)> = Vec::new();
-    let budget = if objs.len() <= 4096 {
-        usize::MAX
-    } else {
-        HOLE_BUDGET
-    };
+    let bounded = objs.len() > 4096;
     let mut used = 0u64;
     for &i in &order {
         let (size, align) = (objs[i].size, objs[i].align);
         let fit = holes
             .iter()
-            .take(budget)
+            .take(if bounded { HOLE_BUDGET } else { usize::MAX })
             .enumerate()
             .filter(|&(_, &(hlo, hhi))| hhi - hlo >= size)
             .find_map(|(k, &(hlo, hhi))| {
@@ -311,11 +309,14 @@ pub fn place(objs: &[Obj], from_sp: bool) -> (Vec<u64>, u64) {
             if hlo < lo {
                 holes.insert(k, (hlo, lo));
             }
+            if bounded {
+                holes.truncate(HOLE_BUDGET);
+            }
             span[i] = (lo, hi);
             continue;
         }
         let (lo, hi) = place_in(used, size, align);
-        if used < lo {
+        if used < lo && !(bounded && holes.len() >= HOLE_BUDGET) {
             holes.push((used, lo));
         }
         span[i] = (lo, hi);
@@ -329,7 +330,7 @@ pub fn place(objs: &[Obj], from_sp: bool) -> (Vec<u64>, u64) {
     (end, size)
 }
 
-/// Gaps an object looks at in a function with more than 4,096 objects.
+/// Gaps kept and looked at in a function with more than 4,096 objects.
 pub const HOLE_BUDGET: usize = 64;
 
 /// Maps offsets of the fixed layout to the new layout.
