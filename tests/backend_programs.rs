@@ -540,3 +540,12 @@ fn m23_cleanups() {
 fn m24_dispatch() {
     check_units_with(&["m24_dispatch.c"], "gnu11", &[]);
 }
+
+/// M25: register pressure: functions without a frame pointer (`%rbp` a
+/// home, frame addressed from `%rsp` around stack arguments, `byval` and
+/// struct returns) next to ones that keep it (VLA, `alloca`, varargs),
+/// variable shift counts, and caller-saved homes crossing many calls.
+#[test]
+fn m25_pressure() {
+    check_units_with(&["m25_pressure.c"], "gnu11", &[]);
+}

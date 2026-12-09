@@ -79,6 +79,53 @@ class SampleOk(unittest.TestCase):
         self.assertFalse(own_big_bench.sample_ok(item, {"rc": 1, "timed_out": False}))
 
 
+class Stalls(unittest.TestCase):
+    def test_kernel_log_markers(self):
+        log = (
+            "[100.0] systemd[1]: systemd-journald.service: Failed with result 'watchdog'.\n"
+            "[100.1] random: crng reseeded due to virtual machine fork\n"
+            "[100.2] CPU Watchdog Timeout (hard): clang.exe\n"
+            "[100.3] eth0: link up\n"
+        )
+        self.assertEqual(own_big_bench.count_stall_marks(log), 2)
+        self.assertEqual(own_big_bench.count_stall_marks(""), 0)
+
+    def test_reasons(self):
+        reason = own_big_bench.stall_reason
+        self.assertIsNone(reason(3, 3, 0.05, 0.04, 1.0, [1.0, 1.1]))
+        self.assertIsNone(reason(None, None, None, None, 1.0, []))
+        self.assertIn("kernel log", reason(3, 4, 0.05, 0.04, 1.0, [1.0, 1.1]))
+        self.assertIn("calibration", reason(3, 3, 0.2, 0.04, 1.0, [1.0, 1.1]))
+        self.assertIn("median", reason(3, 3, 0.05, 0.04, 2.5, [1.0, 1.1, 1.2]))
+        # One earlier sample is not enough to call a sample an outlier.
+        self.assertIsNone(reason(3, 3, 0.05, 0.04, 2.5, [1.0]))
+        # A failed run (no wall time) is judged by the log and calibration only.
+        self.assertIsNone(reason(3, 3, 0.05, 0.04, None, [1.0, 1.1]))
+
+    def test_spoiled_runs_are_repeated(self):
+        log = iter([0, 1, 1, 1, 1, 1])
+        runs = iter([5.0, 1.05])
+        res, why, thrown = own_big_bench.guarded(
+            lambda: next(runs), lambda w: w, [1.0, 1.1], None, marks=lambda: next(log))
+        self.assertEqual((res, why), (1.05, None))
+        self.assertEqual(len(thrown), 1)
+        # Out of retries: the last run comes back with its reason.
+        res, why, thrown = own_big_bench.guarded(
+            lambda: 9.0, lambda w: w, [1.0, 1.1], None, retries=2, marks=lambda: 0)
+        self.assertEqual((res, len(thrown)), (9.0, 2))
+        self.assertIn("median", why)
+
+    def test_marked_samples_leave_the_median(self):
+        result = {"workloads": [{"samples": {"own-O1": [
+            {"wall": 1.0, "cpu": 1.0, "spoiled": []},
+            {"wall": 9.0, "cpu": 9.0, "stall": "x", "spoiled": [{}, {}, {}, {}]},
+            {"wall": 1.2, "cpu": 1.2, "spoiled": [{}]},
+        ]}}]}
+        own_big_bench.fill_medians(result)
+        self.assertEqual(result["workloads"][0]["median_wall"]["own-O1"], 1.1)
+        self.assertEqual(own_big_bench.stall_counts(result), (4, 1))
+
+
 class Repeat(unittest.TestCase):
     def test_nonpositive_repeat_is_rejected_before_a_build(self):
         from unittest import mock

@@ -274,7 +274,7 @@ fn tail_of<'a>(
         }
         let op = t.split_whitespace().next().unwrap_or("");
         if i - start == ROTATE_MAX + 1
-            || t.contains("%rsp")
+            || moves_rsp(t)
             || op.starts_with('j')
             || matches!(
                 op,
@@ -311,6 +311,19 @@ fn tail_of<'a>(
         .strip_suffix(':')
         .filter(|l| is_label(next) && labels.contains_key(*l))?;
     Some(Tail::Test(start, i, label))
+}
+
+/// Whether an instruction writes `%rsp`. A block that only addresses
+/// memory from `%rsp` (a frame without a frame pointer, M25) can be
+/// copied: `%rsp` is the same at every block boundary.
+fn moves_rsp(t: &str) -> bool {
+    let op = t.split_whitespace().next().unwrap_or("");
+    op.starts_with("push")
+        || op.starts_with("pop")
+        || t.ends_with("%rsp")
+        || t.ends_with("%esp")
+        || t.ends_with("%sp")
+        || t.ends_with("%spl")
 }
 
 fn is_label(line: &str) -> bool {
@@ -615,9 +628,13 @@ fn split(line: &str) -> Option<(&str, Vec<String>)> {
     Some((m, rest.split(", ").map(|s| s.trim().to_string()).collect()))
 }
 
-/// `N(%rbp)`.
+/// `N(%rbp)` or `N(%rsp)`.
 fn is_slot(op: &str) -> bool {
-    op.strip_suffix("(%rbp)").is_some_and(|n| {
+    // M25: a function without a frame pointer has its slots at `N(%rsp)`.
+    let n = op
+        .strip_suffix("(%rbp)")
+        .or_else(|| op.strip_suffix("(%rsp)"));
+    n.is_some_and(|n| {
         !n.is_empty()
             && n.trim_start_matches('-')
                 .bytes()

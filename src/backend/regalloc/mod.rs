@@ -73,8 +73,13 @@ use super::opt::mem2reg::calls_setjmp;
 use super::phase;
 
 /// Callee-saved registers values may live in, in the order they are
-/// handed out and saved in the prologue.
-pub const POOL: [Reg; 5] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+/// handed out and saved in the prologue. `%rbp` (M25) is last and only
+/// offered in a function that can do without a frame pointer
+/// ([`super::fpo`]).
+pub const POOL: [Reg; 6] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15, Reg::Bp];
+
+/// [`POOL`] without `%rbp`.
+pub const POOL_FP: [Reg; 5] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
 
 /// Caller-saved registers that instruction selection does not use as
 /// standing scratches. Values not live across a call prefer these first;
@@ -219,12 +224,15 @@ pub fn is_fixed_alloca(op: &Op, block: usize) -> bool {
 
 /// Choose homes for the values of `func`.
 pub fn allocate(func: &Function) -> Alloc {
-    allocate_with(func, &HashSet::new())
+    allocate_with(func, &HashSet::new(), false)
 }
 
 /// Like [`allocate`], with the module's thread-local names so a use of
 /// one can be treated as clobbering the leaf homes (`__tls_get_addr`).
-pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc {
+/// With `no_fp` (M25), `%rbp` may be a home too: the caller has checked
+/// that the function can run without a frame pointer.
+pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bool) -> Alloc {
+    let pool: &[Reg] = if no_fp { &POOL } else { &POOL_FP };
     let n = func.vreg_types.len();
     if func.blocks.is_empty() || calls_setjmp(func) {
         return Alloc {
@@ -309,7 +317,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                 let crossing = call_index.strictly_inside(iv.start, iv.end);
                 if crossing {
                     // Prefer callee-saved for values live across a call.
-                    allow.extend(POOL.iter().copied());
+                    allow.extend(pool.iter().copied());
                     // M21: a caller-saved home is saved and restored
                     // around every call the value crosses; when that costs
                     // as much as the slot would, only callee-saved homes
@@ -319,7 +327,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                     }
                 } else {
                     allow.extend(leaf);
-                    allow.extend(POOL.iter().copied());
+                    allow.extend(pool.iter().copied());
                 }
                 if let Some(temp) = temp {
                     if !(crossing && costs.caller_saved_loses(iv.reg, iv.start, iv.end)) {

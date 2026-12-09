@@ -438,7 +438,7 @@ entry:
     );
     let mut tls = HashSet::new();
     tls.insert("t".into());
-    let a = allocate_with(&f, &tls);
+    let a = allocate_with(&f, &tls, false);
     // %b is vreg 1, live at entry's terminator.
     if let Some(home) = a.home[1] {
         assert!(

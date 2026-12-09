@@ -97,6 +97,12 @@ pub enum Reg {
     R13,
     R14,
     R15,
+    /// M25: `%rbp` as a home in a function without a frame pointer
+    /// ([`super::fpo`]). Instruction selection writes it under the
+    /// placeholder names of [`super::fpo::BP_NAMES`], so that it cannot be
+    /// confused with the frame base `N(%rbp)`; the rewrite of the
+    /// function's text gives it its real name.
+    Bp,
 }
 
 impl Reg {
@@ -117,6 +123,7 @@ impl Reg {
             Reg::R13 => ["%r13b", "%r13w", "%r13d", "%r13"],
             Reg::R14 => ["%r14b", "%r14w", "%r14d", "%r14"],
             Reg::R15 => ["%r15b", "%r15w", "%r15d", "%r15"],
+            Reg::Bp => super::fpo::BP_NAMES,
         };
         match bytes {
             1 => names[0],
@@ -301,6 +308,8 @@ pub(super) struct Gen<'a> {
     pub(super) skip_next: bool,
     /// A volatile access's lines are open; see [`Gen::close_volatile`].
     pub(super) volatile_open: bool,
+    /// M25: this function has no frame pointer ([`super::fpo`]).
+    pub(super) fpo: bool,
 }
 
 /// A volatile memory access, which the peephole pass must not fold.
@@ -333,10 +342,26 @@ pub fn function(func: &Function, index: usize, info: &ModuleInfo) -> Result<Stri
 }
 
 fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<String, String> {
+    // M25: try without a frame pointer first, and fall back to the usual
+    // frame if the text cannot be rewritten ([`super::fpo`]).
+    if info.regalloc && super::fpo::eligible(func) {
+        if let Ok(text) = function_body_with(func, index, info, true) {
+            return Ok(text);
+        }
+    }
+    function_body_with(func, index, info, false)
+}
+
+fn function_body_with(
+    func: &Function,
+    index: usize,
+    info: &ModuleInfo,
+    no_fp: bool,
+) -> Result<String, String> {
     let layout = Layout::new(&info.types);
     let alloc = if info.regalloc {
         phase::time("codegen/regalloc", || {
-            allocate_with(func, &info.thread_locals)
+            allocate_with(func, &info.thread_locals, no_fp)
         })
     } else {
         Alloc {
@@ -385,7 +410,10 @@ fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<Str
         inst_index: 0,
         skip_next: false,
         volatile_open: false,
+        fpo: false,
     };
+    // The frame pointer goes only when `%rbp` really holds a value.
+    gen.fpo = no_fp && gen.alloc.used.contains(&Reg::Bp);
     let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
@@ -496,6 +524,9 @@ fn function_body(func: &Function, index: usize, info: &ModuleInfo) -> Result<Str
         debug_assert_eq!(pos, bottoms[b]);
         gen.pos = bottoms[b];
         gen.term(BlockId(b as u32), &block.term)?;
+    }
+    if gen.fpo {
+        gen.out = super::fpo::rewrite(&gen.out, gen.frame.size)?;
     }
     if info.regalloc {
         Ok(phase::time("codegen/peephole", || {
@@ -1550,7 +1581,11 @@ impl Gen<'_> {
             Term::Ret(value) => {
                 self.ret(value.as_ref())?;
                 self.restore_saved();
-                self.ins("leave");
+                if self.fpo {
+                    self.line(super::fpo::LEAVE);
+                } else {
+                    self.ins("leave");
+                }
                 self.ins("ret");
             }
             Term::Br(to) => self.goto(*to, &moves, &tramps)?,

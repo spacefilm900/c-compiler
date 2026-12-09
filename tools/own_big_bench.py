@@ -23,9 +23,22 @@ the next, as in tools/own_bench.py. Workloads run one at a time. After
 every sample the JSON is rewritten so a stopped run can be resumed with
 `--resume` on the same `--work` and `--json` paths.
 
+A sample spoiled by a stall of the whole virtual machine (the host
+pauses it for seconds or minutes, and the pause is counted as the
+program's own wall and CPU time) is detected and run again, up to
+`--stall-retries` times (M25). A sample counts as spoiled when the kernel
+log gained a line that marks the end of such a stall while it ran
+(systemd's watchdog firing, "Failed with result 'watchdog'", or the
+random driver reseeding after a virtual machine fork), when a short
+fixed calibration loop right after it took more than twice as long as at
+the start, or when its wall time is more than twice the median of the
+same build's earlier samples of that workload. A sample still spoiled
+after the retries is kept in the JSON, marked, and left out of the
+median.
+
 Usage: python3 tools/own_big_bench.py [--repeat 5] [--jobs N]
        [--json FILE] [--work DIR] [--markdown FILE] [--resume]
-       [--doom WAD/DEMO] [--no-clang-oracle]
+       [--doom WAD/DEMO] [--no-clang-oracle] [--stall-retries 3]
 """
 from __future__ import annotations
 
@@ -132,6 +145,85 @@ def run(cmd: list[str], timeout: float, cwd: Path | None = None,
         "stdout": out,
         "stderr": err,
     }
+
+
+# Kernel log lines that mark the end of a stall of the whole VM (M25).
+STALL_MARKERS = (
+    "Failed with result 'watchdog'",
+    "crng reseeded due to virtual machine fork",
+)
+
+# A sample (or calibration) this many times slower than its reference is
+# taken to have been stalled.
+STALL_FACTOR = 2.0
+
+
+def count_stall_marks(log: str) -> int:
+    """How many lines of a kernel log mark the end of a VM stall."""
+    return sum(1 for line in log.splitlines() if any(m in line for m in STALL_MARKERS))
+
+
+def stall_marks() -> int | None:
+    """The stall markers in the kernel log now, or None if it cannot be read."""
+    try:
+        proc = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return count_stall_marks(proc.stdout)
+
+
+def calibrate() -> float:
+    """Wall seconds of a fixed piece of CPU work (tens of milliseconds)."""
+    start = time.perf_counter()
+    x = 0
+    for i in range(1_500_000):
+        x ^= i * i
+    return time.perf_counter() - start
+
+
+def calibration_base(runs: int = 5) -> float:
+    """The median of a few calibration runs, the reference for [`stall_reason`]."""
+    return statistics.median(calibrate() for _ in range(runs))
+
+
+def stall_reason(marks_before: int | None, marks_after: int | None,
+                 cal: float | None, cal_base: float | None,
+                 wall: float | None, earlier: list[float]) -> str | None:
+    """Why a sample looks spoiled by a VM stall, or None if it does not.
+
+    `earlier` holds the wall times of the same build's earlier good
+    samples of the workload; the outlier test needs at least two.
+    """
+    if marks_before is not None and marks_after is not None and marks_after > marks_before:
+        return "kernel log marks a VM stall"
+    if cal is not None and cal_base and cal > STALL_FACTOR * cal_base:
+        return f"calibration {cal:.3f}s vs {cal_base:.3f}s at start"
+    good = [w for w in earlier if w is not None]
+    if wall is not None and len(good) >= 2 and wall > STALL_FACTOR * statistics.median(good):
+        return f"wall {wall:.3f}s > {STALL_FACTOR:g}x median {statistics.median(good):.3f}s"
+    return None
+
+
+def guarded(sample, wall_of, earlier: list[float], cal_base: float | None,
+            retries: int = 3, marks=stall_marks):
+    """Run `sample()` until it is not spoiled by a VM stall (M25).
+
+    For scripts that time things one at a time (the notes' wallcmp and
+    luawall). `wall_of` reads the wall time from the sample's result.
+    Returns the last result, the reason it is still spoiled (None if it is
+    not), and the reasons for the runs thrown away.
+    """
+    thrown: list[str] = []
+    while True:
+        before = marks()
+        res = sample()
+        cal = calibrate() if cal_base else None
+        why = stall_reason(before, marks(), cal, cal_base, wall_of(res), earlier)
+        if why is None or len(thrown) >= retries:
+            return res, why, thrown
+        thrown.append(why)
 
 
 def compile_one(kind: str, opt: str, src: Path, obj: Path, std: str,
@@ -343,6 +435,17 @@ def sample_ok(item: dict, res: dict) -> bool:
     return True
 
 
+def stall_counts(result: dict) -> tuple[int, int]:
+    """Spoiled runs that were repeated, and samples still spoiled (M25)."""
+    again = kept = 0
+    for w in result.get("workloads", []):
+        for samples in w.get("samples", {}).values():
+            for s in samples:
+                again += len(s.get("spoiled", [])) - (1 if s.get("stall") else 0)
+                kept += 1 if s.get("stall") else 0
+    return again, kept
+
+
 def fmt_secs(x: float | None) -> str:
     if x is None:
         return "-"
@@ -369,6 +472,8 @@ def markdown(result: dict) -> str:
         "hcc's LLVM IR compiled by Clang at that level; `clang-O2` compiles",
         "the C sources with Clang. Times are the median of "
         f"{result['repeat']} interleaved runs (build order rotates each sample).",
+        f"Samples spoiled by a VM stall and run again: {stall_counts(result)[0]}; "
+        f"left out of the median: {stall_counts(result)[1]}.",
         "",
         f"- Compiler: `{result['meta'].get('compiler_commit', '')}`; Clang: {result['meta'].get('clang', '')}",
         f"- Host: {result['meta'].get('nproc', '')} CPUs, load at start "
@@ -453,8 +558,9 @@ def fill_medians(result: dict) -> None:
         w["median_wall"] = {}
         w["median_cpu"] = {}
         for name, samples in w.get("samples", {}).items():
-            walls = [s["wall"] for s in samples if s.get("wall") is not None]
-            cpus = [s["cpu"] for s in samples if s.get("cpu") is not None]
+            kept = [s for s in samples if not s.get("stall")]
+            walls = [s["wall"] for s in kept if s.get("wall") is not None]
+            cpus = [s["cpu"] for s in kept if s.get("cpu") is not None]
             w["median_wall"][name] = statistics.median(walls) if walls else None
             w["median_cpu"][name] = statistics.median(cpus) if cpus else None
 
@@ -470,9 +576,13 @@ def main() -> int:
     ap.add_argument("--doom", default=DEFAULT_DOOM, help="WAD/DEMO to time (default freedoom2/demo1)")
     ap.add_argument("--no-clang-oracle", action="store_true", help="do not build or time Clang -O2")
     ap.add_argument("--timeout", type=float, default=900, help="per-run timeout in seconds")
+    ap.add_argument("--stall-retries", type=int, default=3,
+                    help="reruns of a sample spoiled by a VM stall (0: detect and mark only)")
     args = ap.parse_args()
     if args.repeat <= 0:
         ap.error("--repeat must be at least 1")
+    if args.stall_retries < 0:
+        ap.error("--stall-retries must not be negative")
     if not COMPILER.is_file():
         sys.exit(f"compiler not found: {COMPILER}")
     if not SQL_SCRIPT.is_file():
@@ -507,7 +617,9 @@ def main() -> int:
             "workloads": [],
         }
 
-    print(f"load {loadavg()} on {os.cpu_count()} CPUs; work {work}", flush=True)
+    cal_base = calibration_base()
+    result["meta"]["calibration_s"] = cal_base
+    print(f"load {loadavg()} on {os.cpu_count()} CPUs; work {work}; calibration {cal_base:.3f}s", flush=True)
     if loadavg()[0] > 1.5:
         print("warning: 1-minute load is above 1.5; times may be noisy", flush=True)
 
@@ -560,8 +672,20 @@ def main() -> int:
             for label in order:
                 exe = Path(result["builds"][label][item["kind"]]["exe"])
                 scratch = work / "run" / label / item["name"].replace("/", "_")
-                res = run_workload(item, exe, scratch, args.timeout)
-                ok = sample_ok(item, res)
+                earlier = [s["wall"] for s in row["samples"][label]
+                           if s.get("wall") is not None and not s.get("stall")]
+                spoiled = []
+                for attempt in range(args.stall_retries + 1):
+                    marks_before = stall_marks()
+                    res = run_workload(item, exe, scratch, args.timeout)
+                    ok = sample_ok(item, res)
+                    reason = stall_reason(marks_before, stall_marks(), calibrate(), cal_base,
+                                          res["wall"] if ok else None, earlier)
+                    if reason is None:
+                        break
+                    print(f"  {label}: wall {res['wall']:.3f}s spoiled ({reason})"
+                          + ("; again" if attempt < args.stall_retries else "; kept, marked"), flush=True)
+                    spoiled.append({"wall": res["wall"], "cpu": res["cpu"], "rc": res["rc"], "reason": reason})
                 row["samples"][label].append({
                     "wall": res["wall"] if ok else None,
                     "cpu": res["cpu"] if ok else None,
@@ -570,6 +694,8 @@ def main() -> int:
                     "end": res.get("end"),
                     "gametics": res.get("gametics"),
                     "stderr_tail": res["stderr"].decode(errors="replace")[-400:] if not ok else "",
+                    "stall": reason,
+                    "spoiled": spoiled,
                 })
                 state = "ok" if ok else f"FAIL rc={res['rc']}"
                 print(f"  {label}: wall {res['wall']:.3f}s cpu {res['cpu']:.3f}s {state}", flush=True)
@@ -588,6 +714,10 @@ def main() -> int:
         args.markdown.write_text(text)
     failed = [w["name"] for w in result["workloads"]
               if any(s.get("wall") is None for samples in w["samples"].values() for s in samples)]
+    stalled = [w["name"] for w in result["workloads"]
+               if any(s.get("stall") for samples in w["samples"].values() for s in samples)]
+    if stalled:
+        print("samples left out of the median after VM stalls: " + ", ".join(stalled), file=sys.stderr)
     if failed:
         print("runs that failed or timed out: " + ", ".join(failed), file=sys.stderr)
         return 1

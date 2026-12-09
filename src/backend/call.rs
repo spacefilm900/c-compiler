@@ -286,11 +286,16 @@ impl Gen<'_> {
     }
 
     pub(super) fn prologue(&mut self) -> Result<(), String> {
-        self.ins("pushq %rbp");
-        self.ins("movq %rsp, %rbp");
-        if self.frame.size > 0 {
-            let size = self.frame.size;
-            self.ins(&format!("subq ${size}, %rsp"));
+        if self.fpo {
+            // M25: no frame pointer ([`super::fpo::rewrite`]).
+            self.line(super::fpo::ENTER);
+        } else {
+            self.ins("pushq %rbp");
+            self.ins("movq %rsp, %rbp");
+            if self.frame.size > 0 {
+                let size = self.frame.size;
+                self.ins(&format!("subq ${size}, %rsp"));
+            }
         }
         self.save_callee_saved(None);
         let func = self.func;
