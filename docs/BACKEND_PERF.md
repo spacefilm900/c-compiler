@@ -2315,5 +2315,8 @@ See [STATUS.md](../STATUS.md).
 - The weights are static estimates. A function whose hot loop the
   estimate misjudges (a computed-`goto` interpreter's handlers) gets its
   hot slots wherever the estimate puts them.
-- Shared slots cover 8-byte spilled values only; wide values, aggregates,
-  `phi` slots and block-local values keep their own.
+- M26's interval colouring covers 8-byte spilled values only; wide values,
+  aggregates and `phi` slots keep their own, and block-local values are
+  left out of it (they are in the older shared region, whose offsets start
+  again in each block, so block-local values of different blocks can
+  already reuse the same bytes).

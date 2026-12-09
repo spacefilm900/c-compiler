@@ -7,9 +7,7 @@
    (the x87 scratch area), a thread-local, a variadic function (register
    save area), many returns restoring callee-saved registers, and phases
    of many short-lived values that stay in memory. */
-#include <stdarg.h>
-#include <stdio.h>
-#include <string.h>
+int printf(const char *, ...);
 
 typedef unsigned long ul;
 
@@ -66,7 +64,8 @@ __attribute__((noinline)) static ul phases(const ul *v) {
 /* 16-byte values, conversions through the x87 scratch area, and a
    thread-local, in a function with a frame of its own. */
 __attribute__((noinline)) static long double wide_values(const ul *v, int n) {
-  __int128 big = (__int128)v[0] << 64 | v[1];
+  /* Unsigned, so the recurrence wraps in a defined way. */
+  unsigned __int128 big = (unsigned __int128)v[0] << 64 | v[1];
   long double ld = 1.0L;
   double dsum = 0;
   ul local[40];
@@ -74,7 +73,7 @@ __attribute__((noinline)) static long double wide_values(const ul *v, int n) {
   for (int i = 0; i < n; i++) {
     big = big * 3 + (__int128)local[i % 40];
     ld = ld * 1.0001L + (long double)(local[(i * 7) % 40] & 255);
-    dsum += (double)(ul)(big >> 70) + (double)i;
+    dsum += (double)(ul)((big >> 70) & 0xffff) + (double)i;
     tls_count += (ul)dsum & 1;
     touch((ul)big);
   }
@@ -101,11 +100,11 @@ __attribute__((noinline)) static ul many_returns(const ul *v, int k) {
 /* A variadic function keeps its frame pointer and its register save
    area. */
 __attribute__((noinline)) static ul vsum(int n, ...) {
-  va_list ap;
+  __builtin_va_list ap;
   ul hot[6] = { 0 };
-  va_start(ap, n);
-  for (int i = 0; i < n; i++) hot[i % 6] += va_arg(ap, ul) * (ul)(i + 1);
-  va_end(ap);
+  __builtin_va_start(ap, n);
+  for (int i = 0; i < n; i++) hot[i % 6] += __builtin_va_arg(ap, ul) * (ul)(i + 1);
+  __builtin_va_end(ap);
   return hot[0] + hot[1] * 3 + hot[2] * 5 + hot[3] * 7 + hot[4] * 11 + hot[5] * 13;
 }
 

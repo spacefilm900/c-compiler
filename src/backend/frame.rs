@@ -380,11 +380,15 @@ pub fn plan(
                 .filter_map(|(c, w)| colour_slot.get(&c).map(|&at| (at, w))),
         )
         .collect::<Vec<_>>();
+    // By offset, so each update finds its object directly.
+    let index: HashMap<i64, usize> = objs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (-(o.end as i64), i))
+        .collect();
     for (at, w) in shared_weights {
-        {
-            if let Some(o) = objs.iter_mut().find(|o| -(o.end as i64) == at) {
-                o.weight = o.weight.saturating_add(w);
-            }
+        if let Some(&i) = index.get(&at) {
+            objs[i].weight = objs[i].weight.saturating_add(w);
         }
     }
     let used = objs.last().map_or(0, |o| o.end);
@@ -414,9 +418,13 @@ pub fn plan(
         return Err(too_big());
     }
     if region > 0 {
+        // The object is the region and the frame's padding below it, so
+        // that it is a multiple of 16 bytes from either end: its top
+        // keeps the region's 16-byte alignment whether the object is
+        // placed from `%rbp` or from `%rsp`.
         objs.push(Obj {
-            end: used,
-            size: region,
+            end: size,
+            size: size - base,
             align: 16,
             weight: region_weight,
         });
@@ -439,7 +447,9 @@ pub fn plan(
         // M26: lay the objects out again by access weight.
         let (end, new_size) = place(&objs, from_sp);
         if new_size > MAX_FRAME {
-            return Err(too_big());
+            // Alignment gaps can make the weighted layout larger than
+            // the fixed one, which fits: keep the fixed layout.
+            return Ok(frame);
         }
         let m = Remap::new(&objs, &end);
         frame.remap(&m)?;

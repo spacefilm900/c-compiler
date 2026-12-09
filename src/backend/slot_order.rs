@@ -281,14 +281,28 @@ pub fn place(objs: &[Obj], from_sp: bool) -> (Vec<u64>, u64) {
         }
     };
     let mut span = vec![(0u64, 0u64); objs.len()];
+    // Gaps left by alignment, (lo, hi) counted from the addressing
+    // register, ordered by position. To keep the search bounded, an
+    // object looks at the first [`HOLE_BUDGET`] gaps only and otherwise
+    // goes at the end; past a few thousand objects the budget shrinks.
     let mut holes: Vec<(u64, u64)> = Vec::new();
+    let budget = if objs.len() <= 4096 {
+        usize::MAX
+    } else {
+        HOLE_BUDGET
+    };
     let mut used = 0u64;
     for &i in &order {
         let (size, align) = (objs[i].size, objs[i].align);
-        let fit = holes.iter().enumerate().find_map(|(k, &(hlo, hhi))| {
-            let (lo, hi) = place_in(hlo, size, align);
-            (hi <= hhi).then_some((k, lo, hi))
-        });
+        let fit = holes
+            .iter()
+            .take(budget)
+            .enumerate()
+            .filter(|&(_, &(hlo, hhi))| hhi - hlo >= size)
+            .find_map(|(k, &(hlo, hhi))| {
+                let (lo, hi) = place_in(hlo, size, align);
+                (hi <= hhi).then_some((k, lo, hi))
+            });
         if let Some((k, lo, hi)) = fit {
             let (hlo, hhi) = holes.remove(k);
             if hi < hhi {
@@ -314,6 +328,9 @@ pub fn place(objs: &[Obj], from_sp: bool) -> (Vec<u64>, u64) {
         .collect();
     (end, size)
 }
+
+/// Gaps an object looks at in a function with more than 4,096 objects.
+pub const HOLE_BUDGET: usize = 64;
 
 /// Maps offsets of the fixed layout to the new layout.
 pub struct Remap {
@@ -444,6 +461,24 @@ mod tests {
         let c = colour(&func, &a, |r| r != VReg(3));
         assert_eq!(c[1], None);
         assert_eq!(c[3], None);
+    }
+
+    #[test]
+    fn a_region_with_its_padding_keeps_its_top_aligned() {
+        // The block-local region: 24 bytes of slots from its top, placed
+        // from `%rsp` after an 8-byte slot. With the frame's padding
+        // below it (8 bytes) the object is 32 bytes, so its top, from
+        // which the slots are measured, stays 16-byte aligned.
+        let hot = obj(8, 8, 8, 1000);
+        let region = obj(32, 32, 16, 1);
+        let (end, size) = place(&[hot, region], true);
+        assert_eq!(size, 48);
+        // The region starts at 16 from `%rsp`; its top is 48 from it.
+        assert_eq!(size - end[1] + region.size, 48);
+        // Without the padding (24 bytes) the region still starts at 16
+        // (aligned), and its top is 40 from `%rsp`: 8 mod 16.
+        let (end, size) = place(&[hot, obj(32, 24, 16, 1)], true);
+        assert_eq!((size - end[1] + 24) % 16, 8);
     }
 
     #[test]

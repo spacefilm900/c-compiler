@@ -41,8 +41,12 @@ Executed frame operands (millions; rsp none+d8 / rsp d32, rbp d8 / rbp d32):
 | zlib | 975 / 19 | 24 / 0 | 5.80G |
 | awk | 187 / 49 | 195 / 2 | 2.76G |
 
-The "disp32 bytes" column is the most a layout can win: every 32-bit displacement turned into
-an 8-bit one saves 3 bytes. Lua executes 1.77G frame operands with a 32-bit displacement
+The "disp32 bytes" column counts 3 bytes for each operand with a 32-bit displacement: the
+saving when that operand becomes an 8-bit one. It is not an upper bound on what a layout can
+save: an operand moved to `0(%rsp)` or `0(%rbp)` needs no displacement byte at all (4 bytes
+from a 32-bit one, 1 from an 8-bit one), and an 8-bit displacement that becomes zero saves a
+byte too. Nor is it always reachable, since a large frame holds more than 128 bytes of
+objects. Lua executes 1.77G frame operands with a 32-bit displacement
 (mostly `luaV_execute`, frame 744 bytes), QuickJS 1.35G, SQLite 0.51G (more than its short
 ones).
 
