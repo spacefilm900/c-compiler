@@ -559,3 +559,13 @@ fn m25_pressure() {
 fn m26_frame() {
     check_units_with(&["m26_frame.c"], "gnu11", &[]);
 }
+
+/// M27: live-range splitting around loops: invariants and cold-path
+/// values under heavy pressure, nested and sibling loops, loops with
+/// calls, loops left by break and return, small integer types, address
+/// folds through a split value's register, and a longest_match-shaped
+/// chain walk.
+#[test]
+fn m27_split() {
+    check_units_with(&["m27_split.c"], "gnu11", &[]);
+}

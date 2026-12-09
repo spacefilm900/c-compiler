@@ -445,6 +445,11 @@ impl Gen<'_> {
     /// that is itself dead at `pos`, so the end of the interval is
     /// enough to refuse the fold.
     fn usable_home_at(&self, v: VReg, pos: u32) -> Option<Reg> {
+        // M27: a loop split's register holds the value at every position
+        // of its ranges, which lie within the value's interval.
+        if let Some(r) = self.alloc.region_home(v, pos) {
+            return Some(r);
+        }
         if !self.homes.covers(&self.alloc.intervals, v, pos) {
             return None;
         }

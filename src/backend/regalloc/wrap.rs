@@ -112,7 +112,7 @@ pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> 
     }
     // M27: a value split around a loop touches its register in the
     // loop's blocks and the preheader that loads it.
-    for g in &a.regions {
+    for g in a.regions.iter().filter(|g| POOL.contains(&g.home)) {
         let i = index(g.home);
         touch[i][g.pre] = true;
         for &(lo, hi) in &g.ranges {
