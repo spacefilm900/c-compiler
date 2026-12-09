@@ -73,8 +73,13 @@ use super::opt::mem2reg::calls_setjmp;
 use super::phase;
 
 /// Callee-saved registers values may live in, in the order they are
-/// handed out and saved in the prologue.
-pub const POOL: [Reg; 5] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+/// handed out and saved in the prologue. `%rbp` (M25) is last and only
+/// offered in a function that can do without a frame pointer
+/// ([`super::fpo`]).
+pub const POOL: [Reg; 6] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15, Reg::Bp];
+
+/// [`POOL`] without `%rbp`.
+pub const POOL_FP: [Reg; 5] = [Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
 
 /// Caller-saved registers that instruction selection does not use as
 /// standing scratches. Values not live across a call prefer these first;
@@ -135,6 +140,14 @@ pub struct Alloc {
     /// For each ABI call in emission order, the [`leaf_saved`] registers
     /// live across that call.
     pub call_saves: Vec<Vec<Reg>>,
+    /// M25: for each ABI call, the registers of [`call_saves`] whose save
+    /// slot already holds their value ([`fill_call_saves`]), so the store
+    /// before the call is left out; they are still restored after it.
+    pub call_stored: Vec<Vec<Reg>>,
+    /// M25: values whose caller-saved home is stored to its save slot once,
+    /// right after the position that defines it (the block's top for a
+    /// phi or a parameter), sorted by that position.
+    pub def_saves: Vec<(u32, VReg)>,
     /// Live intervals, for evicting [`TEMP`] homes around an instruction.
     pub intervals: Vec<liveness::Interval>,
     /// Positions where a value with a home lives in its frame slot
@@ -219,12 +232,15 @@ pub fn is_fixed_alloca(op: &Op, block: usize) -> bool {
 
 /// Choose homes for the values of `func`.
 pub fn allocate(func: &Function) -> Alloc {
-    allocate_with(func, &HashSet::new())
+    allocate_with(func, &HashSet::new(), false)
 }
 
 /// Like [`allocate`], with the module's thread-local names so a use of
 /// one can be treated as clobbering the leaf homes (`__tls_get_addr`).
-pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc {
+/// With `no_fp` (M25), `%rbp` may be a home too: the caller has checked
+/// that the function can run without a frame pointer.
+pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bool) -> Alloc {
+    let pool: &[Reg] = if no_fp { &POOL } else { &POOL_FP };
     let n = func.vreg_types.len();
     if func.blocks.is_empty() || calls_setjmp(func) {
         return Alloc {
@@ -309,7 +325,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                 let crossing = call_index.strictly_inside(iv.start, iv.end);
                 if crossing {
                     // Prefer callee-saved for values live across a call.
-                    allow.extend(POOL.iter().copied());
+                    allow.extend(pool.iter().copied());
                     // M21: a caller-saved home is saved and restored
                     // around every call the value crosses; when that costs
                     // as much as the slot would, only callee-saved homes
@@ -319,7 +335,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
                     }
                 } else {
                     allow.extend(leaf);
-                    allow.extend(POOL.iter().copied());
+                    allow.extend(pool.iter().copied());
                 }
                 if let Some(temp) = temp {
                     if !(crossing && costs.caller_saved_loses(iv.reg, iv.start, iv.end)) {
@@ -367,7 +383,8 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>) -> Alloc 
         mark_exact(&mut a, &intervals, &live)
     });
     phase::time("regalloc/call-saves", || {
-        fill_call_saves(&mut a, &intervals, &calls)
+        fill_call_saves(&mut a, &intervals, &calls);
+        place_call_saves(func, &mut a, &intervals, &calls, &costs);
     });
     a.intervals = intervals;
     phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls, cost));
@@ -583,6 +600,100 @@ fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32
         .copied()
         .filter(|r| saved.contains(r))
         .collect();
+}
+
+/// M25: spill placement for caller-saved homes. A value whose home is a
+/// caller-saved register is stored to the register's save slot before
+/// every ABI call it crosses and reloaded after it. The value never
+/// changes (SSA), and while it lives nothing else is put in its
+/// register, so one store right after its definition keeps the slot
+/// valid for all those calls. That store is placed when its block runs
+/// less often, by the static estimate of [`cost::block_freqs`], than the
+/// calls the value crosses.
+///
+/// Left alone: a register shared by exact liveness
+/// ([`coalesce::second_chance`]), where another value may sit in it
+/// between the definition and a call; a value with a hole; a value
+/// used once, which instruction selection may fold into its use instead
+/// of writing it to its home; a comparison, which may be emitted with
+/// its branch; and a value with more than one interval.
+fn place_call_saves(
+    func: &Function,
+    a: &mut Alloc,
+    intervals: &[liveness::Interval],
+    calls: &[u32],
+    costs: &cost::Costs,
+) {
+    a.call_stored = vec![Vec::new(); calls.len()];
+    a.def_saves.clear();
+    if calls.is_empty() {
+        return;
+    }
+    let uses = super::direct::use_counts(func);
+    let mut compare = vec![false; func.vreg_types.len()];
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let (Some(d), Op::ICmp { .. } | Op::FCmp { .. }) = (inst.def, &inst.op) {
+                compare[d.0 as usize] = true;
+            }
+        }
+    }
+    // Where each value is defined: its instruction's position, or the
+    // top of its block for a phi and of the entry block for a parameter.
+    // A phi's interval starts earlier, where a predecessor writes it.
+    let (tops, _) = liveness::number_positions(func);
+    let mut def_pos = vec![tops[0]; func.vreg_types.len()];
+    for (b, block) in func.blocks.iter().enumerate() {
+        let mut pos = tops[b];
+        for inst in &block.insts {
+            let is_phi = matches!(inst.op, Op::Phi { .. });
+            if !is_phi {
+                pos += 1;
+            }
+            if let Some(d) = inst.def {
+                def_pos[d.0 as usize] = if is_phi { tops[b] } else { pos };
+            }
+        }
+    }
+    let mut seen = vec![0u8; func.vreg_types.len()];
+    for iv in intervals {
+        if let Some(s) = seen.get_mut(iv.reg.0 as usize) {
+            *s = s.saturating_add(1);
+        }
+    }
+    for iv in intervals {
+        let v = iv.reg.0 as usize;
+        let Some(r) = a.home(iv.reg) else { continue };
+        if !CALLER.contains(&r)
+            || seen[v] != 1
+            || uses.get(v).copied().unwrap_or(0) < 2
+            || compare[v]
+            || a.exact_live.get(v).is_some_and(|e| e.is_some())
+            || a.holes.iter().any(|h| h.reg == iv.reg)
+        {
+            continue;
+        }
+        let at = def_pos[v];
+        if at < iv.start || at >= iv.end {
+            continue;
+        }
+        let crossed: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|&(_, &p)| at < p && iv.end > p)
+            .map(|(i, _)| i)
+            .collect();
+        if crossed.is_empty() || costs.def_freq[v] >= costs.calls_inside(at, iv.end) {
+            continue;
+        }
+        for i in crossed {
+            if a.call_saves[i].contains(&r) && !a.call_stored[i].contains(&r) {
+                a.call_stored[i].push(r);
+            }
+        }
+        a.def_saves.push((at, iv.reg));
+    }
+    a.def_saves.sort_unstable();
 }
 
 /// The integer and pointer arguments that arrive in registers, in psABI

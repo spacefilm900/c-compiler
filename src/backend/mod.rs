@@ -26,6 +26,7 @@ pub mod edges;
 pub mod emit;
 pub mod fasthash;
 pub mod fp;
+pub mod fpo;
 pub mod frame;
 pub mod intrin;
 pub mod isel;

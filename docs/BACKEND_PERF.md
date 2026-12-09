@@ -1980,3 +1980,168 @@ load (42, 84 and 383, 60 s limits) agree when run alone.
 - Loop-invariant loads and store-to-load forwarding through memory,
   scaled-index addressing and aggregate returns in registers remain.
 
+
+## M25 results (after)
+
+M25 profiles where own `-O1` keeps values in memory and copies them
+between registers ([docs/BACKEND_PROFILE_M25.md](BACKEND_PROFILE_M25.md)),
+then makes `%rbp` allocatable in functions that can run without a frame
+pointer, gives variable shift counts a `%rcx` hint, stores call-crossing
+caller-saved homes once at their definition when that is cheaper, and
+adds a loop-rotation case. All changes are at own `-O1`; `-O0` assembly
+is byte-identical to M24 (`0188cbd`) on 750 files (707 identical, 43
+rejected by both); `-O1` differs on 161. The gated compiler is built from
+`f0634fa`; the measurements were taken with the `ec4271b` binary; on
+the same 750 files (707 compiled by both), `ec4271b` and `f0634fa` emit
+byte-identical assembly at `-O0` and at `-O1` (`f0634fa` adds only a range
+check for frames near the 2 GiB limit and benchmark-script changes). Clang 19.1.7, 8 CPUs, 9 December 2026 (Europe/London).
+
+### Instructions
+
+Callgrind program `Ir` (executable only; DOOM is the timedemo), own
+`-O1`, M24 against M25, with the contribution of each change (`Ir`
+against M24 after it was added):
+
+| Program | M24 Ir | M25 Ir | Change | + `%rbp` (FPO) | + shift hint | + call-save placement | + rotation |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DOOM (timedemo) | 31.790G | 30.182G | −5.06% | −0.70% | −3.97% | −3.97% | −5.06% |
+| SQLite | 4.618G | 4.578G | −0.88% | −0.69% | −0.82% | −0.82% | −0.88% |
+| awk | 2.786G | 2.762G | −0.86% | −0.67% | −0.67% | −0.67% | −0.86% |
+| QuickJS | 6.911G | 6.855G | −0.80% | −0.40% | −0.49% | −0.50% | −0.80% |
+| Lua (9 workloads) | 89.718G | 89.021G | −0.78% | −0.62% | −0.57% | −0.73% | −0.78% |
+| zlib | 5.814G | 5.797G | −0.29% | +0.56% | −0.26% | −0.26% | −0.29% |
+
+DOOM's `cmap_to_fb` falls by 1.04G (−5.7%), `R_DrawColumn` by 6.4% and
+`R_DrawSpan` by 5.0%; Lua's `luaV_execute` by 0.41G (−1.3%) and
+`luaD_precall` by 4.2%; SQLite's `sqlite3VdbeExec` by 2.6%. The shift
+hint undoes zlib's `crc32_z` regression from the first `%rbp` version
+(its shift counts had moved to `%rax`, which is evicted around each
+shift) and is most of DOOM's gain. The rotation case undoes a +8.3%
+regression in Lua's `tinsert`. zlib's `longest_match`, the largest single
+spill site of the profile, is unchanged (+0.1%): its four loop
+invariants are still reloaded in the chain loop.
+
+Tried and dropped (`Ir` against M24): `%rcx`/`%rdx` homes across block
+boundaries (zlib +7.5%, Lua +1.7%, SQLite +1.0%); counting the cheaper
+call-save stores in the caller-saved cost model (QuickJS +0.6%, SQLite
+−0.4% instead of −0.8%); frame-pointer omission only in frames up to 112
+bytes (Lua −0.2%, SQLite −0.3%; `.text` within about 2%).
+
+### Wall time
+
+Median of 9 interleaved runs of each build on one pinned CPU
+(`taskset -c 7`), 9 December 12:47–12:51, 1-minute load about 2 (other
+work on the host). Samples are checked for VM stalls (see the stall
+guard below); none was spoiled in this run. Treat changes under 2–3% as
+noise.
+
+| Program | M24 | M25 | Change | Fastest run change |
+|---|---:|---:|---:|---:|
+| Lua (all harness scripts) | 6.314 s | 5.830 s | −7.7% | −8.0% |
+| SQLite | 0.383 s | 0.360 s | −6.0% | −5.1% |
+| QuickJS | 0.773 s | 0.753 s | −2.7% | −3.6% |
+| awk | 0.456 s | 0.450 s | −1.4% | −5.0% |
+| zlib | 1.027 s | 1.042 s | +1.4% | −0.1% |
+
+The wall-time gains of Lua and SQLite are much larger than their `Ir`
+gains (under 1%). The removed instructions are mostly loads and stores
+to the frame and the frame-pointer set-up, which cost more than average
+instructions, but a single session on a shared host cannot separate that
+from noise; `Ir` is the primary measure.
+
+### own_big_bench
+
+Median of 5 runs per build, 8 jobs, 9 December 12:56–13:28, with the
+stall guard (one own `-O0` `tables.lua` sample, 123.7 s against a median
+of 60.1 s, was spoiled and run again; none was left out). The compiler is
+the gated `ec4271b` binary (the markdown header names the checkout,
+`3308de5`, whose compiler sources are the same). M24 is the run recorded
+for M24, so the sessions differ (this session's llvm `-O2` times are up
+to about 20% shorter); the comparable figure is own `-O1` divided by llvm
+`-O2` within each session.
+
+| Workload | M25 own -O1 (s) | M25 vs llvm -O0 | M25 vs llvm -O2 | M24 vs llvm -O2 |
+|---|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.257 | 0.49× | 1.35× | 1.16× |
+| lua/closures.lua | 0.172 | 0.79× | 0.91× | 1.14× |
+| lua/coroutines.lua | 0.111 | 0.82× | 1.34× | 1.38× |
+| lua/format.lua | 0.112 | 0.75× | 1.16× | 1.26× |
+| lua/gc.lua | 0.277 | 0.72× | 1.26× | 1.32× |
+| lua/math.lua | 1.208 | 0.53× | 1.34× | 1.38× |
+| lua/objects.lua | 0.263 | 0.65× | 1.47× | 1.46× |
+| lua/strings.lua | 0.068 | 0.82× | 1.01× | 1.16× |
+| lua/tables.lua | 2.690 | 0.71× | 1.74× | 1.95× |
+| sqlite/own_big_bench_sqlite.sql | 0.398 | 0.67× | 1.48× | 1.51× |
+| doom/freedoom2/demo1 | 2.137 | 0.63× | 1.21× | 1.14× |
+
+Geometric mean of own `-O1` against llvm `-O2`: **1.28×** (M24 session
+1.33×); against llvm `-O0` 0.68× (0.70×). The ratios move both ways by
+more than the `Ir` changes explain (`lua/benchmarks` 1.16× to 1.35×,
+`lua/closures` 1.14× to 0.91×), because the llvm `-O2` reference itself
+moved between the sessions; the interleaved wall times above are the
+better comparison.
+
+### Code size and compile time
+
+`.text` of the own `-O1` executables, M24 against M25:
+
+| Program | M24 | M25 | Change |
+|---|---:|---:|---:|
+| SQLite | 1,702,254 | 1,873,342 | +10.1% |
+| zlib | 72,119 | 76,870 | +6.6% |
+| QuickJS | 1,550,958 | 1,638,654 | +5.7% |
+| awk | 109,923 | 116,003 | +5.5% |
+| Lua | 252,703 | 262,335 | +3.8% |
+| DOOM | 303,902 | 310,990 | +2.3% |
+
+Almost all of the growth comes from frame-pointer omission (SQLite +8.9%
+with it alone). A frame operand addressed from `%rsp` needs a SIB byte,
+and the slots used most (callee-saved saves, call-save slots, the first
+spill slots) sit just below the old `%rbp`, which is the top of the frame
+and so the largest `%rsp` offset: in SQLite, 78,499 `%rsp`-relative
+operands, of which 37,498 need a 32-bit displacement (M24: 22,188 of
+94,324 `%rbp`-relative operands). Placing the most used slots nearest to
+`%rsp`, so they take an 8-bit displacement, is the obvious next step.
+
+Compile time, own `-O1`, one compiler process at a time, 5 interleaved
+runs, median wall: DOOM (all files) 2.987 s to 2.801 s (−6.2%, CPU 2.930
+to 2.760 s); SQLite (`sqlite3.c`) 4.754 s to 4.839 s (+1.8%, CPU 4.750 to
+4.840 s). A function that gets a `%rbp` home but whose text cannot be
+rewritten is selected twice; this did not happen often enough to show.
+Lua (luawall, 7 rounds, 8 jobs, two interleaved pairs): M24 0.416 and
+0.389 s, M25 0.397 and 0.388 s.
+
+### Stall guard
+
+`tools/own_big_bench.py` (and the session scripts that time the
+interleaved runs above) now treat a sample as spoiled by a pause of the
+whole VM when the kernel log gains a systemd `Failed with result
+'watchdog'` record while it runs (records are compared by their identity,
+not their count, so an overwritten old record cannot hide a new one),
+when a fixed calibration loop run right after it takes more than twice
+its time at the start, or when the sample takes more than twice the
+median of the same build's earlier good samples. If `dmesg` fails or
+cannot be read, the watchdog test is skipped for that sample, so a
+watchdog record can then go undetected unless the calibration or median
+test flags the sample. The median test runs only once two earlier good
+samples exist, so a slow first or second sample is not marked by it. A
+spoiled sample is run again (`--stall-retries`, default 3) and, if still
+spoiled, kept in the JSON, marked and left out of the median. The kernel
+log's `crng reseeded due to virtual machine fork` lines, which on this VM
+appear every few minutes, are recorded per sample but do not by
+themselves mark a stall: they came without slowed runs, and counting
+them would have discarded most long samples.
+
+### Gates
+
+See [STATUS.md](../STATUS.md).
+
+### Limits
+
+- `.text` grows by 2–10% (see above) until the frame layout puts the
+  hot slots near `%rsp`.
+- zlib's `longest_match` still reloads four loop invariants, and values
+  crossing calls in the interpreters still spill when the six callee-saved
+  registers are taken; live-range splitting (`split.rs`) stays disabled.
+- Locals that are not promoted (DOOM's `cmap_to_fb` colour struct,
+  QuickJS's `JSValue` temporaries) need scalar replacement of aggregates.

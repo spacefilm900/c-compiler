@@ -438,7 +438,7 @@ entry:
     );
     let mut tls = HashSet::new();
     tls.insert("t".into());
-    let a = allocate_with(&f, &tls);
+    let a = allocate_with(&f, &tls, false);
     // %b is vreg 1, live at entry's terminator.
     if let Some(home) = a.home[1] {
         assert!(
@@ -894,4 +894,56 @@ fn m21_loop_depths_find_every_latch_of_a_header() {
     }
     assert_eq!(depth[at("entry")], 0);
     assert_eq!(depth[at("done")], 0);
+}
+
+#[test]
+fn a_leaf_home_crossing_calls_is_stored_once_at_its_definition() {
+    // M25: %a..%h are defined before two calls and used four times
+    // after them; those in caller-saved homes are stored to their save
+    // slot right after their definition, and the stores before the calls
+    // go.
+    let f = func(
+        "declare void @g(i64)\ndefine i64 @f(i64 %n) {\nentry:\n  %a = add i64 %n, 1\n  %b = add i64 %n, 2\n  %c = add i64 %n, 3\n  %d = add i64 %n, 4\n  %e = add i64 %n, 5\n  %f = add i64 %n, 6\n  %g = add i64 %n, 7\n  %h = add i64 %n, 8\n  call void @g(i64 %n)\n  call void @g(i64 %n)\n  %x1 = add i64 %n, %a\n  %x2 = add i64 %x1, %b\n  %x3 = add i64 %x2, %c\n  %x4 = add i64 %x3, %d\n  %x5 = add i64 %x4, %e\n  %x6 = add i64 %x5, %f\n  %x7 = add i64 %x6, %g\n  %x8 = add i64 %x7, %h\n  %x9 = add i64 %x8, %a\n  %x10 = add i64 %x9, %b\n  %x11 = add i64 %x10, %c\n  %x12 = add i64 %x11, %d\n  %x13 = add i64 %x12, %e\n  %x14 = add i64 %x13, %f\n  %x15 = add i64 %x14, %g\n  %x16 = add i64 %x15, %h\n  %x17 = add i64 %x16, %a\n  %x18 = add i64 %x17, %b\n  %x19 = add i64 %x18, %c\n  %x20 = add i64 %x19, %d\n  %x21 = add i64 %x20, %e\n  %x22 = add i64 %x21, %f\n  %x23 = add i64 %x22, %g\n  %x24 = add i64 %x23, %h\n  %x25 = add i64 %x24, %a\n  %x26 = add i64 %x25, %b\n  %x27 = add i64 %x26, %c\n  %x28 = add i64 %x27, %d\n  %x29 = add i64 %x28, %e\n  %x30 = add i64 %x29, %f\n  %x31 = add i64 %x30, %g\n  %x32 = add i64 %x31, %h\n  ret i64 %x32\n}\n",
+    );
+    let a = allocate(&f);
+    assert_eq!(a.call_saves.len(), 2);
+    let leaf: Vec<(usize, Reg)> = (1..=8)
+        .filter_map(|i| a.home[i].map(|r| (i, r)))
+        .filter(|(_, r)| super::CALLER.contains(r))
+        .collect();
+    assert!(
+        !leaf.is_empty(),
+        "some value should have a leaf home: {:?}",
+        a.home
+    );
+    for (i, r) in &leaf {
+        assert!(
+            a.def_saves.iter().any(|(_, v)| v.0 as usize == *i),
+            "%{i} in {r:?} should be stored at its definition: {:?}",
+            a.def_saves
+        );
+        for c in 0..2 {
+            assert!(a.call_saves[c].contains(r) && a.call_stored[c].contains(r));
+        }
+    }
+    for c in 0..2 {
+        for r in &a.call_stored[c] {
+            assert!(
+                a.call_saves[c].contains(r),
+                "only saved registers are skipped"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_leaf_home_crossing_one_call_in_its_block_keeps_the_store_before_it() {
+    // M25: storing at the definition would cost as much as the store
+    // before the call, so nothing moves.
+    let f = func(
+        "declare i64 @id(i64)\n         define i64 @f(i64 %n) {\nentry:\n           %a = add i64 %n, 1\n  %b = add i64 %n, 2\n  %c = add i64 %n, 3\n           %d = add i64 %n, 4\n  %e = add i64 %n, 5\n  %f = add i64 %n, 6\n           %g = add i64 %n, 7\n  %h = add i64 %n, 8\n           %t = call i64 @id(i64 %a)\n           %s1 = add i64 %a, %b\n  %s2 = add i64 %c, %d\n  %s3 = add i64 %e, %f\n           %s4 = add i64 %g, %h\n  %s5 = add i64 %s1, %s2\n  %s6 = add i64 %s3, %s4\n           %r = add i64 %s5, %s6\n  %out = add i64 %r, %t\n  ret i64 %out\n}\n",
+    );
+    let a = allocate(&f);
+    assert!(a.def_saves.is_empty(), "{:?}", a.def_saves);
+    assert!(a.call_stored.iter().all(|c| c.is_empty()));
 }

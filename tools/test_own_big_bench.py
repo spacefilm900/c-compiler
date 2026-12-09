@@ -79,6 +79,103 @@ class SampleOk(unittest.TestCase):
         self.assertFalse(own_big_bench.sample_ok(item, {"rc": 1, "timed_out": False}))
 
 
+class Stalls(unittest.TestCase):
+    def test_kernel_log_markers(self):
+        log = (
+            "[100.0] systemd[1]: systemd-journald.service: Failed with result 'watchdog'.\n"
+            "[100.1] random: crng reseeded due to virtual machine fork\n"
+            "[100.2] CPU Watchdog Timeout (hard): clang.exe\n"
+            "[100.3] eth0: link up\n"
+        )
+        # Only the watchdog line marks a stall; a VM fork is counted
+        # separately, for information.
+        self.assertEqual(own_big_bench.count_stall_marks(log), 1)
+        self.assertEqual(own_big_bench.count_stall_marks(log, own_big_bench.FORK_MARKERS), 1)
+        self.assertEqual(own_big_bench.count_stall_marks(""), 0)
+
+    def test_reasons(self):
+        reason = own_big_bench.stall_reason
+        old = frozenset({"[1.0] x: Failed with result 'watchdog'."})
+        new = frozenset({"[9.0] y: Failed with result 'watchdog'."})
+        self.assertIsNone(reason(old, old, 0.05, 0.04, 1.0, [1.0, 1.1]))
+        self.assertIsNone(reason(None, None, None, None, 1.0, []))
+        self.assertIn("kernel log", reason(old, old | new, 0.05, 0.04, 1.0, [1.0, 1.1]))
+        # The ring buffer dropped the old record as a new one arrived: the
+        # count is the same, the record is new.
+        self.assertIn("kernel log", reason(old, new, 0.05, 0.04, 1.0, [1.0, 1.1]))
+        # Only records that went away: no new stall.
+        self.assertIsNone(reason(old, frozenset(), 0.05, 0.04, 1.0, [1.0, 1.1]))
+        self.assertIn("calibration", reason(old, old, 0.2, 0.04, 1.0, [1.0, 1.1]))
+        self.assertIn("median", reason(old, old, 0.05, 0.04, 2.5, [1.0, 1.1, 1.2]))
+        # One earlier sample is not enough to call a sample an outlier.
+        self.assertIsNone(reason(old, old, 0.05, 0.04, 2.5, [1.0]))
+        # A failed run (no wall time) is judged by the log and calibration only.
+        self.assertIsNone(reason(old, old, 0.05, 0.04, None, [1.0, 1.1]))
+
+    def test_records_tell_new_from_old(self):
+        log = "[100.0] a: Failed with result 'watchdog'.\n[100.1] random: crng reseeded due to virtual machine fork\n"
+        self.assertEqual(own_big_bench.stall_records(log),
+                         frozenset({"[100.0] a: Failed with result 'watchdog'."}))
+        self.assertEqual(len(own_big_bench.stall_records(log, own_big_bench.FORK_MARKERS)), 1)
+
+    @staticmethod
+    def _marks(*states):
+        """A `marks` callable returning (stall records, fork records) per call."""
+        it = iter(states)
+        return lambda: next(it)
+
+    def test_spoiled_runs_are_repeated(self):
+        e, w = frozenset(), frozenset({"[5.0] w: Failed with result 'watchdog'."})
+        f = frozenset({"[5.1] random: crng reseeded due to virtual machine fork"})
+        runs = iter([{"wall": 5.0, "ok": True}, {"wall": 1.05, "ok": True}])
+        res, why, thrown, forks = own_big_bench.guarded(
+            lambda: next(runs), lambda r: r["wall"], [1.0, 1.1], None,
+            marks=self._marks((e, e), (w, e), (w, e), (w, f)), ok_of=lambda r: r["ok"])
+        # The stalled run is replaced by a clean one; its result is kept
+        # with its reason, and the fork during the clean run is counted.
+        self.assertEqual((res["wall"], why, forks), (1.05, None, 1))
+        self.assertEqual([r["wall"] for _, r in thrown], [5.0])
+        self.assertIn("kernel log", thrown[0][0])
+
+    def test_retries_run_out(self):
+        e = frozenset()
+        res, why, thrown, _ = own_big_bench.guarded(
+            lambda: {"wall": 9.0}, lambda r: r["wall"], [1.0, 1.1], None, retries=2,
+            marks=lambda: (e, e))
+        self.assertEqual((res["wall"], len(thrown)), (9.0, 2))
+        self.assertIn("median", why)
+
+    def test_zero_retries_mark_only(self):
+        e = frozenset()
+        calls = []
+        def run():
+            calls.append(1)
+            return {"wall": 9.0}
+        res, why, thrown, _ = own_big_bench.guarded(
+            run, lambda r: r["wall"], [1.0, 1.1], None, retries=0, marks=lambda: (e, e))
+        self.assertEqual((len(calls), thrown), (1, []))
+        self.assertIn("median", why)
+
+    def test_a_failed_run_is_not_an_outlier(self):
+        # sample_ok false: no wall time is compared, so a slow failure is
+        # not rerun as a stall (it is reported as a failure instead).
+        e = frozenset()
+        res, why, thrown, _ = own_big_bench.guarded(
+            lambda: {"wall": 9.0}, lambda r: r["wall"], [1.0, 1.1], None,
+            marks=lambda: (e, e), ok_of=lambda r: False)
+        self.assertEqual((why, thrown), (None, []))
+
+    def test_marked_samples_leave_the_median(self):
+        result = {"workloads": [{"samples": {"own-O1": [
+            {"wall": 1.0, "cpu": 1.0, "spoiled": []},
+            {"wall": 9.0, "cpu": 9.0, "stall": "x", "spoiled": [{}, {}, {}, {}]},
+            {"wall": 1.2, "cpu": 1.2, "spoiled": [{}]},
+        ]}}]}
+        own_big_bench.fill_medians(result)
+        self.assertEqual(result["workloads"][0]["median_wall"]["own-O1"], 1.1)
+        self.assertEqual(own_big_bench.stall_counts(result), (4, 1))
+
+
 class Repeat(unittest.TestCase):
     def test_nonpositive_repeat_is_rejected_before_a_build(self):
         from unittest import mock

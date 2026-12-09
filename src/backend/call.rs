@@ -286,11 +286,16 @@ impl Gen<'_> {
     }
 
     pub(super) fn prologue(&mut self) -> Result<(), String> {
-        self.ins("pushq %rbp");
-        self.ins("movq %rsp, %rbp");
-        if self.frame.size > 0 {
-            let size = self.frame.size;
-            self.ins(&format!("subq ${size}, %rsp"));
+        if self.fpo {
+            // M25: no frame pointer ([`super::fpo::rewrite`]).
+            self.line(super::fpo::ENTER);
+        } else {
+            self.ins("pushq %rbp");
+            self.ins("movq %rsp, %rbp");
+            if self.frame.size > 0 {
+                let size = self.frame.size;
+                self.ins(&format!("subq ${size}, %rsp"));
+            }
         }
         self.save_callee_saved(None);
         let func = self.func;
@@ -685,6 +690,12 @@ impl Gen<'_> {
                 xmm: Vec::new(),
             });
         }
+        let stored = self
+            .alloc
+            .call_stored
+            .get(self.call_i)
+            .cloned()
+            .unwrap_or_default();
         self.call_i += 1;
         self.evac.clear();
         let mut gp_slots = Vec::new();
@@ -696,7 +707,11 @@ impl Gen<'_> {
                 .find(|(r, _)| *r == reg)
                 .map(|(_, at)| *at)
                 .ok_or_else(|| "internal error: a leaf home has no save slot".to_string())?;
-            self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+            // M25: the slot may already hold the value
+            // ([`super::regalloc::Alloc::def_saves`]).
+            if !stored.contains(&reg) {
+                self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+            }
             gp_slots.push((reg, at));
             for (i, _) in self.alloc.home.iter().enumerate() {
                 let v = VReg(i as u32);

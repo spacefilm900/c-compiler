@@ -274,7 +274,7 @@ fn tail_of<'a>(
         }
         let op = t.split_whitespace().next().unwrap_or("");
         if i - start == ROTATE_MAX + 1
-            || t.contains("%rsp")
+            || moves_rsp(t)
             || op.starts_with('j')
             || matches!(
                 op,
@@ -311,6 +311,19 @@ fn tail_of<'a>(
         .strip_suffix(':')
         .filter(|l| is_label(next) && labels.contains_key(*l))?;
     Some(Tail::Test(start, i, label))
+}
+
+/// Whether an instruction writes `%rsp`. A block that only addresses
+/// memory from `%rsp` (a frame without a frame pointer, M25) can be
+/// copied: `%rsp` is the same at every block boundary.
+fn moves_rsp(t: &str) -> bool {
+    let op = t.split_whitespace().next().unwrap_or("");
+    op.starts_with("push")
+        || op.starts_with("pop")
+        || t.ends_with("%rsp")
+        || t.ends_with("%esp")
+        || t.ends_with("%sp")
+        || t.ends_with("%spl")
 }
 
 fn is_label(line: &str) -> bool {
@@ -418,6 +431,31 @@ fn rotate(lines: Vec<String>) -> Vec<String> {
                         .collect();
                     body.push(format!("\tjmp {}", resolve(next)));
                     copy = Some(body);
+                } else if conds.len() == 1 && labels.get(to).is_some_and(|&at| at < i) {
+                    // M25: a loop's back edge to its test, where neither
+                    // way out of the test is the block after the jump:
+                    // copy the test with its condition inverted, so the
+                    // loop branches back to the body and only leaving it
+                    // runs the `jmp`.
+                    let mut body = Vec::new();
+                    for b in &lines[*start..*end] {
+                        match jcc(b) {
+                            Some((cc, l)) => match invert(cc) {
+                                Some(inv) => {
+                                    body.push(format!("\tj{inv} {}", resolve(next)));
+                                    body.push(format!("\tjmp {}", resolve(l)));
+                                }
+                                None => {
+                                    body.clear();
+                                    break;
+                                }
+                            },
+                            None => body.push(b.clone()),
+                        }
+                    }
+                    if !body.is_empty() {
+                        copy = Some(body);
+                    }
                 }
             }
             match copy {
@@ -615,9 +653,13 @@ fn split(line: &str) -> Option<(&str, Vec<String>)> {
     Some((m, rest.split(", ").map(|s| s.trim().to_string()).collect()))
 }
 
-/// `N(%rbp)`.
+/// `N(%rbp)` or `N(%rsp)`.
 fn is_slot(op: &str) -> bool {
-    op.strip_suffix("(%rbp)").is_some_and(|n| {
+    // M25: a function without a frame pointer has its slots at `N(%rsp)`.
+    let n = op
+        .strip_suffix("(%rbp)")
+        .or_else(|| op.strip_suffix("(%rsp)"));
+    n.is_some_and(|n| {
         !n.is_empty()
             && n.trim_start_matches('-')
                 .bytes()
@@ -768,9 +810,16 @@ mod tests {
             run(src),
             ".LBB0_1:\n\tcmpl %esi, %ebx\n\tjge .LBB0_3\n.LBB0_2:\n\taddl $1, %ebx\n\tcmpl %esi, %ebx\n\tjl .LBB0_2\n.LBB0_3:\n\tret\n"
         );
-        // Without a gain (the copy would end in a `jmp` as well), nothing
-        // is copied.
+        // M25: when neither way out of the test follows the latch, the
+        // copy branches back with the inverted condition and only the
+        // loop's exit runs a `jmp`.
         let src = ".LBB0_1:\n\tcmpl %esi, %ebx\n\tjge .LBB0_3\n.LBB0_2:\n\taddl $1, %ebx\n\tjmp .LBB0_1\n.LBB0_5:\n\tret\n.LBB0_3:\n\tret\n";
+        assert_eq!(
+            run(src),
+            ".LBB0_1:\n\tcmpl %esi, %ebx\n\tjge .LBB0_3\n.LBB0_2:\n\taddl $1, %ebx\n\tcmpl %esi, %ebx\n\tjl .LBB0_2\n\tjmp .LBB0_3\n.LBB0_5:\n\tret\n.LBB0_3:\n\tret\n"
+        );
+        // A forward jump to a test is not copied without a gain.
+        let src = "\tjmp .LBB0_1\n.LBB0_5:\n\tret\n.LBB0_1:\n\tcmpl %esi, %ebx\n\tjge .LBB0_3\n.LBB0_2:\n\taddl $1, %ebx\n\tret\n.LBB0_3:\n\tret\n";
         assert_eq!(run(src), src);
     }
 

@@ -49,6 +49,17 @@ pub fn hints(func: &Function) -> Vec<Vec<Reg>> {
                     push(v, phys);
                 }
             }
+            // M25: a variable shift count is read from %cl (Intel SDM
+            // vol. 2, SAL/SAR/SHL/SHR), so a count living in %rcx needs
+            // neither a move nor an eviction around the shift.
+            if let Op::Bin {
+                op: BinOp::Shl | BinOp::LShr | BinOp::AShr,
+                b: Val::Reg(v),
+                ..
+            } = &inst.op
+            {
+                push(*v, Reg::Cx);
+            }
         }
     }
     out
