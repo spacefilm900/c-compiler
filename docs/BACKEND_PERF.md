@@ -2157,7 +2157,7 @@ intervals are disjoint share a slot
 [docs/BACKEND_PROFILE_M26.md](BACKEND_PROFILE_M26.md)). `-O0` assembly is
 byte-identical to M25 (`c5e3723`). The gated compiler is built from
 `c2d4c1d`, the last commit that changes `src/` (the second review round;
-first; the benchmarks of wall time and `own_big_bench` below were run on
+the benchmarks of wall time and `own_big_bench` below were run on
 the `465c62d` binary, and `c2d4c1d` changes `.text` by at most 64 bytes).
 Later commits change documents only. Clang 19.1.7, 8 CPUs, 9 December 2026 (Europe/London).
 
