@@ -387,6 +387,7 @@ fn function_body_with(
                 &layout,
                 &info.thread_locals,
                 info.regalloc.then_some(&alloc),
+                no_fp && alloc.used.contains(&Reg::Bp),
             )
         })?,
         alloc,
