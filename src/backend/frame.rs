@@ -28,6 +28,11 @@
 //! used), each callee-saved register in use gets a slot the prologue
 //! saves it to, and each caller-saved home live across a call gets a
 //! slot used around those calls.
+//!
+//! M26 (`-O1` only): spilled values whose live intervals are disjoint
+//! share a slot, and the areas are then laid out again by estimated
+//! access weight, the most used nearest the register that addresses the
+//! frame ([`super::slot_order`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -151,14 +156,12 @@ pub fn plan(
         _ => 8,
     };
     // M26: spilled values with disjoint live intervals share a slot.
-    // TEMPORARY knob HCC_M26_COLOUR (removed before the PR).
     let colours = match alloc {
-        Some(a) if std::env::var("HCC_M26_COLOUR").is_ok() => {
-            super::slot_order::colour(func, a, |r| {
-                !local[r.0 as usize] && value_size(&func.vreg_types[r.0 as usize]) == 8
-                    && !is_aggregate(&func.vreg_types[r.0 as usize])
-            })
-        }
+        Some(a) => super::slot_order::colour(func, a, |r| {
+            !local[r.0 as usize]
+                && value_size(&func.vreg_types[r.0 as usize]) == 8
+                && !is_aggregate(&func.vreg_types[r.0 as usize])
+        }),
         _ => Vec::new(),
     };
     let colour_of = |reg: VReg| colours.get(reg.0 as usize).copied().flatten();
@@ -228,8 +231,15 @@ pub fn plan(
     if weights.is_some() {
         for block in &func.blocks {
             for inst in &block.insts {
-                if let (Op::PtrOff { base: Val::Reg(r), .. } | Op::PtrIndex { base: Val::Reg(r), .. }, Some(d)) =
-                    (&inst.op, inst.def)
+                if let (
+                    Op::PtrOff {
+                        base: Val::Reg(r), ..
+                    }
+                    | Op::PtrIndex {
+                        base: Val::Reg(r), ..
+                    },
+                    Some(d),
+                ) = (&inst.op, inst.def)
                 {
                     *derived.entry(*r).or_default() += wv(d);
                 }

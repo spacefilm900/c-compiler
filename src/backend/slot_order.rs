@@ -70,13 +70,13 @@ impl Weights {
         } else {
             block_freqs(func, &loop_depths(func))
         };
-        // TEMPORARY M26 knob (removed before the PR).
-        let mode = std::env::var("HCC_M26_W").unwrap_or_default();
-        let f = |x: u64| match mode.as_str() {
-            "static" => 1,
-            "mix" => x.saturating_add(ENTRY_FREQ),
-            _ => x,
-        };
+        // Each access counts at its block's frequency plus that of the
+        // entry block: hot accesses come first, and an access in cold
+        // code still counts at least as one execution per call, so that
+        // code that runs rarely (where the estimate divides the entry's
+        // frequency among many branches) is not laid out as if it never
+        // ran; it is where most of the code size is.
+        let f = |x: u64| x.saturating_add(ENTRY_FREQ);
         let w = |b: usize| f(freq.get(b).copied().unwrap_or(1));
         let n = func.vreg_types.len();
         let mut value = vec![0u64; n];
@@ -340,7 +340,9 @@ impl Remap {
         let i = self.ranges.partition_point(|r| r.0 <= at);
         match i.checked_sub(1).map(|i| self.ranges[i]) {
             Some((lo, hi, d)) if at >= lo && at < hi => Ok(at + d),
-            _ => Err(format!("internal error: frame offset {at} is in no frame object")),
+            _ => Err(format!(
+                "internal error: frame offset {at} is in no frame object"
+            )),
         }
     }
 }
@@ -362,7 +364,11 @@ mod tests {
     fn the_densest_objects_go_next_to_the_stack_pointer() {
         // Fixed layout: a cold save at -8, a 4 KiB array at -4104, a hot
         // spill slot at -4112.
-        let objs = [obj(8, 8, 8, 2), obj(4104, 4096, 8, 50), obj(4112, 8, 8, 1000)];
+        let objs = [
+            obj(8, 8, 8, 2),
+            obj(4104, 4096, 8, 50),
+            obj(4112, 8, 8, 1000),
+        ];
         let (end, size) = place(&objs, true);
         assert_eq!(size, 4112);
         // The hot slot is at the bottom (0(%rsp)), then the cold save,
