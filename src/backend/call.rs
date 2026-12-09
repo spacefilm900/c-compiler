@@ -690,6 +690,12 @@ impl Gen<'_> {
                 xmm: Vec::new(),
             });
         }
+        let stored = self
+            .alloc
+            .call_stored
+            .get(self.call_i)
+            .cloned()
+            .unwrap_or_default();
         self.call_i += 1;
         self.evac.clear();
         let mut gp_slots = Vec::new();
@@ -701,7 +707,11 @@ impl Gen<'_> {
                 .find(|(r, _)| *r == reg)
                 .map(|(_, at)| *at)
                 .ok_or_else(|| "internal error: a leaf home has no save slot".to_string())?;
-            self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+            // M25: the slot may already hold the value
+            // ([`super::regalloc::Alloc::def_saves`]).
+            if !stored.contains(&reg) {
+                self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+            }
             gp_slots.push((reg, at));
             for (i, _) in self.alloc.home.iter().enumerate() {
                 let v = VReg(i as u32);

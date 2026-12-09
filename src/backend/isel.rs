@@ -310,6 +310,8 @@ pub(super) struct Gen<'a> {
     pub(super) volatile_open: bool,
     /// M25: this function has no frame pointer ([`super::fpo`]).
     pub(super) fpo: bool,
+    /// M25: how many of [`Alloc::def_saves`] have been emitted.
+    pub(super) def_saves_done: usize,
 }
 
 /// A volatile memory access, which the peephole pass must not fold.
@@ -411,6 +413,7 @@ fn function_body_with(
         skip_next: false,
         volatile_open: false,
         fpo: false,
+        def_saves_done: 0,
     };
     // The frame pointer goes only when `%rbp` really holds a value.
     gen.fpo = no_fp && gen.alloc.used.contains(&Reg::Bp);
@@ -456,6 +459,7 @@ fn function_body_with(
                 gen.copy_slot(ty, from, gen.slot(def)?)?;
             }
         }
+        gen.store_defs(tops[b])?;
         for (i, inst) in block.insts.iter().enumerate() {
             if !matches!(inst.op, Op::Phi { .. }) {
                 gen.close_volatile();
@@ -465,6 +469,7 @@ fn function_body_with(
                 if gen.skip_next {
                     // Emitted with the instruction before it (M14).
                     gen.skip_next = false;
+                    gen.store_defs(pos)?;
                     pos += 1;
                     continue;
                 }
@@ -484,6 +489,7 @@ fn function_body_with(
                 // M14: a register-aware pattern touches only the result's
                 // location, %r10 and %r11, so nothing is evicted.
                 if evict && gen.try_direct(inst)? {
+                    gen.store_defs(pos)?;
                     pos += 1;
                     continue;
                 }
@@ -496,6 +502,7 @@ fn function_body_with(
                     let (labels, call_i, evac) = (gen.labels, gen.call_i, gen.evac.clone());
                     gen.inst(inst)?;
                     if !super::direct::uses_scratch(&gen.out[mark..]) {
+                        gen.store_defs(pos)?;
                         pos += 1;
                         continue;
                     }
@@ -512,6 +519,7 @@ fn function_body_with(
                 if evict {
                     gen.restore_temps(false)?;
                 }
+                gen.store_defs(pos)?;
                 pos += 1;
             }
         }
@@ -524,6 +532,9 @@ fn function_body_with(
         debug_assert_eq!(pos, bottoms[b]);
         gen.pos = bottoms[b];
         gen.term(BlockId(b as u32), &block.term)?;
+    }
+    if gen.def_saves_done != gen.alloc.def_saves.len() {
+        return Err("internal error: a call-save store at a definition was not placed".into());
     }
     if gen.fpo {
         gen.out = super::fpo::rewrite(&gen.out, gen.frame.size)?;
@@ -1526,6 +1537,32 @@ impl Gen<'_> {
             Op::ICmp { pred, ty, a, b } => (*pred, ty.clone(), a.clone(), b.clone()),
             _ => unreachable!("icmp_feeds_condbr"),
         }
+    }
+
+    /// M25: store the values defined at `pos` that keep their save slot
+    /// valid for the ABI calls they cross
+    /// ([`super::regalloc::Alloc::def_saves`]).
+    fn store_defs(&mut self, pos: u32) -> Result<(), String> {
+        let saves = &self.alloc.def_saves;
+        let from = saves.partition_point(|&(p, _)| p < pos);
+        let to = saves.partition_point(|&(p, _)| p <= pos);
+        self.def_saves_done += to - from;
+        for i in from..to {
+            let v = self.alloc.def_saves[i].1;
+            let reg = self
+                .alloc
+                .home(v)
+                .ok_or_else(|| "internal error: a stored value has no home".to_string())?;
+            let at = self
+                .frame
+                .leaf_saved
+                .iter()
+                .find(|(r, _)| *r == reg)
+                .map(|(_, at)| *at)
+                .ok_or_else(|| "internal error: a leaf home has no save slot".to_string())?;
+            self.ins(&format!("movq {}, {at}(%rbp)", reg.name(8)));
+        }
+        Ok(())
     }
 
     fn term(&mut self, here: BlockId, term: &Term) -> Result<(), String> {

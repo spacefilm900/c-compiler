@@ -229,6 +229,9 @@ pub struct Costs {
     /// the first `i` of them.
     calls: Vec<u32>,
     prefix: Vec<u64>,
+    /// M25: estimated frequency of the block that defines each value
+    /// (the entry block's for parameters).
+    pub def_freq: Vec<u64>,
 }
 
 impl Costs {
@@ -260,10 +263,14 @@ pub fn costs(func: &Function) -> Costs {
     let spill = spill_costs_with(func, &freq);
     let (tops, _) = super::liveness::number_positions(func);
     let mut calls: Vec<(u32, u64)> = Vec::new();
+    let mut def_freq = vec![ENTRY_FREQ; func.vreg_types.len()];
     for (b, block) in func.blocks.iter().enumerate() {
         let w = freq[b];
         let mut pos = tops[b];
         for inst in &block.insts {
+            if let Some(slot) = inst.def.and_then(|d| def_freq.get_mut(d.0 as usize)) {
+                *slot = w;
+            }
             if matches!(inst.op, Op::Phi { .. }) {
                 continue;
             }
@@ -284,6 +291,7 @@ pub fn costs(func: &Function) -> Costs {
         spill,
         calls: calls.into_iter().map(|(p, _)| p).collect(),
         prefix,
+        def_freq,
     }
 }
 
