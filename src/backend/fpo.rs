@@ -105,6 +105,9 @@ pub fn eligible(func: &Function) -> bool {
 pub fn rewrite(text: &str, size: u64) -> Result<String, String> {
     let size = i64::try_from(size).map_err(|_| "frame too large")?;
     let whole = size + 8;
+    if i32::try_from(whole).is_err() {
+        return Err("frame too large".into());
+    }
     let mut adjust: i64 = 0;
     let mut out = String::with_capacity(text.len() + text.len() / 8);
     for line in text.lines() {
@@ -145,7 +148,14 @@ pub fn rewrite(text: &str, size: u64) -> Result<String, String> {
                     .map_err(|_| format!("a frame operand in `{t}`"))?
             };
             s.push_str(&head[..start]);
-            s.push_str(&format!("{}(%rsp", n + size + adjust));
+            // A displacement must fit a signed 32 bits; the framed
+            // fallback can still address the same place from `%rbp`.
+            let off = n
+                .checked_add(size)
+                .and_then(|x| x.checked_add(adjust))
+                .filter(|x| i32::try_from(*x).is_ok())
+                .ok_or_else(|| format!("the frame operand in `{t}` is out of range"))?;
+            s.push_str(&format!("{off}(%rsp"));
             rest = &rest[at + "(%rbp".len()..];
         }
         s.push_str(rest);
@@ -218,6 +228,14 @@ mod tests {
             out,
             "\tsubq $40, %rsp\n\tmovq %rbp, 24(%rsp)\n\tmovl 20(%rsp), %ebp\n.LBB0_1:\n\tsubq $16, %rsp\n\tmovq 32(%rsp,%rcx,8), %rax\n\tmovq %rax, 8(%rsp)\n\tcall f@PLT\n\taddq $16, %rsp\n\tmovzbl %bpl, %eax\n\tleaq 48(%rsp), %rax\n\tmovq 24(%rsp), %rbp\n\taddq $40, %rsp\n\tret\n"
         );
+    }
+
+    #[test]
+    fn displacements_out_of_range_are_refused() {
+        // `16(%rbp)` (the first stack argument) in a frame near the limit
+        // would need `2147483648(%rsp)`.
+        assert!(rewrite("\tmovq 16(%rbp), %rax\n", 2_147_483_632).is_err());
+        assert!(rewrite("\tmovq 16(%rbp), %rax\n", 2_147_483_631 - 16).is_ok());
     }
 
     #[test]

@@ -162,26 +162,28 @@ FORK_MARKERS = ("crng reseeded due to virtual machine fork",)
 STALL_FACTOR = 2.0
 
 
+def stall_records(log: str, markers: tuple[str, ...] = STALL_MARKERS) -> frozenset[str]:
+    """The lines of a kernel log that mark the end of a VM stall (or, with
+    `markers=FORK_MARKERS`, a VM fork). Each line carries its timestamp,
+    so a new record is told apart from an old one even when the ring
+    buffer has dropped old records and the count stays the same."""
+    return frozenset(line for line in log.splitlines() if any(m in line for m in markers))
+
+
 def count_stall_marks(log: str, markers: tuple[str, ...] = STALL_MARKERS) -> int:
-    """How many lines of a kernel log mark the end of a VM stall (or, with
-    `markers=FORK_MARKERS`, a VM fork)."""
-    return sum(1 for line in log.splitlines() if any(m in line for m in markers))
+    """How many lines of a kernel log [`stall_records`] finds."""
+    return len(stall_records(log, markers))
 
 
-def kernel_marks() -> tuple[int | None, int | None]:
-    """Stall and fork markers in the kernel log now (None if unreadable)."""
+def kernel_marks() -> tuple[frozenset[str] | None, frozenset[str] | None]:
+    """Stall and fork records in the kernel log now (None if unreadable)."""
     try:
         proc = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None, None
     if proc.returncode != 0:
         return None, None
-    return count_stall_marks(proc.stdout), count_stall_marks(proc.stdout, FORK_MARKERS)
-
-
-def stall_marks() -> int | None:
-    """The stall markers in the kernel log now, or None if it cannot be read."""
-    return kernel_marks()[0]
+    return stall_records(proc.stdout), stall_records(proc.stdout, FORK_MARKERS)
 
 
 def calibrate() -> float:
@@ -198,15 +200,17 @@ def calibration_base(runs: int = 5) -> float:
     return statistics.median(calibrate() for _ in range(runs))
 
 
-def stall_reason(marks_before: int | None, marks_after: int | None,
+def stall_reason(marks_before: frozenset[str] | None, marks_after: frozenset[str] | None,
                  cal: float | None, cal_base: float | None,
                  wall: float | None, earlier: list[float]) -> str | None:
     """Why a sample looks spoiled by a VM stall, or None if it does not.
 
-    `earlier` holds the wall times of the same build's earlier good
-    samples of the workload; the outlier test needs at least two.
+    `marks_before` and `marks_after` are the stall records of
+    [`kernel_marks`] around the sample; `earlier` holds the wall times of
+    the same build's earlier good samples of the workload; the outlier
+    test needs at least two.
     """
-    if marks_before is not None and marks_after is not None and marks_after > marks_before:
+    if marks_before is not None and marks_after is not None and marks_after - marks_before:
         return "kernel log marks a VM stall"
     if cal is not None and cal_base and cal > STALL_FACTOR * cal_base:
         return f"calibration {cal:.3f}s vs {cal_base:.3f}s at start"
@@ -217,23 +221,31 @@ def stall_reason(marks_before: int | None, marks_after: int | None,
 
 
 def guarded(sample, wall_of, earlier: list[float], cal_base: float | None,
-            retries: int = 3, marks=stall_marks):
+            retries: int = 3, marks=kernel_marks, ok_of=lambda res: True):
     """Run `sample()` until it is not spoiled by a VM stall (M25).
 
-    For scripts that time things one at a time (the notes' wallcmp and
-    luawall). `wall_of` reads the wall time from the sample's result.
+    Used by the benchmark runner here and by the scripts that time things
+    one at a time (the notes' wallcmp, luawall and ctime). `wall_of` reads
+    the wall time from a result; `ok_of` says whether the run succeeded
+    (a failed run is judged by the kernel log and the calibration loop
+    only). `marks()` returns the stall and fork records of the kernel log.
     Returns the last result, the reason it is still spoiled (None if it is
-    not), and the reasons for the runs thrown away.
+    not), the `(reason, result)` of each run thrown away, and the number
+    of VM forks logged during the last run (for information only).
     """
-    thrown: list[str] = []
+    thrown: list[tuple[str, object]] = []
     while True:
-        before = marks()
+        before, forks_before = marks()
         res = sample()
+        after, forks_after = marks()
         cal = calibrate() if cal_base else None
-        why = stall_reason(before, marks(), cal, cal_base, wall_of(res), earlier)
+        wall = wall_of(res) if ok_of(res) else None
+        why = stall_reason(before, after, cal, cal_base, wall, earlier)
+        forks = (len(forks_after - forks_before)
+                 if forks_before is not None and forks_after is not None else 0)
         if why is None or len(thrown) >= retries:
-            return res, why, thrown
-        thrown.append(why)
+            return res, why, thrown, forks
+        thrown.append((why, res))
 
 
 def compile_one(kind: str, opt: str, src: Path, obj: Path, std: str,
@@ -684,22 +696,17 @@ def main() -> int:
                 scratch = work / "run" / label / item["name"].replace("/", "_")
                 earlier = [s["wall"] for s in row["samples"][label]
                            if s.get("wall") is not None and not s.get("stall")]
-                spoiled = []
-                forks = 0
-                for attempt in range(args.stall_retries + 1):
-                    marks_before, forks_before = kernel_marks()
-                    res = run_workload(item, exe, scratch, args.timeout)
-                    ok = sample_ok(item, res)
-                    marks_after, forks_after = kernel_marks()
-                    if forks_before is not None and forks_after is not None:
-                        forks = forks_after - forks_before
-                    reason = stall_reason(marks_before, marks_after, calibrate(), cal_base,
-                                          res["wall"] if ok else None, earlier)
-                    if reason is None:
-                        break
-                    print(f"  {label}: wall {res['wall']:.3f}s spoiled ({reason})"
-                          + ("; again" if attempt < args.stall_retries else "; kept, marked"), flush=True)
-                    spoiled.append({"wall": res["wall"], "cpu": res["cpu"], "rc": res["rc"], "reason": reason})
+                res, reason, thrown, forks = guarded(
+                    lambda: run_workload(item, exe, scratch, args.timeout),
+                    lambda r: r["wall"], earlier, cal_base, args.stall_retries,
+                    ok_of=lambda r: sample_ok(item, r))
+                ok = sample_ok(item, res)
+                attempts = thrown + ([(reason, res)] if reason else [])
+                spoiled = [{"wall": r["wall"], "cpu": r["cpu"], "rc": r["rc"], "reason": why}
+                           for why, r in attempts]
+                for n, (why, r) in enumerate(attempts):
+                    print(f"  {label}: wall {r['wall']:.3f}s spoiled ({why})"
+                          + ("; again" if n < len(thrown) else "; kept, marked"), flush=True)
                 row["samples"][label].append({
                     "wall": res["wall"] if ok else None,
                     "cpu": res["cpu"] if ok else None,
