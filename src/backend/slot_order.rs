@@ -50,6 +50,9 @@ pub struct Weights {
     /// Save and restore of each caller-saved home around the calls it
     /// crosses.
     pub leaf: Vec<(Reg, u64)>,
+    /// Save and restores of each callee-saved register: once where it is
+    /// saved, once at each return that restores it.
+    pub saved: Vec<(Reg, u64)>,
     pub xmm: Vec<(Xmm, u64)>,
     /// Uses of each thread-local symbol.
     pub tls: HashMap<String, u64>,
@@ -67,7 +70,14 @@ impl Weights {
         } else {
             block_freqs(func, &loop_depths(func))
         };
-        let w = |b: usize| freq.get(b).copied().unwrap_or(1);
+        // TEMPORARY M26 knob (removed before the PR).
+        let mode = std::env::var("HCC_M26_W").unwrap_or_default();
+        let f = |x: u64| match mode.as_str() {
+            "static" => 1,
+            "mix" => x.saturating_add(ENTRY_FREQ),
+            _ => x,
+        };
+        let w = |b: usize| f(freq.get(b).copied().unwrap_or(1));
         let n = func.vreg_types.len();
         let mut value = vec![0u64; n];
         let add = |value: &mut Vec<u64>, v: &Val, x: u64| {
@@ -78,7 +88,7 @@ impl Weights {
             }
         };
         for p in &func.params {
-            add(&mut value, &Val::Reg(p.reg), ENTRY_FREQ);
+            add(&mut value, &Val::Reg(p.reg), f(ENTRY_FREQ));
         }
         let mut leaf: Vec<(Reg, u64)> = Vec::new();
         let mut xmm: Vec<(Xmm, u64)> = Vec::new();
@@ -126,14 +136,37 @@ impl Weights {
                 add(&mut value, v, x);
             }
         }
+        let returns: Vec<usize> = (0..nb)
+            .filter(|&b| matches!(func.blocks[b].term, Term::Ret(_)))
+            .collect();
+        let saved = a
+            .used
+            .iter()
+            .map(|&r| {
+                let x = match a.wrap.iter().find(|wr| wr.reg == r) {
+                    Some(wr) => (0..nb)
+                        .filter(|&b| wr.restore.get(b).copied().unwrap_or(false))
+                        .fold(w(wr.save), |acc, b| acc.saturating_add(w(b))),
+                    None => returns
+                        .iter()
+                        .fold(f(ENTRY_FREQ), |acc, &b| acc.saturating_add(w(b))),
+                };
+                (r, x)
+            })
+            .collect();
         Weights {
             value,
             leaf,
+            saved,
             xmm,
             tls,
             float,
-            once: ENTRY_FREQ,
+            once: f(ENTRY_FREQ),
         }
+    }
+
+    pub fn saved_of(&self, reg: Reg) -> u64 {
+        self.saved.iter().find(|e| e.0 == reg).map_or(0, |e| e.1)
     }
 
     pub fn leaf_of(&self, reg: Reg) -> u64 {
@@ -147,6 +180,70 @@ impl Weights {
     pub fn of(&self, reg: VReg) -> u64 {
         self.value.get(reg.0 as usize).copied().unwrap_or(0)
     }
+}
+
+/// Colour the frame slots of spilled values (M26): values whose live
+/// intervals are disjoint can share one 8-byte slot, so the frame gets
+/// smaller and more of it is near the addressing register. This is the
+/// interval-graph colouring of linear scan (Poletto and Sarkar, "Linear
+/// Scan Register Allocation", TOPLAS 21(5), 1999) applied to memory:
+/// visiting the values by the start of their intervals, each takes a slot
+/// whose last value ended at least two positions earlier (so that no
+/// instruction, nor a pair emitted together, reads the old value and
+/// writes the new one), or a new slot.
+///
+/// Only plain 8-byte values with a linear-scan interval, no home, no
+/// hole, not a `phi`, not in an M16 slot-sharing class and not
+/// block-local take part; every other value keeps its own slot.
+pub fn colour(func: &Function, a: &Alloc, eligible: impl Fn(VReg) -> bool) -> Vec<Option<u32>> {
+    let n = func.vreg_types.len();
+    let mut colour = vec![None; n];
+    let mut phi = vec![false; n];
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let (Op::Phi { .. }, Some(d)) = (&inst.op, inst.def) {
+                phi[d.0 as usize] = true;
+            }
+        }
+    }
+    let holed: std::collections::HashSet<VReg> = a.holes.iter().map(|h| h.reg).collect();
+    let mut ivs: Vec<(u32, u32, VReg)> = a
+        .intervals
+        .iter()
+        .filter(|iv| {
+            let r = iv.reg;
+            (r.0 as usize) < n
+                && !phi[r.0 as usize]
+                && a.home(r).is_none()
+                && a.xmm_home(r).is_none()
+                && !holed.contains(&r)
+                && a.slot_class(r).is_none()
+                && !a.is_direct_phi(r)
+                && eligible(r)
+        })
+        .map(|iv| (iv.start, iv.end, iv.reg))
+        .collect();
+    ivs.sort();
+    // (end of the last value, colour), the slots in use.
+    let mut free: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>> =
+        std::collections::BinaryHeap::new();
+    let mut next = 0u32;
+    for (start, end, r) in ivs {
+        let c = match free.peek() {
+            Some(std::cmp::Reverse((e, c))) if e.saturating_add(2) <= start => {
+                let c = *c;
+                free.pop();
+                c
+            }
+            _ => {
+                next += 1;
+                next - 1
+            }
+        };
+        colour[r.0 as usize] = Some(c);
+        free.push(std::cmp::Reverse((end, c)));
+    }
+    colour
 }
 
 fn bump<R: PartialEq>(list: &mut Vec<(R, u64)>, r: R, x: u64) {
@@ -168,27 +265,54 @@ pub fn place(objs: &[Obj], from_sp: bool) -> (Vec<u64>, u64) {
         let r = b.weight as u128 * a.size.max(1) as u128;
         r.cmp(&l).then(i.cmp(&j))
     });
-    let mut end = vec![0u64; objs.len()];
+    // Each object takes the bytes [lo, hi) counted from the addressing
+    // register (upwards from `%rsp`, downwards from `%rbp`). The aligned
+    // end is `lo` from `%rsp` (the address is `%rsp + lo`) and `hi` from
+    // `%rbp` (the address is `%rbp - hi`). An alignment gap stays free
+    // for a later, smaller object (first fit).
+    let place_in = |lo: u64, size: u64, align: u64| -> (u64, u64) {
+        let align = align.max(1);
+        if from_sp {
+            let at = align_up(lo, align);
+            (at, at + size)
+        } else {
+            let hi = align_up(lo + size, align);
+            (hi - size, hi)
+        }
+    };
+    let mut span = vec![(0u64, 0u64); objs.len()];
+    let mut holes: Vec<(u64, u64)> = Vec::new();
     let mut used = 0u64;
-    if from_sp {
-        let mut start = vec![0u64; objs.len()];
-        for &i in &order {
-            let at = align_up(used, objs[i].align.max(1));
-            start[i] = at;
-            used = at + objs[i].size;
+    for &i in &order {
+        let (size, align) = (objs[i].size, objs[i].align);
+        let fit = holes.iter().enumerate().find_map(|(k, &(hlo, hhi))| {
+            let (lo, hi) = place_in(hlo, size, align);
+            (hi <= hhi).then_some((k, lo, hi))
+        });
+        if let Some((k, lo, hi)) = fit {
+            let (hlo, hhi) = holes.remove(k);
+            if hi < hhi {
+                holes.insert(k, (hi, hhi));
+            }
+            if hlo < lo {
+                holes.insert(k, (hlo, lo));
+            }
+            span[i] = (lo, hi);
+            continue;
         }
-        let size = align_up(used, 16);
-        for i in 0..objs.len() {
-            end[i] = size - start[i];
+        let (lo, hi) = place_in(used, size, align);
+        if used < lo {
+            holes.push((used, lo));
         }
-        (end, size)
-    } else {
-        for &i in &order {
-            used = align_up(used + objs[i].size, objs[i].align.max(1));
-            end[i] = used;
-        }
-        (end, align_up(used, 16))
+        span[i] = (lo, hi);
+        used = hi;
     }
+    let size = align_up(used, 16);
+    let end = span
+        .iter()
+        .map(|&(lo, hi)| if from_sp { size - lo } else { hi })
+        .collect();
+    (end, size)
 }
 
 /// Maps offsets of the fixed layout to the new layout.
@@ -254,9 +378,9 @@ mod tests {
         let objs = [obj(8, 8, 8, 1), obj(32, 16, 16, 100), obj(40, 8, 8, 1000)];
         let (end, size) = place(&objs, true);
         // 8-byte hot slot at 0, the 16-byte one at 16 (aligned), the
-        // last at 32; the frame is 48 bytes.
-        assert_eq!(size, 48);
-        assert_eq!(end, vec![48 - 32, 48 - 16, 48]);
+        // cold one in the gap at 8; the frame is 32 bytes.
+        assert_eq!(size, 32);
+        assert_eq!(end, vec![32 - 8, 32 - 16, 32]);
         for (o, e) in objs.iter().zip(&end) {
             assert_eq!((size - e) % o.align, 0);
         }
@@ -264,6 +388,56 @@ mod tests {
         for (o, e) in objs.iter().zip(&end) {
             assert_eq!(e % o.align, 0);
         }
+    }
+
+    #[test]
+    fn alignment_gaps_are_filled() {
+        // Hot 8-byte slot, then a 16-byte one (a gap of 8 after the
+        // first), then a cold 8-byte slot, which takes the gap.
+        let objs = [obj(8, 8, 8, 1000), obj(32, 16, 16, 1000), obj(40, 8, 8, 1)];
+        let (end, size) = place(&objs, true);
+        assert_eq!(size, 32);
+        assert_eq!(end, vec![32, 16, 24]);
+        let (end, size) = place(&objs, false);
+        assert_eq!(size, 32);
+        assert_eq!(end, vec![8, 32, 16]);
+    }
+
+    #[test]
+    fn spilled_values_with_disjoint_intervals_share_a_slot() {
+        use super::super::reader::read_module;
+        use super::super::regalloc::liveness::Interval;
+        let text = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n\
+                    target triple = \"x86_64-pc-linux-gnu\"\n\
+                    define i64 @f(i64 %a) {\nentry:\n  %b = add i64 %a, 1\n  %c = add i64 %b, 2\n  \
+                    %d = add i64 %c, 3\n  ret i64 %d\n}\n";
+        let m = read_module(text).unwrap();
+        let func = m.funcs.into_iter().find(|f| !f.is_declaration()).unwrap();
+        let n = func.vreg_types.len();
+        let iv = |r: u32, start: u32, end: u32| Interval {
+            reg: VReg(r),
+            start,
+            end,
+        };
+        let mut a = Alloc {
+            home: vec![None; n],
+            xmm_home: vec![None; n],
+            intervals: vec![iv(0, 0, 3), iv(1, 5, 9), iv(2, 2, 6), iv(3, 4, 4)],
+            ..Alloc::default()
+        };
+        let c = colour(&func, &a, |_| true);
+        // [0,3] and [5,9] share (two positions apart); [2,6] and [4,4]
+        // overlap one of them or follow too closely.
+        assert_eq!(c[0], c[1]);
+        assert!(c[0].is_some());
+        assert_ne!(c[2], c[0]);
+        assert_ne!(c[3], c[0]);
+        assert_ne!(c[2], c[3]);
+        // A value with a home, or not eligible, keeps a slot of its own.
+        a.home[1] = Some(Reg::Bx);
+        let c = colour(&func, &a, |r| r != VReg(3));
+        assert_eq!(c[1], None);
+        assert_eq!(c[3], None);
     }
 
     #[test]

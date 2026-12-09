@@ -150,6 +150,20 @@ pub fn plan(
         Ty::Int(256) => 32,
         _ => 8,
     };
+    // M26: spilled values with disjoint live intervals share a slot.
+    // TEMPORARY knob HCC_M26_COLOUR (removed before the PR).
+    let colours = match alloc {
+        Some(a) if std::env::var("HCC_M26_COLOUR").is_ok() => {
+            super::slot_order::colour(func, a, |r| {
+                !local[r.0 as usize] && value_size(&func.vreg_types[r.0 as usize]) == 8
+                    && !is_aggregate(&func.vreg_types[r.0 as usize])
+            })
+        }
+        _ => Vec::new(),
+    };
+    let colour_of = |reg: VReg| colours.get(reg.0 as usize).copied().flatten();
+    let mut colour_slot: HashMap<u32, i64> = HashMap::new();
+    let mut colour_weight: HashMap<u32, u64> = HashMap::new();
     // M16: one slot per slot-sharing class, taken when its first member
     // is placed; a direct phi has no incoming slot.
     let class_of = |reg: VReg| alloc.and_then(|a| a.slot_class(reg));
@@ -159,7 +173,8 @@ pub fn plan(
     let mut class_weight: HashMap<u32, u64> = HashMap::new();
     let mut saved = Vec::new();
     for reg in alloc.map(|a| a.used.as_slice()).unwrap_or_default() {
-        saved.push((*reg, take(8, 8, 2 * once)?));
+        let w = weights.as_ref().map_or(0, |w| w.saved_of(*reg));
+        saved.push((*reg, take(8, 8, w)?));
     }
     let mut leaf_saved = Vec::new();
     for reg in alloc.map(|a| a.leaf_saved.as_slice()).unwrap_or_default() {
@@ -191,7 +206,20 @@ pub fn plan(
                     }
                 }
             }
-            None => take(size, size.min(16), wv(param.reg))?,
+            None => match colour_of(param.reg) {
+                Some(c) => {
+                    *colour_weight.entry(c).or_default() += wv(param.reg);
+                    match colour_slot.get(&c) {
+                        Some(&at) => at,
+                        None => {
+                            let at = take(8, 8, 0)?;
+                            colour_slot.insert(c, at);
+                            at
+                        }
+                    }
+                }
+                None => take(size, size.min(16), wv(param.reg))?,
+            },
         };
         slot[param.reg.0 as usize] = Some(at);
     }
@@ -240,6 +268,17 @@ pub fn plan(
                     None => {
                         let at = take(8, 8, 0)?;
                         class_slot.insert(c, at);
+                        at
+                    }
+                };
+                slot[def.0 as usize] = Some(at);
+            } else if let Some(c) = colour_of(def) {
+                *colour_weight.entry(c).or_default() += wv(def);
+                let at = match colour_slot.get(&c) {
+                    Some(&at) => at,
+                    None => {
+                        let at = take(8, 8, 0)?;
+                        colour_slot.insert(c, at);
                         at
                     }
                 };
@@ -322,8 +361,17 @@ pub fn plan(
     } else {
         None
     };
-    for (c, w) in class_weight {
-        if let Some(&at) = class_slot.get(&c) {
+    let shared_weights = class_weight
+        .into_iter()
+        .filter_map(|(c, w)| class_slot.get(&c).map(|&at| (at, w)))
+        .chain(
+            colour_weight
+                .into_iter()
+                .filter_map(|(c, w)| colour_slot.get(&c).map(|&at| (at, w))),
+        )
+        .collect::<Vec<_>>();
+    for (at, w) in shared_weights {
+        {
             if let Some(o) = objs.iter_mut().find(|o| -(o.end as i64) == at) {
                 o.weight = o.weight.saturating_add(w);
             }
