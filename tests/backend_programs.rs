@@ -549,3 +549,13 @@ fn m24_dispatch() {
 fn m25_pressure() {
     check_units_with(&["m25_pressure.c"], "gnu11", &[]);
 }
+
+/// M26: frames laid out by access weight and shared spill slots: big
+/// frames with hot loop spills next to large and over-aligned arrays,
+/// one-past-the-end pointers into local arrays, 16-byte values, the x87
+/// scratch area, a thread-local, many returns restoring callee-saved
+/// registers, a variadic function, and phases of short-lived spills.
+#[test]
+fn m26_frame() {
+    check_units_with(&["m26_frame.c"], "gnu11", &[]);
+}

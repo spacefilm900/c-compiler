@@ -40,6 +40,7 @@ pub mod printer;
 pub mod reader;
 mod reader_func;
 pub mod regalloc;
+pub mod slot_order;
 pub mod stack;
 pub mod switch;
 pub mod verify;

@@ -28,6 +28,11 @@
 //! used), each callee-saved register in use gets a slot the prologue
 //! saves it to, and each caller-saved home live across a call gets a
 //! slot used around those calls.
+//!
+//! M26 (`-O1` only): spilled values whose live intervals are disjoint
+//! share a slot, and the areas are then laid out again by estimated
+//! access weight, the most used nearest the register that addresses the
+//! frame ([`super::slot_order`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,6 +40,7 @@ use super::bir::*;
 use super::isel::{Reg, Xmm};
 use super::layout::{align_up, Layout};
 use super::regalloc::{is_fixed_alloca, Alloc};
+use super::slot_order::{place, Obj, Remap, Weights};
 use super::verify::{op_uses, term_uses};
 
 /// Where each value of one function lives, as offsets from `%rbp`.
@@ -100,28 +106,43 @@ fn too_big() -> String {
     "a stack frame of 2 GiB or more is not supported".into()
 }
 
+/// Plan the frame of `func`. With register allocation (`alloc`), the
+/// areas are then laid out again by access weight ([`slot_order`]),
+/// upwards from `%rsp` when `from_sp` (the function has no frame
+/// pointer), downwards from `%rbp` otherwise.
 pub fn plan(
     func: &Function,
     layout: &Layout,
     thread_locals: &HashSet<String>,
     alloc: Option<&Alloc>,
+    from_sp: bool,
 ) -> Result<Frame, String> {
+    let weights = alloc.map(|a| Weights::new(func, a));
+    let wv = |reg: VReg| weights.as_ref().map_or(0, |w| w.of(reg));
+    let once = weights.as_ref().map_or(0, |w| w.once);
     let homed = |reg: VReg| {
         alloc.is_some_and(|a| {
             (a.home(reg).is_some() || a.xmm_home(reg).is_some())
                 && !a.holes.iter().any(|h| h.reg == reg)
         })
     };
-    let mut used: u64 = 0;
     // `subq $N, %rsp` and every `N(%rbp)` take a signed 32-bit
     // displacement, so the frame must stay below 2 GiB.
-    let mut take = |size: u64, align: u64| -> Result<i64, String> {
-        used = used
+    let mut objs: Vec<Obj> = Vec::new();
+    let mut take = |size: u64, align: u64, weight: u64| -> Result<i64, String> {
+        let used = objs.last().map_or(0, |o| o.end);
+        let end = used
             .checked_add(size)
             .map(|end| end.div_ceil(align) * align)
             .filter(|&end| end <= MAX_FRAME)
             .ok_or_else(too_big)?;
-        Ok(-(used as i64))
+        objs.push(Obj {
+            end,
+            size,
+            align,
+            weight,
+        });
+        Ok(-(end as i64))
     };
     let mut slot = vec![None; func.vreg_types.len()];
     let local = block_local(func);
@@ -134,23 +155,42 @@ pub fn plan(
         Ty::Int(256) => 32,
         _ => 8,
     };
+    // M26: spilled values with disjoint live intervals share a slot.
+    let colours = match alloc {
+        Some(a) => super::slot_order::colour(func, a, |r| {
+            !local[r.0 as usize]
+                && value_size(&func.vreg_types[r.0 as usize]) == 8
+                && !is_aggregate(&func.vreg_types[r.0 as usize])
+        }),
+        _ => Vec::new(),
+    };
+    let colour_of = |reg: VReg| colours.get(reg.0 as usize).copied().flatten();
+    let mut colour_slot: HashMap<u32, i64> = HashMap::new();
+    let mut colour_weight: HashMap<u32, u64> = HashMap::new();
     // M16: one slot per slot-sharing class, taken when its first member
     // is placed; a direct phi has no incoming slot.
     let class_of = |reg: VReg| alloc.and_then(|a| a.slot_class(reg));
     let direct = |reg: VReg| alloc.is_some_and(|a| a.is_direct_phi(reg));
     let mut class_slot: HashMap<u32, i64> = HashMap::new();
+    // The weight of each slot-sharing class, added to its object below.
+    let mut class_weight: HashMap<u32, u64> = HashMap::new();
     let mut saved = Vec::new();
     for reg in alloc.map(|a| a.used.as_slice()).unwrap_or_default() {
-        saved.push((*reg, take(8, 8)?));
+        let w = weights.as_ref().map_or(0, |w| w.saved_of(*reg));
+        saved.push((*reg, take(8, 8, w)?));
     }
     let mut leaf_saved = Vec::new();
     for reg in alloc.map(|a| a.leaf_saved.as_slice()).unwrap_or_default() {
-        leaf_saved.push((*reg, take(8, 8)?));
+        // A caller-saved home's slot is also where it is evicted around
+        // an instruction, which the weight does not see.
+        let w = weights.as_ref().map_or(0, |w| w.leaf_of(*reg)) + once;
+        leaf_saved.push((*reg, take(8, 8, w)?));
     }
     let mut xmm_saved = Vec::new();
     for reg in alloc.map(|a| a.xmm_saved.as_slice()).unwrap_or_default() {
         // 16-byte slots, 16-byte aligned, so `movaps` is legal.
-        xmm_saved.push((*reg, take(16, 16)?));
+        let w = weights.as_ref().map_or(0, |w| w.xmm_of(*reg));
+        xmm_saved.push((*reg, take(16, 16, w)?));
     }
     for param in &func.params {
         if homed(param.reg) {
@@ -158,17 +198,53 @@ pub fn plan(
         }
         let size = value_size(&param.ty);
         let at = match class_of(param.reg) {
-            Some(c) => match class_slot.get(&c) {
-                Some(&at) => at,
-                None => {
-                    let at = take(8, 8)?;
-                    class_slot.insert(c, at);
-                    at
+            Some(c) => {
+                *class_weight.entry(c).or_default() += wv(param.reg);
+                match class_slot.get(&c) {
+                    Some(&at) => at,
+                    None => {
+                        let at = take(8, 8, 0)?;
+                        class_slot.insert(c, at);
+                        at
+                    }
                 }
+            }
+            None => match colour_of(param.reg) {
+                Some(c) => {
+                    *colour_weight.entry(c).or_default() += wv(param.reg);
+                    match colour_slot.get(&c) {
+                        Some(&at) => at,
+                        None => {
+                            let at = take(8, 8, 0)?;
+                            colour_slot.insert(c, at);
+                            at
+                        }
+                    }
+                }
+                None => take(size, size.min(16), wv(param.reg))?,
             },
-            None => take(size, size.min(16))?,
         };
         slot[param.reg.0 as usize] = Some(at);
+    }
+    // The weight of the addresses computed from each fixed `alloca`.
+    let mut derived: HashMap<VReg, u64> = HashMap::new();
+    if weights.is_some() {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let (
+                    Op::PtrOff {
+                        base: Val::Reg(r), ..
+                    }
+                    | Op::PtrIndex {
+                        base: Val::Reg(r), ..
+                    },
+                    Some(d),
+                ) = (&inst.op, inst.def)
+                {
+                    *derived.entry(*r).or_default() += wv(d);
+                }
+            }
+        }
     }
     let mut phi_in = HashMap::new();
     let mut alloca = HashMap::new();
@@ -196,11 +272,23 @@ pub fn plan(
             if no_slot {
                 // In a register, or addressed directly.
             } else if let Some(c) = class_of(def) {
+                *class_weight.entry(c).or_default() += wv(def);
                 let at = match class_slot.get(&c) {
                     Some(&at) => at,
                     None => {
-                        let at = take(8, 8)?;
+                        let at = take(8, 8, 0)?;
                         class_slot.insert(c, at);
+                        at
+                    }
+                };
+                slot[def.0 as usize] = Some(at);
+            } else if let Some(c) = colour_of(def) {
+                *colour_weight.entry(c).or_default() += wv(def);
+                let at = match colour_slot.get(&c) {
+                    Some(&at) => at,
+                    None => {
+                        let at = take(8, 8, 0)?;
+                        colour_slot.insert(c, at);
                         at
                     }
                 };
@@ -208,11 +296,12 @@ pub fn plan(
             } else if local[def.0 as usize] {
                 shared.push((index, def, size, align));
             } else {
-                slot[def.0 as usize] = Some(take(size, align)?);
+                slot[def.0 as usize] = Some(take(size, align, wv(def))?);
             }
             match &inst.op {
                 Op::Phi { ty, .. } if !homed(def) && !direct(def) => {
-                    phi_in.insert(def, take(value_size(ty), value_size(ty).min(16))?);
+                    let size = value_size(ty);
+                    phi_in.insert(def, take(size, size.min(16), wv(def))?);
                 }
                 // Outside the entry block a fixed area would be shared by
                 // every execution (a loop), while each must get fresh
@@ -225,10 +314,14 @@ pub fn plan(
                     if !align.is_power_of_two() {
                         return Err(format!("an alloca aligned to {align} bytes"));
                     }
+                    // A fixed area is addressed wherever its address is
+                    // used, mostly folded into the loads and stores of
+                    // its address and of addresses computed from it.
+                    let w = derived.get(&def).copied().unwrap_or(0) + wv(def);
                     let at = if *align > MAX_ALIGN {
-                        take((*size).max(1) + (align - MAX_ALIGN), MAX_ALIGN)?
+                        take((*size).max(1) + (align - MAX_ALIGN), MAX_ALIGN, w)?
                     } else {
-                        take((*size).max(1), (*align).max(1))?
+                        take((*size).max(1), (*align).max(1), w)?
                     };
                     alloca.insert(def, at);
                     if alloc.is_some() && is_fixed_alloca(&inst.op, index) {
@@ -240,7 +333,7 @@ pub fn plan(
         }
     }
     let reg_save = if func.variadic {
-        Some(take(REG_SAVE_SIZE, 16)?)
+        Some(take(REG_SAVE_SIZE, 16, once)?)
     } else {
         None
     };
@@ -254,7 +347,11 @@ pub fn plan(
         for val in uses {
             if let Val::Sym(name, _) = val {
                 if thread_locals.contains(name) && !tls.contains_key(name) {
-                    tls.insert(name.clone(), take(8, 8)?);
+                    let w = weights
+                        .as_ref()
+                        .and_then(|w| w.tls.get(name).copied())
+                        .unwrap_or(0);
+                    tls.insert(name.clone(), take(8, 8, w)?);
                 }
             }
         }
@@ -263,24 +360,52 @@ pub fn plan(
         matches!(&inst.op, Op::Call { args, .. }
             if args.iter().any(|(_, a, _)| a.byval.is_some() && a.align.unwrap_or(0) > MAX_ALIGN))
     });
-    let sp_save = if realigns { Some(take(8, 8)?) } else { None };
-    let scratch = if uses_float(func) {
-        Some(take(32, 16)?)
+    let sp_save = if realigns {
+        Some(take(8, 8, 2 * once)?)
     } else {
         None
     };
+    let scratch = if uses_float(func) {
+        let w = weights.as_ref().map_or(0, |w| w.float) + once;
+        Some(take(32, 16, w)?)
+    } else {
+        None
+    };
+    let shared_weights = class_weight
+        .into_iter()
+        .filter_map(|(c, w)| class_slot.get(&c).map(|&at| (at, w)))
+        .chain(
+            colour_weight
+                .into_iter()
+                .filter_map(|(c, w)| colour_slot.get(&c).map(|&at| (at, w))),
+        )
+        .collect::<Vec<_>>();
+    // By offset, so each update finds its object directly.
+    let index: HashMap<i64, usize> = objs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (-(o.end as i64), i))
+        .collect();
+    for (at, w) in shared_weights {
+        if let Some(&i) = index.get(&at) {
+            objs[i].weight = objs[i].weight.saturating_add(w);
+        }
+    }
+    let used = objs.last().map_or(0, |o| o.end);
     // The shared region, 16-byte aligned so every slot in it keeps its
     // alignment; each block's values are placed from its top again.
     let base = used.div_ceil(16) * 16;
     let mut region = 0u64;
     let mut block = usize::MAX;
     let mut at = 0u64;
+    let mut region_weight = 0u64;
     for (index, def, size, align) in shared {
         if index != block {
             (block, at) = (index, 0);
         }
         at = (at + size).div_ceil(align) * align;
         region = region.max(at);
+        region_weight = region_weight.saturating_add(wv(def));
         let end = base
             .checked_add(at)
             .filter(|&end| end <= MAX_FRAME)
@@ -288,11 +413,23 @@ pub fn plan(
         slot[def.0 as usize] = Some(-(end as i64));
     }
     let used = base + region;
-    let size = used.div_ceil(16) * 16;
+    let mut size = used.div_ceil(16) * 16;
     if size > MAX_FRAME {
         return Err(too_big());
     }
-    Ok(Frame {
+    if region > 0 {
+        // The object is the region and the frame's padding below it, so
+        // that it is a multiple of 16 bytes from either end: its top
+        // keeps the region's 16-byte alignment whether the object is
+        // placed from `%rbp` or from `%rsp`.
+        objs.push(Obj {
+            end: size,
+            size: size - base,
+            align: 16,
+            weight: region_weight,
+        });
+    }
+    let mut frame = Frame {
         slot,
         phi_in,
         alloca,
@@ -305,7 +442,51 @@ pub fn plan(
         scratch,
         sp_save,
         size,
-    })
+    };
+    if alloc.is_some() && !objs.is_empty() {
+        // M26: lay the objects out again by access weight.
+        let (end, new_size) = place(&objs, from_sp);
+        if new_size > MAX_FRAME {
+            // Alignment gaps can make the weighted layout larger than
+            // the fixed one, which fits: keep the fixed layout.
+            return Ok(frame);
+        }
+        let m = Remap::new(&objs, &end);
+        frame.remap(&m)?;
+        size = new_size;
+        frame.size = size;
+    }
+    Ok(frame)
+}
+
+impl Frame {
+    /// Move every offset of the frame to the layout of `m`.
+    fn remap(&mut self, m: &Remap) -> Result<(), String> {
+        for at in self.slot.iter_mut().flatten() {
+            *at = m.at(*at)?;
+        }
+        for map in [&mut self.phi_in, &mut self.alloca, &mut self.fixed] {
+            for at in map.values_mut() {
+                *at = m.at(*at)?;
+            }
+        }
+        for (_, at) in self.saved.iter_mut().chain(self.leaf_saved.iter_mut()) {
+            *at = m.at(*at)?;
+        }
+        for (_, at) in self.xmm_saved.iter_mut() {
+            *at = m.at(*at)?;
+        }
+        for at in self.tls.values_mut() {
+            *at = m.at(*at)?;
+        }
+        for at in [&mut self.reg_save, &mut self.scratch, &mut self.sp_save]
+            .into_iter()
+            .flatten()
+        {
+            *at = m.at(*at)?;
+        }
+        Ok(())
+    }
 }
 
 /// For each virtual register, whether every read of it is in the block

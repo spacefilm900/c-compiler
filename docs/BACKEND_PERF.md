@@ -2145,3 +2145,181 @@ See [STATUS.md](../STATUS.md).
   registers are taken; live-range splitting (`split.rs`) stays disabled.
 - Locals that are not promoted (DOOM's `cmap_to_fb` colour struct,
   QuickJS's `JSValue` temporaries) need scalar replacement of aggregates.
+
+## M26 results (after)
+
+M26 lays the `-O1` frame out by estimated access weight, so the slots
+used most sit nearest the register that addresses the frame (`%rsp`
+without a frame pointer, `%rbp` with one) and take an 8-bit
+displacement; alignment gaps are filled; spilled values whose live
+intervals are disjoint share a slot
+([docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M26 as built; profile in
+[docs/BACKEND_PROFILE_M26.md](BACKEND_PROFILE_M26.md)). `-O0` assembly is
+byte-identical to M25 (`c5e3723`). The gated compiler is built from
+`c2d4c1d`, the last commit that changes `src/` (the second review round;
+the benchmarks of wall time and `own_big_bench` below were run on
+the `465c62d` binary, and `c2d4c1d` changes `.text` by at most 64 bytes).
+Later commits change documents only. Clang 19.1.7, 8 CPUs, 9 December 2026 (Europe/London).
+
+### Code size
+
+`.text` of the own `-O1` executables, and the frame operands with a
+32-bit displacement, statically and executed in the callgrind workloads:
+
+| Program | M25 .text | M26 .text | Change | disp32 operands | executed disp32 (M) |
+|---|---:|---:|---:|---:|---:|
+| SQLite | 1,873,342 | 1,761,646 | −5.96% | 47,207 → 15,479 | 510 → 224 |
+| awk | 116,003 | 109,233 | −5.84% | 2,020 → 126 | 51.3 → 1.4 |
+| zlib | 76,870 | 72,410 | −5.80% | 2,023 → 656 | 18.5 → 10.4 |
+| QuickJS | 1,638,654 | 1,545,150 | −5.71% | 76,571 → 47,609 | 1,352 → 797 |
+| Lua | 262,335 | 256,063 | −2.39% | 2,349 → 635 | 1,793 → 581 |
+| DOOM | 310,990 | 307,054 | −1.27% | 1,408 → 421 | 2.5 → 0.9 |
+
+Against M24 (`.text` Lua 252,703, SQLite 1,702,254, DOOM 303,902,
+QuickJS 1,550,958, zlib 72,119, awk 109,923), M26 gives back about 65%
+of M25's growth in Lua and SQLite, 55% in DOOM, 94% in zlib and all of it
+in QuickJS and awk: SQLite is now +3.5% over M24, Lua +1.3%, DOOM +1.0%,
+zlib +0.4%, QuickJS −0.4% and awk −0.6% (M25 was +10.1%, +3.8%, +2.3%,
++6.6%, +5.7% and +5.5%). SQLite's frames are the largest: its
+remaining 15,460 long displacements are mostly in functions with frames
+of 500 to 10,000 bytes (`KeccakF1600Step`, 8,456 bytes; `sqlite3Pragma`,
+`sqlite3Select`), where more than 128 bytes of hot slots cannot all fit.
+QuickJS keeps 47,587 (`JS_CallInternal`, a 9,408-byte frame with a frame
+pointer, alone has 3,186).
+
+Contribution of each step to `.text` (change against M25; the weight is
+the estimated block frequency plus the entry block's frequency unless
+noted; `—` not measured):
+
+| Step | Lua | SQLite | DOOM | QuickJS | zlib | awk |
+|---|---:|---:|---:|---:|---:|---:|
+| layout by block frequency only | −2.33% | −5.03% | −0.62% | −2.03% | −4.24% | −5.23% |
+| + frequency plus entry weight | −2.34% | −5.47% | — | −4.68% | −5.55% | −5.78% |
+| + shared spill slots | −2.38% | −5.60% | — | −4.72% | −5.68% | −5.81% |
+| + callee-saved weight by restoring returns | −2.39% | −5.89% | −1.26% | −5.60% | −5.76% | −5.82% |
+| + alignment gaps filled (final) | −2.40% | −5.97% | −1.27% | −5.71% | −5.80% | −5.85% |
+
+The entry-block term and the callee-saved weight matter most for
+QuickJS, whose functions restore six registers at many returns; the
+shared slots matter most for DOOM (+0.5 points: without them −0.72%).
+
+### Instructions
+
+Callgrind program `Ir` (executable only; DOOM is the timedemo), own
+`-O1`, M25 against M26:
+
+| Program | M25 Ir | M26 Ir | Change |
+|---|---:|---:|---:|
+| Lua (9 workloads) | 89.0213G | 89.0727G | +0.06% |
+| SQLite | 4.5775G | 4.5753G | −0.05% |
+| DOOM (timedemo) | 30.1821G | 30.1821G | 0.00% |
+| QuickJS | 6.8552G | 6.8551G | 0.00% |
+| zlib | 5.7973G | 5.7973G | 0.00% |
+| awk | 2.7622G | 2.7626G | +0.02% |
+
+Layout changes displacements, not the number of instructions, so no
+`Ir` change was expected. Lua's +0.05% is in `luaH_getshortstr` (+17M,
++2.0%) and the garbage collector's traversal functions (+2–5% each):
+hash-chain lengths that vary from run to run, because Lua seeds its
+string hashes from the current time and the addresses of a heap object, a
+local variable and a function (`luai_makeseed` in `lstate.c`), as with
+M25's `luaH_getshortstr`; the instruction streams of those functions
+differ only in displacements.
+
+### Wall time
+
+Median of 9 interleaved runs of each build on one pinned CPU
+(`taskset -c 7`), 9 December 16:58–17:01, 1-minute load about 2 (other
+work on the host), stall guard on (no sample was spoiled). Treat changes
+under 2–3% as noise.
+
+| Program | M25 | M26 | Change | Fastest run change |
+|---|---:|---:|---:|---:|
+| Lua (all harness scripts) | 5.724 s | 5.438 s | −5.0% | −4.9% |
+| QuickJS | 0.770 s | 0.746 s | −3.2% | −0.3% |
+| zlib | 1.079 s | 1.063 s | −1.4% | −2.4% |
+| awk | 0.454 s | 0.454 s | +0.1% | +0.8% |
+| SQLite | 0.365 s | 0.367 s | +0.8% | +1.3% |
+
+Lua's gain (the program that executed the most long displacements,
+1.8G) is outside the noise. SQLite's `.text` fell by 6%, but its run
+time did not change. The 5% Lua figure is larger than any effect on
+instruction count or code size would suggest by itself; it comes from one
+session, and the Lua runs of the M25 write-up (−7.7% for M25 against M24
+with an `Ir` change of −0.8%) showed the same disproportion, so it is
+reported as measured rather than explained.
+
+### own_big_bench
+
+Median of 5 runs per build, 8 jobs, the M25 compiler (`f0634fa`) and
+the M26 compiler in the same session, one after the other (M26 17:03–17:46, M25 17:46–18:27; 7 and 6 spoiled samples were
+run again, none left out). The box's load was about 2 throughout and the
+five samples of a workload spread by up to ±15% (`lua/objects.lua` own
+`-O1`: M25 0.254–0.264 s, M26 0.262–0.366 s), so most per-workload
+changes in the table are noise.
+
+| Workload | M25 own -O1 (s) | M26 own -O1 (s) | Change (median) | Change (fastest of 5) | M26 vs llvm -O2 |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.250 | 1.261 | +0.9% | −3.1% | 1.43× |
+| lua/closures.lua | 0.230 | 0.164 | −28.7% | −22.3% | 1.19× |
+| lua/coroutines.lua | 0.115 | 0.114 | −0.9% | −1.3% | 1.48× |
+| lua/format.lua | 0.119 | 0.117 | −1.7% | +3.6% | 1.11× |
+| lua/gc.lua | 0.281 | 0.303 | +7.8% | +0.7% | 1.32× |
+| lua/math.lua | 1.298 | 1.221 | −5.9% | +0.5% | 1.34× |
+| lua/objects.lua | 0.255 | 0.322 | +26.3% | +3.4% | 1.54× |
+| lua/strings.lua | 0.071 | 0.099 | +39.4% | +9.5% | 1.62× |
+| lua/tables.lua | 2.660 | 2.625 | −1.3% | −1.1% | 1.73× |
+| sqlite | 0.402 | 0.437 | +8.7% | +2.3% | 1.61× |
+| doom/demo1 | 2.165 | 2.188 | +1.1% | −6.5% | 1.17× |
+
+Geometric mean of own `-O1` against llvm `-O2`, M25 then M26 in this
+session: 1.31× and 1.40× by medians, 1.33× and 1.32× by the fastest of
+the five samples; against llvm `-O0` 0.705× and 0.697× (medians). The
+geometric mean of the own `-O1` times, M26 over M25, is +2.8% by medians
+and −1.6% by the fastest samples: this benchmark cannot tell a change of
+a few percent from the session's noise (the M25 results, 1.28× in an
+earlier session, show the same spread between sessions). The interleaved
+pinned runs above are the better wall-time comparison; they and `Ir`
+agree that M26 is neutral to slightly faster.
+
+### Compile time
+
+Own `-O1`, one compiler process at a time, 5 interleaved runs, median
+wall: DOOM (all files) 2.949 s to 2.900 s (−1.7%); SQLite (`sqlite3.c`)
+4.981 s to 5.075 s (+1.9%; the five samples run 4.91–6.08 s and
+4.95–5.71 s, so this is inside the noise). Lua (luawall, 7 rounds, 8
+jobs, two interleaved pairs): M25 0.369 and 0.369 s, M26 0.365 and
+0.391 s. `own_big_bench` compile walls of the M26 run: Lua 0.428 s,
+SQLite 5.168 s, DOOM 0.442 s (M25 run: 0.423, 5.075, 0.500 s). The
+layout adds one pass over each function's frame objects and one
+interval colouring, linear in the function's size apart from sorting.
+
+### Tried and dropped
+
+| Experiment | Result | Why dropped |
+|---|---|---|
+| Weight each access by 1 (static count) | `.text` −0.0 to −0.5 points more (QuickJS −6.14% against −5.60%, SQLite −5.95% against −5.89%) but more long displacements executed (Lua 601M against 568M, SQLite 251M against 235M, QuickJS 292M against 281M; Lua `Ir` −0.01% against −0.07%) | The brief asks for hot slots first; the entry-block term already gives most of the size benefit |
+| Weight by block frequency alone | `.text` −2.0% (QuickJS) against −5.7%; code in rarely run branches (where the static estimate divides the entry's frequency among many arms) got the far slots | Replaced by frequency plus the entry's frequency |
+| No shared slots (compared before gap filling) | `.text` DOOM −0.72% against −1.26%, SQLite −5.77% against −5.89%, zlib −5.64% against −5.76% | Kept the sharing: it is small but positive everywhere, and the colouring passes torture, Csmith and the program test |
+| Fixed-order callee-saved weight (two accesses) | QuickJS −4.72% against −5.60% | A register restored at 29 returns is accessed 30 times; replaced by a count of the restoring returns |
+
+### Gates
+
+See [STATUS.md](../STATUS.md).
+
+### Limits
+
+- Frames over about 500 bytes (SQLite's `sqlite3VdbeExec` interpreter
+  loop, QuickJS's `JS_CallInternal`) still need 32-bit displacements for
+  everything past the first 128 bytes: 15,460 operands in SQLite, 47,587
+  in QuickJS. Fewer or smaller objects in those frames (more registers,
+  scalar replacement of aggregates, sharing the slots of non-overlapping
+  `alloca`s) is what would shrink them further.
+- The weights are static estimates. A function whose hot loop the
+  estimate misjudges (a computed-`goto` interpreter's handlers) gets its
+  hot slots wherever the estimate puts them.
+- M26's interval colouring covers 8-byte spilled values only; wide values,
+  aggregates and `phi` slots keep their own, and block-local values are
+  left out of it (they are in the older shared region, whose offsets start
+  again in each block, so block-local values of different blocks can
+  already reuse the same bytes).
