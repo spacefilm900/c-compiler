@@ -2156,8 +2156,10 @@ intervals are disjoint share a slot
 ([docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M26 as built; profile in
 [docs/BACKEND_PROFILE_M26.md](BACKEND_PROFILE_M26.md)). `-O0` assembly is
 byte-identical to M25 (`c5e3723`). The gated compiler is built from
-`465c62d`, the last commit that changes `src/`; later commits change
-documents only. Clang 19.1.7, 8 CPUs, 9 December 2026 (Europe/London).
+`8c2dc2d`, the last commit that changes `src/` (the review round after the
+first; the benchmarks of wall time and `own_big_bench` below were run on
+the `465c62d` binary, and `8c2dc2d` changes `.text` by at most 64 bytes).
+Later commits change documents only. Clang 19.1.7, 8 CPUs, 9 December 2026 (Europe/London).
 
 ### Code size
 
@@ -2166,18 +2168,19 @@ documents only. Clang 19.1.7, 8 CPUs, 9 December 2026 (Europe/London).
 
 | Program | M25 .text | M26 .text | Change | disp32 operands | executed disp32 (M) |
 |---|---:|---:|---:|---:|---:|
-| SQLite | 1,873,342 | 1,761,582 | −5.97% | 47,207 → 15,460 | 510 → 224 |
-| awk | 116,003 | 109,217 | −5.85% | 2,020 → 120 | 51.3 → 1.4 |
-| zlib | 76,870 | 72,410 | −5.80% | 2,023 → 654 | 18.5 → 10.4 |
-| QuickJS | 1,638,654 | 1,545,006 | −5.71% | 76,571 → 47,587 | 1,352 → 797 |
-| Lua | 262,335 | 256,047 | −2.40% | 2,349 → 629 | 1,793 → 579 |
-| DOOM | 310,990 | 307,038 | −1.27% | 1,408 → 417 | 2.5 → 0.9 |
+| SQLite | 1,873,342 | 1,761,646 | −5.96% | 47,207 → 15,479 | 510 → 224 |
+| awk | 116,003 | 109,233 | −5.84% | 2,020 → 126 | 51.3 → 1.4 |
+| zlib | 76,870 | 72,410 | −5.80% | 2,023 → 656 | 18.5 → 10.4 |
+| QuickJS | 1,638,654 | 1,545,150 | −5.71% | 76,571 → 47,609 | 1,352 → 797 |
+| Lua | 262,335 | 256,063 | −2.39% | 2,349 → 635 | 1,793 → 581 |
+| DOOM | 310,990 | 307,054 | −1.27% | 1,408 → 421 | 2.5 → 0.9 |
 
 Against M24 (`.text` Lua 252,703, SQLite 1,702,254, DOOM 303,902,
-QuickJS 1,550,958, zlib 72,119, awk 109,923), M26 gives back 56% (DOOM),
-65% (Lua and SQLite), 94% (zlib) and all (QuickJS, awk) of M25's growth:
-SQLite is now +3.5% over M24, Lua +1.3%, DOOM +1.0%, zlib +0.4%, QuickJS
-−0.4% and awk −0.6%. SQLite's frames are the largest: its
+QuickJS 1,550,958, zlib 72,119, awk 109,923), M26 gives back about 65%
+of M25's growth in Lua and SQLite, 55% in DOOM, 94% in zlib and all of it
+in QuickJS and awk: SQLite is now +3.5% over M24, Lua +1.3%, DOOM +1.0%,
+zlib +0.4%, QuickJS −0.4% and awk −0.6% (M25 was +10.1%, +3.8%, +2.3%,
++6.6%, +5.7% and +5.5%). SQLite's frames are the largest: its
 remaining 15,460 long displacements are mostly in functions with frames
 of 500 to 10,000 bytes (`KeccakF1600Step`, 8,456 bytes; `sqlite3Pragma`,
 `sqlite3Select`), where more than 128 bytes of hot slots cannot all fit.
@@ -2207,7 +2210,7 @@ Callgrind program `Ir` (executable only; DOOM is the timedemo), own
 
 | Program | M25 Ir | M26 Ir | Change |
 |---|---:|---:|---:|
-| Lua (9 workloads) | 89.0213G | 89.0630G | +0.05% |
+| Lua (9 workloads) | 89.0213G | 89.0727G | +0.06% |
 | SQLite | 4.5775G | 4.5753G | −0.05% |
 | DOOM (timedemo) | 30.1821G | 30.1821G | 0.00% |
 | QuickJS | 6.8552G | 6.8551G | 0.00% |
