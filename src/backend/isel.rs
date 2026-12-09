@@ -532,6 +532,7 @@ fn function_body_with(
         gen.pos = pos;
         debug_assert_eq!(pos, bottoms[b]);
         gen.pos = bottoms[b];
+        gen.region_reloads(b)?;
         gen.term(BlockId(b as u32), &block.term)?;
     }
     if gen.def_saves_done != gen.alloc.def_saves.len() {
@@ -666,6 +667,31 @@ impl Gen<'_> {
         }
         self.evac.clear();
         self.evicted.clear();
+        Ok(())
+    }
+
+    /// M27: at the end of a loop's preheader, load each value split
+    /// around that loop into its register ([`super::regalloc::region`]).
+    /// A pointer folded into its uses is never read from a register.
+    fn region_reloads(&mut self, b: usize) -> Result<(), String> {
+        if self.alloc.regions.is_empty() {
+            return Ok(());
+        }
+        let loads: Vec<(VReg, Reg)> = self
+            .alloc
+            .regions
+            .iter()
+            .filter(|g| g.pre == b)
+            .map(|g| (g.reg, g.home))
+            .collect();
+        for (v, r) in loads {
+            if self.folded_ptrs.contains_key(&v) {
+                continue;
+            }
+            let at = self.frame.slot[v.0 as usize]
+                .ok_or_else(|| format!("internal error: split value {v} has no slot"))?;
+            self.ins(&format!("movq {at}(%rbp), {}", r.name(8)));
+        }
         Ok(())
     }
 
