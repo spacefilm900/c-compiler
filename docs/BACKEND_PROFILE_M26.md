@@ -88,6 +88,16 @@ it, instruction fetch (wall time).
 
 ## Outcome
 
-See [BACKEND_PERF.md](BACKEND_PERF.md), M26 results: E1, E3 (with the mixed weight of E2)
-and E4 were kept, plus a callee-saved weight that counts each restoring return; the
-static-count weight was measured and dropped.
+Kept, all at `-O1`:
+
+- E1: layout by access weight, upwards from `%rsp` (no frame pointer) or downwards from
+  `%rbp`.
+- E2-mixed: each access counted at its block's estimated frequency plus the entry block's
+  (`.text` QuickJS −4.68% against −2.03% with the frequency alone, SQLite −5.47% against
+  −5.03%).
+- E3: shared spill slots for spilled 8-byte values with disjoint live intervals.
+- E4: the callee-saved weight counts each restoring return; alignment gaps filled first-fit.
+
+Dropped: E2-static, each access counted by its static count only (smaller `.text`, but more
+executed long displacements; see the table in [BACKEND_PERF.md](BACKEND_PERF.md), M26
+results).
