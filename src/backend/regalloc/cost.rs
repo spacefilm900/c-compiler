@@ -47,10 +47,39 @@ pub const LOOP_WORK_MAX: usize = 4096;
 
 /// Loop nesting depth of each block, capped at [`DEPTH_MAX`].
 pub fn loop_depths(func: &Function) -> Vec<u32> {
-    let nb = func.blocks.len();
+    depths_of(func.blocks.len(), &natural_loops(func))
+}
+
+/// Nesting depth of each of `nb` blocks from its loops, capped at
+/// [`DEPTH_MAX`].
+fn depths_of(nb: usize, loops: &[Loop]) -> Vec<u32> {
     let mut depth = vec![0u32; nb];
+    for l in loops {
+        for &b in &l.body {
+            if depth[b] < DEPTH_MAX {
+                depth[b] += 1;
+            }
+        }
+    }
+    depth
+}
+
+/// A natural loop: its header and every block of its body (the header
+/// first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loop {
+    pub header: usize,
+    pub body: Vec<usize>,
+}
+
+/// The natural loops of `func`, one per header, in header order. Filling
+/// bodies stops when the work budget runs out; the loops filled so far
+/// are returned (M27: shared by [`loop_depths`] and live-range splitting).
+pub fn natural_loops(func: &Function) -> Vec<Loop> {
+    let nb = func.blocks.len();
+    let mut loops = Vec::new();
     if nb == 0 {
-        return depth;
+        return loops;
     }
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
@@ -89,7 +118,7 @@ pub fn loop_depths(func: &Function) -> Vec<u32> {
     // A back edge's source never comes before its header in reverse
     // postorder, so forward edges skip the dominance test.
     let mut rank = vec![usize::MAX; nb];
-    for (i, b) in super::liveness::program_order(func).iter().enumerate() {
+    for (i, b) in super::liveness::plain_order(func).iter().enumerate() {
         rank[b.0 as usize] = i;
     }
     // Blocks of the current loop, with a stamp per header so a header
@@ -138,13 +167,9 @@ pub fn loop_depths(func: &Function) -> Vec<u32> {
                 }
             }
         }
-        for b in body {
-            if depth[b] < DEPTH_MAX {
-                depth[b] += 1;
-            }
-        }
+        loops.push(Loop { header: h, body });
     }
-    depth
+    loops
 }
 
 /// Estimated execution frequency of each block, the entry block being
@@ -232,6 +257,10 @@ pub struct Costs {
     /// M25: estimated frequency of the block that defines each value
     /// (the entry block's for parameters).
     pub def_freq: Vec<u64>,
+    /// M27: estimated frequency of each block ([`block_freqs`]).
+    pub freq: Vec<u64>,
+    /// M27: the natural loops [`loop_depths`] counted.
+    pub loops: Vec<Loop>,
 }
 
 impl Costs {
@@ -258,7 +287,8 @@ impl Costs {
 
 /// Spill costs of every value and the weights of the calls in `func`.
 pub fn costs(func: &Function) -> Costs {
-    let depth = loop_depths(func);
+    let loops = natural_loops(func);
+    let depth = depths_of(func.blocks.len(), &loops);
     let freq = block_freqs(func, &depth);
     let spill = spill_costs_with(func, &freq);
     let (tops, _) = super::liveness::number_positions(func);
@@ -292,6 +322,8 @@ pub fn costs(func: &Function) -> Costs {
         calls: calls.into_iter().map(|(p, _)| p).collect(),
         prefix,
         def_freq,
+        freq,
+        loops,
     }
 }
 

@@ -83,9 +83,156 @@ impl Bits {
     }
 }
 
-/// Reverse postorder of the reachable blocks, then any unreachable
-/// blocks in index order. Live-interval positions follow this order.
+/// The order live-interval positions follow: a reverse postorder of the
+/// reachable blocks, then any unreachable blocks in index order.
+///
+/// M27: the depth-first walk visits the successors that leave a block's
+/// innermost loop before the ones that stay in it, so in the reverse
+/// postorder a loop's blocks come together, right after its header,
+/// instead of after all the code that follows the loop (a conditional
+/// branch lists the loop body first, and a walk in that order finishes
+/// the body first, placing it last). With the body after the following
+/// code, every value carried round the loop looks live through that
+/// code too, and linear scan allocates those intervals as if they
+/// overlapped (Wimmer and Mössenböck, "Optimized Interval Splitting in
+/// a Linear Scan Register Allocator", VEE 2005, also number the blocks
+/// of a loop contiguously). Any reverse postorder keeps every forward
+/// edge forward, which is all the users of this order rely on.
 pub fn program_order(func: &Function) -> Vec<BlockId> {
+    if let Some(order) = cached_order(func) {
+        return order;
+    }
+    loop_order(func)
+}
+
+thread_local! {
+    /// The order of the function being compiled, set by
+    /// [`with_program_order`]: `(address of the function, its order)`.
+    static ORDER: std::cell::RefCell<Option<(usize, Vec<BlockId>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn cached_order(func: &Function) -> Option<Vec<BlockId>> {
+    let key = func as *const Function as usize;
+    ORDER.with(|o| {
+        o.borrow()
+            .as_ref()
+            .filter(|(k, order)| *k == key && order.len() == func.blocks.len())
+            .map(|(_, order)| order.clone())
+    })
+}
+
+/// Run `f` with [`program_order`] of `func` computed once (instruction
+/// selection and the allocator ask for it many times; `func` must not
+/// change inside `f`).
+pub fn with_program_order<T>(func: &Function, f: impl FnOnce() -> T) -> T {
+    let order = program_order(func);
+    let key = func as *const Function as usize;
+    let old = ORDER.with(|o| o.replace(Some((key, order))));
+    let out = f();
+    ORDER.with(|o| *o.borrow_mut() = old);
+    out
+}
+
+/// Blocks in loop order: see [`program_order`].
+fn loop_order(func: &Function) -> Vec<BlockId> {
+    let nb = func.blocks.len();
+    let loops = super::cost::natural_loops(func);
+    if loops.is_empty() {
+        return plain_order(func);
+    }
+    // Innermost loop of each block: bodies assigned largest first, so a
+    // nested loop's (smaller) body overrides. A loop's parent is the
+    // innermost loop of its header before its own body is assigned.
+    let mut by_size: Vec<usize> = (0..loops.len()).collect();
+    by_size.sort_by_key(|&l| std::cmp::Reverse(loops[l].body.len()));
+    let mut inner = vec![usize::MAX; nb];
+    let mut parent = vec![usize::MAX; loops.len()];
+    for &l in &by_size {
+        parent[l] = inner[loops[l].header];
+        for &b in &loops[l].body {
+            inner[b] = l;
+        }
+    }
+    // Euler tour of the loop tree: `l` contains `m` iff
+    // tin[l] <= tin[m] && tout[m] <= tout[l].
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); loops.len()];
+    let mut roots = Vec::new();
+    for l in 0..loops.len() {
+        if parent[l] == usize::MAX {
+            roots.push(l);
+        } else {
+            kids[parent[l]].push(l);
+        }
+    }
+    let (mut tin, mut tout) = (vec![0usize; loops.len()], vec![0usize; loops.len()]);
+    let mut clock = 0;
+    for r in roots {
+        let mut walk = vec![(r, 0usize)];
+        tin[r] = clock;
+        clock += 1;
+        while let Some((l, next)) = walk.pop() {
+            if let Some(&k) = kids[l].get(next) {
+                walk.push((l, next + 1));
+                tin[k] = clock;
+                clock += 1;
+                walk.push((k, 0));
+            } else {
+                tout[l] = clock;
+                clock += 1;
+            }
+        }
+    }
+    let stays = |b: usize, s: usize| {
+        let l = inner[b];
+        if l == usize::MAX {
+            return true;
+        }
+        let m = inner[s];
+        m != usize::MAX && tin[l] <= tin[m] && tout[m] <= tout[l]
+    };
+    let mut seen = vec![false; nb];
+    let mut order = Vec::with_capacity(nb);
+    // Each frame: the block and its successors in visiting order.
+    let mut stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    let visit_list = |b: usize| -> Vec<usize> {
+        let succs: Vec<usize> = func.blocks[b]
+            .term
+            .successors()
+            .iter()
+            .map(|s| s.0 as usize)
+            .filter(|&s| s < nb)
+            .collect();
+        let mut list: Vec<usize> = succs.iter().copied().filter(|&s| !stays(b, s)).collect();
+        list.extend(succs.iter().copied().filter(|&s| stays(b, s)));
+        list
+    };
+    seen[0] = true;
+    stack.push((0, visit_list(0), 0));
+    while let Some((b, list, next)) = stack.pop() {
+        if let Some(&s) = list.get(next) {
+            stack.push((b, list, next + 1));
+            if !seen[s] {
+                seen[s] = true;
+                let l = visit_list(s);
+                stack.push((s, l, 0));
+            }
+        } else {
+            order.push(BlockId(b as u32));
+        }
+    }
+    order.reverse();
+    for (i, is_seen) in seen.iter().enumerate() {
+        if !is_seen {
+            order.push(BlockId(i as u32));
+        }
+    }
+    order
+}
+
+/// Reverse postorder with successors visited in order, then any
+/// unreachable blocks in index order (the order before M27).
+pub fn plain_order(func: &Function) -> Vec<BlockId> {
     if func.blocks.is_empty() {
         return Vec::new();
     }

@@ -103,7 +103,7 @@ impl Alloc {
         if self.in_hole(reg, pos) {
             None
         } else {
-            self.home(reg)
+            self.home(reg).or_else(|| self.region_home(reg, pos))
         }
     }
 

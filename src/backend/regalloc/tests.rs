@@ -65,21 +65,22 @@ fn intervals_cover_loops_and_phi_copies() {
     let candidate: Vec<bool> = f.vreg_types.iter().map(super::fits_register).collect();
     let list = intervals(&f, &candidate);
     let get = |r: u32| *list.iter().find(|i| i.reg == VReg(r)).expect("interval");
-    // Positions in reverse postorder: param 0; entry top 1, bottom 2;
-    // head top 3, icmp 4, bottom 5; done top 6, bottom 7; body top 8,
-    // add 9, bottom 10. The false successor of the header is numbered
-    // before the latch, so the loop is not a contiguous range and %n's
-    // interval covers done. The reader numbers registers as it first
-    // meets them: %n, then %j (named by the phi), %i, %c.
+    // Positions in loop order (M27): param 0; entry top 1, bottom 2;
+    // head top 3, icmp 4, bottom 5; body top 6, add 7, bottom 8; done
+    // top 9, bottom 10. The loop body is numbered right after its header,
+    // before the exit, so the loop is a contiguous range and %n's interval
+    // ends at the back edge instead of covering done. The reader numbers
+    // registers as it first meets them: %n, then %j (named by the phi),
+    // %i, %c.
     let (n, j, i, c) = (get(0), get(1), get(2), get(3));
-    assert_eq!((n.start, n.end), (0, 10), "%n is live on the back edge");
+    assert_eq!((n.start, n.end), (0, 8), "%n is live on the back edge");
     assert_eq!(
         (i.start, i.end),
         (2, 10),
         "%i: from the entry copy to the ret"
     );
     assert_eq!((c.start, c.end), (4, 5));
-    assert_eq!((j.start, j.end), (9, 10));
+    assert_eq!((j.start, j.end), (7, 8));
     let a = allocate(&f);
     let homes: Vec<_> = (0..4).map(|r| a.home[r]).collect();
     assert!(homes.iter().all(Option::is_some), "{homes:?}");
@@ -946,4 +947,152 @@ fn a_leaf_home_crossing_one_call_in_its_block_keeps_the_store_before_it() {
     let a = allocate(&f);
     assert!(a.def_saves.is_empty(), "{:?}", a.def_saves);
     assert!(a.call_stored.iter().all(|c| c.is_empty()));
+}
+
+/// Two loops in sequence: invariants defined at entry are used only in
+/// the second loop; the first carries ten accumulators.
+fn m27_two_phases() -> Function {
+    let mut s = String::from("define i64 @f(i64 %n, ptr %p) {\nentry:\n");
+    for k in 0..8 {
+        s.push_str(&format!(
+            "  %q{k} = getelementptr i64, ptr %p, i64 {k}\n  %a{k} = load i64, ptr %q{k}\n"
+        ));
+    }
+    s.push_str("  br label %h1\nh1:\n  %i = phi i64 [ 0, %entry ], [ %i2, %b1 ]\n");
+    for k in 0..10 {
+        s.push_str(&format!(
+            "  %s{k} = phi i64 [ {k}, %entry ], [ %t{k}, %b1 ]\n"
+        ));
+    }
+    s.push_str("  %c1 = icmp slt i64 %i, %n\n  br i1 %c1, label %b1, label %x1\nb1:\n");
+    for k in 0..10 {
+        s.push_str(&format!("  %t{k} = mul i64 %s{k}, %s{}\n", (k + 1) % 10));
+    }
+    s.push_str(
+        "  %i2 = add i64 %i, 1\n  br label %h1\nx1:\n  %z = add i64 %s0, %s9\n  br label %h2\n",
+    );
+    s.push_str("h2:\n  %j = phi i64 [ 0, %x1 ], [ %j2, %b2 ]\n  %acc = phi i64 [ %z, %x1 ], [ %u7, %b2 ]\n");
+    s.push_str("  %c2 = icmp slt i64 %j, %n\n  br i1 %c2, label %b2, label %x2\nb2:\n");
+    s.push_str("  %u0 = add i64 %acc, %a0\n");
+    for k in 1..8 {
+        s.push_str(&format!("  %u{k} = xor i64 %u{}, %a{k}\n", k - 1));
+    }
+    s.push_str("  %j2 = add i64 %j, 1\n  br label %h2\nx2:\n  ret i64 %acc\n}\n");
+    func(&s)
+}
+
+#[test]
+fn m27_loop_bodies_follow_their_headers() {
+    // Block indices: entry 0, h1 1, b1 2, x1 3, h2 4, b2 5, x2 6. In
+    // reverse postorder with successors in order, b1 would come last.
+    let f = m27_two_phases();
+    let order: Vec<u32> = super::liveness::program_order(&f)
+        .iter()
+        .map(|b| b.0)
+        .collect();
+    assert_eq!(
+        order,
+        vec![0, 1, 2, 3, 4, 5, 6],
+        "loop bodies follow their headers"
+    );
+    let plain: Vec<u32> = super::liveness::plain_order(&f)
+        .iter()
+        .map(|b| b.0)
+        .collect();
+    assert_ne!(
+        plain, order,
+        "the plain order puts a loop body after the code after the loop"
+    );
+    let (tops, bottoms) = super::liveness::number_positions(&f);
+    assert!(bottoms[1] < tops[2] && bottoms[2] < tops[3]);
+}
+
+#[test]
+fn m27_invariants_of_a_later_loop_live_there_in_registers() {
+    let f = m27_two_phases();
+    let a = allocate(&f);
+    assert!(!a.regions.is_empty(), "no loop split: homes {:?}", a.home);
+    let (tops, bottoms) = super::liveness::number_positions(&f);
+    for g in &a.regions {
+        assert!(
+            a.home(g.reg).is_none(),
+            "a split value has no whole-life home"
+        );
+        // The preheader ends in a plain branch to the loop's header.
+        assert!(matches!(f.blocks[g.pre].term, Term::Br(_)), "{g:?}");
+        assert!(g
+            .ranges
+            .iter()
+            .any(|&(s, e)| s <= bottoms[g.pre] && bottoms[g.pre] <= e));
+        // Nothing else lives in the register where the split value does.
+        for iv in &a.intervals {
+            if iv.reg != g.reg && a.home(iv.reg) == Some(g.home) {
+                assert!(
+                    g.ranges.iter().all(|&(s, e)| iv.end < s || e < iv.start),
+                    "{iv:?} shares {:?} with {g:?}",
+                    g.home
+                );
+            }
+        }
+        for h in &a.regions {
+            if h != g && h.home == g.home {
+                assert!(h
+                    .ranges
+                    .iter()
+                    .all(|&(s, e)| g.ranges.iter().all(|&(t, u)| e < t || u < s)));
+            }
+        }
+        // Inside its ranges the value's home is the region's register.
+        let (s, _) = g.ranges[0];
+        assert_eq!(a.home_at(g.reg, s), Some(g.home));
+        assert_eq!(
+            a.home_at(g.reg, tops[0]),
+            None,
+            "the entry block reads the slot"
+        );
+    }
+    // Callee-saved registers a split uses are saved by the prologue.
+    for g in &a.regions {
+        if POOL.contains(&g.home) {
+            assert!(a.used.contains(&g.home), "{:?} not in {:?}", g.home, a.used);
+        }
+    }
+}
+
+#[test]
+fn m27_region_home_lookup() {
+    let a = Alloc {
+        home: vec![None, None, Some(Reg::Bx)],
+        regions: vec![
+            super::region::Region {
+                reg: VReg(0),
+                home: Reg::R12,
+                pre: 0,
+                ranges: vec![(5, 9), (20, 30)],
+            },
+            super::region::Region {
+                reg: VReg(0),
+                home: Reg::R13,
+                pre: 1,
+                ranges: vec![(40, 41)],
+            },
+            super::region::Region {
+                reg: VReg(1),
+                home: Reg::Di,
+                pre: 0,
+                ranges: vec![(5, 6)],
+            },
+        ],
+        ..Alloc::default()
+    };
+    let at = |v: u32, p: u32| a.home_at(VReg(v), p);
+    assert_eq!(at(0, 4), None);
+    assert_eq!(at(0, 5), Some(Reg::R12));
+    assert_eq!(at(0, 9), Some(Reg::R12));
+    assert_eq!(at(0, 10), None);
+    assert_eq!(at(0, 25), Some(Reg::R12));
+    assert_eq!(at(0, 41), Some(Reg::R13));
+    assert_eq!(at(1, 6), Some(Reg::Di));
+    assert_eq!(at(1, 7), None);
+    assert_eq!(at(2, 7), Some(Reg::Bx));
 }

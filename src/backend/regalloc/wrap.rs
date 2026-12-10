@@ -110,6 +110,24 @@ pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> 
             }
         }
     }
+    // M27: a value split around a loop touches its register in the
+    // loop's blocks and the preheader that loads it.
+    for g in &a.regions {
+        let i = index(g.home);
+        touch[i][g.pre] = true;
+        for &(lo, hi) in &g.ranges {
+            let mut p = lo as usize;
+            while p <= hi as usize {
+                match block_at.get(p) {
+                    Some(&b) if b != usize::MAX => {
+                        touch[i][b] = true;
+                        p = bottom[b] as usize + 1;
+                    }
+                    _ => p += 1,
+                }
+            }
+        }
+    }
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut out = Vec::new();

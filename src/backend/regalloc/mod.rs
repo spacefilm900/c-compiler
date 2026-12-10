@@ -59,6 +59,7 @@ pub mod coalesce;
 pub mod cost;
 pub mod linear;
 pub mod liveness;
+pub mod region;
 pub mod slots;
 pub mod split;
 pub mod stab;
@@ -176,6 +177,9 @@ pub struct Alloc {
     /// [`coalesce::second_chance`] shared by exact liveness, so a fold
     /// can check the value is really live there (empty when none was).
     pub exact_live: Vec<Option<coalesce::PosSet>>,
+    /// M27: spilled values that live in a callee-saved register inside a
+    /// loop ([`region`]), sorted by value.
+    pub regions: Vec<region::Region>,
 }
 
 impl Alloc {
@@ -378,6 +382,10 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
     });
     phase::time("regalloc/split", || {
         split::split(&mut a, &intervals, &calls, &bounds, &allow_of)
+    });
+    phase::time("regalloc/region-split", || {
+        let (tops, bottoms) = liveness::number_positions(func);
+        region::assign(func, &mut a, &intervals, &allow_of, &costs, &tops, &bottoms)
     });
     phase::time("regalloc/exact-live", || {
         mark_exact(&mut a, &intervals, &live)

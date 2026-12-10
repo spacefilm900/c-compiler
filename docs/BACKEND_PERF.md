@@ -2323,3 +2323,88 @@ See [STATUS.md](../STATUS.md).
   left out of it (they are in the older shared region, whose offsets start
   again in each block, so block-local values of different blocks can
   already reuse the same bytes).
+
+## M27 results (after)
+
+M27 splits live ranges around loops at `-O1`: a spilled value live into a loop with a preheader
+gets a callee-saved register inside the loop, loaded once at the end of the preheader; block
+positions follow a loop-contiguous order, so each loop body follows its header; operand-pair
+hints no longer recolour values of a `phi` or copy group
+([docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M27 as built; profile and the full results in
+[docs/BACKEND_PROFILE_M27.md](BACKEND_PROFILE_M27.md)). `-O0` assembly is byte-identical to M26
+(`9fc42ec`). The gated compiler is built from `f64c19e`, the last commit that changes `src/`;
+later commits change documents only. Clang 19.1.7, 8 CPUs, 10 December 2026 (Europe/London).
+
+### Instructions and code size
+
+| Program | M26 Ir | M27 Ir | Change | .text change |
+|---|---:|---:|---:|---:|
+| Lua (9 workloads) | 89.0727G | 88.7051G | −0.41% (noise ±0.15) | −1.06% |
+| SQLite | 4.5753G | 4.5435G | −0.70% | −2.67% |
+| DOOM (timedemo) | 30.1821G | 30.1675G | −0.05% | −2.04% |
+| QuickJS | 6.8551G | 6.8203G | −0.51% | −1.26% |
+| zlib | 5.7973G | 5.5709G | −3.91% | +0.43% |
+| awk | 2.7626G | 2.7183G | −1.60% | −1.58% |
+
+zlib's `longest_match` executes 4.38G instructions against 4.17G (−4.8%), and its executed
+spill reloads fall from 883M to 675M (one of four per hash-chain step; the other three
+remain because the chain loop needs about ten values in registers).
+
+### Wall time
+
+Median of 9 interleaved runs on one pinned CPU, no spoiled sample: QuickJS −0.3%, awk −1.5%,
+zlib +2.3% (fastest run +2.4%), SQLite +2.5% (fastest −0.3%), Lua +2.1% (fastest +0.4%). Timed
+again with the intermediate builds, zlib is M26 0.967 s, block order only 0.969 s, splits only
+0.975 s, final 0.984 s. **The instruction savings do not show as wall time**; the result is
+neutral to slightly slower, inside the 2–3% noise.
+
+### own_big_bench
+
+Median of 5, M27 and M26 in one session (M27 first, then M26; 2 spoiled M26 samples rerun,
+none left out). Samples of one workload spread by several percent, so single rows are noise.
+
+| Workload | M26 own -O1 (s) | M27 own -O1 (s) | Change (median) | Change (fastest of 5) | M27 vs llvm -O2 |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.213 | 1.184 | -2.4% | +1.6% | 1.46× |
+| lua/closures.lua | 0.177 | 0.171 | -3.4% | +0.2% | 0.91× |
+| lua/coroutines.lua | 0.109 | 0.097 | -11.4% | -6.4% | 1.28× |
+| lua/format.lua | 0.107 | 0.103 | -3.3% | +0.1% | 1.15× |
+| lua/gc.lua | 0.268 | 0.253 | -5.4% | -5.2% | 1.26× |
+| lua/math.lua | 1.184 | 1.208 | +2.1% | -2.6% | 1.44× |
+| lua/objects.lua | 0.252 | 0.260 | +3.2% | +0.3% | 1.49× |
+| lua/strings.lua | 0.065 | 0.065 | +0.6% | -1.4% | 1.19× |
+| lua/tables.lua | 2.339 | 2.238 | -4.3% | -5.5% | 1.59× |
+| sqlite/own_big_bench_sqlite.sql | 0.385 | 0.356 | -7.5% | -9.0% | 1.42× |
+| doom/freedoom2/demo1 | 1.923 | 1.837 | -4.5% | -2.0% | 1.13× |
+
+geomean own-O1 time M27/M26: medians -3.4%, fastest -2.8%; own-O1/llvm-O2 geomean M26 1.31x M27 1.29x
+
+Geometric mean of own `-O1` against llvm `-O2` is 1.31× (M26) and 1.29× (M27).
+
+### Compile time
+
+Own `-O1`, 5 interleaved runs, median wall: DOOM 2.748 s to 2.697 s (−1.9%), SQLite 5.099 s to
+5.032 s (−1.3%); Lua (luawall, two interleaved pairs) 0.357/0.363 s to 0.365/0.383 s with equal
+CPU time (1.561/1.578 against 1.539/1.575 s). `own_big_bench` compile walls (M26 run, M27
+run): Lua 0.357/0.342 s, SQLite 4.817/4.785 s, DOOM 0.398/0.381 s. The pass is capped at 256
+candidates and 2^21 interval checks per function; the scaling guard passes.
+
+### Tried and dropped
+
+| Experiment | Result | Why dropped |
+|---|---|---|
+| E3 caller-saved registers for splits in call-free loops | no change in `Ir` or `.text` | no effect |
+| E5 caller-saved homes first for values crossing only cold calls | QuickJS +1.40% `Ir`, SQLite `.text` +3.3% | the cold calls are not cold |
+| X1 equality comparisons assumed unequal (0.3/0.7) in block frequencies | zlib −4.12% (−3.91%), QuickJS +0.89% | does not free the registers `longest_match` needs; costs QuickJS |
+
+### Gates
+
+See [STATUS.md](../STATUS.md).
+
+### Limits
+
+- `longest_match` keeps three of four reloads per chain step: a victim is evicted for its whole
+  life instead of being split too, and the static frequencies treat the 7% path as hot.
+- Only spilled values are split, only around loops with a single-predecessor preheader, and
+  only into callee-saved registers.
+- Lua's 8.4G callee-saved saves and restores (9.5% of `Ir`) are untouched.
