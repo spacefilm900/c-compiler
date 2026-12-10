@@ -1495,3 +1495,30 @@ fn m23_wide_constants_division_and_copies_at_o1() {
     let between = text.split("call g").nth(1).unwrap_or("");
     assert!(!between.contains("%eax,"), "{text}");
 }
+
+#[test]
+fn folded_base_in_a_caller_saved_home_is_not_read_after_a_call() {
+    // CodeRabbit, PR #122: `%p` is dead after the call in `fast` by exact
+    // liveness, but its interval spans the call because of the load in
+    // `slow`. Since M28 it may stay in `%rdi`, which the call clobbers, so
+    // the folded `8(%rdi)` load after the call would read the wrong base.
+    use super::{compile_with, opt::Passes};
+    let ir = "declare void @g(ptr)\n\
+define i64 @f(ptr %p, i32 %c) {\n\
+entry:\n  %z = icmp eq i32 %c, 0\n  br i1 %z, label %slow, label %fast\n\
+fast:\n  %q = getelementptr i64, ptr %p, i64 1\n  call void @g(ptr %p)\n  %x = load i64, ptr %q\n  ret i64 %x\n\
+slow:\n  %y = load i64, ptr %p\n  ret i64 %y\n\
+}\n";
+    let text = compile_with(&format!("{HEAD}{ir}"), Passes::ALL).unwrap();
+    let call = text.find("\tcall g").expect("call");
+    let after = &text[call..];
+    let load = after
+        .lines()
+        .skip(1)
+        .find(|l| l.trim().starts_with("movq ") && l.contains("(%"))
+        .unwrap_or("");
+    assert!(
+        !load.contains("(%rdi)") && !load.contains("(%rsi)"),
+        "folded load after the call reads a caller-saved argument register:\n{text}"
+    );
+}

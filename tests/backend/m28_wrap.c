@@ -2,22 +2,20 @@
    value counts as crossing a call only when it is live just after the
    call (a call on the other arm of a branch no longer forces a
    callee-saved register), callee-saved registers whose values cross no
-   call move to free caller-saved ones, a function that no longer uses
-   %rbp drops its frame pointer when nothing needs it, and return blocks
-   that only merge return values are copied into each predecessor so the
-   saves can be shrink-wrapped onto the paths that use them. This program
+   call move to free caller-saved ones, and a function that no longer uses
+   %rbp drops its frame pointer when nothing needs it. This program
    has early exits and fast paths beside slow paths with calls, calls on
    one branch arm with values live on the other, many returns, deep
    recursion, setjmp/longjmp, varargs, alloca and VLAs, calls whose stack
    alignment matters (long double, 16-byte aligned locals), and functions
    that end in calls. */
-#include <setjmp.h>
-#include <stdarg.h>
-#include <alloca.h>
 int printf(const char *, ...);
 int snprintf(char *, unsigned long, const char *, ...);
 
 typedef unsigned long ul;
+typedef struct { long buf[64]; } jmp_buf_t;
+int setjmp(void *);
+void longjmp(void *, int);
 static int sink;
 __attribute__((noinline)) static ul id(ul v) { sink++; return v; }
 __attribute__((noinline)) static long slow(long a, long b) { sink += 3; return a * 7 + b; }
@@ -92,13 +90,13 @@ __attribute__((noinline)) static long tail(long a, long b, long c) {
 }
 
 /* setjmp: values must survive the longjmp back. */
-static jmp_buf jb;
-__attribute__((noinline)) static void thrower(int v) { if (v > 2) longjmp(jb, v); sink += v; }
+static jmp_buf_t jb;
+__attribute__((noinline)) static void thrower(int v) { if (v > 2) longjmp(&jb, v); sink += v; }
 __attribute__((noinline)) static int catcher(int n) {
   volatile int got = 0;
   int base = n * 3;
   if (n == 0) return -5;
-  if (setjmp(jb) == 0) {
+  if (setjmp(&jb) == 0) {
     for (int i = 0; i < n; i++) thrower(i);
     got = -1;
   } else {
@@ -110,18 +108,18 @@ __attribute__((noinline)) static int catcher(int n) {
 /* varargs with an early exit. */
 __attribute__((noinline)) static long vsum(int n, ...) {
   if (n == 0) return 0;
-  va_list ap;
-  va_start(ap, n);
+  __builtin_va_list ap;
+  __builtin_va_start(ap, n);
   long s = 0;
-  for (int i = 0; i < n; i++) s += (long)id((ul)va_arg(ap, long));
-  va_end(ap);
+  for (int i = 0; i < n; i++) s += (long)id((ul)__builtin_va_arg(ap, long));
+  __builtin_va_end(ap);
   return s;
 }
 
 /* alloca and a VLA behind an early exit. */
 __attribute__((noinline)) static long dyn(int n, long seed) {
   if (n <= 0) return seed;
-  long *a = alloca(sizeof(long) * (unsigned)n);
+  long *a = __builtin_alloca(sizeof(long) * (unsigned)n);
   long vla[n];
   for (int i = 0; i < n; i++) { a[i] = (long)id((ul)(seed + i)); vla[i] = a[i] * 2; }
   long s = 0;
@@ -136,25 +134,26 @@ __attribute__((noinline)) static int aligned(int n, long double x) {
   char buf[64];
   _Alignas(16) long q[2] = {n, n * 2};
   snprintf(buf, sizeof buf, "%.3Lf %ld", x * n, q[0] + q[1]);
-  int h = 0;
-  for (char *p = buf; *p; p++) h = h * 31 + *p;
-  return h;
+  unsigned h = 0;
+  for (char *p = buf; *p; p++) h = h * 31u + (unsigned char)*p;
+  return (int)(h & 0x7fffffffu);
 }
 
 int main(void) {
   long arr[8] = {2, 3, 5, 8, 13, 21, 34, 55};
   struct tbl t = {arr, 8};
-  long acc = 0, out;
-  for (long n = -3; n < 20; n++) { acc += geti(&t, n, &out); acc += out; }
-  printf("geti %ld\n", acc);
+  ul acc = 0;
+  long out;
+  for (long n = -3; n < 20; n++) { acc += (ul)geti(&t, n, &out); acc += (ul)out; }
+  printf("geti %lu\n", acc);
   acc = 0;
   for (long m = -9; m <= 9; m++)
-    for (long n = -4; n <= 4; n++) acc = acc * 3 + lmod(m, n);
-  printf("lmod %ld\n", acc);
+    for (long n = -4; n <= 4; n++) acc = acc * 3u + (ul)lmod(m, n);
+  printf("lmod %lu\n", acc);
   printf("sum %ld %ld %ld\n", sum_calls(arr, 0, 4), sum_calls(arr, 1, 4), sum_calls(arr, 8, 4));
   acc = 0;
-  for (int c = 0; c < 8; c++) acc += classify(c, c * 5 - 3, 7 - c);
-  printf("classify %ld\n", acc);
+  for (int c = 0; c < 8; c++) acc += (ul)classify(c, c * 5 - 3, 7 - c);
+  printf("classify %lu\n", acc);
   printf("fib %ld\n", fib(22));
   printf("tail %ld %ld %ld\n", tail(-1, 4, 5), tail(9, 1, 2), tail(1, 3, 4));
   printf("catch %d %d %d\n", catcher(0), catcher(2), catcher(6));

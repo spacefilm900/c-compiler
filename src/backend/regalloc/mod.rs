@@ -180,6 +180,14 @@ pub struct Alloc {
     /// M27: spilled values that live in a callee-saved register inside a
     /// loop ([`region`]), sorted by value.
     pub regions: Vec<region::Region>,
+    /// M28: for each value in a caller-saved register, where it is live
+    /// by exact liveness ([`mark_live_everywhere`]); `None` for the
+    /// others, whose interval is exact because calls do not clobber them
+    /// and no value shares the register by exact liveness.
+    pub live_exact: Vec<Option<coalesce::PosSet>>,
+    /// M28: the positions of the ABI calls, in the order of
+    /// [`Alloc::call_saves`].
+    pub calls: Vec<u32>,
 }
 
 impl Alloc {
@@ -428,7 +436,33 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
     a.wrap = phase::time("regalloc/shrink-wrap", || {
         wrap::shrink_wrap(func, &a, &live)
     });
+    a.live_exact = phase::time("regalloc/live-everywhere", || {
+        mark_live_everywhere(&a, &live, n)
+    });
+    a.calls = calls;
     a
+}
+
+/// M28: the exact live positions of every value whose home is a
+/// caller-saved register, for address folding ([`super::super::addr`]).
+/// Since M28 such a value may be live across no call although its
+/// interval spans one, and then no call saves the register around itself:
+/// a later use that reads the register (a folded address) would read
+/// whatever the call left there.
+fn mark_live_everywhere(
+    a: &Alloc,
+    live: &[coalesce::PosSet],
+    n: usize,
+) -> Vec<Option<coalesce::PosSet>> {
+    (0..n)
+        .map(|v| {
+            let home = a.home.get(v).copied().flatten();
+            match home {
+                Some(r) if !POOL.contains(&r) => live.get(v).cloned(),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Colour `float`, `double` and `<2 x float>` intervals in [`XMM_POOL`].

@@ -548,7 +548,10 @@ fn function_body_with(
         return Err("internal error: a call-save store at a definition was not placed".into());
     }
     if gen.fpo {
-        let framed_far = super::fpo::far_frame_refs(&gen.out, "%rbp");
+        // Both bases: stack arguments are already `%rsp`-relative in the
+        // framed text, and the rewrite leaves them as they are.
+        let framed_far = super::fpo::far_frame_refs(&gen.out, "%rbp")
+            + super::fpo::far_frame_refs(&gen.out, "%rsp");
         gen.out = super::fpo::rewrite(&gen.out, gen.frame.size)?;
         if !bp_home && super::fpo::far_frame_refs(&gen.out, "%rsp") > framed_far {
             return Err("the frame pointer stays: wider displacements".into());
