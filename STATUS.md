@@ -371,7 +371,7 @@ The local gates pinned `CC_UNDER_TEST` (and `--compiler` for the campaign and co
 - Harness: 231/231 at own `-O0`, own `-O1` and on the LLVM path.
 - GCC torture execute: own `-O0` 1,413 passed, 333 known, 0 unexpected; own `-O1` 1,415 passed, 331 known, 0 unexpected (1,746 executed).
 - Csmith CI: own `-O0` and own `-O1` each 34 passed, 6 known, 0 unexpected, 40 seeds.
-- `csmith_campaign.py --backend own-O1`, 1,000 seeds, passed `--compiler` with the M27 binary: **still running (pending)** when this pull request was opened.
+- `csmith_campaign.py --backend own-O1`, 1,000 seeds, passed `--compiler` with the M27 binary: 909 agreement, 91 `reference-crash`, no wrong output, crash, timeout or rejection.
 - `abi_fuzz.py --int128 --backend own --own-opt O1`, 1,000 seeds, on a quiet box (no benchmarks running): 1,000 agree.
 - `constfold_fuzz.py --backend own`, 2,000 seeds: 1,266 agree, 734 discarded as invalid, none wrong.
 - `cargo test --release` (scaling guard, `lib backend` 203 tests, `backend_programs` 37 with the new `m27_split`, `own_time_phases`): pass.
