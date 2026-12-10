@@ -167,3 +167,33 @@ Reading:
 - Hot/cold block placement was not tried: without a profile the back end has no block
   frequencies beyond loop depth, and the two sensitive workloads are dominated by small hot
   functions and one inner loop that are already contiguous.
+
+## Result: what M29 does
+
+At own `-O1` only, when hcc itself assembles its output (`-c`, and `--link` of C inputs), it
+passes `-Wa,-mbranches-within-32B-boundaries` to the system C compiler driver, so the GNU
+assembler pads (segment prefixes, else NOPs) so that no conditional jump, fused
+compare-and-jump or unconditional jump crosses or ends on a 32-byte boundary. A new pass name
+`align` in `--own-passes=` switches it (part of `all`, so `-O1`; absent at `-O0`). The `-S`
+listing is unchanged, so `-O0` objects, listings and every `-O1` listing are byte-identical to
+M28; only the encoding of `-O1` objects differs. The objects' `.text` sections become 32-byte
+aligned, which the linker keeps.
+
+The compiler itself places no alignment directive, because the loop and function alignments I
+tried at assembly level (F, L, I) were worse or no better than J (above).
+
+### Measured (final build vs M28, same session)
+
+| | M28 | M29 | Change |
+|---|---:|---:|---:|
+| Lua `Ir` | 83.7026G | 83.8662G | +0.20% |
+| SQLite `Ir` | 4.3606G | 4.3700G | +0.21% |
+| DOOM `Ir` | 30.0462G | 30.7405G | +2.31% |
+| QuickJS `Ir` | 6.6732G | 6.7042G | +0.47% |
+| zlib `Ir` | 5.5766G | 5.5766G | 0.00% |
+| awk `Ir` | 2.5806G | 2.5879G | +0.28% |
+| `.text` Lua / SQLite / DOOM | 251,998 / 1,686,734 / 301,262 | 255,886 / 1,717,038 / 305,774 | +1.54% / +1.80% / +1.50% |
+| `.text` QuickJS / zlib / awk | 1,513,534 / 71,474 / 105,473 | 1,530,542 / 72,525 / 107,685 | +1.12% / +1.47% / +2.10% |
+
+`Ir` rises a little because the padding NOPs execute (DOOM's 21-byte inner loop gets a few).
+Callgrind counts them as instructions; the wall time falls where it matters.
