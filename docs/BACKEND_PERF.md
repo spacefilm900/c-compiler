@@ -2467,9 +2467,20 @@ Geometric mean of own `-O1` time M28/M27: medians −1.5%, fastest −2.8%; own 
 
 `lua/tables.lua` is the one clear regression: +7.2% by the median and +8.2% by the fastest
 sample, while its `Ir` falls by about 7.5% (`lua_geti`, `lua_seti` and `index2value`, which
-dominate it, execute 8% to 13% fewer instructions). A drop in instructions that does not
-reach wall time points to a micro-architectural effect of the new code (see Limits), not to
-extra work.
+dominate it, execute 8% to 13% fewer instructions). Interleaved timing (7 runs, pinned CPU) of `tables.lua` alone gave M27 2.07 s, final 2.21 to
+2.25 s, and the intermediate builds E1 (exact crossing only) 2.60 s and E1+E2 2.59 s: the
+regression is largest before the frame pointer goes. Linking M27's objects with one object of
+the M28 build located it in `lapi.o` (M27 + final `lapi.o`: +9%; M27 + E1 `lapi.o`: +26%), and
+splicing single functions into M27's `lapi.s` showed that it is **code layout, not the code**:
+the final `lua_geti`, `lua_seti` and `index2value` alone make `tables.lua` faster (1.99 s
+against 2.10 s), while swapping in the final `lua_compare` or the final `lua_topointer`, which
+`tables.lua` never calls (the latter), costs +9%, and adding 16 or 32 `nop`s to the cold
+`lua_topointer` of the *M27* build costs +9% too (48 `nop`s: no change). Moving the hot
+`lua_geti`/`lua_seti`/`index2value`/`luaH_getint` code by a few bytes changes the time of the
+program by up to 25%, which no instruction count shows. Function alignment to 32 or 64 bytes
+did not remove it. No code defect was found, so M28 changes no source for it; the row stays in
+the table as measured. The same sensitivity means that single-workload wall changes of a few
+percent at this scale, in either direction, say little about a change.
 
 ### Compile time
 
@@ -2495,8 +2506,8 @@ See [STATUS.md](../STATUS.md).
 
 - Placement of saves is unchanged: `lua_geti` and `lua_seti` still save three registers on
   entry, because their first instruction is a call.
-- Dropping `%rbp` changes every frame access of the function from `%rbp`- to `%rsp`-relative;
-  why that or the fewer-instruction code is slower on `lua/tables.lua` was not found in this
-  milestone.
+- `lua/tables.lua` is +7.2% slower in wall time because of code layout (above), a sensitivity
+  of the processor to where the hot Lua API functions sit, which the compiler does not control
+  (it aligns functions to 16 bytes and does not align loops or branch targets).
 - Only values live across no call move out of callee-saved registers; a register that holds
   one value live across a call is still saved.
