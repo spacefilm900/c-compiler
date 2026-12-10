@@ -2658,6 +2658,16 @@ within about ±1.5% except `coroutines.lua` (+2%). The `closures.lua` +6.4% of r
 (+1.1% in run 2); `own_big_bench`'s +10.5%, +8.4% and +7.6% (closures, coroutines, gc) did not
 repeat either.
 
+
+### Review fix: Clang as the C compiler driver
+
+With `HCC_CC=clang` (Clang 19.1.7), `-O1 -c` failed after `7c8d061` because Clang rejects
+`-Wa,-mbranches-within-32B-boundaries` (it takes the option directly for its integrated assembler;
+GCC's driver rejects the direct form). `347d75a` reads the driver's `--version` banner once and
+passes the direct form to Clang. With GCC's driver the executables of zlib, awk and Lua are
+byte-identical before and after the fix, so the numbers above stand. Clang's integrated assembler
+pads a little differently from GNU `as` (a `nop` where `as` uses a segment prefix); the M29
+measurements used GNU `as`.
 ### Compile time cause: the assembler
 
 Own `-O1`, SQLite, 5 runs each, pinned CPU: hcc `-S` (no assembler) M28 4.258 s, M29 4.239 s;
