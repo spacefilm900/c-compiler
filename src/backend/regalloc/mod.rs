@@ -215,11 +215,6 @@ impl Alloc {
     }
 }
 
-/// M27 experiment switch: `HCC_M27_NOSPLIT=1` turns loop splitting off.
-fn region_split_enabled() -> bool {
-    std::env::var_os("HCC_M27_NOSPLIT").is_none()
-}
-
 /// Whether a value of this type may live in a general-purpose register.
 pub fn fits_register(ty: &Ty) -> bool {
     matches!(ty, Ty::Int(1 | 8 | 16 | 32 | 64) | Ty::Ptr)
@@ -388,12 +383,10 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
     phase::time("regalloc/split", || {
         split::split(&mut a, &intervals, &calls, &bounds, &allow_of)
     });
-    if region_split_enabled() {
-        phase::time("regalloc/region-split", || {
-            let (tops, bottoms) = liveness::number_positions(func);
-            region::assign(func, &mut a, &intervals, &allow_of, &costs, &tops, &bottoms)
-        });
-    }
+    phase::time("regalloc/region-split", || {
+        let (tops, bottoms) = liveness::number_positions(func);
+        region::assign(func, &mut a, &intervals, &allow_of, &costs, &tops, &bottoms)
+    });
     phase::time("regalloc/exact-live", || {
         mark_exact(&mut a, &intervals, &live)
     });

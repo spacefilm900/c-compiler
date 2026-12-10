@@ -65,12 +65,6 @@ pub fn hints(func: &Function) -> Vec<Vec<Reg>> {
     out
 }
 
-/// M27 experiment switch: `HCC_M27_NOGROUP=1` lets operation pairs
-/// recolour values that copy pairs coalesced (the behaviour before M27).
-fn keep_copy_groups_enabled() -> bool {
-    std::env::var_os("HCC_M27_NOGROUP").is_none()
-}
-
 /// Put each hint that the interval may use at the front of `allow`.
 pub fn prefer(allow: &mut Vec<Reg>, hints: &[Reg]) {
     let mut ordered = Vec::new();
@@ -132,12 +126,11 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
             }
             continue;
         }
-        let keep_groups = keep_copy_groups_enabled();
         let try_recolor = |a: &mut Alloc, members: &mut Members, to: usize, r: Reg| {
             if to >= allow.len() || !allow[to].contains(&r) {
                 return false;
             }
-            if strict && keep_groups && copied[to] {
+            if strict && copied[to] {
                 return false;
             }
             // An operation pair must not trade a callee-saved home (kept

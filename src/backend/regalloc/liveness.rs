@@ -102,15 +102,7 @@ pub fn program_order(func: &Function) -> Vec<BlockId> {
     if let Some(order) = cached_order(func) {
         return order;
     }
-    if !loop_order_enabled() {
-        return plain_order(func);
-    }
     loop_order(func)
-}
-
-/// M27 experiment switch: `HCC_M27_NOORDER=1` keeps the plain order.
-fn loop_order_enabled() -> bool {
-    std::env::var_os("HCC_M27_NOORDER").is_none()
 }
 
 thread_local! {
