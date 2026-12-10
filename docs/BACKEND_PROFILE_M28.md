@@ -114,7 +114,7 @@ the predecessors the save block dominates) would handle it.
 | E1+E2 free callee-saved | −2.36% | −2.39% | −0.18% | −1.10% | +0.10% | −1.25% |
 | +E3 frame pointer dropped always | −5.71% | −4.02% | −0.40% | −2.35% | +0.10% | −5.41% |
 | +E4 return duplication | −5.81% | −4.61% | −0.40% | −2.40% | +0.10% | −5.42% |
-| final before review (E1+E2+restricted E3) | −5.71% | −4.02%** | **−0.40%** | **−2.16%** | **+0.10%** | **−5.07% |
+| final before review (E1+E2+restricted E3) | −5.71% | −4.02% | −0.40% | −2.16% | +0.10% | −5.07% |
 | **final, after the review fix** (`2c20378`) | **−5.69%** | **−4.02%** | **−0.40%** | **−2.16%** | **+0.10%** | **−5.07%** |
 
 `.text` against M27: always-drop E3 +0.3% (Lua), +5.0% (QuickJS), +6.2% with E4; the final build
