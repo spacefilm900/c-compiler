@@ -33,7 +33,7 @@ use super::super::isel::Reg;
 use super::super::verify::{for_each_op_use, predecessors, term_uses};
 use super::cost::{Costs, ENTRY_FREQ};
 use super::liveness::Interval;
-use super::{Alloc, LEAF, POOL};
+use super::{Alloc, POOL};
 
 /// A value that lives in `home` inside a loop and in its slot elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,13 +46,6 @@ pub struct Region {
     /// blocks and the preheader's bottom, within the value's interval.
     pub ranges: Vec<(u32, u32)>,
 }
-
-/// Registers a split may use: callee-saved ones anywhere, and the
-/// caller-saved homes in a loop without ABI calls.
-const REGS: [Reg; 10] = [
-    Reg::Bx, Reg::R12, Reg::R13, Reg::R14, Reg::R15, Reg::Bp,
-    Reg::Di, Reg::Si, Reg::R8, Reg::R9,
-];
 
 /// Interval checks allowed per function when looking for a register
 /// (compile-time cap).
@@ -79,11 +72,6 @@ impl Alloc {
         }
         None
     }
-}
-
-/// M27 experiment switch: `HCC_M27_NOLEAF=1` keeps splits to callee-saved registers.
-fn leaf_split_enabled() -> bool {
-    std::env::var_os("HCC_M27_NOLEAF").is_none()
 }
 
 fn merge(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
@@ -115,7 +103,6 @@ pub fn assign(
     intervals: &[Interval],
     allow_of: &[Vec<Reg>],
     costs: &Costs,
-    calls: &[u32],
     tops: &[u32],
     bottoms: &[u32],
 ) {
@@ -137,7 +124,9 @@ pub fn assign(
         v < n
             && a.home[v].is_none()
             && iv_of[v] != u32::MAX
-            && allow_of.get(v).is_some_and(|al| al.iter().any(|r| REGS.contains(r)))
+            && allow_of
+                .get(v)
+                .is_some_and(|al| al.iter().any(|r| POOL.contains(r)))
     };
     if !(0..n).any(|v| splittable(v, a)) {
         return;
@@ -221,19 +210,22 @@ pub fn assign(
     cands.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
     cands.truncate(CAND_MAX);
     // Homed intervals per callee-saved register.
-    let mut by_reg: Vec<Vec<u32>> = vec![Vec::new(); REGS.len()];
-    let pidx = |r: Reg| REGS.iter().position(|&p| p == r);
+    let mut by_reg: Vec<Vec<u32>> = vec![Vec::new(); POOL.len()];
+    let pidx = |r: Reg| POOL.iter().position(|&p| p == r);
     for (i, iv) in intervals.iter().enumerate() {
-        if let Some(k) = a.home.get(iv.reg.0 as usize).copied().flatten().and_then(pidx) {
+        if let Some(k) = a
+            .home
+            .get(iv.reg.0 as usize)
+            .copied()
+            .flatten()
+            .and_then(pidx)
+        {
             by_reg[k].push(i as u32);
         }
     }
-    // Caller-saved registers need no prologue save.
-    let mut used: Vec<bool> = REGS.iter().map(|r| a.used.contains(r) || LEAF.contains(r)).collect();
+    let mut used: Vec<bool> = POOL.iter().map(|r| a.used.contains(r)).collect();
     let mut granted: Vec<Region> = Vec::new();
     let mut budget = CHECK_MAX;
-    let mut calls = calls.to_vec();
-    calls.sort_unstable();
     for (benefit, li, v) in cands {
         let vu = v as usize;
         if a.home[vu].is_some() {
@@ -245,18 +237,17 @@ pub fn assign(
             let (s, e) = (s.max(iv.start), e.min(iv.end));
             (s <= e).then_some((s, e))
         };
-        let mut ranges: Vec<(u32, u32)> =
-            l.body.iter().filter_map(|&b| clip(tops[b], bottoms[b])).collect();
+        let mut ranges: Vec<(u32, u32)> = l
+            .body
+            .iter()
+            .filter_map(|&b| clip(tops[b], bottoms[b]))
+            .collect();
         let pre = pres[li];
         match clip(bottoms[pre], bottoms[pre]) {
             Some(p) => ranges.push(p),
             None => continue,
         }
         let ranges = merge(ranges);
-        let has_call = ranges.iter().any(|&(s, e)| {
-            let i = calls.partition_point(|&c| c < s);
-            calls.get(i).is_some_and(|&c| c <= e)
-        });
         // Overlaps an earlier split of the same value (nested loops).
         if granted
             .iter()
@@ -267,9 +258,6 @@ pub fn assign(
         let mut best: Option<(u64, Reg, Vec<u32>)> = None;
         for &r in &allow_of[vu] {
             let Some(k) = pidx(r) else { continue };
-            if LEAF.contains(&r) && (has_call || !leaf_split_enabled()) {
-                continue;
-            }
             if granted
                 .iter()
                 .any(|g| g.home == r && ranges.iter().any(|&(s, e)| overlaps(&g.ranges, s, e)))
@@ -286,7 +274,8 @@ pub fn assign(
                 let w = intervals[i as usize];
                 if overlaps(&ranges, w.start, w.end) {
                     victims.push(i);
-                    price = price.saturating_add(costs.spill.get(w.reg.0 as usize).copied().unwrap_or(0));
+                    price = price
+                        .saturating_add(costs.spill.get(w.reg.0 as usize).copied().unwrap_or(0));
                 }
             }
             if budget == 0 {
@@ -299,8 +288,10 @@ pub fn assign(
         if budget == 0 {
             break;
         }
-        let Some((_, r, victims)) = best else { continue };
-        let k = pidx(r).expect("a split register");
+        let Some((_, r, victims)) = best else {
+            continue;
+        };
+        let k = pidx(r).expect("a POOL register");
         for &i in &victims {
             a.home[intervals[i as usize].reg.0 as usize] = None;
         }

@@ -58,8 +58,8 @@
 pub mod coalesce;
 pub mod cost;
 pub mod linear;
-pub mod region;
 pub mod liveness;
+pub mod region;
 pub mod slots;
 pub mod split;
 pub mod stab;
@@ -391,7 +391,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
     if region_split_enabled() {
         phase::time("regalloc/region-split", || {
             let (tops, bottoms) = liveness::number_positions(func);
-            region::assign(func, &mut a, &intervals, &allow_of, &costs, &calls, &tops, &bottoms)
+            region::assign(func, &mut a, &intervals, &allow_of, &costs, &tops, &bottoms)
         });
     }
     phase::time("regalloc/exact-live", || {
