@@ -79,7 +79,11 @@ def check_register(read) -> list[str]:
     except FileNotFoundError:
         return [f"{REGISTER} is missing"]
     for doc in REGISTER_LINKS:
-        if REGISTER not in read(doc):
+        # Compare link destinations, so that a wrong target is caught even
+        # when the displayed text still names the register.
+        destinations = (re.sub(r"^\./", "", target.split("#")[0])
+                        for target in re.findall(r"\]\(([^)\s]+)\)", read(doc)))
+        if REGISTER not in destinations:
             problems.append(f"{doc} no longer links to {REGISTER}")
     # Entries are the "### " headings; a "## " heading ends the last entry of a group.
     entries = re.split(r"(?m)^### ", register)[1:]

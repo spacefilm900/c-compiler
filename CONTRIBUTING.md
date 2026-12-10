@@ -73,8 +73,10 @@ add its entry in the same pull request. If it relies on one that is
 already there, check that the entry's "Cited in" line is still right.
 Give the full citation, a stable URL and what you used it for, and check
 the details against the source's own page. Write `unverified` for
-anything you could not check. Test suites and programs are pinned and
-fetched by script; they are never vendored.
+anything you could not check. Pin test suites and programs (a commit, tag, version or hash). They are
+fetched by script, apart from the exceptions kept in the tree and
+described in `tests/adversarial/README.md` and
+`tests/data/gutenberg/README.md`. None is copied into compiler code.
 
 ## Reporting a bug
 

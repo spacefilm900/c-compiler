@@ -476,7 +476,7 @@ All papers below are used by the own back end (PLAN.md step 18) except Zeller an
 
 ## Test suites and programs
 
-Every item here is a test input. None is vendored, patched or copied into the compiler; each is fetched by script at a pinned version into a gitignored directory. Licences are those of the fetched trees.
+Every item here is a test input or test tooling. None is patched or copied into the compiler. Most are fetched by script at a pinned version into a gitignored directory. Two are kept in the tree: the Gutenberg text (D7, a pinned compressed copy in `tests/data/gutenberg/`) and the adversarial kits (D15, kept byte-for-byte in `tests/adversarial/`). Licences are those of the original sources.
 
 ### D1 · Writing a C Compiler tests (Nora Sandler)
 - **Citation:** Nora Sandler, `writing-a-c-compiler-tests`, the test suite for the book *Writing a C Compiler: Build a Real Programming Language from Scratch* (No Starch Press, July 2024, ISBN-13 9781718500426).
@@ -870,6 +870,6 @@ Each item names the file to fix. Items 1 to 5 change a claim; the rest add detai
 - A change that relies on a new external source adds or updates its entry here **in the same pull request**. This covers a standard, ABI document, manual, paper, tutorial, specification, test suite, benchmark program, tool or oracle, whether the source is cited in a document, a code comment, a commit message or a pull-request description.
 - Give each entry a full citation (authors, title, venue or publisher, year, and edition, version or date), a stable URL where one exists, what it was used for, where it is cited, the pull request that introduced it, and the branch it applies to. Verify the details against the source's own page or a bibliographic record; write `unverified` rather than guess.
 - A paper or document that the clean-room rule restricts (for example the allowed list for step 18) is added to that list only with the owner's approval. This register records what is cited; it does not grant permission.
-- Test suites and programs are pinned (a commit, tag, version or hash) and fetched by script, never vendored.
+- Test suites and programs are pinned (a commit, tag, version or hash) and fetched by script. The exceptions kept in the tree are D7 and D15, and a new exception needs a README that says why. None of them is copied into compiler code.
 - `tools/check_docs.py` checks that this file exists, that every entry has the fields `Citation`, `Used for`, `Cited in`, `Introduced`, `Branch` and `Status`, and that `README.md`, `AGENTS.md`, `CONTRIBUTING.md` and `CODING_STANDARDS.md` still point to it. It runs in CI on every pull request, including documentation-only ones. It cannot check that an entry is right, or that a new source has been recorded; reviewers do that.
 - Re-audit before each release: re-read the Markdown files, code comments, pull-request descriptions and commit messages for new sources, and update the "Last full audit" line.
