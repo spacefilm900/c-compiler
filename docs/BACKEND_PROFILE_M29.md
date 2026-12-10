@@ -1,6 +1,6 @@
 # M29 profile: code layout sensitivity and alignment at own `-O1` (base M28, `3bb9b7d`)
 
-Written 2026-12-10 15:40 (Europe/London), before any change. Base compiler: `own-backend` at
+Written 2026-12-10 15:25 (Europe/London), before any change. Base compiler: `own-backend` at
 `3bb9b7d` (M28 merged). CPU: Intel Xeon, family 6 model 207, 8 vCPUs; every timing is pinned to
 CPU 7.
 
