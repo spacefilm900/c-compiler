@@ -64,6 +64,18 @@ Agents should also read [AGENTS.md](AGENTS.md) and
 project uses systematic debugging, test-first fixes, and verification
 before claiming a change is done.
 
+## External references
+
+If your change relies on a source that is not yet in
+[docs/REFERENCES.md](docs/REFERENCES.md) (a standard, ABI document,
+manual, paper, tutorial, test suite, program, tool or oracle compiler),
+add its entry in the same pull request. If it relies on one that is
+already there, check that the entry's "Cited in" line is still right.
+Give the full citation, a stable URL and what you used it for, and check
+the details against the source's own page. Write `unverified` for
+anything you could not check. Test suites and programs are pinned and
+fetched by script; they are never vendored.
+
 ## Reporting a bug
 
 Include the smallest C program that shows the problem, the exact command

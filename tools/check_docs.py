@@ -10,6 +10,10 @@ not come back. Run from the repository root:
 
     python3 tools/check_docs.py
 
+It also checks the external-references register: docs/REFERENCES.md must
+exist, every entry in it must carry the required fields, and the
+documents that set the rule must still link to it.
+
 Exit status 1 if a claim or a phrase does not hold. CC_UNDER_TEST
 overrides build/hcc.
 """
@@ -17,6 +21,7 @@ overrides build/hcc.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -60,6 +65,34 @@ STALE = [
     ("README.md", "actions/checkout` v4"),
 ]
 
+# The external-references register and the documents that must point to it.
+REGISTER = "docs/REFERENCES.md"
+REGISTER_LINKS = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "CODING_STANDARDS.md"]
+ENTRY_FIELDS = ["Citation", "Used for", "Cited in", "Introduced", "Branch", "Status"]
+
+
+def check_register(read) -> list[str]:
+    """Return problems with the references register and the links to it."""
+    problems = []
+    try:
+        register = read(REGISTER)
+    except FileNotFoundError:
+        return [f"{REGISTER} is missing"]
+    for doc in REGISTER_LINKS:
+        if REGISTER not in read(doc):
+            problems.append(f"{doc} no longer links to {REGISTER}")
+    # Entries are the "### " headings; a "## " heading ends the last entry of a group.
+    entries = re.split(r"(?m)^### ", register)[1:]
+    if not entries:
+        problems.append(f"{REGISTER} has no entries")
+    for entry in entries:
+        body = re.split(r"(?m)^## ", entry)[0]
+        title = body.splitlines()[0]
+        for field in ENTRY_FIELDS:
+            if f"**{field}:**" not in body:
+                problems.append(f"{REGISTER}: entry {title!r} has no {field!r} field")
+    return problems
+
 
 def accepted(source: str, std: str, tmp: Path) -> bool:
     src = tmp / "claim.c"
@@ -91,12 +124,14 @@ def main() -> int:
             for doc, phrase in phrases:
                 if phrase not in " ".join(text(doc).split()):
                     problems.append(f"{feature}: {doc} no longer says {phrase!r}")
+    problems.extend(check_register(text))
     for doc, phrase in STALE:
         if phrase in " ".join(text(doc).split()):
             problems.append(f"{doc} still says {phrase!r}, which is out of date")
     for problem in problems:
         print("FAIL", problem)
-    print(f"docs: {len(CLAIMS)} claims, {len(STALE)} stale phrases, {len(problems)} problems")
+    print(f"docs: {len(CLAIMS)} claims, {len(STALE)} stale phrases, "
+          f"{len(REGISTER_LINKS) + 1} register checks, {len(problems)} problems")
     return 1 if problems else 0
 
 

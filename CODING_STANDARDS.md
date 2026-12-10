@@ -60,6 +60,15 @@ stated phrases are present. CI runs it in
 [`.github/workflows/docs.yml`](.github/workflows/docs.yml) when a change
 touches only documentation.
 
+**External references.** A change that relies on a new external source
+(a standard, ABI document, manual, paper, tutorial, test suite, tool or
+oracle) adds or updates its entry in
+[`docs/REFERENCES.md`](docs/REFERENCES.md) in the same pull request.
+`tools/check_docs.py` checks that the register exists, that every entry
+has the required fields, and that the README, `AGENTS.md`,
+`CONTRIBUTING.md` and this file still point to it. It cannot tell whether
+a source is missing, so reviewers check that too.
+
 **CodeRabbit.** Pull requests are reviewed by CodeRabbit
 ([`.coderabbit.yaml`](.coderabbit.yaml)). Review threads must be
 resolved before a merge ([CONTRIBUTING.md](CONTRIBUTING.md)).

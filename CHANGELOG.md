@@ -32,6 +32,11 @@ for each target.
 
 ### Added
 
+- [docs/REFERENCES.md](docs/REFERENCES.md), a register of the external
+  sources the project relies on (standards, ABI documents, manuals,
+  papers, test suites, tools and oracle compilers), with the rule that
+  a change relying on a new source updates it, and a check in
+  `tools/check_docs.py`.
 - [CODING_STANDARDS.md](CODING_STANDARDS.md), linked from the README and
   [CONTRIBUTING.md](CONTRIBUTING.md): the rules already enforced in CI
   and review, and soft guidelines for file and function size (not CI
