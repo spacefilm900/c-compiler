@@ -2416,15 +2416,15 @@ liveness, callee-saved registers whose values cross no call are given up for cal
 registers, and a function that no longer needs `%rbp` loses its frame pointer unless that makes
 the code bigger ([docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M28 as built; profile and the
 step-by-step results in [docs/BACKEND_PROFILE_M28.md](BACKEND_PROFILE_M28.md)). `-O0` assembly
-is byte-identical to M27 (`3eca2c0`). The gated compiler is built from `6ca1c38`, the last
-commit that changes `src/`; later commits change documents only. Clang 19.1.7, 8 CPUs,
+is byte-identical to M27 (`3eca2c0`). The gated compiler is built from `2c20378`, the last
+commit that changes `src/` (after the review fix below; before it, `6ca1c38`); later commits change documents only. Clang 19.1.7, 8 CPUs,
 10 December 2026 (Europe/London).
 
 ### Instructions and code size
 
 | Program | M27 Ir | M28 Ir | Change | .text change |
 |---|---:|---:|---:|---:|
-| Lua (9 workloads) | 88.7051G | 83.6405G | −5.71% | −0.53% |
+| Lua (9 workloads) | 88.7051G | 83.6593G | −5.69% | −0.53% |
 | SQLite | 4.5435G | 4.3606G | −4.02% | −1.62% |
 | DOOM (timedemo) | 30.1675G | 30.0462G | −0.40% | +0.15% |
 | QuickJS | 6.8203G | 6.6732G | −2.16% | −0.80% |
