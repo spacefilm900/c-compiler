@@ -41,6 +41,7 @@ pub mod gvn;
 pub mod inline;
 pub mod licm;
 pub mod mem2reg;
+pub mod retdup;
 pub mod simplify;
 
 use std::collections::{HashMap, HashSet};
@@ -249,6 +250,12 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             })
         {
             check(func, "symbol address hoisting")?;
+        }
+        if passes.branch
+            && std::env::var_os("HCC_M28_RETDUP").is_some()
+            && phase::time_func("opt/retdup", &fname, Column::Opt, || retdup::run(func, keep))
+        {
+            check(func, "return duplication")?;
         }
     }
     Ok(())
