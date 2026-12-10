@@ -569,3 +569,12 @@ fn m26_frame() {
 fn m27_split() {
     check_units_with(&["m27_split.c"], "gnu11", &[]);
 }
+
+/// M28: callee-saved registers only on the paths that use them: early
+/// exits beside slow paths with calls, calls on one branch arm, many
+/// returns, recursion, tail calls, setjmp/longjmp, varargs, alloca and
+/// VLAs, and calls that need an aligned stack.
+#[test]
+fn m28_wrap() {
+    check_units_with(&["m28_wrap.c"], "gnu11", &[]);
+}
