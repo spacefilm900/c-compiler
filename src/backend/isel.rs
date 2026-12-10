@@ -359,9 +359,6 @@ fn function_body_fpo(func: &Function, index: usize, info: &ModuleInfo) -> Result
     function_body_with(func, index, info, false)
 }
 
-/// M28: the largest frame that drops an unused frame pointer.
-const FPO_SMALL_FRAME: u64 = 112;
-
 fn function_body_with(
     func: &Function,
     index: usize,
@@ -425,15 +422,11 @@ fn function_body_with(
         def_saves_done: 0,
     };
     // The frame pointer goes when `%rbp` holds a value (M25), and (M28)
-    // also when it does not but the frame is small enough that every
-    // `%rsp`-relative slot still takes an 8-bit displacement: the push,
-    // move and `leave` go without any instruction growing.
-    let fpo_max: u64 = std::env::var("HCC_M28_FPOMAX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(FPO_SMALL_FRAME);
-    gen.fpo = no_fp
-        && (gen.alloc.used.contains(&Reg::Bp) || gen.frame.size <= fpo_max);
+    // also when it does not, unless that makes more frame accesses need
+    // a 32-bit displacement (checked after the rewrite below; the caller
+    // then builds the framed version).
+    let bp_home = gen.alloc.used.contains(&Reg::Bp);
+    gen.fpo = no_fp;
     let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
@@ -555,7 +548,11 @@ fn function_body_with(
         return Err("internal error: a call-save store at a definition was not placed".into());
     }
     if gen.fpo {
+        let framed_far = super::fpo::far_frame_refs(&gen.out, "%rbp");
         gen.out = super::fpo::rewrite(&gen.out, gen.frame.size)?;
+        if !bp_home && super::fpo::far_frame_refs(&gen.out, "%rsp") > framed_far {
+            return Err("the frame pointer stays: wider displacements".into());
+        }
     }
     if info.regalloc {
         Ok(phase::time("codegen/peephole", || {

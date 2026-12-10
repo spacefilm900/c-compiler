@@ -300,14 +300,10 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
     let live = phase::time("regalloc/live-sets", || {
         coalesce::live_for_coalesce(func, n)
     });
-    let exact = exact_crossing_enabled();
     // M28: whether a value is live across some call, by exact liveness: its
     // interval has no holes and may span a call on another arm of a branch
     // at which the value is dead.
     let crosses = |iv: &liveness::Interval| {
-        if !exact {
-            return call_index.strictly_inside(iv.start, iv.end);
-        }
         let set = &live[iv.reg.0 as usize];
         call_index
             .inside(iv.start, iv.end)
@@ -401,7 +397,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
         let (tops, bottoms) = liveness::number_positions(func);
         region::assign(func, &mut a, &intervals, &allow_of, &costs, &tops, &bottoms)
     });
-    if free_callee_enabled() {
+    {
         phase::time("regalloc/free-callee-saved", || {
             // A value with no interval counts as crossing (left alone).
             let mut crossing = vec![false; n];
@@ -423,15 +419,8 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
         mark_exact(&mut a, &intervals, &live)
     });
     phase::time("regalloc/call-saves", || {
-        fill_call_saves(&mut a, &intervals, &calls, exact.then_some(&live[..]));
-        place_call_saves(
-            func,
-            &mut a,
-            &intervals,
-            &calls,
-            &costs,
-            exact.then_some(&live[..]),
-        );
+        fill_call_saves(&mut a, &intervals, &calls, Some(&live[..]));
+        place_call_saves(func, &mut a, &intervals, &calls, &costs, Some(&live[..]));
     });
     a.intervals = intervals;
     phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls, cost));
@@ -604,17 +593,6 @@ fn mark_exact(a: &mut Alloc, intervals: &[liveness::Interval], live: &[coalesce:
 /// without exact liveness). The position after a call is in its block.
 fn live_after(live: Option<&[coalesce::PosSet]>, reg: VReg, pos: u32) -> bool {
     live.is_none_or(|l| l.get(reg.0 as usize).is_none_or(|s| s.contains(pos + 1)))
-}
-
-/// M28 experiment switch: `HCC_M28_NOFREE=1` keeps callee-saved homes.
-fn free_callee_enabled() -> bool {
-    std::env::var_os("HCC_M28_NOFREE").is_none()
-}
-
-/// M28 experiment switch: `HCC_M28_NOEXACT=1` decides call crossing by
-/// intervals, as before M28.
-fn exact_crossing_enabled() -> bool {
-    std::env::var_os("HCC_M28_NOEXACT").is_none()
 }
 
 /// Record, for each ABI call, the leaf homes live across it.
