@@ -695,6 +695,13 @@ impl PosIndex {
         self.sorted.get(i).is_some_and(|&p| p <= hi)
     }
 
+    /// The positions `p` with `start < p < end`, in order.
+    pub fn inside(&self, start: u32, end: u32) -> &[u32] {
+        let lo = self.sorted.partition_point(|&p| p <= start);
+        let hi = self.sorted.partition_point(|&p| p < end);
+        &self.sorted[lo..hi.max(lo)]
+    }
+
     /// Like [`covers_call`]: some position `p` has `start < p < end`.
     pub fn strictly_inside(&self, start: u32, end: u32) -> bool {
         match (start.checked_add(1), end.checked_sub(1)) {

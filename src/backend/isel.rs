@@ -422,7 +422,8 @@ fn function_body_with(
         def_saves_done: 0,
     };
     // The frame pointer goes only when `%rbp` really holds a value.
-    gen.fpo = no_fp && gen.alloc.used.contains(&Reg::Bp);
+    gen.fpo = no_fp
+        && (gen.alloc.used.contains(&Reg::Bp) || std::env::var_os("HCC_M28_FPOALL").is_some());
     let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
