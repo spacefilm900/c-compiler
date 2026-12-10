@@ -55,7 +55,9 @@ fn levels_and_pass_lists() {
         })
     );
     assert_eq!(
-        Passes::parse("dispatch,mem2reg,constfold,simplify,branch,dce,gvn,licm,inline,regalloc"),
+        Passes::parse(
+            "dispatch,mem2reg,constfold,simplify,branch,dce,gvn,licm,inline,regalloc,align"
+        ),
         Ok(Passes::ALL)
     );
     assert!(Passes::parse("foo").unwrap_err().contains("unknown"));

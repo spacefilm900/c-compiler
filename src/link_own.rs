@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::Command;
 
+use crate::backend::opt::Passes;
 use crate::driver::{compile_source, own_assembly, read_source, LinkArg, Options};
 use crate::link::{
     declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, runtime_ir,
@@ -55,8 +56,53 @@ fn scratch() -> Result<Scratch, i32> {
     })
 }
 
+/// The assembler options for the own back end's output under `passes`.
+///
+/// With `align` (`-O1` and above, M29) the GNU assembler pads with
+/// segment prefixes or NOPs so that no conditional jump, fused
+/// compare-and-jump or unconditional jump crosses or ends on a 32-byte
+/// boundary (GNU `as` manual, i386 options,
+/// `-mbranches-within-32B-boundaries`). Measured on many random code
+/// layouts (docs/BACKEND_PROFILE_M29.md), this makes the hot loops of the
+/// benchmarks faster and much less sensitive to where the linker puts
+/// them, for about 1.5% more `.text`. The listing that `-S` writes is the
+/// same; only the encoding hcc asks the assembler for differs.
+/// Whether the C compiler driver is Clang (from its `--version` banner).
+/// If it cannot be run or says nothing, it is taken as GCC's driver.
+fn driver_is_clang() -> bool {
+    static IS_CLANG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_CLANG.get_or_init(|| {
+        Command::new(cc()).arg("--version").output().is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_ascii_lowercase()
+                .contains("clang")
+        })
+    })
+}
+
+pub(crate) fn assembler_options(passes: Passes) -> Vec<OsString> {
+    branch_alignment(passes, driver_is_clang())
+}
+
+/// The assembler option for branch alignment, in the form the driver
+/// takes: GCC's driver passes `-Wa,` options on to the assembler, Clang's
+/// driver takes `-mbranches-within-32B-boundaries` itself for its
+/// integrated assembler and rejects the `-Wa,` form. Clang's assembler
+/// aligns a little differently from GNU `as` (the measurements of M29
+/// used GNU `as`), but keeps the same rule: no jump crosses or ends on a
+/// 32-byte boundary.
+fn branch_alignment(passes: Passes, clang: bool) -> Vec<OsString> {
+    if !passes.align {
+        Vec::new()
+    } else if clang {
+        vec!["-mbranches-within-32B-boundaries".into()]
+    } else {
+        vec!["-Wa,-mbranches-within-32B-boundaries".into()]
+    }
+}
+
 /// `-c`: assemble `asm` (generated from `input`) into the object `output`.
-pub(crate) fn assemble(asm: &str, input: &str, output: &str) -> i32 {
+pub(crate) fn assemble(asm: &str, input: &str, output: &str, passes: Passes) -> i32 {
     let scratch = match scratch() {
         Ok(scratch) => scratch,
         Err(status) => return status,
@@ -66,13 +112,37 @@ pub(crate) fn assemble(asm: &str, input: &str, output: &str) -> i32 {
         let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
         return 1;
     }
-    let args: Vec<OsString> = vec![
+    let mut args = assembler_options(passes);
+    args.extend([
         "-c".into(),
         path.into_os_string(),
         "-o".into(),
         output.into(),
-    ];
+    ]);
     run_cc(&args, &format!("assemble '{output}'"))
+}
+
+/// `--link`: the file to put on the link line for the own back end's
+/// assembly `path`. Without assembler options that is `path` itself; with
+/// them it is assembled to an object first, so the options apply to hcc's
+/// output only and not to `.s` files the user names.
+fn own_input(path: std::path::PathBuf, passes: Passes) -> Result<OsString, i32> {
+    let options = assembler_options(passes);
+    if options.is_empty() {
+        return Ok(path.into_os_string());
+    }
+    let object = path.with_extension("o");
+    let mut args = options;
+    args.extend([
+        "-c".into(),
+        path.into_os_string(),
+        "-o".into(),
+        object.clone().into_os_string(),
+    ]);
+    match run_cc(&args, &format!("assemble '{}'", object.display())) {
+        0 => Ok(object.into_os_string()),
+        status => Err(status),
+    }
 }
 
 /// `--link`: compile each C input to assembly and link the program.
@@ -129,7 +199,10 @@ pub(crate) fn link_own(options: &Options) -> i32 {
             let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
             return 1;
         }
-        args.push(path.into_os_string());
+        match own_input(path, options.own_passes) {
+            Ok(input) => args.push(input),
+            Err(status) => return status,
+        }
     }
     if uses_threads {
         if needs_threads_runtime(options.pp.target, &options.pp.system_dirs) {
@@ -155,11 +228,36 @@ pub(crate) fn link_own(options: &Options) -> i32 {
                 let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
                 return 1;
             }
-            args.push(path.into_os_string());
+            match own_input(path, options.own_passes) {
+                Ok(input) => args.push(input),
+                Err(status) => return status,
+            }
         }
         args.push("-pthread".into());
     }
     args.push("-o".into());
     args.push(output.into());
     run_cc(&args, &format!("link '{output}'"))
+}
+
+#[cfg(test)]
+mod m29_tests {
+    use super::*;
+
+    #[test]
+    fn branch_alignment_option_fits_the_driver() {
+        let align = Passes {
+            align: true,
+            ..Passes::NONE
+        };
+        assert_eq!(
+            branch_alignment(align, false),
+            vec![OsString::from("-Wa,-mbranches-within-32B-boundaries")]
+        );
+        assert_eq!(
+            branch_alignment(align, true),
+            vec![OsString::from("-mbranches-within-32B-boundaries")]
+        );
+        assert!(branch_alignment(Passes::NONE, true).is_empty());
+    }
 }

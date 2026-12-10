@@ -578,3 +578,101 @@ fn m27_split() {
 fn m28_wrap() {
     check_units_with(&["m28_wrap.c"], "gnu11", &[]);
 }
+
+/// M29: at -O1 the assembler pads so that no jump crosses or ends on a
+/// 32-byte boundary; the program (short loops, a jump table, computed
+/// gotos) must still behave the same.
+#[test]
+fn m29_align() {
+    check_units_with(&["m29_align.c"], "gnu11", &[]);
+}
+
+/// M29: the jumps of an `-O1` object stay inside 32-byte blocks, its
+/// `.text` is 32-aligned so the linker keeps that, and `-S` and `-O0` are
+/// not affected (the assembler option is only added when hcc assembles
+/// `-O1` output).
+#[test]
+fn m29_branches_within_32_bytes() {
+    if !supported() {
+        return;
+    }
+    let has_objdump = Command::new("objdump")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_objdump {
+        eprintln!("skipped: needs objdump");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m29_align.c");
+    let dir = Scratch::new("m29_branches");
+    let build = |level: &str, kind: &str, out: &str| {
+        let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .args(["-std=gnu11", "--backend=own", level, kind])
+            .arg(&src)
+            .arg("-o")
+            .arg(dir.join(out))
+            .output()
+            .expect("run hcc");
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    };
+    build("-O1", "-c", "o1.o");
+    build("-O0", "-c", "o0.o");
+    build("-O1", "-S", "o1.s");
+    // The -S listing carries no alignment of its own.
+    let listing = std::fs::read_to_string(dir.join("o1.s")).unwrap();
+    assert!(!listing.contains("align-branch"));
+    let jumps = |obj: &str| -> (usize, usize) {
+        let dump = Command::new("objdump")
+            .args(["-d", "-w", "--no-show-raw-insn", "--section=.text"])
+            .arg(dir.join(obj))
+            .output()
+            .expect("run objdump");
+        let text = String::from_utf8_lossy(&dump.stdout).into_owned();
+        // Lines "  addr:\tmnemonic ..."; an instruction ends where the next starts.
+        let insns: Vec<(u64, String)> = text
+            .lines()
+            .filter_map(|l| {
+                let (addr, rest) = l.trim_start().split_once(":\t")?;
+                Some((u64::from_str_radix(addr, 16).ok()?, rest.trim().to_string()))
+            })
+            .collect();
+        let (mut all, mut bad) = (0, 0);
+        for pair in insns.windows(2) {
+            let ((start, insn), (end, _)) = (&pair[0], &pair[1]);
+            if insn.starts_with('j') {
+                all += 1;
+                if start / 32 != (end - 1) / 32 || end % 32 == 0 {
+                    bad += 1;
+                }
+            }
+        }
+        (all, bad)
+    };
+    let (all, bad) = jumps("o1.o");
+    assert!(all > 50, "only {all} jumps at -O1");
+    assert_eq!(
+        bad, 0,
+        "{bad} of {all} jumps cross or end on a 32-byte boundary at -O1"
+    );
+    let header = Command::new("readelf")
+        .args(["-SW"])
+        .arg(dir.join("o1.o"))
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if let Some(line) = header.lines().find(|l| l.contains(" .text ")) {
+        assert!(
+            line.trim_end().ends_with(" 32"),
+            "the .text section is not 32-aligned: {line}"
+        );
+    }
+    // -O0 objects are assembled as before (M28 bytes); this program has
+    // jumps across boundaries there.
+    let (all0, bad0) = jumps("o0.o");
+    assert!(all0 > 50 && bad0 > 0, "-O0: {bad0} of {all0}");
+}

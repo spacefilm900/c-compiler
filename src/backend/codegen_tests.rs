@@ -491,6 +491,13 @@ mod driver {
             }
         );
         assert_eq!(
+            passes(&[&s[..], &["-O0", "--own-passes=align"]].concat()),
+            Passes {
+                align: true,
+                ..Passes::NONE
+            }
+        );
+        assert_eq!(
             passes(&[&s[..], &["-O2", "--own-passes=none"]].concat()),
             Passes::NONE
         );
