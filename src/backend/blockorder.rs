@@ -1,0 +1,673 @@
+//! Block order by estimated branch frequency (M30, own `-O1` only).
+//!
+//! Instruction selection emits the blocks of a function in the order this
+//! module returns instead of their order in the IR, so the likely
+//! successor of a branch usually follows it (the branch falls through),
+//! loops stay together and blocks that almost never run go to the end of
+//! the function. Nothing else changes: register allocation numbers
+//! positions in its own program order ([`super::regalloc::liveness`]), so
+//! only the jumps between blocks differ.
+//!
+//! 1. *Branch probabilities* from static heuristics. Ball and Larus,
+//!    "Branch Prediction for Free" (PLDI 1993), predict a conditional
+//!    branch from its shape: the loop branch (a back edge is taken, an
+//!    exit from the loop is not), pointer (a pointer is not null, two
+//!    pointers are not equal), opcode (an integer is not negative, not
+//!    zero-or-less, not equal to a constant), loop header (a successor that
+//!    starts a loop is taken), call (a successor that calls is not taken)
+//!    and return (a successor that returns is not taken) heuristics; the
+//!    last three only for a successor that does not postdominate the
+//!    branch. Wu and Larus, "Static Branch Frequency and Program Profile
+//!    Analysis" (MICRO 1994), give each heuristic the probability Ball and
+//!    Larus measured for it and combine the heuristics that apply with the
+//!    Dempster–Shafer rule, `p = a·b / (a·b + (1−a)(1−b))`. In addition a
+//!    successor from which every path ends in `unreachable` or in a call to
+//!    a `noreturn` function is taken with probability [`COLD_PROB`].
+//! 2. *Block frequencies* by Wu and Larus's propagation: each natural loop,
+//!    innermost first, with its header at frequency 1, gives the loop's
+//!    cyclic probability (the frequency that returns to the header); then
+//!    the function from its entry, where entering a loop header divides by
+//!    `1 − cyclic probability` (capped at [`CYCLIC_MAX`]).
+//! 3. *Positioning* as Pettis and Hansen, "Profile Guided Code
+//!    Positioning" (PLDI 1990), do it for basic blocks: every block starts
+//!    as a chain; edges, heaviest first, join the chain ending at the
+//!    edge's source to the chain starting at its target; then chains are
+//!    placed from the entry's, each time taking the chain reached by the
+//!    heaviest edge from the blocks already placed, and blocks whose
+//!    frequency is below [`COLD_FREQ`] of the entry's go last.
+
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use super::bir::*;
+use super::regalloc::cost::natural_loops;
+use super::verify::{predecessors, reverse_postorder};
+
+/// Ball and Larus's measured hit rates, as Wu and Larus use them.
+const LOOP_BRANCH: f64 = 0.88;
+const LOOP_EXIT: f64 = 0.80;
+const POINTER: f64 = 0.60;
+const OPCODE: f64 = 0.84;
+const LOOP_HEADER: f64 = 0.75;
+const CALL: f64 = 0.78;
+const RETURN: f64 = 0.72;
+/// Probability of the edge into a path that cannot return normally.
+pub const COLD_PROB: f64 = 0.001;
+/// A loop's cyclic probability is capped so its header's frequency stays
+/// finite (Wu and Larus do the same).
+pub const CYCLIC_MAX: f64 = 0.99;
+/// Blocks run less often than this, relative to the entry, are cold.
+pub const COLD_FREQ: f64 = 0.01;
+
+/// Switches for experiments; all on by default.
+#[derive(Debug, Clone, Copy)]
+pub struct Knobs {
+    pub heuristics: bool,
+    pub cold: bool,
+    pub chains: bool,
+}
+
+impl Knobs {
+    pub fn from_env() -> Knobs {
+        let v = std::env::var("HCC_M30").unwrap_or_default();
+        Knobs {
+            heuristics: !v.contains("noheur"),
+            cold: !v.contains("nocold"),
+            chains: !v.contains("nochain"),
+        }
+    }
+}
+
+/// The order to emit the blocks of `func` in; the entry stays first.
+/// `noreturn` names the functions that do not return.
+pub fn order(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Vec<BlockId> {
+    let nb = func.blocks.len();
+    if nb <= 2 {
+        return (0..nb as u32).map(BlockId).collect();
+    }
+    let est = Estimate::new(func, noreturn, knobs);
+    let freq = est.block_freqs();
+    place(func, &est, &freq, knobs)
+}
+
+/// Branch probabilities and the CFG facts they come from.
+pub struct Estimate<'a> {
+    func: &'a Function,
+    preds: Vec<Vec<BlockId>>,
+    rank: Vec<usize>,
+    /// Successors with their probability, duplicates merged.
+    pub probs: Vec<Vec<(usize, f64)>>,
+    loops: Vec<(usize, Vec<usize>)>,
+    loop_sets: Vec<HashSet<usize>>,
+    headers: HashSet<usize>,
+    back: HashSet<(usize, usize)>,
+    /// Innermost loop (index into `loops`) of each block.
+    inner: Vec<usize>,
+}
+
+impl<'a> Estimate<'a> {
+    pub fn new(func: &'a Function, noreturn: &HashSet<String>, knobs: Knobs) -> Estimate<'a> {
+        let nb = func.blocks.len();
+        let preds = predecessors(func);
+        let mut rank = vec![usize::MAX; nb];
+        for (i, b) in reverse_postorder(func).iter().enumerate() {
+            rank[b.0 as usize] = i;
+        }
+        let loops: Vec<(usize, Vec<usize>)> = natural_loops(func)
+            .into_iter()
+            .map(|l| (l.header, l.body))
+            .collect();
+        let mut by_size: Vec<usize> = (0..loops.len()).collect();
+        by_size.sort_by_key(|&l| std::cmp::Reverse(loops[l].1.len()));
+        let mut inner = vec![usize::MAX; nb];
+        for &l in &by_size {
+            for &b in &loops[l].1 {
+                inner[b] = l;
+            }
+        }
+        let loop_sets: Vec<HashSet<usize>> = loops
+            .iter()
+            .map(|(_, body)| body.iter().copied().collect())
+            .collect();
+        let headers: HashSet<usize> = loops.iter().map(|(h, _)| *h).collect();
+        let mut back = HashSet::new();
+        for (l, (h, _)) in loops.iter().enumerate() {
+            for p in &preds[*h] {
+                let p = p.0 as usize;
+                if loop_sets[l].contains(&p) && rank[*h] <= rank[p] {
+                    back.insert((p, *h));
+                }
+            }
+        }
+        let mut est = Estimate {
+            func,
+            preds,
+            rank,
+            probs: Vec::new(),
+            loops,
+            loop_sets,
+            headers,
+            back,
+            inner,
+        };
+        let cold = if knobs.cold {
+            est.cold_blocks(noreturn)
+        } else {
+            vec![false; nb]
+        };
+        let pdom = if knobs.heuristics {
+            est.postdominators()
+        } else {
+            Vec::new()
+        };
+        let defs = def_map(func);
+        est.probs = (0..nb)
+            .map(|b| est.block_probs(b, &cold, &pdom, &defs, noreturn, knobs))
+            .collect();
+        est
+    }
+
+    /// Blocks from which every path ends in `unreachable` or a call to a
+    /// `noreturn` function (a backward fixed point from those blocks).
+    fn cold_blocks(&self, noreturn: &HashSet<String>) -> Vec<bool> {
+        let nb = self.func.blocks.len();
+        let mut cold: Vec<bool> = self
+            .func
+            .blocks
+            .iter()
+            .map(|b| {
+                matches!(b.term, Term::Unreachable)
+                    || b.insts.iter().any(|i| calls_noreturn(&i.op, noreturn))
+            })
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 0..nb {
+                if cold[b] {
+                    continue;
+                }
+                let succs = self.func.blocks[b].term.successors();
+                if !succs.is_empty() && succs.iter().all(|s| cold[s.0 as usize]) {
+                    cold[b] = true;
+                    changed = true;
+                }
+            }
+        }
+        cold
+    }
+
+    /// Immediate postdominators (Cooper, Harvey and Kennedy's iteration on
+    /// the reversed graph, with a virtual exit `nb` after every block that
+    /// has no successor). `usize::MAX` where a block cannot reach an exit.
+    fn postdominators(&self) -> Vec<usize> {
+        let nb = self.func.blocks.len();
+        let exit = nb;
+        let succs: Vec<Vec<usize>> = self
+            .func
+            .blocks
+            .iter()
+            .map(|b| {
+                let s: Vec<usize> = b.term.successors().iter().map(|x| x.0 as usize).collect();
+                if s.is_empty() {
+                    vec![exit]
+                } else {
+                    s
+                }
+            })
+            .collect();
+        // Reverse graph: predecessors in it are the successors here.
+        let mut rpreds: Vec<Vec<usize>> = vec![Vec::new(); nb + 1];
+        for (b, s) in succs.iter().enumerate() {
+            for &t in s {
+                rpreds[t].push(b);
+            }
+        }
+        // Postorder of the reverse graph from the exit.
+        let mut order = Vec::with_capacity(nb + 1);
+        let mut seen = vec![false; nb + 1];
+        let mut stack = vec![(exit, 0usize)];
+        seen[exit] = true;
+        while let Some((v, i)) = stack.pop() {
+            if i < rpreds[v].len() {
+                stack.push((v, i + 1));
+                let w = rpreds[v][i];
+                if !seen[w] {
+                    seen[w] = true;
+                    stack.push((w, 0));
+                }
+            } else {
+                order.push(v);
+            }
+        }
+        let mut num = vec![usize::MAX; nb + 1];
+        for (i, &v) in order.iter().enumerate() {
+            num[v] = i;
+        }
+        let mut ipdom = vec![usize::MAX; nb + 1];
+        ipdom[exit] = exit;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &v in order.iter().rev() {
+                if v == exit {
+                    continue;
+                }
+                let mut new = usize::MAX;
+                for &s in &succs[v] {
+                    if ipdom[s] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        s
+                    } else {
+                        let (mut a, mut b) = (new, s);
+                        while a != b {
+                            while num[a] < num[b] {
+                                a = ipdom[a];
+                            }
+                            while num[b] < num[a] {
+                                b = ipdom[b];
+                            }
+                        }
+                        a
+                    };
+                }
+                if new != usize::MAX && ipdom[v] != new {
+                    ipdom[v] = new;
+                    changed = true;
+                }
+            }
+        }
+        ipdom
+    }
+
+    fn postdominates(pdom: &[usize], s: usize, b: usize) -> bool {
+        let exit = pdom.len() - 1;
+        let mut v = b;
+        for _ in 0..pdom.len() {
+            if v == s {
+                return true;
+            }
+            let up = pdom[v];
+            if up == usize::MAX || up == v || v == exit {
+                return false;
+            }
+            v = up;
+        }
+        false
+    }
+
+    fn is_back_edge(&self, from: usize, to: usize) -> bool {
+        self.back.contains(&(from, to))
+    }
+
+    fn in_loop(&self, l: usize, b: usize) -> bool {
+        l != usize::MAX && self.loop_sets[l].contains(&b)
+    }
+
+    fn block_probs(
+        &self,
+        b: usize,
+        cold: &[bool],
+        pdom: &[usize],
+        defs: &HashMap<VReg, (usize, usize)>,
+        noreturn: &HashSet<String>,
+        knobs: Knobs,
+    ) -> Vec<(usize, f64)> {
+        let block = &self.func.blocks[b];
+        let succs: Vec<usize> = block
+            .term
+            .successors()
+            .iter()
+            .map(|s| s.0 as usize)
+            .collect();
+        if succs.is_empty() {
+            return Vec::new();
+        }
+        if let Term::CondBr(cond, t, f) = &block.term {
+            let (t, f) = (t.0 as usize, f.0 as usize);
+            if t == f {
+                return vec![(t, 1.0)];
+            }
+            let mut p = 0.5f64;
+            let mut add = |q: f64| {
+                // Dempster–Shafer: q is the probability of the true edge.
+                p = p * q / (p * q + (1.0 - p) * (1.0 - q));
+            };
+            if cold[t] != cold[f] {
+                add(if cold[t] { COLD_PROB } else { 1.0 - COLD_PROB });
+            }
+            if knobs.heuristics {
+                self.heuristics(b, t, f, cond, pdom, defs, noreturn, &mut add);
+            }
+            return vec![(t, p), (f, 1.0 - p)];
+        }
+        // Switches and indirect branches: equal shares, cold targets
+        // taking COLD_PROB of a share.
+        let mut w: Vec<(usize, f64)> = Vec::new();
+        for s in succs {
+            let share = if cold[s] { COLD_PROB } else { 1.0 };
+            match w.iter_mut().find(|(t, _)| *t == s) {
+                Some(e) => e.1 += share,
+                None => w.push((s, share)),
+            }
+        }
+        let total: f64 = w.iter().map(|(_, x)| x).sum();
+        w.iter().map(|&(s, x)| (s, x / total)).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn heuristics(
+        &self,
+        b: usize,
+        t: usize,
+        f: usize,
+        cond: &Val,
+        pdom: &[usize],
+        defs: &HashMap<VReg, (usize, usize)>,
+        noreturn: &HashSet<String>,
+        add: &mut dyn FnMut(f64),
+    ) {
+        let l = self.inner[b];
+        // Loop branch: a back edge is taken; else loop exit: an edge that
+        // leaves the innermost loop is not.
+        let (bt, bf) = (self.is_back_edge(b, t), self.is_back_edge(b, f));
+        if bt != bf {
+            add(if bt { LOOP_BRANCH } else { 1.0 - LOOP_BRANCH });
+        } else if l != usize::MAX {
+            let (it, iff) = (self.in_loop(l, t), self.in_loop(l, f));
+            if it != iff {
+                add(if it { LOOP_EXIT } else { 1.0 - LOOP_EXIT });
+            }
+        }
+        // Pointer and opcode heuristics on the compare that decides.
+        if let Val::Reg(r) = cond {
+            if let Some(&(db, di)) = defs.get(r) {
+                if let Op::ICmp {
+                    pred,
+                    ty,
+                    a,
+                    b: rhs,
+                } = &self.func.blocks[db].insts[di].op
+                {
+                    if let Some(q) = compare_prob(pred, ty, a, rhs) {
+                        add(q);
+                    }
+                }
+            }
+        }
+        let npd = |s: usize| !Self::postdominates(pdom, s, b);
+        // Loop header: a successor that starts a loop (or its preheader)
+        // and does not postdominate is taken.
+        let header = |s: usize| {
+            let starts = |x: usize| self.headers.contains(&x);
+            starts(s)
+                || matches!(&self.func.blocks[s].term, Term::Br(n) if starts(n.0 as usize) && !self.is_back_edge(s, n.0 as usize))
+        };
+        let (ht, hf) = (header(t) && npd(t) && !bt, header(f) && npd(f) && !bf);
+        if ht != hf {
+            add(if ht { LOOP_HEADER } else { 1.0 - LOOP_HEADER });
+        }
+        // Call: a successor that calls and does not postdominate is not taken.
+        let calls = |s: usize| {
+            self.func.blocks[s]
+                .insts
+                .iter()
+                .any(|i| is_call(&i.op, noreturn))
+        };
+        let (ct, cf) = (calls(t) && npd(t), calls(f) && npd(f));
+        if ct != cf {
+            add(if ct { 1.0 - CALL } else { CALL });
+        }
+        // Return: a successor that returns is not taken.
+        let rets = |s: usize| matches!(self.func.blocks[s].term, Term::Ret(_));
+        let (rt, rf) = (rets(t), rets(f));
+        if rt != rf {
+            add(if rt { 1.0 - RETURN } else { RETURN });
+        }
+    }
+
+    /// Wu and Larus's frequency propagation; the entry has frequency 1.
+    pub fn block_freqs(&self) -> Vec<f64> {
+        let nb = self.func.blocks.len();
+        let mut cyclic = vec![0f64; nb];
+        let mut loops: Vec<usize> = (0..self.loops.len()).collect();
+        loops.sort_by_key(|&l| self.loops[l].1.len());
+        for l in loops {
+            let h = self.loops[l].0;
+            let set = &self.loop_sets[l];
+            let f = self.propagate(h, set, &cyclic);
+            let back: f64 = self.preds[h]
+                .iter()
+                .map(|p| p.0 as usize)
+                .filter(|p| set.contains(p) && self.is_back_edge(*p, h))
+                .map(|p| f.get(&p).copied().unwrap_or(0.0) * self.prob(p, h))
+                .sum();
+            cyclic[h] = back.min(CYCLIC_MAX);
+        }
+        let all: HashSet<usize> = (0..nb).filter(|&b| self.rank[b] != usize::MAX).collect();
+        let f = self.propagate(0, &all, &cyclic);
+        (0..nb).map(|b| f.get(&b).copied().unwrap_or(0.0)).collect()
+    }
+
+    fn prob(&self, from: usize, to: usize) -> f64 {
+        self.probs[from]
+            .iter()
+            .find(|(s, _)| *s == to)
+            .map_or(0.0, |(_, p)| *p)
+    }
+
+    fn propagate(&self, head: usize, set: &HashSet<usize>, cyclic: &[f64]) -> HashMap<usize, f64> {
+        let mut blocks: Vec<usize> = set
+            .iter()
+            .copied()
+            .filter(|&b| self.rank[b] != usize::MAX)
+            .collect();
+        blocks.sort_by_key(|&b| self.rank[b]);
+        let mut f: HashMap<usize, f64> = HashMap::new();
+        for &b in &blocks {
+            let v = if b == head {
+                1.0
+            } else {
+                let inflow: f64 = self.preds[b]
+                    .iter()
+                    .map(|p| p.0 as usize)
+                    .filter(|p| {
+                        set.contains(p) && !self.is_back_edge(*p, b) && self.rank[*p] < self.rank[b]
+                    })
+                    .map(|p| f.get(&p).copied().unwrap_or(0.0) * self.prob(p, b))
+                    .sum();
+                inflow / (1.0 - cyclic[b])
+            };
+            f.insert(b, v);
+        }
+        if head == 0 {
+            if let Some(v) = f.get_mut(&0) {
+                *v /= 1.0 - cyclic[0];
+            }
+        }
+        f
+    }
+}
+
+fn def_map(func: &Function) -> HashMap<VReg, (usize, usize)> {
+    let mut m = HashMap::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if let Some(d) = inst.def {
+                m.insert(d, (b, i));
+            }
+        }
+    }
+    m
+}
+
+fn calls_noreturn(op: &Op, noreturn: &HashSet<String>) -> bool {
+    matches!(op, Op::Call { callee: Callee::Direct(name), .. } if noreturn.contains(name))
+}
+
+/// A call of a real function (not an LLVM intrinsic, which the back end
+/// expands inline).
+fn is_call(op: &Op, noreturn: &HashSet<String>) -> bool {
+    match op {
+        Op::Call {
+            callee: Callee::Direct(name),
+            ..
+        } => !name.starts_with("llvm.") || noreturn.contains(name),
+        Op::Call {
+            callee: Callee::Indirect(_),
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+/// Probability that the compare `a pred b` is true, from Ball and Larus's
+/// pointer and opcode heuristics, or `None` when neither applies.
+fn compare_prob(pred: &str, ty: &Ty, a: &Val, b: &Val) -> Option<f64> {
+    let zero = |v: &Val| matches!(v, Val::Int(0) | Val::Null | Val::Zero);
+    let constant = |v: &Val| matches!(v, Val::Int(_) | Val::Null | Val::Zero);
+    // Put a constant on the right.
+    let (pred, a, b) = if constant(a) && !constant(b) {
+        (swap(pred), b, a)
+    } else {
+        (pred, a, b)
+    };
+    let _ = a;
+    if *ty == Ty::Ptr {
+        return match pred {
+            "eq" => Some(1.0 - POINTER),
+            "ne" => Some(POINTER),
+            _ => None,
+        };
+    }
+    match pred {
+        "slt" | "sle" if zero(b) => Some(1.0 - OPCODE),
+        "sgt" | "sge" if zero(b) => Some(OPCODE),
+        "eq" if constant(b) => Some(1.0 - OPCODE),
+        "ne" if constant(b) => Some(OPCODE),
+        _ => None,
+    }
+}
+
+fn swap(pred: &str) -> &str {
+    match pred {
+        "slt" => "sgt",
+        "sgt" => "slt",
+        "sle" => "sge",
+        "sge" => "sle",
+        "ult" => "ugt",
+        "ugt" => "ult",
+        "ule" => "uge",
+        "uge" => "ule",
+        p => p,
+    }
+}
+
+/// Pettis and Hansen's chains and placement.
+fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<BlockId> {
+    let nb = func.blocks.len();
+    let reachable: Vec<bool> = (0..nb).map(|b| est.rank[b] != usize::MAX).collect();
+    // Edges with their frequency.
+    let mut edges: Vec<(f64, usize, usize)> = Vec::new();
+    for b in 0..nb {
+        if !reachable[b] {
+            continue;
+        }
+        for &(s, p) in &est.probs[b] {
+            if s != b && s != 0 {
+                edges.push((freq[b] * p, b, s));
+            }
+        }
+    }
+    edges.sort_by(|x, y| {
+        y.0.partial_cmp(&x.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(est.rank[x.1].cmp(&est.rank[y.1]))
+            .then(est.rank[x.2].cmp(&est.rank[y.2]))
+    });
+    // chain[b]: chain id; chains as vectors.
+    let mut chain: Vec<usize> = (0..nb).collect();
+    let mut chains: Vec<Vec<usize>> = (0..nb).map(|b| vec![b]).collect();
+    if knobs.chains {
+        for &(_, u, v) in &edges {
+            let (cu, cv) = (chain[u], chain[v]);
+            if cu == cv || *chains[cu].last().unwrap() != u || chains[cv][0] != v {
+                continue;
+            }
+            let moved = std::mem::take(&mut chains[cv]);
+            for &x in &moved {
+                chain[x] = cu;
+            }
+            chains[cu].extend(moved);
+        }
+    }
+    let entry_freq = freq[0].max(f64::MIN_POSITIVE);
+    let cold_chain = |c: &Vec<usize>| c.iter().all(|&b| freq[b] < COLD_FREQ * entry_freq);
+    // Placement: from the entry's chain, take the chain reached by the
+    // heaviest edge from placed blocks; ties by first block in IR order.
+    let mut placed = vec![false; nb];
+    let mut out: Vec<usize> = Vec::with_capacity(nb);
+    let mut heap: BinaryHeap<(OrdF, std::cmp::Reverse<usize>)> = BinaryHeap::new();
+    let mut cold_later: Vec<usize> = Vec::new();
+    let place_chain =
+        |c: usize,
+         out: &mut Vec<usize>,
+         placed: &mut Vec<bool>,
+         heap: &mut BinaryHeap<(OrdF, std::cmp::Reverse<usize>)>| {
+            placed[c] = true;
+            for &b in &chains[c] {
+                out.push(b);
+                for &(s, p) in &est.probs[b] {
+                    let cs = chain[s];
+                    if !placed[cs] {
+                        heap.push((OrdF(freq[b] * p), std::cmp::Reverse(chains[cs][0])));
+                    }
+                }
+            }
+        };
+    let start = chain[0];
+    place_chain(start, &mut out, &mut placed, &mut heap);
+    loop {
+        let next = loop {
+            match heap.pop() {
+                Some((_, std::cmp::Reverse(head))) => {
+                    let c = chain[head];
+                    if !placed[c] && chains[c].first() == Some(&head) {
+                        break Some(c);
+                    }
+                }
+                None => break None,
+            }
+        };
+        let c = match next {
+            Some(c) => c,
+            None => {
+                match (0..nb).find(|&b| !placed[chain[b]] && chains[chain[b]].first() == Some(&b)) {
+                    Some(b) => chain[b],
+                    None => break,
+                }
+            }
+        };
+        if knobs.cold && cold_chain(&chains[c]) && reachable[chains[c][0]] {
+            placed[c] = true;
+            cold_later.push(c);
+            continue;
+        }
+        place_chain(c, &mut out, &mut placed, &mut heap);
+    }
+    for c in cold_later {
+        out.extend(chains[c].iter().copied());
+    }
+    debug_assert_eq!(out.len(), nb);
+    out.into_iter().map(|b| BlockId(b as u32)).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+struct OrdF(f64);
+impl Eq for OrdF {}
+impl Ord for OrdF {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.partial_cmp(o).unwrap_or(std::cmp::Ordering::Equal)
+    }
+}

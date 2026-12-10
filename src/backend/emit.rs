@@ -46,6 +46,13 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         block_labels,
         fall_through,
         regalloc: passes.regalloc,
+        layout: passes.layout,
+        noreturn: module
+            .funcs
+            .iter()
+            .filter(|f| f.attrs.iter().any(|a| a == "noreturn"))
+            .map(|f| f.name.clone())
+            .collect(),
     };
     let mut out = String::new();
     if let Some(name) = &module.source_filename {

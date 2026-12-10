@@ -30,7 +30,9 @@
 //!    ([`super::regalloc`]) instead of a stack slot each;
 //! 5. `align`: not a BIR pass either, but a switch for assembling: when
 //!    hcc assembles its own output (`-c`, `--link`), the assembler pads
-//!    so that no jump crosses or ends on a 32-byte boundary (M29).
+//!    so that no jump crosses or ends on a 32-byte boundary (M29);
+//! 6. `layout`: not a BIR pass: blocks are emitted in an order chosen from
+//!    estimated branch frequencies (M30, [`super::blockorder`]).
 //!
 //! The verifier checks every function again after each pass, so a pass
 //! that breaks the SSA rules is an ordinary error naming the pass, not a
@@ -65,6 +67,10 @@ pub struct Passes {
     pub dispatch: bool,
     pub gvn: bool,
     pub inlining: bool,
+    /// Block order by estimated branch frequency (M30): not a BIR pass;
+    /// instruction selection emits the blocks in the order
+    /// [`super::super::blockorder`] chooses.
+    pub layout: bool,
     pub licm: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
@@ -81,6 +87,7 @@ impl Passes {
         dispatch: false,
         gvn: false,
         inlining: false,
+        layout: false,
         licm: false,
         mem2reg: false,
         regalloc: false,
@@ -95,6 +102,7 @@ impl Passes {
         dispatch: true,
         gvn: true,
         inlining: true,
+        layout: true,
         licm: true,
         mem2reg: true,
         regalloc: true,
@@ -133,13 +141,14 @@ impl Passes {
                 "dispatch" => passes.dispatch = true,
                 "gvn" => passes.gvn = true,
                 "inline" => passes.inlining = true,
+                "layout" => passes.layout = true,
                 "licm" => passes.licm = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
                 "simplify" => passes.simplify = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, align, all or none"
+                        "unknown own back end pass '{name}'; use dispatch, mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, align, layout, all or none"
                     ))
                 }
             }

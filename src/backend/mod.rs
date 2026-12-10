@@ -19,6 +19,7 @@
 pub mod addr;
 pub mod atomic;
 pub mod bir;
+pub mod blockorder;
 pub mod call;
 pub mod data;
 pub mod direct;
