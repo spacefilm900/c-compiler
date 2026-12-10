@@ -2511,3 +2511,22 @@ See [STATUS.md](../STATUS.md).
   (it aligns functions to 16 bytes and does not align loops or branch targets).
 - Only values live across no call move out of callee-saved registers; a register that holds
   one value live across a call is still saved.
+
+### Review fixes (CodeRabbit, PR #122)
+
+CodeRabbit found a miscompile in the M28 change: a pointer that address folding
+folds into a load or store could have a caller-saved base that is dead by exact
+liveness at the use but whose interval spans a call in between; since M28 no
+call saves that register, and the folded operand read it after the call. With an
+IR example (`%q = getelementptr` before `call void @g(%p)`, a load of `%q` after
+it, a load of `%p` on the other arm) M27 loads `8(%rbx)` and M28 loaded `8(%rdi)`
+after the call; with a `g` that clobbers the caller-saved registers the M28
+program crashed. Fixed in `2c20378`: the allocator keeps the exact live
+positions of every value in a caller-saved register, and address folding refuses
+such a base where it is not exactly live unless every ABI call in between saves
+and restores the register. The fix costs 0.02% of Lua's `Ir` (83.6405G to
+83.6593G, `luaH_getshortstr` +9M) and nothing measurable elsewhere; `.text` is
+unchanged. Two smaller review points were fixed too: the frame-pointer baseline
+now counts wide `%rsp` operands that the framed text already has (stack
+arguments), and `tests/backend/m28_wrap.c` no longer includes headers and uses
+unsigned accumulators.
