@@ -2618,7 +2618,7 @@ llvm `-O2` 1.27× (M28) and 1.25× (M29). M29 is not a clean win on this table: 
 are much faster, and most other Lua scripts are a few percent slower. The M28 baseline here
 (`tables.lua` 2.296 s) is a slow-layout instance of the M28 build (M28's own run gave 2.229 s, the
 layout experiment 1.96 s to 2.40 s), which flatters the `tables.lua` change; comparing layouts,
-J's median gain on `tables.lua` was −6%. See the interleaved check below.
+J's median gain on `tables.lua` was −6%. The interleaved check below settles it.
 
 ### Compile time
 
@@ -2627,3 +2627,41 @@ Own `-O1`, 5 interleaved runs, median wall, M28 against M29: DOOM 2.632 s to 2.6
 0.359/0.366 s, CPU 1.539/1.548 s to 1.510/1.586 s (no change). SQLite is one 8 MB unit and the
 assembler's branch padding costs it 0.33 s; hcc's own phases are unchanged. No stall was
 recorded.
+
+### Interleaved check of the final builds (M28 vs M29 executables, one layout each)
+
+Per workload, the M28 executable (`prof/m28`) and the M29 one (`prof/fin`), alternating, median of
+9 and of 15, pinned CPU, stall guard, nothing spoiled:
+
+| Workload | Run 1 (9): M29 vs M28 | Run 2 (15): M29 vs M28 |
+|---|---:|---:|
+| lua/benchmarks | −1.8% | −1.5% |
+| lua/closures | +6.4% | +1.1% |
+| lua/coroutines | +2.9% | +2.2% |
+| lua/format | +1.3% | +1.5% |
+| lua/gc | +1.0% | +0.3% |
+| lua/math | −0.4% | −0.8% |
+| lua/objects | +0.8% | +1.4% |
+| lua/strings | +0.5% | +1.0% |
+| **lua/tables** | **−13.5%** | **−13.6%** |
+| sqlite | +0.3% | +0.2% |
+| qjs | +0.3% | +0.6% |
+| awk | +0.4% | +0.8% |
+| zlib | −0.4% | (not rerun) |
+| doom | −4.4% | (not rerun) |
+
+Both builds are at their own single linked layout, so these numbers carry one sample of the layout
+sensitivity (M28's `tables.lua` 2.16 s is in the middle of its 1.96 to 2.40 s range; M29's 1.87 s
+is below M28's fastest layout). They agree with the layout-randomised runs on the direction:
+`tables.lua` and DOOM get faster (layout-randomised: −6% and −5%), the short Lua scripts move
+within about ±1.5% except `coroutines.lua` (+2%). The `closures.lua` +6.4% of run 1 did not repeat
+(+1.1% in run 2); `own_big_bench`'s +10.5%, +8.4% and +7.6% (closures, coroutines, gc) did not
+repeat either.
+
+### Compile time cause: the assembler
+
+Own `-O1`, SQLite, 5 runs each, pinned CPU: hcc `-S` (no assembler) M28 4.258 s, M29 4.239 s;
+hcc `-c` M28 4.450 s, M29 4.660 s; M29 `-c` with `--own-passes=…` without `align` 4.473 s; GNU
+`as` 2.44 on M28's SQLite listing alone: 0.261 s, with `-mbranches-within-32B-boundaries` 0.467 s.
+So the extra time is the assembler's branch-padding pass, about +0.2 s for this 8 MB unit; hcc's
+own code generation costs no more.
