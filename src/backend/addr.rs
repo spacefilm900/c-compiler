@@ -444,6 +444,41 @@ impl Gen<'_> {
     /// value's register may have been overwritten by a later definition
     /// that is itself dead at `pos`, so the end of the interval is
     /// enough to refuse the fold.
+    /// M28: whether the caller-saved home of `v` still holds `v` at
+    /// `pos`: it does where `v` is live by exact liveness, and after its
+    /// last live position only if every ABI call in between saves and
+    /// restores the register around itself.
+    fn home_holds_across(&self, v: VReg, pos: u32) -> bool {
+        let Some(Some(set)) = self.alloc.live_exact.get(v.0 as usize) else {
+            return true;
+        };
+        if set.contains(pos) {
+            return true;
+        }
+        let Some(r) = self.alloc.home_at(v, pos) else {
+            return false;
+        };
+        // The latest position before `pos` where `v` is live.
+        let Some(last) = set
+            .runs()
+            .iter()
+            .map(|&(_, e)| e)
+            .filter(|&e| e < pos)
+            .max()
+        else {
+            return false;
+        };
+        for (i, regs) in self.alloc.call_saves.iter().enumerate() {
+            let Some(&c) = self.alloc.calls.get(i) else {
+                break;
+            };
+            if c >= last && c < pos && !regs.contains(&r) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn usable_home_at(&self, v: VReg, pos: u32) -> Option<Reg> {
         // M27: a loop split's register holds the value at every position
         // of its ranges, which lie within the value's interval.
@@ -454,6 +489,13 @@ impl Gen<'_> {
             return None;
         }
         if self.alloc.exact_live_at(v, pos) == Some(false) {
+            return None;
+        }
+        // M28: a caller-saved home is only known to still hold `v` where
+        // `v` is live by exact liveness, unless a call between the last
+        // position where it is and `pos` saves and restores the register
+        // around itself.
+        if !self.home_holds_across(v, pos) {
             return None;
         }
         let r = self.alloc.home_at(v, pos)?;

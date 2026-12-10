@@ -974,3 +974,97 @@ pub fn second_chance(
 
 /// Most spilled values [`second_chance`] revisits in one function.
 pub const SECOND_CHANCE_MAX: usize = 4096;
+
+/// M28: empty callee-saved registers whose values could live in a
+/// caller-saved one. A callee-saved register costs a save and a restore
+/// on every call of the function that reaches it; a value live across no
+/// call (by exact liveness) needs neither in a leaf register
+/// ([`super::LEAF`]). For each register in [`Alloc::used`], fewest
+/// values first, every value it holds is moved to the first leaf
+/// register of its allowed set whose current members are never live at
+/// the same position (the interference test of [`second_chance`]); if
+/// one value cannot move, the register keeps all of them. Registers that
+/// hold a loop split ([`Alloc::regions`]) are left alone. Returns how
+/// many registers were freed.
+pub fn free_callee_saved(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    crossing: &[bool],
+) -> usize {
+    let n = a.home.len();
+    if a.used.is_empty() {
+        return 0;
+    }
+    let mut by_reg: Vec<(Reg, Vec<usize>)> = a
+        .used
+        .iter()
+        .filter(|r| !a.regions.iter().any(|g| g.home == **r))
+        .map(|&r| (r, (0..n).filter(|&v| a.home[v] == Some(r)).collect()))
+        .collect();
+    by_reg.retain(|(_, vs)| {
+        !vs.is_empty()
+            && vs.len() <= FREE_CALLEE_MAX
+            && vs.iter().all(|&v| {
+                !crossing.get(v).copied().unwrap_or(true)
+                    && live.get(v).is_some_and(|s| !s.runs().is_empty())
+                    && allow
+                        .get(v)
+                        .is_some_and(|al| al.iter().any(|r| super::LEAF.contains(r)))
+            })
+    });
+    if by_reg.is_empty() {
+        return 0;
+    }
+    by_reg.sort_by_key(|(r, vs)| (vs.len(), super::POOL.iter().position(|p| p == r)));
+    let exclude = copy_positions(func);
+    let mut members = Members::new(&a.home, live);
+    let mut freed = 0;
+    for (r, vs) in by_reg {
+        let mut moved: Vec<(usize, Reg)> = Vec::new();
+        let mut ok = true;
+        for &v in &vs {
+            let to = allow[v]
+                .iter()
+                .copied()
+                .filter(|x| super::LEAF.contains(x))
+                .find(|&x| {
+                    !members
+                        .any_overlapping(x, &live[v], |w| w != v && interfere(v, w, live, &exclude))
+                });
+            match to {
+                Some(x) => {
+                    members.recolor(v, Some(r), x, &live[v]);
+                    a.home[v] = Some(x);
+                    moved.push((v, x));
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            freed += 1;
+        } else {
+            for (v, x) in moved.into_iter().rev() {
+                members.recolor(v, Some(x), r, &live[v]);
+                a.home[v] = Some(r);
+            }
+        }
+    }
+    if freed > 0 {
+        let live_regs: Vec<Reg> = a.home.iter().flatten().copied().collect();
+        a.used = super::POOL
+            .iter()
+            .copied()
+            .filter(|r| live_regs.contains(r) || a.regions.iter().any(|g| g.home == *r))
+            .collect();
+    }
+    freed
+}
+
+/// Most values a callee-saved register may hold for
+/// [`free_callee_saved`] to try to empty it (compile-time bound).
+pub const FREE_CALLEE_MAX: usize = 64;

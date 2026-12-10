@@ -180,6 +180,14 @@ pub struct Alloc {
     /// M27: spilled values that live in a callee-saved register inside a
     /// loop ([`region`]), sorted by value.
     pub regions: Vec<region::Region>,
+    /// M28: for each value in a caller-saved register, where it is live
+    /// by exact liveness ([`mark_live_everywhere`]); `None` for the
+    /// others, whose interval is exact because calls do not clobber them
+    /// and no value shares the register by exact liveness.
+    pub live_exact: Vec<Option<coalesce::PosSet>>,
+    /// M28: the positions of the ABI calls, in the order of
+    /// [`Alloc::call_saves`].
+    pub calls: Vec<u32>,
 }
 
 impl Alloc {
@@ -295,6 +303,21 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
     let clobber_index = liveness::ClobberIndex::new(&clobbers);
     let call_index = liveness::PosIndex::new(calls.clone());
     let bound_index = liveness::PosIndex::new(bounds.clone());
+    // Where each value must keep its register, shared by the allow sets
+    // (M28) and the three passes after linear scan.
+    let live = phase::time("regalloc/live-sets", || {
+        coalesce::live_for_coalesce(func, n)
+    });
+    // M28: whether a value is live across some call, by exact liveness: its
+    // interval has no holes and may span a call on another arm of a branch
+    // at which the value is dead.
+    let crosses = |iv: &liveness::Interval| {
+        let set = &live[iv.reg.0 as usize];
+        call_index
+            .inside(iv.start, iv.end)
+            .iter()
+            .any(|&p| set.contains(p + 1))
+    };
     let hints = phase::time("regalloc/hints", || coalesce::hints(func));
     let costs = phase::time("regalloc/spill-costs", || cost::costs(func));
     let cost = &costs.spill;
@@ -326,7 +349,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
                     Some(TEMP.iter().copied().filter(|r| !blocked.contains(r)))
                 };
                 let mut allow = Vec::new();
-                let crossing = call_index.strictly_inside(iv.start, iv.end);
+                let crossing = crosses(&iv);
                 if crossing {
                     // Prefer callee-saved for values live across a call.
                     allow.extend(pool.iter().copied());
@@ -369,11 +392,6 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
     let mut a = phase::time("regalloc/linear-scan", || {
         linear::scan_in(n, work, &POOL, cost)
     });
-    // Where each value must keep its register, shared by the three
-    // passes that follow (each used to rebuild it).
-    let live = phase::time("regalloc/live-sets", || {
-        coalesce::live_for_coalesce(func, n)
-    });
     phase::time("regalloc/coalesce", || {
         coalesce::coalesce(func, &mut a, &allow_of, &live)
     });
@@ -387,12 +405,30 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
         let (tops, bottoms) = liveness::number_positions(func);
         region::assign(func, &mut a, &intervals, &allow_of, &costs, &tops, &bottoms)
     });
+    {
+        phase::time("regalloc/free-callee-saved", || {
+            // A value with no interval counts as crossing (left alone).
+            let mut crossing = vec![false; n];
+            let mut has = vec![false; n];
+            for iv in &intervals {
+                let v = iv.reg.0 as usize;
+                if v < n {
+                    has[v] = true;
+                    crossing[v] |= crosses(iv);
+                }
+            }
+            for v in 0..n {
+                crossing[v] |= !has[v];
+            }
+            coalesce::free_callee_saved(func, &mut a, &allow_of, &live, &crossing)
+        });
+    }
     phase::time("regalloc/exact-live", || {
         mark_exact(&mut a, &intervals, &live)
     });
     phase::time("regalloc/call-saves", || {
-        fill_call_saves(&mut a, &intervals, &calls);
-        place_call_saves(func, &mut a, &intervals, &calls, &costs);
+        fill_call_saves(&mut a, &intervals, &calls, Some(&live[..]));
+        place_call_saves(func, &mut a, &intervals, &calls, &costs, Some(&live[..]));
     });
     a.intervals = intervals;
     phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls, cost));
@@ -400,7 +436,33 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
     a.wrap = phase::time("regalloc/shrink-wrap", || {
         wrap::shrink_wrap(func, &a, &live)
     });
+    a.live_exact = phase::time("regalloc/live-everywhere", || {
+        mark_live_everywhere(&a, &live, n)
+    });
+    a.calls = calls;
     a
+}
+
+/// M28: the exact live positions of every value whose home is a
+/// caller-saved register, for address folding ([`super::super::addr`]).
+/// Since M28 such a value may be live across no call although its
+/// interval spans one, and then no call saves the register around itself:
+/// a later use that reads the register (a folded address) would read
+/// whatever the call left there.
+fn mark_live_everywhere(
+    a: &Alloc,
+    live: &[coalesce::PosSet],
+    n: usize,
+) -> Vec<Option<coalesce::PosSet>> {
+    (0..n)
+        .map(|v| {
+            let home = a.home.get(v).copied().flatten();
+            match home {
+                Some(r) if !POOL.contains(&r) => live.get(v).cloned(),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Colour `float`, `double` and `<2 x float>` intervals in [`XMM_POOL`].
@@ -561,15 +623,30 @@ fn mark_exact(a: &mut Alloc, intervals: &[liveness::Interval], live: &[coalesce:
     };
 }
 
+/// M28: whether `reg` is still needed after the call at `pos` (always,
+/// without exact liveness). The position after a call is in its block.
+fn live_after(live: Option<&[coalesce::PosSet]>, reg: VReg, pos: u32) -> bool {
+    live.is_none_or(|l| l.get(reg.0 as usize).is_none_or(|s| s.contains(pos + 1)))
+}
+
 /// Record, for each ABI call, the leaf homes live across it.
-fn fill_call_saves(a: &mut Alloc, intervals: &[liveness::Interval], calls: &[u32]) {
+fn fill_call_saves(
+    a: &mut Alloc,
+    intervals: &[liveness::Interval],
+    calls: &[u32],
+    live: Option<&[coalesce::PosSet]>,
+) {
     let mut saved: Vec<Reg> = Vec::new();
     a.call_saves = calls
         .iter()
         .map(|&pos| {
             let mut regs = Vec::new();
             for iv in intervals {
-                if iv.start < pos && iv.end > pos && !a.in_hole(iv.reg, pos) {
+                if iv.start < pos
+                    && iv.end > pos
+                    && !a.in_hole(iv.reg, pos)
+                    && live_after(live, iv.reg, pos)
+                {
                     if let Some(r) = a.home(iv.reg) {
                         if CALLER.contains(&r) && !regs.contains(&r) {
                             regs.push(r);
@@ -631,6 +708,7 @@ fn place_call_saves(
     intervals: &[liveness::Interval],
     calls: &[u32],
     costs: &cost::Costs,
+    live: Option<&[coalesce::PosSet]>,
 ) {
     a.call_stored = vec![Vec::new(); calls.len()];
     a.def_saves.clear();
@@ -688,7 +766,7 @@ fn place_call_saves(
         let crossed: Vec<usize> = calls
             .iter()
             .enumerate()
-            .filter(|&(_, &p)| at < p && iv.end > p)
+            .filter(|&(_, &p)| at < p && iv.end > p && live_after(live, iv.reg, p))
             .map(|(i, _)| i)
             .collect();
         if crossed.is_empty() || costs.def_freq[v] >= costs.calls_inside(at, iv.end) {

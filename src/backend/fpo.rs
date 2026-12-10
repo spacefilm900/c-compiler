@@ -248,3 +248,39 @@ mod tests {
         assert!(rewrite("\tmovq %rax, %rsp\n", 16).is_err());
     }
 }
+
+/// M28: how many memory operands of `text` address the frame from `base`
+/// with a displacement outside the 8-bit range, which takes three more
+/// bytes each.
+pub fn far_frame_refs(text: &str, base: &str) -> usize {
+    let pat = format!("({base}");
+    let mut n = 0;
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(i) = rest.find(&pat) {
+            let head = &rest[..i];
+            let start = head
+                .rfind(|c: char| !(c.is_ascii_digit() || c == '-'))
+                .map_or(0, |j| j + 1);
+            if let Ok(d) = head[start..].parse::<i64>() {
+                if !(-128..=127).contains(&d) {
+                    n += 1;
+                }
+            }
+            rest = &rest[i + pat.len()..];
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod far_tests {
+    use super::far_frame_refs;
+
+    #[test]
+    fn counts_wide_displacements() {
+        let t = "\tmovq %rax, -8(%rbp)\n\tmovq -136(%rbp), %rcx\n\tleaq 200(%rsp), %rdx\n\tmovq (%rbp), %rax\n";
+        assert_eq!(far_frame_refs(t, "%rbp"), 1);
+        assert_eq!(far_frame_refs(t, "%rsp"), 1);
+    }
+}

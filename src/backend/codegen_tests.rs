@@ -845,24 +845,27 @@ fn registers_at_o1() {
         !text.contains("pushq %rbx") && !text.contains("%rbx"),
         "{text}"
     );
-    // The last instruction before `leave` must write the return
-    // register, so an earlier write to %rax plus an add into another
-    // register does not pass. The returned sum itself is checked by
-    // tests/backend/m10_registers.c (`add(2, 3)`).
+    // The last instruction before the epilogue (`leave`, or since M28
+    // the `%rsp` adjustment of a function without a frame pointer) must
+    // write the return register, so an earlier write to %rax plus an add
+    // into another register does not pass. The returned sum itself is
+    // checked by tests/backend/m10_registers.c (`add(2, 3)`).
     let last = text
-        .split("\tleave\n")
+        .split("\tret\n")
         .next()
-        .expect("leave")
+        .expect("ret")
         .lines()
         .rev()
         .map(str::trim)
+        .filter(|l| *l != "leave" && !(l.starts_with("addq $") && l.ends_with(", %rsp")))
         .find(|l| !l.is_empty() && !l.ends_with(':') && !l.starts_with('#') && !l.starts_with('.'))
-        .expect("an instruction before leave");
+        .expect("an instruction before the epilogue");
     assert!(
         last.ends_with(", %eax") || last.ends_with(", %rax"),
         "last instruction before leave is not a write to the return register: {last}\n{text}"
     );
-    // A fixed alloca that stays in memory is addressed directly.
+    // A fixed alloca that stays in memory is addressed directly (from
+    // %rsp since M28, which drops the unused frame pointer).
     let text = o1(
         "declare void @h(ptr)\ndefine void @f() {\nentry:\n  %v = alloca i32, align 4\n  \
          call void @h(ptr %v)\n  ret void\n}\n",
@@ -870,7 +873,7 @@ fn registers_at_o1() {
     assert!(
         text.lines().any(|l| {
             let t = l.trim();
-            t.starts_with("leaq ") && t.ends_with("(%rbp), %rdi")
+            t.starts_with("leaq ") && t.ends_with("(%rsp), %rdi")
         }),
         "{text}"
     );
@@ -880,7 +883,7 @@ fn registers_at_o1() {
         "@g = global i64 7\n         declare void @fill(ptr)\n         define void @f(ptr sret([16 x i8]) %out) {\nentry:\n           call void @fill(ptr %out)\n  %v = load volatile i64, ptr @g\n  ret void\n}\n",
     );
     let call_at = text.find("\tcall ").expect("call");
-    let leave_at = text.find("\tleave\n").expect("leave");
+    let leave_at = text.find("\tret\n").expect("ret");
     let mid = &text[call_at..leave_at];
     assert!(
         mid.contains("g@GOTPCREL(%rip)") || mid.contains("g(%rip)"),
@@ -1307,20 +1310,22 @@ fn stack_slot_sharing_and_shrink_wrapping_at_o1() {
     assert_eq!(slot_copies(&text), 0, "{text}");
     assert!(slot_copies(&o0(carried)) > 0, "-O0 changed");
 
-    // Only the path that needs %rbx and %r12 saves and restores them.
+    // Only the path that needs %rbx and %r12 saves and restores them;
+    // since M28 the unused frame pointer goes too.
     let wrap = "declare i64 @g(i64)\ndefine i64 @w(i64 %n) {\nentry:\n  %z = icmp eq i64 %n, 0\n  br i1 %z, label %fast, label %slow\nfast:\n  ret i64 7\nslow:\n  %a = call i64 @g(i64 %n)\n  %b = call i64 @g(i64 %a)\n  %c = call i64 @g(i64 %b)\n  %s = add i64 %a, %b\n  %t = add i64 %s, %c\n  ret i64 %t\n}\n";
     let text = o1(wrap);
     let prologue = &text[text.find("w:\n").expect("label")..text.find(".LBB1_0:").expect("entry")];
     assert!(!prologue.contains("%rbx"), "{text}");
     assert!(
-        text.contains(".LBB1_1:\n\tmovq $7, %rax\n\tleave\n\tret\n"),
+        text.contains(".LBB1_1:\n\tmovq $7, %rax\n\taddq $56, %rsp\n\tret\n"),
         "{text}"
     );
     assert!(
-        text.contains(".LBB1_2:\n\tmovq %rbx, -8(%rbp)\n\tmovq %r12, -16(%rbp)\n"),
+        text.contains(".LBB1_2:\n\tmovq %rbx, 40(%rsp)\n\tmovq %r12, 32(%rsp)\n"),
         "{text}"
     );
-    assert!(text.contains("movq -8(%rbp), %rbx\n"), "{text}");
+    assert!(text.contains("movq 40(%rsp), %rbx\n"), "{text}");
+    assert!(!text.contains("%rbp"), "{text}");
 }
 
 #[test]
@@ -1489,4 +1494,31 @@ fn m23_wide_constants_division_and_copies_at_o1() {
     assert!(!after_save.contains("movq %rbx, %rdi"), "{text}");
     let between = text.split("call g").nth(1).unwrap_or("");
     assert!(!between.contains("%eax,"), "{text}");
+}
+
+#[test]
+fn folded_base_in_a_caller_saved_home_is_not_read_after_a_call() {
+    // CodeRabbit, PR #122: `%p` is dead after the call in `fast` by exact
+    // liveness, but its interval spans the call because of the load in
+    // `slow`. Since M28 it may stay in `%rdi`, which the call clobbers, so
+    // the folded `8(%rdi)` load after the call would read the wrong base.
+    use super::{compile_with, opt::Passes};
+    let ir = "declare void @g(ptr)\n\
+define i64 @f(ptr %p, i32 %c) {\n\
+entry:\n  %z = icmp eq i32 %c, 0\n  br i1 %z, label %slow, label %fast\n\
+fast:\n  %q = getelementptr i64, ptr %p, i64 1\n  call void @g(ptr %p)\n  %x = load i64, ptr %q\n  ret i64 %x\n\
+slow:\n  %y = load i64, ptr %p\n  ret i64 %y\n\
+}\n";
+    let text = compile_with(&format!("{HEAD}{ir}"), Passes::ALL).unwrap();
+    let call = text.find("\tcall g").expect("call");
+    let after = &text[call..];
+    let load = after
+        .lines()
+        .skip(1)
+        .find(|l| l.trim().starts_with("movq ") && l.contains("(%"))
+        .unwrap_or("");
+    assert!(
+        !load.contains("(%rdi)") && !load.contains("(%rsi)"),
+        "folded load after the call reads a caller-saved argument register:\n{text}"
+    );
 }

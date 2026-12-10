@@ -421,8 +421,12 @@ fn function_body_with(
         fpo: false,
         def_saves_done: 0,
     };
-    // The frame pointer goes only when `%rbp` really holds a value.
-    gen.fpo = no_fp && gen.alloc.used.contains(&Reg::Bp);
+    // The frame pointer goes when `%rbp` holds a value (M25), and (M28)
+    // also when it does not, unless that makes more frame accesses need
+    // a 32-bit displacement (checked after the rewrite below; the caller
+    // then builds the framed version).
+    let bp_home = gen.alloc.used.contains(&Reg::Bp);
+    gen.fpo = no_fp;
     let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
@@ -544,7 +548,14 @@ fn function_body_with(
         return Err("internal error: a call-save store at a definition was not placed".into());
     }
     if gen.fpo {
+        // Both bases: stack arguments are already `%rsp`-relative in the
+        // framed text, and the rewrite leaves them as they are.
+        let framed_far = super::fpo::far_frame_refs(&gen.out, "%rbp")
+            + super::fpo::far_frame_refs(&gen.out, "%rsp");
         gen.out = super::fpo::rewrite(&gen.out, gen.frame.size)?;
+        if !bp_home && super::fpo::far_frame_refs(&gen.out, "%rsp") > framed_far {
+            return Err("the frame pointer stays: wider displacements".into());
+        }
     }
     if info.regalloc {
         Ok(phase::time("codegen/peephole", || {

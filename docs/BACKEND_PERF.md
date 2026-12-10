@@ -2408,3 +2408,125 @@ See [STATUS.md](../STATUS.md).
 - Only spilled values are split, only around loops with a single-predecessor preheader, and
   only into callee-saved registers.
 - Lua's 8.4G callee-saved saves and restores (9.5% of `Ir`) are untouched.
+
+## M28 results (after)
+
+M28 cuts the callee-saved saves and restores at `-O1`: call crossing is decided by exact
+liveness, callee-saved registers whose values cross no call are given up for caller-saved
+registers, and a function that no longer needs `%rbp` loses its frame pointer unless that makes
+the code bigger ([docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M28 as built; profile and the
+step-by-step results in [docs/BACKEND_PROFILE_M28.md](BACKEND_PROFILE_M28.md)). `-O0` assembly
+is byte-identical to M27 (`3eca2c0`). The gated compiler is built from `2c20378`, the last
+commit that changes `src/` (after the review fix below; before it, `6ca1c38`); later commits change documents only. Clang 19.1.7, 8 CPUs,
+10 December 2026 (Europe/London).
+
+### Instructions and code size
+
+| Program | M27 Ir | M28 Ir | Change | .text change |
+|---|---:|---:|---:|---:|
+| Lua (9 workloads) | 88.7051G | 83.6593G | −5.69% | −0.53% |
+| SQLite | 4.5435G | 4.3606G | −4.02% | −1.62% |
+| DOOM (timedemo) | 30.1675G | 30.0462G | −0.40% | +0.15% |
+| QuickJS | 6.8203G | 6.6732G | −2.16% | −0.80% |
+| zlib | 5.5709G | 5.5766G | +0.10% | −1.72% |
+| awk | 2.7183G | 2.5806G | −5.07% | −1.89% |
+
+Lua's gain is concentrated: `index2value` −1,286M (−13.5%), `lua_geti` −1,093M, `lua_seti`
+−1,063M, `luaH_getshortstr` −244M, `luaV_mod` −228M, `l_alloc` −143M, `luaV_idiv` −143M;
+`luaV_execute` −0.2%. zlib's one regression is `adler32_z` (+4.5M, +3.6%), which loses a
+register home to the freeing pass.
+
+### Wall time
+
+Median of 9 interleaved runs on one pinned CPU, no spoiled sample: QuickJS −2.0% (fastest
+−0.8%), awk +0.6% (fastest +0.5%), zlib −0.9% (fastest −0.7%), SQLite −2.5% (fastest −2.5%),
+Lua +1.2% (fastest +1.8%). **Lua is slower in wall time although it executes 5.7% fewer
+instructions**; see `lua/tables.lua` below.
+
+### own_big_bench
+
+Median of 5, M28 first, then M27, in one session (no spoiled sample). Samples of one workload
+spread by several percent.
+
+| Workload | M27 own -O1 (s) | M28 own -O1 (s) | Change (median) | Change (fastest of 5) | M28 vs llvm -O2 |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.106 | 1.064 | -3.8% | -2.7% | 1.36× |
+| lua/closures.lua | 0.159 | 0.138 | -13.4% | -15.9% | 1.06× |
+| lua/coroutines.lua | 0.096 | 0.094 | -2.2% | -3.8% | 1.33× |
+| lua/format.lua | 0.101 | 0.100 | -0.4% | -0.1% | 1.15× |
+| lua/gc.lua | 0.241 | 0.252 | +4.7% | -2.0% | 1.31× |
+| lua/math.lua | 1.109 | 1.056 | -4.7% | -6.6% | 1.30× |
+| lua/objects.lua | 0.237 | 0.234 | -1.2% | -1.7% | 1.44× |
+| lua/strings.lua | 0.061 | 0.060 | -3.1% | -3.7% | 1.19× |
+| lua/tables.lua | 2.078 | 2.229 | +7.2% | +8.2% | 1.64× |
+| sqlite/own_big_bench_sqlite.sql | 0.329 | 0.331 | +0.8% | -1.5% | 1.35× |
+| doom/freedoom2/demo1 | 1.829 | 1.845 | +0.9% | +0.8% | 1.15× |
+
+Geometric mean of own `-O1` time M28/M27: medians −1.5%, fastest −2.8%; own `-O1` against llvm
+`-O2` 1.31× (M27) and 1.29× (M28).
+
+`lua/tables.lua` is the one clear regression: +7.2% by the median and +8.2% by the fastest
+sample, while its `Ir` falls by about 7.5% (`lua_geti`, `lua_seti` and `index2value`, which
+dominate it, execute 8% to 13% fewer instructions). Interleaved timing (7 runs, pinned CPU) of `tables.lua` alone gave M27 2.07 s, final 2.21 to
+2.25 s, and the intermediate builds E1 (exact crossing only) 2.60 s and E1+E2 2.59 s: the
+regression is largest before the frame pointer goes. Linking M27's objects with one object of
+the M28 build located it in `lapi.o` (M27 + final `lapi.o`: +9%; M27 + E1 `lapi.o`: +26%), and
+splicing single functions into M27's `lapi.s` showed that it is **code layout, not the code**:
+the final `lua_geti`, `lua_seti` and `index2value` alone make `tables.lua` faster (1.99 s
+against 2.10 s), while swapping in the final `lua_compare` or the final `lua_topointer`, which
+`tables.lua` never calls (the latter), costs +9%, and adding 16 or 32 `nop`s to the cold
+`lua_topointer` of the *M27* build costs +9% too (48 `nop`s: no change). Moving the hot
+`lua_geti`/`lua_seti`/`index2value`/`luaH_getint` code by a few bytes changes the time of the
+program by up to 25%, which no instruction count shows. Function alignment to 32 or 64 bytes
+did not remove it. No code defect was found, so M28 changes no source for it; the row stays in
+the table as measured. The same sensitivity means that single-workload wall changes of a few
+percent at this scale, in either direction, say little about a change.
+
+### Compile time
+
+Own `-O1`, 5 interleaved runs, median wall, M27 against M28: DOOM 2.502 s to 2.524 s (+0.9%),
+SQLite 4.465 s to 4.451 s (−0.3%); Lua (luawall, two interleaved pairs) 0.367/0.356 s to
+0.353/0.339 s with equal CPU time (1.536/1.548 against 1.524/1.546 s). No stall was
+recorded. The scaling guard passes; the freeing pass skips registers that hold more than 64
+values.
+
+### Tried and dropped
+
+| Experiment | Result | Why dropped |
+|---|---|---|
+| E3 frame pointer dropped in every eligible function | Lua −5.71%, awk −5.41% `Ir` but QuickJS `.text` +5.0%, Lua +0.3% | large frames need 32-bit `%rsp` displacements; kept only where the frameless text has no more wide displacements |
+| E4 copy merging return blocks into each predecessor (`opt/retdup.rs`) | Lua −0.1%, SQLite −0.6% `Ir` over E3; `.text` +3.5% (QuickJS +6.2% in total) | the code growth costs more than the saves it removes |
+| Frame size cut-off (≤ 112 bytes) instead of counting displacements | Lua −5.76%, awk −4.75%, QuickJS −2.09% | misses frames just over the limit (`setfval`); the displacement count keeps them |
+
+### Gates
+
+See [STATUS.md](../STATUS.md).
+
+### Limits
+
+- Placement of saves is unchanged: `lua_geti` and `lua_seti` still save three registers on
+  entry, because their first instruction is a call.
+- `lua/tables.lua` is +7.2% slower in wall time because of code layout (above), a sensitivity
+  of the processor to where the hot Lua API functions sit, which the compiler does not control
+  (it aligns functions to 16 bytes and does not align loops or branch targets).
+- Only values live across no call move out of callee-saved registers; a register that holds
+  one value live across a call is still saved.
+
+### Review fixes (CodeRabbit, PR #122)
+
+CodeRabbit found a miscompile in the M28 change: a pointer that address folding
+folds into a load or store could have a caller-saved base that is dead by exact
+liveness at the use but whose interval spans a call in between; since M28 no
+call saves that register, and the folded operand read it after the call. With an
+IR example (`%q = getelementptr` before `call void @g(%p)`, a load of `%q` after
+it, a load of `%p` on the other arm) M27 loads `8(%rbx)` and M28 loaded `8(%rdi)`
+after the call; with a `g` that clobbers the caller-saved registers the M28
+program crashed. Fixed in `2c20378`: the allocator keeps the exact live
+positions of every value in a caller-saved register, and address folding refuses
+such a base where it is not exactly live unless every ABI call in between saves
+and restores the register. The fix costs 0.02% of Lua's `Ir` (83.6405G to
+83.6593G, `luaH_getshortstr` +9M) and nothing measurable elsewhere; `.text` is
+unchanged. Two smaller review points were fixed too: the frame-pointer baseline
+now counts wide `%rsp` operands that the framed text already has (stack
+arguments), and `tests/backend/m28_wrap.c` no longer includes headers and uses
+unsigned accumulators.
