@@ -57,10 +57,12 @@ pub const COLD_PROB: f64 = 0.001;
 pub const CYCLIC_MAX: f64 = 0.99;
 /// A conditional branch whose IR order falls through to one successor
 /// keeps that fall-through unless the other successor is at least this
-/// likely. Moving the unlikely arm of an `if` out of line costs a jump
-/// back on that arm and a longer branch, so a mild bias (Ball and Larus's
-/// pointer heuristic, 0.6) does not pay for it.
-pub const KEEP_BIAS: f64 = 0.8;
+/// likely. Off (0) by default: M30 timed 0.8 and 0.9, which shrink the
+/// `.text` growth (moving the unlikely arm of an `if` out of line costs a
+/// jump back and a longer branch) but give back about half of the
+/// `lua/tables.lua` gain (docs/BACKEND_PROFILE_M30.md). `HCC_M30=bias=X`
+/// sets it for experiments.
+pub const KEEP_BIAS: f64 = 0.0;
 /// Blocks run less often than this, relative to the entry, are cold.
 pub const COLD_FREQ: f64 = 0.01;
 
@@ -631,10 +633,11 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
             if falls && s != next && p < knobs.bias {
                 continue;
             }
-            // A path that cannot return does not pull a block that can
-            // in front of it (a call of `exit` falling into a loop's
-            // head would otherwise put the call before the loop).
-            if est.cold[b] && !est.cold[s] {
+            // Paths that cannot return and the rest are not chained
+            // together: a call of `exit` falling into a loop's head would
+            // otherwise sit before the loop, and the error arm of a branch
+            // inside the loop would stay in it (they go last instead).
+            if est.cold[b] != est.cold[s] {
                 continue;
             }
             edges.push((freq[b] * p, b, s));
@@ -748,12 +751,18 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
     out.into_iter().map(|b| BlockId(b as u32)).collect()
 }
 
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+/// An edge weight ordered by `f64::total_cmp` (weights are finite).
+#[derive(Clone, Copy, PartialEq)]
 struct OrdF(f64);
 impl Eq for OrdF {}
+impl PartialOrd for OrdF {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
 impl Ord for OrdF {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(o).unwrap_or(std::cmp::Ordering::Equal)
+        self.0.total_cmp(&o.0)
     }
 }
 
