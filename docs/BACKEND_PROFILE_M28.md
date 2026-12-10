@@ -80,14 +80,57 @@ remainder is also reached directly from the block that tests `r != 0`, which the
 not dominate. Restoring on the edges into such a return (or duplicating a small return block for
 the predecessors the save block dominates) would handle it.
 
-## Plan
+## What was tried
 
-1. **E1, exact call crossing.** When the allocator builds a value's allowed registers, decide
-   whether it is live across a call from exact liveness instead of its interval. A value whose
-   interval spans a call it is dead at prefers the leaf (caller-saved) registers, as values that
-   cross no call already do, and the call does not save or restore it. Target: `lua_geti`/
-   `lua_seti` (up to 2.2G, 2.4% of Lua's `Ir`).
-2. **E2, returns not dominated by the save block.** Extend M16's placement: a return block whose
-   predecessors are each either dominated by the save block or unreachable from it restores on the
-   edges from the dominated ones (a copy of the return block when the block is only a `ret`).
-3. Measure each; keep only measured wins.
+1. **E1, exact call crossing (kept).** When the allocator builds a value's allowed registers it
+   decides whether the value is live across a call from exact liveness (the position after the
+   call is in the value's live set) instead of from its hole-less interval. A value whose interval
+   spans a call on the other arm of a branch, where it is dead, now prefers the caller-saved (leaf)
+   registers, and the call no longer saves and restores it around itself.
+2. **E2, free callee-saved registers (kept).** After linear scan and loop splits, for each
+   callee-saved register that holds only values live across no call (and no M27 loop split),
+   fewest values first, all of its values move to a caller-saved register that is free by exact
+   liveness (all or nothing, with rollback), so the register is never saved. A register holding
+   more than 64 values is left alone (compile-time bound).
+3. **E3, drop the unused frame pointer (kept, restricted).** M25 drops `%rbp` only when `%rbp`
+   holds a value. Once E2 frees `%rbp` in functions that save other registers, the function was
+   left with `push %rbp; mov %rsp,%rbp; ... leave`. Dropping the frame pointer everywhere
+   shrinks Lua's `Ir` by a further 3.4% but grows `.text` by 4% (QuickJS +5%) because large frames
+   need 32-bit `%rsp` displacements where `%rbp` had 8-bit ones. The kept rule builds the frameless
+   version, and keeps the frame pointer if that version has more memory operands with a
+   displacement outside −128..127 than the framed one.
+4. **E4, return duplication (dropped).** An `-O1` pass that copied merging return blocks into
+   each predecessor, so that M16's rule "every return dominated by the save block" holds. It moved
+   the saves off the entry of about 30 Lua functions, but against E3 it gained only 0.1% of Lua's
+   `Ir` (SQLite 0.6%) for +3.5% `.text`.
+
+## Results
+
+`Ir` against M27 (callgrind, program code, same inputs), cumulative:
+
+| Step | Lua | SQLite | DOOM | QuickJS | zlib | awk |
+|---|---:|---:|---:|---:|---:|---:|
+| E1 exact crossing | −0.46% | −1.64% | −0.10% | −0.67% | +0.01% | −0.23% |
+| E1+E2 free callee-saved | −2.36% | −2.39% | −0.18% | −1.10% | +0.10% | −1.25% |
+| +E3 frame pointer dropped always | −5.71% | −4.02% | −0.40% | −2.35% | +0.10% | −5.41% |
+| +E4 return duplication | −5.81% | −4.61% | −0.40% | −2.40% | +0.10% | −5.42% |
+| **final** (E1+E2+restricted E3) | **−5.71%** | **−4.02%** | **−0.40%** | **−2.16%** | **+0.10%** | **−5.07%** |
+
+`.text` against M27: always-drop E3 +0.3% (Lua), +5.0% (QuickJS), +6.2% with E4; the final build
+is −0.53% Lua, −1.62% SQLite, +0.15% DOOM, −0.80% QuickJS, −1.72% zlib, −1.89% awk.
+
+Where Lua's instructions went (final against M27): `index2value` −1,286M (−13.5%), `lua_geti`
+−1,093M, `lua_seti` −1,063M, `luaH_getshortstr` −244M, `luaV_mod` −228M (−26%), `l_alloc` −143M,
+`luaV_idiv` −143M; `luaV_execute` −0.2% (its saves are executed once per call of the interpreter).
+The rest of the gain is spread over small and medium functions that lose saves, the
+frame-pointer push/move/`leave`, or both.
+
+zlib is +0.10%: `adler32_z` (+3.6%, +4.5M) loses a value's `%rbp` home to E2 and gets a few
+copies; it is the one regression in the six programs.
+
+## Not done
+
+- Placement of the saves themselves (M16's Chow-style rule) is unchanged. `lua_geti`/`lua_seti`
+  still save three registers on entry because their first instruction calls `index2value`; only
+  an earlier split of the live ranges around that call could remove them.
+- `luaV_execute` and the other interpreter loops are untouched.
