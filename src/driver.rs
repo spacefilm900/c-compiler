@@ -99,7 +99,7 @@ Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
   --own-passes=LIST
                   run exactly these optimisations whatever the -O level:
                   mem2reg, constfold, simplify, branch, dce, gvn, licm,
-                  inline, regalloc, all or none, comma-separated
+                  inline, regalloc, align, all or none, comma-separated
   --roundtrip-ir  pass the IR through the own back end's reader and
                   printer before writing or linking it (x86_64-linux-gnu
                   only; a test of the reader)
@@ -276,7 +276,7 @@ fn write_own(options: &Options, ir: &str, output: &str) -> i32 {
     };
     match options.own_output {
         OwnOutput::Object => crate::backend::phase::time("assemble", || {
-            crate::link_own::assemble(&asm, options.input(), output)
+            crate::link_own::assemble(&asm, options.input(), output, options.own_passes)
         }),
         _ => write_to(Some(output), &asm),
     }

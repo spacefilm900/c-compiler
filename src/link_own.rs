@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::Command;
 
+use crate::backend::opt::Passes;
 use crate::driver::{compile_source, own_assembly, read_source, LinkArg, Options};
 use crate::link::{
     declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, runtime_ir,
@@ -55,8 +56,27 @@ fn scratch() -> Result<Scratch, i32> {
     })
 }
 
+/// The assembler options for the own back end's output under `passes`.
+///
+/// With `align` (`-O1` and above, M29) the GNU assembler pads with
+/// segment prefixes or NOPs so that no conditional jump, fused
+/// compare-and-jump or unconditional jump crosses or ends on a 32-byte
+/// boundary (GNU `as` manual, i386 options,
+/// `-mbranches-within-32B-boundaries`). Measured on many random code
+/// layouts (docs/BACKEND_PROFILE_M29.md), this makes the hot loops of the
+/// benchmarks faster and much less sensitive to where the linker puts
+/// them, for about 1.5% more `.text`. The listing that `-S` writes is the
+/// same; only the encoding hcc asks the assembler for differs.
+pub(crate) fn assembler_options(passes: Passes) -> Vec<OsString> {
+    if passes.align {
+        vec!["-Wa,-mbranches-within-32B-boundaries".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// `-c`: assemble `asm` (generated from `input`) into the object `output`.
-pub(crate) fn assemble(asm: &str, input: &str, output: &str) -> i32 {
+pub(crate) fn assemble(asm: &str, input: &str, output: &str, passes: Passes) -> i32 {
     let scratch = match scratch() {
         Ok(scratch) => scratch,
         Err(status) => return status,
@@ -66,13 +86,27 @@ pub(crate) fn assemble(asm: &str, input: &str, output: &str) -> i32 {
         let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
         return 1;
     }
-    let args: Vec<OsString> = vec![
-        "-c".into(),
-        path.into_os_string(),
-        "-o".into(),
-        output.into(),
-    ];
+    let mut args = assembler_options(passes);
+    args.extend(["-c".into(), path.into_os_string(), "-o".into(), output.into()]);
     run_cc(&args, &format!("assemble '{output}'"))
+}
+
+/// `--link`: the file to put on the link line for the own back end's
+/// assembly `path`. Without assembler options that is `path` itself; with
+/// them it is assembled to an object first, so the options apply to hcc's
+/// output only and not to `.s` files the user names.
+fn own_input(path: std::path::PathBuf, passes: Passes) -> Result<OsString, i32> {
+    let options = assembler_options(passes);
+    if options.is_empty() {
+        return Ok(path.into_os_string());
+    }
+    let object = path.with_extension("o");
+    let mut args = options;
+    args.extend(["-c".into(), path.into_os_string(), "-o".into(), object.clone().into_os_string()]);
+    match run_cc(&args, &format!("assemble '{}'", object.display())) {
+        0 => Ok(object.into_os_string()),
+        status => Err(status),
+    }
 }
 
 /// `--link`: compile each C input to assembly and link the program.
@@ -129,7 +163,10 @@ pub(crate) fn link_own(options: &Options) -> i32 {
             let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
             return 1;
         }
-        args.push(path.into_os_string());
+        match own_input(path, options.own_passes) {
+            Ok(input) => args.push(input),
+            Err(status) => return status,
+        }
     }
     if uses_threads {
         if needs_threads_runtime(options.pp.target, &options.pp.system_dirs) {
@@ -155,7 +192,10 @@ pub(crate) fn link_own(options: &Options) -> i32 {
                 let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
                 return 1;
             }
-            args.push(path.into_os_string());
+            match own_input(path, options.own_passes) {
+                Ok(input) => args.push(input),
+                Err(status) => return status,
+            }
         }
         args.push("-pthread".into());
     }

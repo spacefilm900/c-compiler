@@ -27,7 +27,10 @@
 //!      blocks deleted;
 //! 4. `regalloc`: not a BIR pass, but a switch for code generation, which
 //!    then keeps values in registers chosen by linear scan
-//!    ([`super::regalloc`]) instead of a stack slot each.
+//!    ([`super::regalloc`]) instead of a stack slot each;
+//! 5. `align`: not a BIR pass either, but a switch for assembling: when
+//!    hcc assembles its own output (`-c`, `--link`), the assembler pads
+//!    so that no jump crosses or ends on a 32-byte boundary (M29).
 //!
 //! The verifier checks every function again after each pass, so a pass
 //! that breaks the SSA rules is an ordinary error naming the pass, not a
@@ -52,6 +55,10 @@ use super::verify::verify_function;
 /// Which passes run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Passes {
+    /// Code alignment (M29): not a BIR pass; when hcc assembles, the
+    /// assembler keeps branches from crossing or ending on a 32-byte
+    /// boundary ([`crate::link_own`]).
+    pub align: bool,
     pub branch: bool,
     pub constfold: bool,
     pub dce: bool,
@@ -67,6 +74,7 @@ pub struct Passes {
 impl Passes {
     /// No pass: the spill-everything baseline.
     pub const NONE: Passes = Passes {
+        align: false,
         branch: false,
         constfold: false,
         dce: false,
@@ -80,6 +88,7 @@ impl Passes {
     };
     /// Every pass implemented so far.
     pub const ALL: Passes = Passes {
+        align: true,
         branch: true,
         constfold: true,
         dce: true,
@@ -117,6 +126,7 @@ impl Passes {
                         "'{name}' stands alone in --own-passes; it cannot be part of a list"
                     ))
                 }
+                "align" => passes.align = true,
                 "branch" => passes.branch = true,
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
@@ -129,7 +139,7 @@ impl Passes {
                 "simplify" => passes.simplify = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, all or none"
+                        "unknown own back end pass '{name}'; use dispatch, mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, align, all or none"
                     ))
                 }
             }
