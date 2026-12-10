@@ -175,9 +175,9 @@ Median of 9 interleaved runs of each build on one pinned CPU (`taskset -c 7`), s
 zlib was timed again with the intermediate builds (9 interleaved runs): M26 0.967 s, E4 alone
 (block order and copy groups, no splits) 0.969 s (+0.1%), E1 alone (splits, old order)
 0.975 s (+0.8%), final 0.984 s (+1.7%). So the instructions saved in zlib (−3.9%) do not
-show as time: the reload that was removed is an L1 hit that the out-of-order core overlaps
-with the compare it feeds, and the split moved other code. Nothing here is faster than the
-noise except awk. M27 is a smaller-code, fewer-instructions change with neutral wall time.
+show as time. The removed reload is an L1 hit, and the cause of the slight loss was not
+found (code layout and alignment changes are one candidate; no hardware counters were
+available). Nothing here is faster than the noise except awk. M27 is a smaller-code, fewer-instructions change with neutral wall time.
 
 ### own_big_bench
 
