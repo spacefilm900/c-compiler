@@ -55,6 +55,12 @@ pub const COLD_PROB: f64 = 0.001;
 /// A loop's cyclic probability is capped so its header's frequency stays
 /// finite (Wu and Larus do the same).
 pub const CYCLIC_MAX: f64 = 0.99;
+/// A conditional branch whose IR order falls through to one successor
+/// keeps that fall-through unless the other successor is at least this
+/// likely. Moving the unlikely arm of an `if` out of line costs a jump
+/// back on that arm and a longer branch, so a mild bias (Ball and Larus's
+/// pointer heuristic, 0.6) does not pay for it.
+pub const KEEP_BIAS: f64 = 0.8;
 /// Blocks run less often than this, relative to the entry, are cold.
 pub const COLD_FREQ: f64 = 0.01;
 
@@ -64,6 +70,23 @@ pub struct Knobs {
     pub heuristics: bool,
     pub cold: bool,
     pub chains: bool,
+    /// How chains are placed after the entry's.
+    pub placement: Placement,
+    /// A branch leaves its IR fall-through only for a successor at least
+    /// this likely ([`KEEP_BIAS`]).
+    pub bias: f64,
+}
+
+/// Chain placement orders tried in M30.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// The chain reached by the heaviest edge from any placed block.
+    Heaviest,
+    /// The chain reached by the heaviest edge from the chain placed last,
+    /// else as [`Placement::Heaviest`].
+    Recent,
+    /// Chains in the IR order of their first block.
+    Source,
 }
 
 impl Knobs {
@@ -73,6 +96,20 @@ impl Knobs {
             heuristics: !v.contains("noheur"),
             cold: !v.contains("nocold"),
             chains: !v.contains("nochain"),
+            placement: if v.contains("heavy") {
+                Placement::Heaviest
+            } else if v.contains("recent") {
+                Placement::Recent
+            } else if v.contains("srcord") {
+                Placement::Source
+            } else {
+                Placement::Heaviest
+            },
+            bias: v
+                .split(',')
+                .find_map(|k| k.strip_prefix("bias="))
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(KEEP_BIAS),
         }
     }
 }
@@ -580,10 +617,17 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
         if !reachable[b] {
             continue;
         }
+        // The IR fall-through successor, when the block has one.
+        let next = b + 1;
+        let falls = est.probs[b].iter().any(|&(s, _)| s == next);
         for &(s, p) in &est.probs[b] {
-            if s != b && s != 0 {
-                edges.push((freq[b] * p, b, s));
+            if s == b || s == 0 {
+                continue;
             }
+            if falls && s != next && p < knobs.bias {
+                continue;
+            }
+            edges.push((freq[b] * p, b, s));
         }
     }
     edges.sort_by(|x, y| {
@@ -634,16 +678,37 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
         };
     let start = chain[0];
     place_chain(start, &mut out, &mut placed, &mut heap);
+    let mut last = start;
     loop {
-        let next = loop {
-            match heap.pop() {
-                Some((_, std::cmp::Reverse(head))) => {
-                    let c = chain[head];
-                    if !placed[c] && chains[c].first() == Some(&head) {
-                        break Some(c);
+        let recent = if knobs.placement == Placement::Recent {
+            chains[last]
+                .iter()
+                .flat_map(|&b| est.probs[b].iter().map(move |&(s, p)| (freq[b] * p, s)))
+                .filter(|&(_, s)| !placed[chain[s]] && chains[chain[s]][0] == s)
+                .max_by(|x, y| {
+                    x.0.partial_cmp(&y.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(y.1.cmp(&x.1))
+                })
+                .map(|(_, s)| chain[s])
+        } else {
+            None
+        };
+        let next = if knobs.placement == Placement::Source {
+            None
+        } else if recent.is_some() {
+            recent
+        } else {
+            loop {
+                match heap.pop() {
+                    Some((_, std::cmp::Reverse(head))) => {
+                        let c = chain[head];
+                        if !placed[c] && chains[c].first() == Some(&head) {
+                            break Some(c);
+                        }
                     }
+                    None => break None,
                 }
-                None => break None,
             }
         };
         let c = match next {
@@ -661,6 +726,7 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
             continue;
         }
         place_chain(c, &mut out, &mut placed, &mut heap);
+        last = c;
     }
     for c in cold_later {
         out.extend(chains[c].iter().copied());
@@ -687,6 +753,8 @@ mod tests {
         heuristics: true,
         cold: true,
         chains: true,
+        placement: Placement::Heaviest,
+        bias: KEEP_BIAS,
     };
 
     fn func(ir: &str) -> Function {
