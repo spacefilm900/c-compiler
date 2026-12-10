@@ -87,7 +87,12 @@ pub(crate) fn assemble(asm: &str, input: &str, output: &str, passes: Passes) -> 
         return 1;
     }
     let mut args = assembler_options(passes);
-    args.extend(["-c".into(), path.into_os_string(), "-o".into(), output.into()]);
+    args.extend([
+        "-c".into(),
+        path.into_os_string(),
+        "-o".into(),
+        output.into(),
+    ]);
     run_cc(&args, &format!("assemble '{output}'"))
 }
 
@@ -102,7 +107,12 @@ fn own_input(path: std::path::PathBuf, passes: Passes) -> Result<OsString, i32> 
     }
     let object = path.with_extension("o");
     let mut args = options;
-    args.extend(["-c".into(), path.into_os_string(), "-o".into(), object.clone().into_os_string()]);
+    args.extend([
+        "-c".into(),
+        path.into_os_string(),
+        "-o".into(),
+        object.clone().into_os_string(),
+    ]);
     match run_cc(&args, &format!("assemble '{}'", object.display())) {
         0 => Ok(object.into_os_string()),
         status => Err(status),
