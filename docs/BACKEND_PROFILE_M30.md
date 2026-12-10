@@ -31,7 +31,103 @@ method [5] with callgrind [6] and the M29 assembler option [7].
 
 ## Baseline (M29)
 
-(pending)
+Taken branches per workload at M29 (`f3694d1`), callgrind, program code only: conditional
+branches executed / taken, and unconditional or indirect jumps. Every M29 `-O1` block is
+emitted in IR order, so the hot successor is often reached by a taken jump.
+
+| Workload | cond executed | cond taken | jumps | taken + jumps |
+|---|---:|---:|---:|---:|
+| lua/benchmarks | 930.1M | 602.1M | 1243.8M | 1845.9M |
+| lua/closures | 61.6M | 48.5M | 52.9M | 101.5M |
+| lua/coroutines | 46.4M | 32.9M | 34.1M | 66.9M |
+| lua/format | 30.0M | 18.1M | 14.5M | 32.6M |
+| lua/gc | 152.3M | 84.0M | 77.0M | 161.0M |
+| lua/math | 918.6M | 529.3M | 1020.2M | 1549.6M |
+| lua/objects | 191.2M | 117.3M | 110.2M | 227.6M |
+| lua/strings | 46.5M | 29.5M | 23.0M | 52.5M |
+| lua/tables | 3501.5M | 1768.3M | 991.5M | 2759.8M |
+| sqlite | 296.1M | 180.2M | 183.9M | 364.1M |
+| qjs | 293.6M | 204.8M | 335.6M | 540.4M |
+| awk | 264.6M | 214.3M | 37.4M | 251.7M |
+| zlib | 816.8M | 525.3M | 37.9M | 563.2M |
+| doom | 2488.2M | 2048.4M | 1759.8M | 3808.1M |
+
+M29 `.text` (bytes): lua 255,886; sqlite 1,717,038; doom 305,774; qjs 1,530,542; zlib
+72,525; awk 107,685.
+
+## Implementation
+
+`src/backend/blockorder.rs` (new), used by instruction selection (`isel.rs`) when
+`Passes.layout` (`--own-passes=layout`, part of `all`, so on at `-O1`) and register
+allocation are on. Steps, with the sources:
+
+1. Branch probabilities. Ball–Larus heuristics [1] for each two-way branch: loop branch
+   (back edge 0.88), loop exit (0.80), pointer (`== null`, `p == q` unlikely, 0.60), opcode
+   (`< 0`, `<= 0`, `== constant` unlikely, 0.84), and for a successor that does not
+   postdominate the branch [4]: loop header (0.75), call (0.78), return (0.72). The hit
+   rates are the ones Ball and Larus measured, as Wu and Larus use them [2]; the heuristics
+   that apply are combined by Dempster–Shafer [2]. In addition a successor from which every
+   path ends in `unreachable` or in a call to a `noreturn` function gets 0.001. Switches split
+   evenly over their non-cold targets.
+2. Block frequencies by Wu–Larus propagation [2]: innermost loop first, cyclic probability
+   per header, capped at 0.99.
+3. Positioning after Pettis–Hansen [3]: chains merged along edges heaviest first (an edge
+   joins the chain ending at its source to the chain starting at its target); then chains
+   placed from the entry's, each time the chain reached by the heaviest edge from blocks
+   already placed; chains whose blocks all run below 1% of the entry, or cannot return, go
+   last. Paths that cannot return are never chained with the others.
+
+Not done: `__builtin_expect` (the front end accepts it but emits no hint the back end could
+read; that needs an IR change, left for a later milestone), and Pettis–Hansen procedure
+splitting (cold code stays in its function, at its end).
+
+Bug found on the way: instruction selection numbered ABI calls by a running counter
+(`call_i`) that assumed blocks are emitted in block order; with another order a call took
+another call's save list (`m21_regalloc.c` printed a wrong hash). Each block now starts at
+its own first call index.
+
+## Candidates
+
+All candidates are the same estimate and chains; they differ in when a branch may leave its
+IR fall-through. Knob `bias` (environment `HCC_M30=bias=X` for experiments): a branch whose IR
+order falls through to one successor gives that up only for a successor at least X likely.
+Placement orders tried on `.text` only (heaviest edge from any placed block, from the chain
+placed last, chains in IR order) changed `.text` by under 1%, so the default (heaviest) stayed.
+
+Screening: five layouts per build (M29 `layout.py`, seeds 1–5, the M29 assembler option
+on), median of 5 interleaved runs per layout, pinned, stall guard; change of the median of
+the layout medians vs M29.
+
+| Workload | A: bias 0 | B: bias 0.8 | C: bias 0.9 |
+|---|---:|---:|---:|
+| lua/benchmarks | −8.1% | −8.7% | −8.9% |
+| lua/closures | −2.5% | −2.2% | −3.6% |
+| lua/coroutines | −5.1% | −4.7% | −5.2% |
+| lua/format | −3.8% | −2.4% | −3.3% |
+| lua/gc | −3.2% | −5.0% | −2.8% |
+| lua/math | −7.2% | −6.0% | −6.5% |
+| lua/objects | −8.6% | −7.0% | −4.9% |
+| lua/strings | −9.8% | −8.3% | −7.4% |
+| lua/tables | **−15.6%** | −5.9% | −9.6% |
+| sqlite | −5.1% | −6.8% | −6.6% |
+| qjs | −5.9% | −5.6% | −5.5% |
+| awk | −8.2% | −6.0% | −4.0% |
+| zlib | −0.1% | −1.5% | −1.4% |
+| doom | −4.2% | −4.8% | −5.0% |
+| taken + jumps | −19% to −55% | −13% to −47% | −12% to −47% |
+| `.text` | +0.3% to +5.8% | −0.1% to +4.6% | −0.7% to +2.7% |
+| `Ir` | −3.0% to +0.05% (doom −6.7%) | similar | similar |
+
+Kept: A (bias off). It is fastest on `tables.lua` (the most layout-sensitive workload) and
+on most Lua scripts and awk; B and C are 1–2 points better on sqlite, zlib and DOOM, within
+about twice the noise, and cost about half of the `tables.lua` gain. The price of A is
+`.text`: unlikely arms of `if`s go out of line, so each costs a jump back and the branch to
+it often needs a 32-bit displacement (zlib: rel32 conditional branches 222 → 706).
+Measured with the M29 assembler option, which pads those longer branches too. (The
+screening builds came before the last fix, which keeps a block that cannot return from
+being chained after a hot block; the final build below has it.)
+
+## Result (pending final run)
 
 ## References
 
