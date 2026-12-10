@@ -676,3 +676,53 @@ fn m29_branches_within_32_bytes() {
     let (all0, bad0) = jumps("o0.o");
     assert!(all0 > 50 && bad0 > 0, "-O0: {bad0} of {all0}");
 }
+
+/// M30: blocks laid out by estimated branch frequency still run the
+/// program as the oracle does.
+#[test]
+fn m30_layout() {
+    check_units_with(&["m30_layout.c"], "gnu11", &[]);
+}
+
+/// M30: at `-O1` the blocks of `checked_sum` that call the `noreturn`
+/// `die` (or, inlined, `exit`) come after its return, though one of them
+/// is inside the loop (the front end already puts the others last).
+#[test]
+fn m30_cold_blocks_after_the_return() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m30_layout.c");
+    let dir = Scratch::new("m30_cold");
+    let listing = |args: &[&str], out: &str| -> String {
+        let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .args(["-std=gnu11", "--backend=own", "-S"])
+            .args(args)
+            .arg(&src)
+            .arg("-o")
+            .arg(dir.join(out))
+            .output()
+            .expect("run hcc");
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let text = std::fs::read_to_string(dir.join(out)).unwrap();
+        let start = text.find("\nchecked_sum:\n").expect("checked_sum");
+        let end = start + text[start..].find("\t.size\tchecked_sum").expect(".size");
+        text[start..end].to_string()
+    };
+    let first_die_after_ret = |f: &str| {
+        // `die` may be inlined, leaving its call of `exit`.
+        let die = ["call die", "call exit"]
+            .iter()
+            .filter_map(|c| f.find(c))
+            .min()
+            .expect("a die call");
+        let ret = f.find("\tret\n").expect("a ret");
+        die > ret
+    };
+    let o1 = listing(&["-O1"], "o1.s");
+    assert!(first_die_after_ret(&o1), "{o1}");
+}

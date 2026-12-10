@@ -145,6 +145,8 @@ pub struct Estimate<'a> {
     back: HashSet<(usize, usize)>,
     /// Innermost loop (index into `loops`) of each block.
     inner: Vec<usize>,
+    /// Blocks on a path that cannot return normally ([`Self::cold_blocks`]).
+    pub cold: Vec<bool>,
 }
 
 impl<'a> Estimate<'a> {
@@ -191,6 +193,7 @@ impl<'a> Estimate<'a> {
             headers,
             back,
             inner,
+            cold: Vec::new(),
         };
         let cold = if knobs.cold {
             est.cold_blocks(noreturn)
@@ -206,6 +209,7 @@ impl<'a> Estimate<'a> {
         est.probs = (0..nb)
             .map(|b| est.block_probs(b, &cold, &pdom, &defs, noreturn, knobs))
             .collect();
+        est.cold = cold;
         est
     }
 
@@ -627,6 +631,12 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
             if falls && s != next && p < knobs.bias {
                 continue;
             }
+            // A path that cannot return does not pull a block that can
+            // in front of it (a call of `exit` falling into a loop's
+            // head would otherwise put the call before the loop).
+            if est.cold[b] && !est.cold[s] {
+                continue;
+            }
             edges.push((freq[b] * p, b, s));
         }
     }
@@ -653,7 +663,10 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
         }
     }
     let entry_freq = freq[0].max(f64::MIN_POSITIVE);
-    let cold_chain = |c: &Vec<usize>| c.iter().all(|&b| freq[b] < COLD_FREQ * entry_freq);
+    let cold_chain = |c: &Vec<usize>| {
+        c.iter()
+            .all(|&b| est.cold[b] || freq[b] < COLD_FREQ * entry_freq)
+    };
     // Placement: from the entry's chain, take the chain reached by the
     // heaviest edge from placed blocks; ties by first block in IR order.
     let mut placed = vec![false; nb];
