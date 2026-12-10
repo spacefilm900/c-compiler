@@ -102,6 +102,13 @@ does not call Clang's or GCC's front end. The test programs and suites
 the adversarial kits, and the big programs) are test inputs, and nothing
 from them is in the compiler.
 
+Every external source the project relies on (standards, ABI documents,
+manuals, papers, tutorials, test suites, tools and the oracle compilers)
+is recorded, with its citation, version or pin, and use, in
+[docs/REFERENCES.md](docs/REFERENCES.md). That register also lists the
+sources cited only on the experimental `own-backend` branch, and the
+places where the citations are still vague.
+
 This records how the work was done. It is not a legal opinion or a
 certification. The code was written by an AI agent, and the model behind
 it was trained on public data that may include compiler source. The rules

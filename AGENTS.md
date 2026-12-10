@@ -25,6 +25,19 @@ the source of Clang, GCC, LLVM, any other C compiler, assembler, linker,
 reducer or C library, and do not paste compiler code produced by an AI
 assistant. Clang and GCC may be run as black boxes.
 
+## External references
+
+Any change that relies on a new external source (a standard, ABI
+document, manual, paper, tutorial, test suite, benchmark program, tool
+or oracle) adds or updates its entry in
+[docs/REFERENCES.md](docs/REFERENCES.md) in the same pull request. Give
+the full citation, a stable URL, what it was used for, where it is
+cited, and the branch it applies to, and check the details against the
+source's own page. Write `unverified` where you cannot check them.
+Adding a source to the clean-room list in `PLAN.md` still needs the
+owner's approval: the register records what is cited, and it does not
+grant permission.
+
 ## Systematic debugging
 
 When a test fails, a program miscompares with Clang, or the compiler
