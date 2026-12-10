@@ -359,6 +359,9 @@ fn function_body_fpo(func: &Function, index: usize, info: &ModuleInfo) -> Result
     function_body_with(func, index, info, false)
 }
 
+/// M28: the largest frame that drops an unused frame pointer.
+const FPO_SMALL_FRAME: u64 = 112;
+
 fn function_body_with(
     func: &Function,
     index: usize,
@@ -421,9 +424,16 @@ fn function_body_with(
         fpo: false,
         def_saves_done: 0,
     };
-    // The frame pointer goes only when `%rbp` really holds a value.
+    // The frame pointer goes when `%rbp` holds a value (M25), and (M28)
+    // also when it does not but the frame is small enough that every
+    // `%rsp`-relative slot still takes an 8-bit displacement: the push,
+    // move and `leave` go without any instruction growing.
+    let fpo_max: u64 = std::env::var("HCC_M28_FPOMAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(FPO_SMALL_FRAME);
     gen.fpo = no_fp
-        && (gen.alloc.used.contains(&Reg::Bp) || std::env::var_os("HCC_M28_FPOALL").is_some());
+        && (gen.alloc.used.contains(&Reg::Bp) || gen.frame.size <= fpo_max);
     let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
