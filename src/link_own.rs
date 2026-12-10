@@ -67,11 +67,37 @@ fn scratch() -> Result<Scratch, i32> {
 /// benchmarks faster and much less sensitive to where the linker puts
 /// them, for about 1.5% more `.text`. The listing that `-S` writes is the
 /// same; only the encoding hcc asks the assembler for differs.
+/// Whether the C compiler driver is Clang (from its `--version` banner).
+/// If it cannot be run or says nothing, it is taken as GCC's driver.
+fn driver_is_clang() -> bool {
+    static IS_CLANG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_CLANG.get_or_init(|| {
+        Command::new(cc()).arg("--version").output().is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_ascii_lowercase()
+                .contains("clang")
+        })
+    })
+}
+
 pub(crate) fn assembler_options(passes: Passes) -> Vec<OsString> {
-    if passes.align {
-        vec!["-Wa,-mbranches-within-32B-boundaries".into()]
-    } else {
+    branch_alignment(passes, driver_is_clang())
+}
+
+/// The assembler option for branch alignment, in the form the driver
+/// takes: GCC's driver passes `-Wa,` options on to the assembler, Clang's
+/// driver takes `-mbranches-within-32B-boundaries` itself for its
+/// integrated assembler and rejects the `-Wa,` form. Clang's assembler
+/// aligns a little differently from GNU `as` (the measurements of M29
+/// used GNU `as`), but keeps the same rule: no jump crosses or ends on a
+/// 32-byte boundary.
+fn branch_alignment(passes: Passes, clang: bool) -> Vec<OsString> {
+    if !passes.align {
         Vec::new()
+    } else if clang {
+        vec!["-mbranches-within-32B-boundaries".into()]
+    } else {
+        vec!["-Wa,-mbranches-within-32B-boundaries".into()]
     }
 }
 
@@ -212,4 +238,26 @@ pub(crate) fn link_own(options: &Options) -> i32 {
     args.push("-o".into());
     args.push(output.into());
     run_cc(&args, &format!("link '{output}'"))
+}
+
+#[cfg(test)]
+mod m29_tests {
+    use super::*;
+
+    #[test]
+    fn branch_alignment_option_fits_the_driver() {
+        let align = Passes {
+            align: true,
+            ..Passes::NONE
+        };
+        assert_eq!(
+            branch_alignment(align, false),
+            vec![OsString::from("-Wa,-mbranches-within-32B-boundaries")]
+        );
+        assert_eq!(
+            branch_alignment(align, true),
+            vec![OsString::from("-mbranches-within-32B-boundaries")]
+        );
+        assert!(branch_alignment(Passes::NONE, true).is_empty());
+    }
 }
