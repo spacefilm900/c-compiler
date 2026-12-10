@@ -1198,7 +1198,12 @@ fn register_aware_selection_at_o1() {
     // A compare against zero is a test; the branch falls through to the
     // next block instead of jumping over a jmp.
     let br = "define i32 @z(i64 %x) {\nentry:\n  %c = icmp eq i64 %x, 0\n  br i1 %c, label %t, label %e\nt:\n  ret i32 1\ne:\n  ret i32 2\n}\n";
-    let text = o1(br);
+    // (Source block order; M30 layout may place `e` first, see m30_*.)
+    let src_order = Passes {
+        layout: false,
+        ..Passes::ALL
+    };
+    let text = compile_with(&format!("{HEAD}{br}"), src_order).unwrap_or_else(|e| panic!("{e}"));
     assert!(text.contains("testq %rdi, %rdi\n\tjne .LBB0_2\n"), "{text}");
 
     // A select is a test of the condition and a cmov into the home.
@@ -1434,8 +1439,19 @@ fn m20_conditions_branch_without_booleans_and_loops_rotate() {
          latch:\n  %s2 = phi i32 [ %s1, %add ], [ %s, %or ]\n  %i1 = add i32 %i, 1\n  br label %head\n\
          out:\n  ret i32 %s\n}}\n"
     );
-    let o1 = compile_with(&ir, Passes::ALL).unwrap_or_else(|e| panic!("{e}"));
+    // Source block order: the rotation checks below pin it; M30 block
+    // layout is covered by m30_* tests.
+    let o1 = compile_with(
+        &ir,
+        Passes {
+            layout: false,
+            ..Passes::ALL
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let lay = compile_with(&ir, Passes::ALL).unwrap_or_else(|e| panic!("{e}"));
     for gone in ["set", "xorb", "testb", "movq $1,"] {
+        assert!(!lay.contains(gone), "{gone} in\n{lay}");
         assert!(!o1.contains(gone), "{gone} in\n{o1}");
     }
     // The latch tests `i < n` itself and jumps back into the body.

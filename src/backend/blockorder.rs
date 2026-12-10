@@ -81,6 +81,12 @@ impl Knobs {
 /// `noreturn` names the functions that do not return.
 pub fn order(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Vec<BlockId> {
     let nb = func.blocks.len();
+    if let Ok(only) = std::env::var("HCC_M30_FN") {
+        // Experiments: lay out only the named functions (for bisecting).
+        if !only.split(',').any(|n| n == func.name) {
+            return (0..nb as u32).map(BlockId).collect();
+        }
+    }
     if nb <= 2 {
         return (0..nb as u32).map(BlockId).collect();
     }
@@ -669,5 +675,104 @@ impl Eq for OrdF {}
 impl Ord for OrdF {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
         self.partial_cmp(o).unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::reader::read_module;
+
+    const ON: Knobs = Knobs {
+        heuristics: true,
+        cold: true,
+        chains: true,
+    };
+
+    fn func(ir: &str) -> Function {
+        let m = read_module(ir).unwrap_or_else(|e| panic!("{e}"));
+        m.funcs.into_iter().find(|f| !f.is_declaration()).unwrap()
+    }
+
+    /// The block names in emission order.
+    fn names(f: &Function, noreturn: &[&str]) -> Vec<String> {
+        let nr: HashSet<String> = noreturn.iter().map(|s| s.to_string()).collect();
+        let o = order(f, &nr, ON);
+        let mut seen = o.clone();
+        seen.sort_by_key(|b| b.0);
+        assert_eq!(
+            seen,
+            (0..f.blocks.len() as u32).map(BlockId).collect::<Vec<_>>()
+        );
+        assert_eq!(o[0], BlockId(0), "entry first");
+        o.iter()
+            .map(|b| f.blocks[b.0 as usize].name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn dempster_shafer_and_compares() {
+        // Opcode heuristic: `x == 0` is predicted false, `x > 0` true.
+        let z = Val::Int(0);
+        let x = Val::Reg(VReg(0));
+        let i64t = Ty::Int(64);
+        let eq = compare_prob("eq", &i64t, &x, &z).unwrap();
+        assert!((eq - (1.0 - OPCODE)).abs() < 1e-9, "{eq}");
+        let ne = compare_prob("ne", &i64t, &x, &z).unwrap();
+        assert!((ne - OPCODE).abs() < 1e-9, "{ne}");
+        assert!(compare_prob("slt", &i64t, &x, &z).unwrap() < 0.5);
+    }
+
+    #[test]
+    fn unlikely_zero_test_goes_second() {
+        let f = func(
+            "define i32 @z(i64 %x) {\nentry:\n  %c = icmp eq i64 %x, 0\n  br i1 %c, label %t, label %e\n\
+             t:\n  ret i32 1\ne:\n  ret i32 2\n}\n",
+        );
+        assert_eq!(names(&f, &[]), ["entry", "e", "t"]);
+    }
+
+    #[test]
+    fn noreturn_path_is_cold_and_last() {
+        let f = func(
+            "declare void @die()\n\
+             define i32 @g(i32 %x) {\nentry:\n  %c = icmp sgt i32 %x, 5\n  br i1 %c, label %bad, label %ok\n\
+             bad:\n  call void @die()\n  unreachable\n\
+             ok:\n  %y = add i32 %x, 1\n  br label %done\n\
+             done:\n  ret i32 %y\n}\n",
+        );
+        let n = names(&f, &["die"]);
+        assert_eq!(n.last().unwrap(), "bad", "{n:?}");
+        let est = Estimate::new(&f, &["die".to_string()].into_iter().collect(), ON);
+        let p_bad = est.probs[0].iter().find(|e| e.0 == 1).unwrap().1;
+        assert!(p_bad <= COLD_PROB * 1.0001, "{p_bad}");
+    }
+
+    #[test]
+    fn loop_body_is_hotter_and_stays_together() {
+        let f = func(
+            "define i32 @l(i32 %n) {\nentry:\n  br label %head\n\
+             head:\n  %i = phi i32 [ 0, %entry ], [ %i1, %body ]\n  %c = icmp slt i32 %i, %n\n  br i1 %c, label %body, label %out\n\
+             out:\n  ret i32 %i\n\
+             body:\n  %i1 = add i32 %i, 1\n  br label %head\n}\n",
+        );
+        let est = Estimate::new(&f, &HashSet::new(), ON);
+        let freq = est.block_freqs();
+        // head runs about 1 / (1 - p) times per call, p the back-edge
+        // probability (loop branch and loop exit heuristics combined).
+        assert!(freq[1] > 5.0 && freq[1] < 40.0, "{freq:?}");
+        assert!(freq[3] > 4.0, "{freq:?}");
+        assert!((freq[2] - 1.0).abs() < 1e-6, "{freq:?}");
+        let n = names(&f, &[]);
+        let h = n.iter().position(|s| s == "head").unwrap();
+        let b = n.iter().position(|s| s == "body").unwrap();
+        assert_eq!(h.abs_diff(b), 1, "{n:?}");
+        assert_eq!(n.last().unwrap(), "out", "{n:?}");
+    }
+
+    #[test]
+    fn small_functions_keep_source_order() {
+        let f = func("define i32 @s(i1 %c) {\nentry:\n  br label %x\nx:\n  ret i32 0\n}\n");
+        assert_eq!(names(&f, &[]), ["entry", "x"]);
     }
 }

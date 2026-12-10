@@ -450,12 +450,31 @@ fn function_body_with(
     } else {
         (0..func.blocks.len() as u32).map(BlockId).collect()
     };
+    // M30: blocks may be emitted out of block order, and `call_i` counts
+    // ABI calls in block order ([`super::regalloc::Alloc::calls`], one
+    // run of positions per block), so each block starts at its own first.
+    let call_start: Option<Vec<usize>> = (info.layout && info.regalloc).then(|| {
+        let calls = &gen.alloc.calls;
+        let mut i = 0;
+        (0..func.blocks.len())
+            .map(|b| {
+                let first = i;
+                while i < calls.len() && calls[i] > tops[b] && calls[i] <= bottoms[b] {
+                    i += 1;
+                }
+                first
+            })
+            .collect()
+    });
     for (k, &bid) in order.iter().enumerate() {
         let b = bid.0 as usize;
         let block = &func.blocks[b];
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.block = bid;
         gen.next_block = order.get(k + 1).copied();
+        if let Some(start) = &call_start {
+            gen.call_i = start[b];
+        }
         if gen.alloc.wrap.iter().any(|w| w.save == b) {
             gen.save_callee_saved(Some(b));
         }
