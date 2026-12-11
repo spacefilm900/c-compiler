@@ -235,6 +235,10 @@ pub struct ModuleInfo {
     /// Keep values in registers chosen by linear scan
     /// ([`super::regalloc`], `-O1`); at `-O0` every value has a slot.
     pub regalloc: bool,
+    /// Emit blocks in [`super::blockorder`]'s order (M30, `-O1`).
+    pub layout: bool,
+    /// Functions declared or defined `noreturn` in this module.
+    pub noreturn: HashSet<String>,
 }
 
 /// Assembly-safe spelling of a symbol, or an error. A name with other
@@ -439,10 +443,39 @@ fn function_body_with(
     // a later block than a use of it, and emitting the use first would
     // miss the fold and also skip the lea.
     gen.prefold_ptrs();
-    for (b, block) in func.blocks.iter().enumerate() {
+    let order: Vec<BlockId> =
+        if info.layout && info.regalloc && super::blockorder::selected(&func.name) {
+            phase::time("codegen/block-order", || {
+                super::blockorder::order(func, &info.noreturn, super::blockorder::Knobs::from_env())
+            })
+        } else {
+            (0..func.blocks.len() as u32).map(BlockId).collect()
+        };
+    // M30: blocks may be emitted out of block order, and `call_i` counts
+    // ABI calls in block order ([`super::regalloc::Alloc::calls`], one
+    // run of positions per block), so each block starts at its own first.
+    let call_start: Option<Vec<usize>> = (info.layout && info.regalloc).then(|| {
+        let calls = &gen.alloc.calls;
+        let mut i = 0;
+        (0..func.blocks.len())
+            .map(|b| {
+                let first = i;
+                while i < calls.len() && calls[i] > tops[b] && calls[i] <= bottoms[b] {
+                    i += 1;
+                }
+                first
+            })
+            .collect()
+    });
+    for (k, &bid) in order.iter().enumerate() {
+        let b = bid.0 as usize;
+        let block = &func.blocks[b];
         gen.line(&format!("{}{b}:", gen.prefix));
-        gen.block = BlockId(b as u32);
-        gen.next_block = (b + 1 < func.blocks.len()).then_some(BlockId(b as u32 + 1));
+        gen.block = bid;
+        gen.next_block = order.get(k + 1).copied();
+        if let Some(start) = &call_start {
+            gen.call_i = start[b];
+        }
         if gen.alloc.wrap.iter().any(|w| w.save == b) {
             gen.save_callee_saved(Some(b));
         }

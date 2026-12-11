@@ -56,7 +56,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,mem2reg,constfold,simplify,branch,dce,gvn,licm,inline,regalloc,align"
+            "dispatch,mem2reg,constfold,simplify,branch,dce,gvn,licm,inline,regalloc,align,layout"
         ),
         Ok(Passes::ALL)
     );

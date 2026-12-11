@@ -2675,3 +2675,99 @@ hcc `-c` M28 4.450 s, M29 4.660 s; M29 `-c` with `--own-passes=…` without `ali
 `as` 2.44 on M28's SQLite listing alone: 0.261 s, with `-mbranches-within-32B-boundaries` 0.467 s.
 So the extra time is the assembler's branch-padding pass, about +0.2 s for this 8 MB unit; hcc's
 own code generation costs no more.
+
+## M30 results (after)
+
+M30 orders the basic blocks of each function at `-O1` by statically estimated branch
+frequencies (Ball–Larus heuristics, Wu–Larus propagation, Pettis–Hansen chains). Method,
+candidates and references are in [docs/BACKEND_PROFILE_M30.md](BACKEND_PROFILE_M30.md); design in
+[docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M30 as built. `-O0` assembly is byte-identical to
+M29 (`f3694d1`, gate "O0 identity"). The gated compiler is built from `d119f00`, the last commit
+that changes `src/`; the timing and profile runs, compile time included, used the build of
+`2b92308`, whose assembly for Lua, SQLite, DOOM, QuickJS, zlib and awk is byte-identical to
+`4c5cd94`'s and to `d119f00`'s (checked file by file; only a `.file` path differs). Clang 19.1.7, 8 CPUs, 11 December
+2026 (Europe/London).
+
+### Taken branches (callgrind, program code only; conditional taken + all jumps)
+
+| Workload | M29 | M30 | Change | Conditional taken rate M29 → M30 |
+|---|---:|---:|---:|---:|
+| lua/benchmarks | 1845.9M | 1437.9M | -22.1% | 65% → 72% |
+| lua/closures | 101.5M | 75.3M | -25.7% | 79% → 67% |
+| lua/coroutines | 66.9M | 46.8M | -30.1% | 71% → 61% |
+| lua/format | 32.6M | 24.9M | -23.7% | 61% → 60% |
+| lua/gc | 161.0M | 125.5M | -22.1% | 55% → 50% |
+| lua/math | 1549.6M | 1202.5M | -22.4% | 58% → 65% |
+| lua/objects | 227.6M | 183.6M | -19.3% | 61% → 60% |
+| lua/strings | 52.5M | 33.8M | -35.6% | 63% → 51% |
+| lua/tables | 2759.8M | 1654.6M | -40.0% | 51% → 36% |
+| sqlite | 364.1M | 249.7M | -31.4% | 61% → 53% |
+| qjs | 540.4M | 297.7M | -44.9% | 70% → 56% |
+| awk | 251.7M | 158.2M | -37.1% | 81% → 61% |
+| zlib | 563.2M | 291.5M | -48.2% | 64% → 33% |
+| doom | 3808.1M | 1707.7M | -55.2% | 82% → 62% |
+
+### Instructions and code size
+
+| Program | M29 Ir | M30 Ir | Change | M29 .text | M30 .text | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Lua (9 workloads) | 83.9273G | 82.2498G | −2.00% | 255,886 | 262,553 | +2.61% |
+| SQLite | 4.3700G | 4.3028G | −1.54% | 1,717,038 | 1,792,062 | +4.37% |
+| DOOM (timedemo) | 30.7405G | 28.7126G | −6.60% | 305,774 | 316,430 | +3.48% |
+| QuickJS | 6.7042G | 6.5070G | −2.94% | 1,530,542 | 1,539,726 | +0.60% |
+| zlib | 5.5766G | 5.5660G | −0.19% | 72,525 | 77,118 | +6.33% |
+| awk | 2.5879G | 2.5866G | −0.05% | 107,685 | 114,236 | +6.08% |
+
+`.text` grows because the unlikely arm of an `if` goes out of line: it needs a jump back, and
+the branch to it often no longer fits an 8-bit displacement (zlib, first version: 32-bit
+conditional branches 222 → 706, 8-bit 959 → 546).
+
+### Wall time (layout-randomised: 7 layouts per build, median of 9 interleaved runs each, pinned CPU 7, stall guard)
+
+Each build's layouts are the same compiler output with shuffled link order and random padding
+(M29's `layout.py`, M29 assembler option on). Columns: median of the layout medians, spread =
+(slowest − fastest layout) / median, and the change of the median.
+
+| Workload | M29 (s) | spread | M30 (s) | spread | Change |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks | 1.044 | 2.6% | 0.954 | 2.7% | -8.7% |
+| lua/closures | 0.129 | 8.9% | 0.127 | 7.6% | -1.7% |
+| lua/coroutines | 0.094 | 2.0% | 0.090 | 2.9% | -4.9% |
+| lua/format | 0.102 | 1.2% | 0.098 | 1.5% | -3.4% |
+| lua/gc | 0.236 | 2.1% | 0.233 | 4.8% | -1.1% |
+| lua/math | 1.028 | 2.0% | 0.954 | 1.2% | -7.1% |
+| lua/objects | 0.227 | 5.7% | 0.209 | 6.3% | -7.9% |
+| lua/strings | 0.061 | 4.5% | 0.055 | 3.4% | -9.2% |
+| lua/tables | 2.082 | 8.3% | 1.811 | 8.7% | -13.0% |
+| sqlite | 0.317 | 3.1% | 0.299 | 1.8% | -5.8% |
+| qjs | 0.674 | 2.1% | 0.631 | 1.8% | -6.4% |
+| awk | 0.400 | 3.6% | 0.372 | 2.9% | -7.0% |
+| zlib | 0.957 | 1.2% | 0.951 | 1.7% | -0.6% |
+| doom | 1.855 | 10.0% | 1.775 | 1.4% | -4.3% |
+
+Geomean of the 14 workloads: **−5.9%**. Sampling noise alone is about 0.5% to 2.4% for most
+workloads and up to 9.5% for `closures.lua`, so closures (−1.7%) and gc (−1.1%) and zlib (−0.6%)
+are not distinguishable from zero; the other eleven are outside the noise. DOOM's spread falls
+from 10.0% to 1.4%; `tables.lua`'s does not (8.3% → 8.7%), so M30 moves `tables.lua` by −13.0%
+but does not make it layout-stable. (An earlier build, before the review fixes, measured
+`tables.lua` −15.4% with spread 9.5% → 4.7%, geomean −6.2%; the review fixes changed which blocks
+are chained and the numbers above are from the build that was kept.) The fall-through bias knob
+is off (0); see the profile for the 0.8 and 0.9 candidates, which were screened on the earlier build.
+
+`own_big_bench` (one build each, median of 5 interleaved, a single layout, so not the
+authoritative comparison): geomean own-O1 time M30/M29 −4.8% (fastest of 5: −4.8%); own-O1 /
+llvm-O2 geomean 1.27× (M29) → 1.20× (M30). Per workload (median): benchmarks −5.6%,
+**closures +16.0%** (0.143 s → 0.166 s; the layout-randomised run above has −1.7% with 7.6% to 8.9%
+spread, so this is one layout of a layout-sensitive 0.14 s script), coroutines −5.2%, format −3.3%,
+gc −8.0%, math −7.1%, objects −10.4%, strings −11.4%, tables −6.6%, sqlite −5.6%, DOOM −3.2%.
+
+### Compile time
+
+Interleaved, 5 rounds each, quiet box (`ctime.py`), median wall of `hcc --backend=own -O1 -c`
+(two runs, before and after the review fixes): DOOM (all files) +1.6% then +1.5%; SQLite
+amalgamation +6.6% then +4.7% (the second run's fastest samples: 4.676 s against 4.952 s,
++5.9%; the first run's were −0.3%). So a few percent on SQLite, about 1.5% on DOOM. The
+`codegen/block-order` phase on the SQLite amalgamation is 0.077 s of about 4.6 s (1.7%); the
+rest is the assembler padding the longer branches. `own_big_bench`'s compile table (separate
+runs) has lua 0.349 s vs 0.356 s, sqlite 4.958 s vs 5.085 s, doom 0.401 s vs 0.413 s for M30
+vs M29, which is the same size as the noise.

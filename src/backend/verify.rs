@@ -144,8 +144,11 @@ pub fn predecessors(func: &Function) -> Vec<Vec<BlockId>> {
     let mut preds = vec![Vec::new(); func.blocks.len()];
     for (index, block) in func.blocks.iter().enumerate() {
         for succ in block.term.successors() {
+            // Blocks are visited in index order, so a repeated edge from
+            // this block is the last entry: no scan of the whole list (a
+            // join with n predecessors would make that quadratic).
             let list: &mut Vec<BlockId> = &mut preds[succ.0 as usize];
-            if !list.contains(&BlockId(index as u32)) {
+            if list.last() != Some(&BlockId(index as u32)) {
                 list.push(BlockId(index as u32));
             }
         }
@@ -158,19 +161,24 @@ pub fn reverse_postorder(func: &Function) -> Vec<BlockId> {
     let n = func.blocks.len();
     let mut seen = vec![false; n];
     let mut order = Vec::with_capacity(n);
-    let mut stack: Vec<(BlockId, usize)> = vec![(BlockId(0), 0)];
+    // Each frame owns its successor list, built once when the block is
+    // entered: rebuilding it per step made a block with k successors
+    // cost O(k^2), which a wide switch turns into a quadratic walk.
+    let mut stack: Vec<(BlockId, Vec<BlockId>, usize)> =
+        vec![(BlockId(0), func.blocks[0].term.successors(), 0)];
     seen[0] = true;
-    while let Some((block, next)) = stack.pop() {
-        let succs = func.blocks[block.0 as usize].term.successors();
-        if next < succs.len() {
-            stack.push((block, next + 1));
-            let succ = succs[next];
+    while let Some(top) = stack.last_mut() {
+        if top.2 < top.1.len() {
+            let succ = top.1[top.2];
+            top.2 += 1;
             if !seen[succ.0 as usize] {
                 seen[succ.0 as usize] = true;
-                stack.push((succ, 0));
+                let succs = func.blocks[succ.0 as usize].term.successors();
+                stack.push((succ, succs, 0));
             }
         } else {
-            order.push(block);
+            order.push(top.0);
+            stack.pop();
         }
     }
     order.reverse();
