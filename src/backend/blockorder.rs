@@ -688,20 +688,47 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
             .then(est.rank[x.1].cmp(&est.rank[y.1]))
             .then(est.rank[x.2].cmp(&est.rank[y.2]))
     });
-    // chain[b]: chain id; chains as vectors.
-    let mut chain: Vec<usize> = (0..nb).collect();
-    let mut chains: Vec<Vec<usize>> = (0..nb).map(|b| vec![b]).collect();
+    // Chains as linked lists (`next`), joined with a union-find over their
+    // blocks (`root`, with the head and tail of each root's chain), then
+    // flattened once: chain[b] is the head block of b's chain and
+    // chains[h] its blocks in order (empty unless h is a head).
+    let mut root: Vec<usize> = (0..nb).collect();
+    let head: Vec<usize> = (0..nb).collect();
+    let mut tail: Vec<usize> = (0..nb).collect();
+    let mut next: Vec<usize> = vec![usize::MAX; nb];
+    fn find(root: &mut [usize], mut x: usize) -> usize {
+        while root[x] != x {
+            root[x] = root[root[x]];
+            x = root[x];
+        }
+        x
+    }
     if knobs.chains {
         for &(_, u, v) in &edges {
-            let (cu, cv) = (chain[u], chain[v]);
-            if cu == cv || *chains[cu].last().unwrap() != u || chains[cv][0] != v {
+            let (ru, rv) = (find(&mut root, u), find(&mut root, v));
+            if ru == rv || tail[ru] != u || head[rv] != v {
                 continue;
             }
-            let moved = std::mem::take(&mut chains[cv]);
-            for &x in &moved {
-                chain[x] = cu;
+            next[u] = v;
+            root[rv] = ru;
+            tail[ru] = tail[rv];
+        }
+    }
+    let mut chain: Vec<usize> = (0..nb).collect();
+    let mut chains: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    let mut is_next = vec![false; nb];
+    for &v in next.iter().filter(|&&v| v != usize::MAX) {
+        is_next[v] = true;
+    }
+    for h in (0..nb).filter(|&h| !is_next[h]) {
+        let mut x = h;
+        loop {
+            chain[x] = h;
+            chains[h].push(x);
+            if next[x] == usize::MAX {
+                break;
             }
-            chains[cu].extend(moved);
+            x = next[x];
         }
     }
     let cold_chain = |c: &Vec<usize>| c.iter().all(|&b| coldb[b]);
@@ -973,6 +1000,18 @@ mod tests {
             ir += &format!("u{i}:\n  ret i32 {i}\n");
         }
         ir += "}\n";
+        // An entry switch into successive blocks of one forward chain:
+        // the heavier tail edges join first (quadratic if each merge
+        // copied the growing chain).
+        ir += "define i32 @fwd(i32 %x) {\nentry:\n  switch i32 %x, label %c0 [";
+        for i in 0..n {
+            ir += &format!(" i32 {i}, label %c{i}");
+        }
+        ir += " ]\n";
+        for i in 0..n {
+            ir += &format!("c{i}:\n  br label %c{}\n", i + 1);
+        }
+        ir += &format!("c{n}:\n  ret i32 0\n}}\n");
         let m = read_module(&ir).unwrap_or_else(|e| panic!("{e}"));
         for f in &m.funcs {
             let o = order(f, &HashSet::new(), ON);
