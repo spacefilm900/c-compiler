@@ -1600,4 +1600,15 @@ mod m31_split {
         assert_eq!(s.matches("\nf.cold:").count(), 1, "{s}");
         assert!(!s.contains(".size\tf.cold, .-f.cold\n\t.popsection"), "{s}");
     }
+
+    #[test]
+    fn a_global_in_text_unlikely_turns_splitting_off() {
+        let body = format!(
+            "@g = global i32 1, section \".text.unlikely\"\n{}",
+            BODY.replace("SECTION", "")
+        );
+        let s = o1(&body);
+        assert!(!s.contains("pushsection"), "{s}");
+        assert!(s.contains("call die"), "{s}");
+    }
 }

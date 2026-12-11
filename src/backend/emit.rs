@@ -141,11 +141,22 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
 
 /// M31: the functions whose cold blocks may move to `.text.unlikely`:
 /// those in the plain `.text` section (not in a named section, and not in
-/// `llvm.used`, which gets a retained section of its own). Each maps to
+/// `llvm.used`, which gets a retained section of its own), and none in a
+/// module that puts a global in `.text.unlikely`. Each maps to
 /// the local symbol `NAME.cold` that labels its cold part for profilers
 /// and debuggers, or to `None` when that name is taken in the module or
 /// would need quoting (the cold part is then unnamed).
 fn split_candidates(module: &Module, used: &HashSet<String>) -> HashMap<String, Option<String>> {
+    // A global placed in `.text.unlikely` itself would give that section
+    // other flags than the code's `"ax"` (the assembler keeps the first
+    // flags it sees), so such a module is not split at all.
+    if module
+        .globals
+        .iter()
+        .any(|g| g.section.as_deref() == Some(".text.unlikely"))
+    {
+        return HashMap::new();
+    }
     let names: HashSet<&str> = module
         .funcs
         .iter()
