@@ -65,9 +65,13 @@ pub const CYCLIC_MAX: f64 = 0.99;
 pub const KEEP_BIAS: f64 = 0.0;
 /// Blocks run less often than this, relative to the entry, are cold.
 pub const COLD_FREQ: f64 = 0.01;
-/// M31 default for [`Knobs::split`]; `HCC_M30=split=off|noret|cold`
+/// M31 default for [`Knobs::split`]: only paths that cannot return leave
+/// the hot section. Moving every cold chain (`cold`) shrank the hot code
+/// most (4% to 25%) but was not faster in layout-randomised timing and
+/// grew the total code slightly, and a misestimated block would pay a
+/// far jump (docs/BACKEND_PROFILE_M31.md). `HCC_M30=split=off|noret|cold`
 /// overrides it for experiments.
-pub const SPLIT: Split = Split::Cold;
+pub const SPLIT: Split = Split::NoReturn;
 
 /// Switches for experiments; all on by default.
 #[derive(Debug, Clone, Copy)]
