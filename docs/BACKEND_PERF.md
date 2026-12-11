@@ -2683,8 +2683,8 @@ frequencies (Ball–Larus heuristics, Wu–Larus propagation, Pettis–Hansen ch
 candidates and references are in [docs/BACKEND_PROFILE_M30.md](BACKEND_PROFILE_M30.md); design in
 [docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M30 as built. `-O0` assembly is byte-identical to
 M29 (`f3694d1`, gate "O0 identity"). The gated compiler is built from `4c5cd94`, the last commit
-that changes `src/`; the timing and profile runs used the build of the previous commit
-(`2b92308`), whose assembly for Lua, SQLite, DOOM, QuickJS, zlib and awk is byte-identical to
+that changes `src/`; the timing and profile runs, compile time included, used the build of the
+previous commit (`2b92308`), whose assembly for Lua, SQLite, DOOM, QuickJS, zlib and awk is byte-identical to
 `4c5cd94`'s (checked file by file; only a `.file` path differs). Clang 19.1.7, 8 CPUs, 11 December
 2026 (Europe/London).
 

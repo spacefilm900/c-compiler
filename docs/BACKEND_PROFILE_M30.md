@@ -135,7 +135,14 @@ chains); the final build, measured below, has them, and its `tables.lua` gain is
 
 ## Result
 
-The final compiler (`4c5cd94`): taken branches −19% to −55%, `Ir` −0.05% to −6.6%, `.text` +0.6%
+The final compiler is `4c5cd94` (last `src/` change); the gates ran on its build. The
+measurements below were made with the build of `2b92308`, the commit before it: `4c5cd94`
+only changes how chains are merged internally, and its assembly for Lua, SQLite, DOOM,
+QuickJS, zlib and awk is byte-identical to `2b92308`'s (checked file by file; only a `.file`
+path differs), so `Ir`, `.text`, taken branches and wall time are the same for both. Compile
+time was not re-measured on `4c5cd94`; the chain-merge change is a data-structure change
+with no effect on the emitted code, and the figures below are those of `2b92308`.
+Results: taken branches −19% to −55%, `Ir` −0.05% to −6.6%, `.text` +0.6%
 to +6.3%, wall time (layout-randomised, 7 layouts per build, median of 9) −0.6% (zlib) to
 −13.0% (`tables.lua`), geomean −5.9%, DOOM −4.3% with its spread 10.0% → 1.4%; `tables.lua`'s
 spread stays at about 8% to 9%. Full tables: [docs/BACKEND_PERF.md](BACKEND_PERF.md), M30
