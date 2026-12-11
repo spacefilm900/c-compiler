@@ -2779,8 +2779,9 @@ M31 moves the part of each function at `-O1` that cannot return (blocks ending i
 `.text.unlikely`, and emits nothing after a call of a `noreturn` function. Method,
 candidates and references are in [docs/BACKEND_PROFILE_M31.md](BACKEND_PROFILE_M31.md);
 design in [docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M31 as built. `-O0` assembly is
-byte-identical to M30 (`4386947`, gate "O0 identity"). Compiler: the build of `eb030ad`, the
-last commit that changes `src/`; every figure below and the gates use it. Base: the build of
+byte-identical to M30 (`4386947`, gate "O0 identity"). Compiler: the build of `eb030ad`; the last
+commit that changes `src/` is `aa7cd93` (a review fix that emits the same code for these
+programs, see below), on whose build the gates ran. Base: the build of
 `4386947`. Clang 19.1.7, GNU Binutils 2.44, 8 CPUs, 11 December 2026 (Europe/London).
 
 ### Code size (bytes)
@@ -2857,3 +2858,34 @@ instructions) is within its 4.8% spread. M31 is neutral in speed.
 `ctime.py`, own `-O1`, M30 and M31 interleaved, 5 rounds, no stalls: DOOM 2.543 s → 2.555 s
 (+0.5%), SQLite amalgamation 4.915 s → 4.716 s (−4.0%; its samples span 4.58 s to 5.07 s, so
 both are noise). M31 adds no analysis: the cold part is a suffix of M30's order.
+
+### `own_big_bench` (one layout, median and fastest of 5 interleaved runs)
+
+The build of `eb030ad` against M30's, run one after the other in one session:
+
+| Workload | M30 own `-O1` (s) | M31 own `-O1` (s) | Change (median) | Change (fastest) | M31 vs llvm `-O2` |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 0.964 | 0.960 | −0.4% | −0.8% | 1.23× |
+| lua/closures.lua | 0.137 | 0.136 | −0.7% | +7.2% | 1.10× |
+| lua/coroutines.lua | 0.087 | 0.087 | +0.4% | +1.0% | 1.27× |
+| lua/format.lua | 0.094 | 0.097 | +3.3% | +1.4% | 1.13× |
+| lua/gc.lua | 0.225 | 0.222 | −1.2% | +0.2% | 1.15× |
+| lua/math.lua | 0.956 | 0.952 | −0.4% | −0.3% | 1.20× |
+| lua/objects.lua | 0.207 | 0.212 | +2.4% | +2.9% | 1.31× |
+| lua/strings.lua | 0.052 | 0.053 | +1.1% | +1.0% | 1.04× |
+| lua/tables.lua | 1.727 | 1.734 | +0.4% | 0.0% | 1.33× |
+| sqlite | 0.305 | 0.291 | −4.6% | −0.2% | 1.26× |
+| doom/freedoom2/demo1 | 1.767 | 1.761 | −0.3% | −0.5% | 1.12× |
+
+Geomean of own `-O1` time M31/M30: 0.0% by medians, +1.1% by the fastest samples; own `-O1` /
+llvm `-O2` geomean 1.20× (M30) → 1.19× (M31). A single layout, so these are within the
+layout noise the randomised run above measures. Compile wall in the same run: Lua 0.348 s,
+SQLite 4.758 s, DOOM 0.423 s at own `-O1` (llvm `-O2`: 0.993 s, 18.86 s, 0.911 s).
+
+### Review fix and code identity
+
+CodeRabbit's review found that a module placing a writable global in `.text.unlikely` would
+have that section created with the code's `"ax"` flags first; `aa7cd93` turns splitting off
+for such a module. The `-O1` assembly of Lua (33 files), SQLite (2), QuickJS (8), awk (9),
+zlib (12) and DOOM (82) is byte-identical between `eb030ad` and `aa7cd93` (`.file` lines
+aside), so every measurement above holds for `aa7cd93`, the final compiler.

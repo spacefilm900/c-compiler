@@ -91,12 +91,15 @@ instruction per iteration where such an arm exists.
 
 ## Result
 
-The final compiler is `eb030ad` (last `src/` change); the final measurements and the gates
-use its build. Against M30 (`4386947`): `.text` −0.18% to +0.02%, of which 0 to 7.4 KB is now
+The final compiler is `aa7cd93` (last `src/` change, a review fix: no split in a module that
+puts a global in `.text.unlikely`); the gates ran on its build. The final measurements used
+the build of `eb030ad`, whose `-O1` assembly for the six programs is byte-identical to
+`aa7cd93`'s. Against M30 (`4386947`): `.text` −0.18% to +0.02%, of which 0 to 7.4 KB is now
 the cold part, so the hot code is 0.1% to 2.5% smaller (Lua −2.5%, QuickJS −0.65%); `Ir`
 and taken branches unchanged outside Lua (Lua scripts −1.3% to +0.33% `Ir`); wall time,
 seven layouts per build and median of 9, geomean −0.44%, every workload within its layout
-spread; compile time within noise. Full tables: [docs/BACKEND_PERF.md](BACKEND_PERF.md),
+spread; compile time within noise; `own_big_bench` (one layout) geomean 0.0% by medians, own `-O1` /
+llvm `-O2` 1.20× → 1.19×. Full tables: [docs/BACKEND_PERF.md](BACKEND_PERF.md),
 M31 results.
 
 What this says: in these programs very little code is on paths that cannot return (at most
