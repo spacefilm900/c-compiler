@@ -135,24 +135,32 @@ chains); the final build, measured below, has them, and its `tables.lua` gain is
 
 ## Result
 
-The final compiler is `4c5cd94` (last `src/` change); the gates ran on its build. The
-measurements below were made with the build of `2b92308`, the commit before it: `4c5cd94`
-only changes how chains are merged internally, and its assembly for Lua, SQLite, DOOM,
-QuickJS, zlib and awk is byte-identical to `2b92308`'s (checked file by file; only a `.file`
-path differs), so `Ir`, `.text`, taken branches and wall time are the same for both. Compile
-time was not re-measured on `4c5cd94`; the chain-merge change is a data-structure change
-with no effect on the emitted code, and the figures below are those of `2b92308`.
+The final compiler is `d119f00` (last `src/` change); the gates ran on its build. The
+measurements below were made with the build of `2b92308`. The two later `src/` commits do
+not change the emitted code: `4c5cd94` changes how chains are merged internally, and
+`d119f00` makes `verify::reverse_postorder` and `verify::predecessors` linear (the former
+rebuilt a block's successor list at every step of its walk, so a switch with `k` arms cost
+`O(k^2)`; this made the unit test `large_inputs_stay_linear` take 13 s in a debug build and
+26 s on the CI runner, over its 20 s wall-clock bound). The assembly for Lua, SQLite, DOOM,
+QuickJS, zlib and awk is byte-identical across `2b92308`, `4c5cd94` and `d119f00` (checked
+file by file; only a `.file` path differs), so `Ir`, `.text`, taken branches and wall time
+are the same for all three. Compile time was not re-measured after `2b92308`; neither later
+change adds work (`d119f00` removes some), and the figures below are those of `2b92308`.
+The scaling test now compares the time of `order` at `n = 8000` and `n = 32000` over four
+wide shapes (ratio bound 10; linear gives about 4, quadratic about 16) instead of an
+absolute wall time; with the old `reverse_postorder` it fails (1.1 s against 16.9 s).
 Results: taken branches −19% to −55%, `Ir` −0.05% to −6.6%, `.text` +0.6%
 to +6.3%, wall time (layout-randomised, 7 layouts per build, median of 9) −0.6% (zlib) to
 −13.0% (`tables.lua`), geomean −5.9%, DOOM −4.3% with its spread 10.0% → 1.4%; `tables.lua`'s
 spread stays at about 8% to 9%. Full tables: [docs/BACKEND_PERF.md](BACKEND_PERF.md), M30
 results. Compile time about +1.5% on DOOM and +4.7% to +6.6% on SQLite (two interleaved runs;
 the SQLite samples span 14%). One `own_big_bench` single-layout comparison has `closures.lua`
-16% slower, where the layout-randomised run has it 1.7% faster. All 15 gates pass at
-`4c5cd94` (cargo tests, three harness runs, torture O0/O1, Csmith CI O0/O1, abi_fuzz,
+16% slower, where the layout-randomised run has it 1.7% faster. All 15 gates and the CI form (`cargo fmt --check`, `clippy -D warnings`, debug
+`cargo test --lib`) pass at
+`d119f00` (cargo tests, three harness runs, torture O0/O1, Csmith CI O0/O1, abi_fuzz,
 constfold_fuzz, Lua, SQLite, DOOM, `-O0` identity with M29, 1000-seed Csmith campaign: 909
 valid comparisons, no candidate failure; 91 seeds crash the reference compiler and are not
-comparisons). The same 15 passed at `2b92308` and at `446616f`.
+comparisons). The same 15 passed at `4c5cd94`, `2b92308` and `446616f`.
 
 What the profile says about why: the conditional taken rate falls in every workload with a
 loop-and-branch-heavy core (zlib 64% → 33%, DOOM 82% → 62%), and the instructions saved by
