@@ -976,13 +976,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn large_inputs_stay_linear() {
-        let t = std::time::Instant::now();
-        // A chain of 20000 branches ending in `unreachable` (coldness
-        // propagates backwards), and a switch with 20000 distinct targets
-        // plus as many unreferenced return blocks.
-        let n = 20000;
+    /// Large functions of four shapes that have each been quadratic in
+    /// some implementation: a chain ending in `unreachable` (coldness
+    /// propagates backwards), a switch with `n` distinct targets plus as
+    /// many unreferenced blocks, an entry switch into successive blocks
+    /// of one forward chain (quadratic if each chain merge copied the
+    /// growing chain) and a switch whose `n` arms all join in one block
+    /// (a block with `n` predecessors).
+    fn wide_ir(n: usize) -> String {
         let mut ir = String::from("define i32 @chain(i1 %c) {\nentry:\n  br label %b0\n");
         for i in 0..n {
             ir += &format!("b{i}:\n  br label %b{}\n", i + 1);
@@ -1000,9 +1001,6 @@ mod tests {
             ir += &format!("u{i}:\n  ret i32 {i}\n");
         }
         ir += "}\n";
-        // An entry switch into successive blocks of one forward chain:
-        // the heavier tail edges join first (quadratic if each merge
-        // copied the growing chain).
         ir += "define i32 @fwd(i32 %x) {\nentry:\n  switch i32 %x, label %c0 [";
         for i in 0..n {
             ir += &format!(" i32 {i}, label %c{i}");
@@ -1012,13 +1010,57 @@ mod tests {
             ir += &format!("c{i}:\n  br label %c{}\n", i + 1);
         }
         ir += &format!("c{n}:\n  ret i32 0\n}}\n");
-        let m = read_module(&ir).unwrap_or_else(|e| panic!("{e}"));
-        for f in &m.funcs {
-            let o = order(f, &HashSet::new(), ON);
-            assert_eq!(o.len(), f.blocks.len());
-            assert_eq!(o[0], BlockId(0));
+        ir += "define i32 @join(i32 %x) {\nentry:\n  switch i32 %x, label %j [";
+        for i in 0..n {
+            ir += &format!(" i32 {i}, label %a{i}");
         }
-        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+        ir += " ]\n";
+        for i in 0..n {
+            ir += &format!("a{i}:\n  br label %j\n");
+        }
+        ir += "j:\n  ret i32 0\n}\n";
+        ir
+    }
+
+    /// Best of three runs of `order` over every function of `wide_ir(n)`
+    /// (parsing is outside the timing), one duration per function.
+    fn order_times(n: usize) -> Vec<(String, std::time::Duration)> {
+        let m = read_module(&wide_ir(n)).unwrap_or_else(|e| panic!("{e}"));
+        m.funcs
+            .iter()
+            .map(|f| {
+                let best = (0..3)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        let o = order(f, &HashSet::new(), ON);
+                        let d = t.elapsed();
+                        assert_eq!(o.len(), f.blocks.len());
+                        assert_eq!(o[0], BlockId(0));
+                        d
+                    })
+                    .min()
+                    .unwrap();
+                (f.name.clone(), best)
+            })
+            .collect()
+    }
+
+    /// Quadrupling the input must roughly quadruple the time. A linear
+    /// pass gives a ratio near 4 and a quadratic one near 16, so the
+    /// bound of 10 separates them with room for scheduler noise, and no
+    /// absolute wall time is involved (a slow runner scales both runs).
+    #[test]
+    fn large_inputs_stay_linear() {
+        let small = order_times(8000);
+        let big = order_times(32000);
+        for ((name, s), (_, b)) in small.iter().zip(&big) {
+            // Below the floor a ratio is mostly timer noise.
+            let floor = std::time::Duration::from_millis(5);
+            assert!(
+                *b <= 10 * (*s).max(floor),
+                "{name}: {s:?} at n=8000 but {b:?} at n=32000 (superlinear)"
+            );
+        }
     }
 
     #[test]
