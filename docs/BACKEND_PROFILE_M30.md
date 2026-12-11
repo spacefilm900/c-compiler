@@ -128,20 +128,24 @@ about twice the noise, and cost about half of the `tables.lua` gain. The price o
 `.text`: unlikely arms of `if`s go out of line, so each costs a jump back and the branch to
 it often needs a 32-bit displacement (zlib: rel32 conditional branches 222 → 706).
 Measured with the M29 assembler option, which pads those longer branches too. (The
-screening builds came before the last fix, which keeps a block that cannot return from
-being chained after a hot block; the final build below has it.)
+screening builds came before the fix that keeps blocks that cannot return out of hot chains and before
+the review fixes (fixed cold-edge probability, return heuristic guard, one cold classification for
+chains); the final build, measured below, has them, and its `tables.lua` gain is −13.0% instead of
+−15.6%.)
 
 ## Result
 
-The final compiler (`446616f`): taken branches −19% to −55%, `Ir` −0.2% to −6.6% (awk +0.05%),
-`.text` +0.3% to +5.8%, wall time (layout-randomised, 7 layouts per build, median of 9) −0.6%
-(zlib) to −15.4% (`tables.lua`), geomean −6.2%, DOOM −4.0%, spread of `tables.lua` and DOOM
-roughly halved or better. Full tables: [docs/BACKEND_PERF.md](BACKEND_PERF.md), M30 results.
-Compile time +1.6% on DOOM; SQLite's interleaved medians show +6.6% but its samples span
-14%, so it is reported as noise-limited. All 15 gates pass (cargo tests, three harness runs,
-torture O0/O1, Csmith CI O0/O1, abi_fuzz, constfold_fuzz, Lua, SQLite, DOOM, `-O0` identity
-with M29, 1000-seed Csmith campaign: 909 valid comparisons, no candidate failure; 91 seeds
-crash the reference compiler and are not comparisons).
+The final compiler (`4c5cd94`): taken branches −19% to −55%, `Ir` −0.05% to −6.6%, `.text` +0.6%
+to +6.3%, wall time (layout-randomised, 7 layouts per build, median of 9) −0.6% (zlib) to
+−13.0% (`tables.lua`), geomean −5.9%, DOOM −4.3% with its spread 10.0% → 1.4%; `tables.lua`'s
+spread stays at about 8% to 9%. Full tables: [docs/BACKEND_PERF.md](BACKEND_PERF.md), M30
+results. Compile time about +1.5% on DOOM and +4.7% to +6.6% on SQLite (two interleaved runs;
+the SQLite samples span 14%). One `own_big_bench` single-layout comparison has `closures.lua`
+16% slower, where the layout-randomised run has it 1.7% faster. All 15 gates pass at
+`4c5cd94` (cargo tests, three harness runs, torture O0/O1, Csmith CI O0/O1, abi_fuzz,
+constfold_fuzz, Lua, SQLite, DOOM, `-O0` identity with M29, 1000-seed Csmith campaign: 909
+valid comparisons, no candidate failure; 91 seeds crash the reference compiler and are not
+comparisons). The same 15 passed at `2b92308` and at `446616f`.
 
 What the profile says about why: the conditional taken rate falls in every workload with a
 loop-and-branch-heavy core (zlib 64% → 33%, DOOM 82% → 62%), and the instructions saved by
