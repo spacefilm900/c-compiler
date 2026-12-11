@@ -65,6 +65,9 @@ pub const CYCLIC_MAX: f64 = 0.99;
 pub const KEEP_BIAS: f64 = 0.0;
 /// Blocks run less often than this, relative to the entry, are cold.
 pub const COLD_FREQ: f64 = 0.01;
+/// M31 default for [`Knobs::split`]; `HCC_M30=split=off|noret|cold`
+/// overrides it for experiments.
+pub const SPLIT: Split = Split::Cold;
 
 /// Switches for experiments; all on by default.
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +80,32 @@ pub struct Knobs {
     /// A branch leaves its IR fall-through only for a successor at least
     /// this likely ([`KEEP_BIAS`]).
     pub bias: f64,
+    /// M31: which cold chains go to the function's cold part
+    /// ([`Layout::cold_from`]).
+    pub split: Split,
+}
+
+/// M31: which of the chains placed last (the cold ones) leave the hot
+/// section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// None: the function stays in one piece (M30).
+    Off,
+    /// Chains that cannot return (they end in `unreachable` or a call of
+    /// a `noreturn` function).
+    NoReturn,
+    /// Every cold chain: cannot return, or estimated below
+    /// [`COLD_FREQ`] of the entry.
+    Cold,
+}
+
+/// A function's block order and where its cold part starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    pub order: Vec<BlockId>,
+    /// `order[cold_from..]` is the cold part (empty when the function is
+    /// not split).
+    pub cold_from: usize,
 }
 
 /// Chain placement orders tried in M30.
@@ -112,6 +141,12 @@ impl Knobs {
                 .find_map(|k| k.strip_prefix("bias="))
                 .and_then(|x| x.parse().ok())
                 .unwrap_or(KEEP_BIAS),
+            split: match v.split(',').find_map(|k| k.strip_prefix("split=")) {
+                Some("off") => Split::Off,
+                Some("noret") => Split::NoReturn,
+                Some("cold") => Split::Cold,
+                _ => SPLIT,
+            },
         }
     }
 }
@@ -125,9 +160,17 @@ pub fn selected(name: &str) -> bool {
 /// The order to emit the blocks of `func` in; the entry stays first.
 /// `noreturn` names the functions that do not return.
 pub fn order(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Vec<BlockId> {
+    layout(func, noreturn, knobs).order
+}
+
+/// [`order`] with the start of the cold part (M31).
+pub fn layout(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Layout {
     let nb = func.blocks.len();
     if nb <= 2 {
-        return (0..nb as u32).map(BlockId).collect();
+        return Layout {
+            order: (0..nb as u32).map(BlockId).collect(),
+            cold_from: nb,
+        };
     }
     let est = Estimate::new(func, noreturn, knobs);
     let freq = est.block_freqs();
@@ -583,7 +626,7 @@ fn def_map(func: &Function) -> HashMap<VReg, (usize, usize)> {
     m
 }
 
-fn calls_noreturn(op: &Op, noreturn: &HashSet<String>) -> bool {
+pub(super) fn calls_noreturn(op: &Op, noreturn: &HashSet<String>) -> bool {
     matches!(op, Op::Call { callee: Callee::Direct(name), .. } if noreturn.contains(name))
 }
 
@@ -646,7 +689,7 @@ fn swap(pred: &str) -> &str {
 }
 
 /// Pettis and Hansen's chains and placement.
-fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<BlockId> {
+fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Layout {
     let nb = func.blocks.len();
     let entry_freq = freq[0].max(f64::MIN_POSITIVE);
     // Cold: cannot return, or runs below COLD_FREQ of the entry. The same
@@ -810,11 +853,26 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
         place_chain(c, &mut out, &mut placed, &mut heap);
         last = c;
     }
-    for c in cold_later {
+    // M31: the chains that leave the hot section go after the cold ones
+    // that stay, each group in the order it was deferred.
+    let moves = |c: usize| match knobs.split {
+        Split::Off => false,
+        Split::NoReturn => chains[c].iter().all(|&b| est.cold[b]),
+        Split::Cold => true,
+    };
+    let (moved, stay): (Vec<usize>, Vec<usize>) = cold_later.into_iter().partition(|&c| moves(c));
+    for c in stay {
+        out.extend(chains[c].iter().copied());
+    }
+    let cold_from = out.len();
+    for c in moved {
         out.extend(chains[c].iter().copied());
     }
     debug_assert_eq!(out.len(), nb);
-    out.into_iter().map(|b| BlockId(b as u32)).collect()
+    Layout {
+        order: out.into_iter().map(|b| BlockId(b as u32)).collect(),
+        cold_from,
+    }
 }
 
 /// An edge weight ordered by `f64::total_cmp` (weights are finite).
@@ -843,6 +901,7 @@ mod tests {
         chains: true,
         placement: Placement::Heaviest,
         bias: KEEP_BIAS,
+        split: SPLIT,
     };
 
     fn func(ir: &str) -> Function {
