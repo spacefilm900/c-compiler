@@ -447,18 +447,20 @@ fn function_body_with(
     // a later block than a use of it, and emitting the use first would
     // miss the fold and also skip the lea.
     gen.prefold_ptrs();
-    let super::blockorder::Layout { order, cold_from } =
-        if info.layout && info.regalloc && super::blockorder::selected(&func.name) {
-            phase::time("codegen/block-order", || {
-                super::blockorder::layout(func, &info.noreturn, super::blockorder::Knobs::from_env())
-            })
-        } else {
-            let nb = func.blocks.len();
-            super::blockorder::Layout {
-                order: (0..nb as u32).map(BlockId).collect(),
-                cold_from: nb,
-            }
-        };
+    let super::blockorder::Layout { order, cold_from } = if info.layout
+        && info.regalloc
+        && super::blockorder::selected(&func.name)
+    {
+        phase::time("codegen/block-order", || {
+            super::blockorder::layout(func, &info.noreturn, super::blockorder::Knobs::from_env())
+        })
+    } else {
+        let nb = func.blocks.len();
+        super::blockorder::Layout {
+            order: (0..nb as u32).map(BlockId).collect(),
+            cold_from: nb,
+        }
+    };
     // M31: the cold part goes to `.text.unlikely` (the GNU linker gathers
     // those input sections apart from the hot code); a function in a
     // section of its own keeps it, at its end as in M30.

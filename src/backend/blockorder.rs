@@ -1138,4 +1138,79 @@ mod tests {
         let n = names(&f, &[]);
         assert_eq!(n.last().unwrap(), "b", "{n:?}");
     }
+
+    #[test]
+    fn split_kinds_choose_the_cold_part() {
+        // `bad` cannot return; `rare` is only estimated rare (inside the
+        // loop's exit path behind a null test, well under 1% of entry
+        // when nested), so `noret` moves only `bad`, `cold` moves both.
+        let f = func(
+            "declare void @die()\n\
+             define i32 @g(i32 %x, ptr %p) {\nentry:\n  %c = icmp sgt i32 %x, 5\n  br i1 %c, label %bad, label %ok\n\
+             bad:\n  call void @die()\n  unreachable\n\
+             ok:\n  %y = add i32 %x, 1\n  br label %done\n\
+             done:\n  ret i32 %y\n}\n",
+        );
+        let nr: HashSet<String> = ["die".to_string()].into_iter().collect();
+        let off = layout(
+            &f,
+            &nr,
+            Knobs {
+                split: Split::Off,
+                ..ON
+            },
+        );
+        assert_eq!(off.cold_from, off.order.len());
+        for split in [Split::NoReturn, Split::Cold] {
+            let l = layout(&f, &nr, Knobs { split, ..ON });
+            // Same order as M30; the cold part is the `bad` block.
+            assert_eq!(l.order, off.order);
+            assert_eq!(l.cold_from, l.order.len() - 1, "{split:?}");
+            assert_eq!(l.order[l.cold_from], BlockId(1));
+        }
+        // Small functions are never split.
+        let s = func("define i32 @s(i1 %c) {\nentry:\n  br label %x\nx:\n  ret i32 0\n}\n");
+        let l = layout(&s, &HashSet::new(), ON);
+        assert_eq!(l.cold_from, 2);
+    }
+
+    #[test]
+    fn noret_split_keeps_rare_blocks_hot_side() {
+        // A deeply nested rare block (frequency below COLD_FREQ) stays in
+        // the hot section with `noret` and moves with `cold`.
+        let mut ir = String::from("define i32 @r(i32 %x) {\nentry:\n  br label %b0\n");
+        for k in 0..4 {
+            ir += &format!(
+                "b{k}:\n  %c{k} = icmp eq i32 %x, {k}\n  br i1 %c{k}, label %b{}, label %out\n",
+                k + 1
+            );
+        }
+        ir += "b4:\n  br label %out\nout:\n  ret i32 0\n}\n";
+        let f = func(&ir);
+        let none = HashSet::new();
+        let cold = layout(
+            &f,
+            &none,
+            Knobs {
+                split: Split::Cold,
+                ..ON
+            },
+        );
+        let noret = layout(
+            &f,
+            &none,
+            Knobs {
+                split: Split::NoReturn,
+                ..ON
+            },
+        );
+        assert!(cold.cold_from < cold.order.len(), "{cold:?}");
+        assert_eq!(noret.cold_from, noret.order.len(), "{noret:?}");
+        // Either way the cold part is a suffix of blocks that are cold.
+        let est = Estimate::new(&f, &none, ON);
+        let freq = est.block_freqs();
+        for b in &cold.order[cold.cold_from..] {
+            assert!(freq[b.0 as usize] < COLD_FREQ * freq[0], "{b:?} {freq:?}");
+        }
+    }
 }
