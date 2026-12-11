@@ -91,16 +91,35 @@ instruction per iteration where such an arm exists.
 
 ## Result
 
-The final compiler is `eb030ad` (last `src/` change). Final measurements (seven layouts per
-build, median of 9; callgrind `Ir` and taken branches; compile time; `own_big_bench`) are
-in [docs/BACKEND_PERF.md](BACKEND_PERF.md), M31 results.
+The final compiler is `eb030ad` (last `src/` change); the final measurements and the gates
+use its build. Against M30 (`4386947`): `.text` −0.18% to +0.02%, of which 0 to 7.4 KB is now
+the cold part, so the hot code is 0.1% to 2.5% smaller (Lua −2.5%, QuickJS −0.65%); `Ir`
+and taken branches unchanged outside Lua (Lua scripts −1.3% to +0.33% `Ir`); wall time,
+seven layouts per build and median of 9, geomean −0.44%, every workload within its layout
+spread; compile time within noise. Full tables: [docs/BACKEND_PERF.md](BACKEND_PERF.md),
+M31 results.
+
+What this says: in these programs very little code is on paths that cannot return (at most
+2.5% of the code, in Lua), and the programs' hot loops already fit the instruction caches, so
+packing the hot code tighter does not show in wall time. The larger M30 growth comes from
+unlikely arms that do return (moved out of line by the layout, each with a jump back and a
+longer branch), which this split leaves where M30 put them.
 
 ## Not done, and next
 
-- A size-aware fall-through rule (keep a short unlikely arm inline in the hot section) was
-  not tried; M30's `bias` knob is the nearest measured relative.
-- The `.text` growth from M30 (+0.6% to +6.3%) is not won back by splitting: the cold code
-  moves, it does not shrink.
+- The `.text` growth from M30 (+0.6% to +6.3%) is not won back: the cold code moves, it does
+  not shrink. Options, none tried in M31: (a) a size-aware fall-through rule that keeps an
+  unlikely arm inline when it is only a few instructions (it then costs a taken branch over
+  it instead of a jump back and a 32-bit branch); M30's `bias` knob (0.8, 0.9), which does
+  this for every arm, cut the growth by about half and gave back about half the
+  `tables.lua` gain; (b) rechecking whether M29's `-mbranches-within-32B-boundaries` padding
+  still pays on M30's order, since it pads the longer branches too.
+- `split=cold` stays available for programs with large cold code (it moves 25% of SQLite's
+  and QuickJS's code), should a workload show instruction-cache pressure.
+- `__builtin_expect` still has no IR hint.
+- Step 22 (DWARF): the cold part needs a frame description entry of its own.
+- Recommended next milestone: address-mode folding, next on the M24 list; or, if code size is
+  the priority, the size-aware rule (a).
 
 ## References
 
