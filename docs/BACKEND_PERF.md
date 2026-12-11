@@ -2675,3 +2675,93 @@ hcc `-c` M28 4.450 s, M29 4.660 s; M29 `-c` with `--own-passes=…` without `ali
 `as` 2.44 on M28's SQLite listing alone: 0.261 s, with `-mbranches-within-32B-boundaries` 0.467 s.
 So the extra time is the assembler's branch-padding pass, about +0.2 s for this 8 MB unit; hcc's
 own code generation costs no more.
+
+## M30 results (after)
+
+M30 orders the basic blocks of each function at `-O1` by statically estimated branch
+frequencies (Ball–Larus heuristics, Wu–Larus propagation, Pettis–Hansen chains). Method,
+candidates and references are in [docs/BACKEND_PROFILE_M30.md](BACKEND_PROFILE_M30.md); design in
+[docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M30 as built. `-O0` assembly is byte-identical to
+M29 (`f3694d1`, gate "O0 identity"). The gated compiler is built from `446616f`, the last commit
+that changes `src/`. Clang 19.1.7, 8 CPUs, 10 to 11 December 2026 (Europe/London).
+
+### Taken branches (callgrind, program code only; conditional taken + all jumps)
+
+| Workload | M29 | M30 | Change | Conditional taken rate M29 → M30 |
+|---|---:|---:|---:|---:|
+| lua/benchmarks | 1845.9M | 1382.4M | −25.1% | 65% → 71% |
+| lua/closures | 101.5M | 77.5M | −23.6% | 79% → 66% |
+| lua/coroutines | 66.9M | 47.5M | −29.0% | 71% → 60% |
+| lua/format | 32.6M | 25.1M | −23.1% | 61% → 60% |
+| lua/gc | 161.0M | 128.4M | −20.3% | 55% → 50% |
+| lua/math | 1549.6M | 1128.2M | −27.2% | 58% → 60% |
+| lua/objects | 227.6M | 184.6M | −18.9% | 61% → 60% |
+| lua/strings | 52.5M | 34.8M | −33.8% | 63% → 53% |
+| lua/tables | 2759.8M | 1636.3M | −40.7% | 51% → 36% |
+| sqlite | 364.1M | 245.3M | −32.6% | 61% → 54% |
+| qjs | 540.4M | 300.4M | −44.4% | 70% → 57% |
+| awk | 251.7M | 158.2M | −37.1% | 81% → 61% |
+| zlib | 563.2M | 291.5M | −48.2% | 64% → 33% |
+| doom | 3808.1M | 1707.6M | −55.2% | 82% → 62% |
+
+### Instructions and code size
+
+| Program | M29 Ir | M30 Ir | Change | M29 .text | M30 .text | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Lua (9 workloads) | 83.9273G | 82.1887G | −2.07% | 255,886 | 262,361 | +2.53% |
+| SQLite | 4.3700G | 4.2954G | −1.71% | 1,717,038 | 1,784,094 | +3.91% |
+| DOOM (timedemo) | 30.7405G | 28.7130G | −6.59% | 305,774 | 315,886 | +3.31% |
+| QuickJS | 6.7042G | 6.5048G | −2.97% | 1,530,542 | 1,535,870 | +0.35% |
+| zlib | 5.5766G | 5.5660G | −0.19% | 72,525 | 76,734 | +5.80% |
+| awk | 2.5879G | 2.5892G | +0.05% | 107,685 | 113,916 | +5.79% |
+
+`.text` grows because the unlikely arm of an `if` goes out of line: it needs a jump back, and
+the branch to it often no longer fits an 8-bit displacement (zlib: 32-bit conditional branches
+222 → 706, 8-bit 959 → 546 at the first version, before the M29 assembler padding).
+
+### Wall time (layout-randomised: 7 layouts per build, median of 9 interleaved runs each, pinned CPU 7, stall guard)
+
+Each build's layouts are the same compiler output with shuffled link order and random padding
+(M29's `layout.py`, M29 assembler option on). Columns: median of the layout medians, spread =
+(slowest − fastest layout) / median, and the change of the median.
+
+| Workload | M29 (s) | spread | M30 (s) | spread | Change |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks | 1.028 | 3.2% | 0.939 | 2.1% | −8.6% |
+| lua/closures | 0.130 | 4.1% | 0.128 | 4.6% | −2.0% |
+| lua/coroutines | 0.094 | 3.8% | 0.089 | 3.9% | −4.5% |
+| lua/format | 0.100 | 0.5% | 0.097 | 1.7% | −3.3% |
+| lua/gc | 0.229 | 2.5% | 0.219 | 3.4% | −4.5% |
+| lua/math | 1.014 | 1.4% | 0.938 | 0.9% | −7.5% |
+| lua/objects | 0.223 | 5.3% | 0.207 | 5.0% | −7.3% |
+| lua/strings | 0.060 | 5.4% | 0.054 | 3.4% | −9.9% |
+| lua/tables | 2.055 | 9.5% | 1.740 | 4.7% | **−15.4%** |
+| sqlite | 0.310 | 4.5% | 0.293 | 2.8% | −5.6% |
+| qjs | 0.665 | 1.0% | 0.625 | 1.2% | −6.0% |
+| awk | 0.393 | 4.4% | 0.366 | 1.7% | −6.9% |
+| zlib | 0.948 | 0.8% | 0.943 | 1.6% | −0.6% |
+| doom | 1.853 | 10.5% | 1.779 | 1.8% | −4.0% |
+
+Geomean of the 14 workloads: **−6.2%**. Sampling noise alone is about 0.5% to 2.4% here, so every
+change except zlib (−0.6%) and closures (−2.0%) is outside it. `tables.lua` and DOOM, the two
+layout-sensitive workloads, also lose spread (9.5% → 4.7%, 10.5% → 1.8%): with taken jumps
+gone from the hot paths there is less for the link order to move. The fall-through bias knob is
+off (0); see the profile for the 0.8 and 0.9 candidates.
+
+`own_big_bench` (one build each, median of 5 interleaved, a single layout, so not the
+authoritative comparison): geomean own-O1 time M30/M29 −5.3% (fastest of 5: −6.3%); own-O1 /
+llvm-O2 geomean 1.27× (M29) → 1.19× (M30). Per workload (median): benchmarks −8.7%, closures
++1.2%, coroutines −3.3%, format −1.3%, gc −7.6%, math −8.1%, objects −13.5%, strings −7.6%,
+tables −7.0%, sqlite −1.9%, DOOM +0.7% (one layout; the layout-randomised table above has
+DOOM −4.0%).
+
+### Compile time
+
+Interleaved, 5 rounds, quiet box (`ctime.py`), median wall of `hcc --backend=own -O1 -c`:
+DOOM (all files) M29 2.562 s, M30 2.602 s (+1.6%); SQLite amalgamation M29 4.660 s, M30
+4.969 s (+6.6% on medians, but the fastest runs are 4.578 s and 4.564 s, −0.3%; the samples
+span 4.56 s to 5.2 s, so only the DOOM figure and "a few percent at most" are claimed). The
+`codegen/block-order` phase on the SQLite amalgamation is 0.077 s of about 4.6 s (1.7%).
+`own_big_bench`'s own compile table (separate runs, different load) has M30 faster than M29
+(lua 0.353 s vs 0.368 s, sqlite 4.637 s vs 4.993 s, doom 0.382 s vs 0.414 s), which is noise
+of the same size.

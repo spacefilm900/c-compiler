@@ -127,7 +127,35 @@ Measured with the M29 assembler option, which pads those longer branches too. (T
 screening builds came before the last fix, which keeps a block that cannot return from
 being chained after a hot block; the final build below has it.)
 
-## Result (pending final run)
+## Result
+
+The final compiler (`446616f`): taken branches −19% to −55%, `Ir` −0.2% to −6.6% (awk +0.05%),
+`.text` +0.3% to +5.8%, wall time (layout-randomised, 7 layouts per build, median of 9) −0.6%
+(zlib) to −15.4% (`tables.lua`), geomean −6.2%, DOOM −4.0%, spread of `tables.lua` and DOOM
+roughly halved or better. Full tables: [docs/BACKEND_PERF.md](BACKEND_PERF.md), M30 results.
+Compile time +1.6% on DOOM; SQLite's interleaved medians show +6.6% but its samples span
+14%, so it is reported as noise-limited. All 15 gates pass (cargo tests, three harness runs,
+torture O0/O1, Csmith CI O0/O1, abi_fuzz, constfold_fuzz, Lua, SQLite, DOOM, `-O0` identity
+with M29, 1000-seed Csmith campaign: 909 valid comparisons, no candidate failure; 91 seeds
+crash the reference compiler and are not comparisons).
+
+What the profile says about why: the conditional taken rate falls in every workload with a
+loop-and-branch-heavy core (zlib 64% → 33%, DOOM 82% → 62%), and the instructions saved by
+fewer jumps (DOOM −6.6% `Ir`) come on top of the better fall-through. The M29 padding (`-mbranches-within-32B-boundaries`) stays on and every layout above was
+built with it; M30 did not re-measure whether it still pays on the reordered code.
+
+## Not done, and next
+
+- `__builtin_expect`: needs an IR hint (the front end emits none), so the heuristic that
+  would use it is absent.
+- Procedure splitting (Pettis–Hansen): cold blocks stay at the end of their function.
+- The `.text` growth could be cut by letting short unlikely arms stay inline (the `bias` knob
+  does that at the cost of about half the `tables.lua` gain); a size-aware rule (inline an arm
+  only when it is a few bytes) was not tried.
+- Recommended next milestone: hot/cold splitting of functions (with `noreturn` and error
+  paths in `.text.unlikely`), or the size-aware fall-through rule, whichever the profile
+  after M30 ranks higher; the M24 list otherwise continues with address-mode folding.
+
 
 ## References
 
