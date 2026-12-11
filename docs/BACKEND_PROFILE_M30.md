@@ -67,8 +67,12 @@ allocation are on. Steps, with the sources:
    postdominate the branch [4]: loop header (0.75), call (0.78), return (0.72). The hit
    rates are the ones Ball and Larus measured, as Wu and Larus use them [2]; the heuristics
    that apply are combined by Dempster–Shafer [2]. In addition a successor from which every
-   path ends in `unreachable` or in a call to a `noreturn` function gets 0.001. Switches split
-   evenly over their non-cold targets.
+   path ends in `unreachable` or in a call to a `noreturn` function gets 0.001 when the other
+   arm can return (that probability is fixed; the heuristics are not applied to such a
+   branch). A switch weights each edge (every case and the default) equally, 1 for an edge to
+   a block that can return and 0.001 for an edge to one that cannot, and adds the weights of
+   edges that reach the same block before normalising: a default and one case to A and a
+   second case to B give A 2/3 and B 1/3.
 2. Block frequencies by Wu–Larus propagation [2]: innermost loop first, cyclic probability
    per header, capped at 0.99.
 3. Positioning after Pettis–Hansen [3]: chains merged along edges heaviest first (an edge

@@ -443,13 +443,14 @@ fn function_body_with(
     // a later block than a use of it, and emitting the use first would
     // miss the fold and also skip the lea.
     gen.prefold_ptrs();
-    let order: Vec<BlockId> = if info.layout && info.regalloc {
-        phase::time("codegen/block-order", || {
-            super::blockorder::order(func, &info.noreturn, super::blockorder::Knobs::from_env())
-        })
-    } else {
-        (0..func.blocks.len() as u32).map(BlockId).collect()
-    };
+    let order: Vec<BlockId> =
+        if info.layout && info.regalloc && super::blockorder::selected(&func.name) {
+            phase::time("codegen/block-order", || {
+                super::blockorder::order(func, &info.noreturn, super::blockorder::Knobs::from_env())
+            })
+        } else {
+            (0..func.blocks.len() as u32).map(BlockId).collect()
+        };
     // M30: blocks may be emitted out of block order, and `call_i` counts
     // ABI calls in block order ([`super::regalloc::Alloc::calls`], one
     // run of positions per block), so each block starts at its own first.

@@ -116,16 +116,16 @@ impl Knobs {
     }
 }
 
+/// Experiments: `HCC_M30_FN=f,g` lays out only the named functions (for
+/// bisecting); read by the caller, not by [`order`].
+pub fn selected(name: &str) -> bool {
+    std::env::var("HCC_M30_FN").map_or(true, |only| only.split(',').any(|n| n == name))
+}
+
 /// The order to emit the blocks of `func` in; the entry stays first.
 /// `noreturn` names the functions that do not return.
 pub fn order(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Vec<BlockId> {
     let nb = func.blocks.len();
-    if let Ok(only) = std::env::var("HCC_M30_FN") {
-        // Experiments: lay out only the named functions (for bisecting).
-        if !only.split(',').any(|n| n == func.name) {
-            return (0..nb as u32).map(BlockId).collect();
-        }
-    }
     if nb <= 2 {
         return (0..nb as u32).map(BlockId).collect();
     }
@@ -149,6 +149,8 @@ pub struct Estimate<'a> {
     inner: Vec<usize>,
     /// Blocks on a path that cannot return normally ([`Self::cold_blocks`]).
     pub cold: Vec<bool>,
+    /// `probs` by `(from, to)`.
+    edge: HashMap<(usize, usize), f64>,
 }
 
 impl<'a> Estimate<'a> {
@@ -196,6 +198,7 @@ impl<'a> Estimate<'a> {
             back,
             inner,
             cold: Vec::new(),
+            edge: HashMap::new(),
         };
         let cold = if knobs.cold {
             est.cold_blocks(noreturn)
@@ -212,6 +215,12 @@ impl<'a> Estimate<'a> {
             .map(|b| est.block_probs(b, &cold, &pdom, &defs, noreturn, knobs))
             .collect();
         est.cold = cold;
+        est.edge = est
+            .probs
+            .iter()
+            .enumerate()
+            .flat_map(|(b, v)| v.iter().map(move |&(s, p)| ((b, s), p)))
+            .collect();
         est
     }
 
@@ -228,17 +237,33 @@ impl<'a> Estimate<'a> {
                     || b.insts.iter().any(|i| calls_noreturn(&i.op, noreturn))
             })
             .collect();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for b in 0..nb {
-                if cold[b] {
-                    continue;
-                }
-                let succs = self.func.blocks[b].term.successors();
-                if !succs.is_empty() && succs.iter().all(|s| cold[s.0 as usize]) {
-                    cold[b] = true;
-                    changed = true;
+        // Worklist: a block becomes cold when its last non-cold distinct
+        // successor does.
+        let succs: Vec<Vec<usize>> = self
+            .func
+            .blocks
+            .iter()
+            .map(|b| {
+                let mut v: Vec<usize> = b.term.successors().iter().map(|s| s.0 as usize).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            })
+            .collect();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        for (b, ss) in succs.iter().enumerate() {
+            for &t in ss {
+                preds[t].push(b);
+            }
+        }
+        let mut left: Vec<usize> = succs.iter().map(|v| v.len()).collect();
+        let mut work: Vec<usize> = (0..nb).filter(|&b| cold[b]).collect();
+        while let Some(s) = work.pop() {
+            for &p in &preds[s] {
+                left[p] -= 1;
+                if left[p] == 0 && !cold[p] {
+                    cold[p] = true;
+                    work.push(p);
                 }
             }
         }
@@ -378,14 +403,17 @@ impl<'a> Estimate<'a> {
             if t == f {
                 return vec![(t, 1.0)];
             }
+            if cold[t] != cold[f] {
+                // Exactly one arm cannot return: its probability is fixed
+                // (the ordinary heuristics do not raise it).
+                let p = if cold[t] { COLD_PROB } else { 1.0 - COLD_PROB };
+                return vec![(t, p), (f, 1.0 - p)];
+            }
             let mut p = 0.5f64;
             let mut add = |q: f64| {
                 // Dempster–Shafer: q is the probability of the true edge.
                 p = p * q / (p * q + (1.0 - p) * (1.0 - q));
             };
-            if cold[t] != cold[f] {
-                add(if cold[t] { COLD_PROB } else { 1.0 - COLD_PROB });
-            }
             if knobs.heuristics {
                 self.heuristics(b, t, f, cond, pdom, defs, noreturn, &mut add);
             }
@@ -393,12 +421,18 @@ impl<'a> Estimate<'a> {
         }
         // Switches and indirect branches: equal shares, cold targets
         // taking COLD_PROB of a share.
+        // The share is per edge (a case and the default to the same block
+        // both count), added up per distinct target in first-seen order.
         let mut w: Vec<(usize, f64)> = Vec::new();
+        let mut at: HashMap<usize, usize> = HashMap::new();
         for s in succs {
             let share = if cold[s] { COLD_PROB } else { 1.0 };
-            match w.iter_mut().find(|(t, _)| *t == s) {
-                Some(e) => e.1 += share,
-                None => w.push((s, share)),
+            match at.get(&s) {
+                Some(&i) => w[i].1 += share,
+                None => {
+                    at.insert(s, w.len());
+                    w.push((s, share));
+                }
             }
         }
         let total: f64 = w.iter().map(|(_, x)| x).sum();
@@ -468,9 +502,10 @@ impl<'a> Estimate<'a> {
         if ct != cf {
             add(if ct { 1.0 - CALL } else { CALL });
         }
-        // Return: a successor that returns is not taken.
+        // Return: a successor that returns and does not postdominate is
+        // not taken.
         let rets = |s: usize| matches!(self.func.blocks[s].term, Term::Ret(_));
-        let (rt, rf) = (rets(t), rets(f));
+        let (rt, rf) = (rets(t) && npd(t), rets(f) && npd(f));
         if rt != rf {
             add(if rt { 1.0 - RETURN } else { RETURN });
         }
@@ -500,10 +535,7 @@ impl<'a> Estimate<'a> {
     }
 
     fn prob(&self, from: usize, to: usize) -> f64 {
-        self.probs[from]
-            .iter()
-            .find(|(s, _)| *s == to)
-            .map_or(0.0, |(_, p)| *p)
+        self.edge.get(&(from, to)).copied().unwrap_or(0.0)
     }
 
     fn propagate(&self, head: usize, set: &HashSet<usize>, cyclic: &[f64]) -> HashMap<usize, f64> {
@@ -616,6 +648,13 @@ fn swap(pred: &str) -> &str {
 /// Pettis and Hansen's chains and placement.
 fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<BlockId> {
     let nb = func.blocks.len();
+    let entry_freq = freq[0].max(f64::MIN_POSITIVE);
+    // Cold: cannot return, or runs below COLD_FREQ of the entry. The same
+    // classification keeps cold blocks out of hot chains and defers cold
+    // chains.
+    let coldb: Vec<bool> = (0..nb)
+        .map(|b| knobs.cold && (est.cold[b] || freq[b] < COLD_FREQ * entry_freq))
+        .collect();
     let reachable: Vec<bool> = (0..nb).map(|b| est.rank[b] != usize::MAX).collect();
     // Edges with their frequency.
     let mut edges: Vec<(f64, usize, usize)> = Vec::new();
@@ -637,7 +676,7 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
             // together: a call of `exit` falling into a loop's head would
             // otherwise sit before the loop, and the error arm of a branch
             // inside the loop would stay in it (they go last instead).
-            if est.cold[b] != est.cold[s] {
+            if coldb[b] != coldb[s] {
                 continue;
             }
             edges.push((freq[b] * p, b, s));
@@ -665,11 +704,7 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
             chains[cu].extend(moved);
         }
     }
-    let entry_freq = freq[0].max(f64::MIN_POSITIVE);
-    let cold_chain = |c: &Vec<usize>| {
-        c.iter()
-            .all(|&b| est.cold[b] || freq[b] < COLD_FREQ * entry_freq)
-    };
+    let cold_chain = |c: &Vec<usize>| c.iter().all(|&b| coldb[b]);
     // Placement: from the entry's chain, take the chain reached by the
     // heaviest edge from placed blocks; ties by first block in IR order.
     let mut placed = vec![false; nb];
@@ -695,6 +730,7 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
     let start = chain[0];
     place_chain(start, &mut out, &mut placed, &mut heap);
     let mut last = start;
+    let mut cursor = 0; // fallback scan over chain heads, in IR order
     loop {
         let recent = if knobs.placement == Placement::Recent {
             chains[last]
@@ -730,10 +766,13 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
         let c = match next {
             Some(c) => c,
             None => {
-                match (0..nb).find(|&b| !placed[chain[b]] && chains[chain[b]].first() == Some(&b)) {
-                    Some(b) => chain[b],
-                    None => break,
+                while cursor < nb && (placed[chain[cursor]] || chains[chain[cursor]][0] != cursor) {
+                    cursor += 1;
                 }
+                if cursor == nb {
+                    break;
+                }
+                chain[cursor]
             }
         };
         if knobs.cold && cold_chain(&chains[c]) && reachable[chains[c][0]] {
@@ -864,5 +903,99 @@ mod tests {
     fn small_functions_keep_source_order() {
         let f = func("define i32 @s(i1 %c) {\nentry:\n  br label %x\nx:\n  ret i32 0\n}\n");
         assert_eq!(names(&f, &[]), ["entry", "x"]);
+    }
+
+    fn prob_of(f: &Function, noreturn: &[&str], from: usize, to: usize) -> f64 {
+        let nr: HashSet<String> = noreturn.iter().map(|s| s.to_string()).collect();
+        Estimate::new(f, &nr, ON).prob(from, to)
+    }
+
+    #[test]
+    fn cold_edge_probability_is_not_raised_by_heuristics() {
+        // `x != 0` (opcode: likely) with the unreachable arm on the true
+        // edge and a return on the false edge: still exactly COLD_PROB.
+        let f = func(
+            "define i32 @c(i32 %x) {\nentry:\n  %c = icmp ne i32 %x, 0\n  br i1 %c, label %bad, label %ok\n\
+             bad:\n  unreachable\nok:\n  ret i32 1\n}\n",
+        );
+        let p = prob_of(&f, &[], 0, 1);
+        assert!((p - COLD_PROB).abs() < 1e-12, "{p}");
+    }
+
+    #[test]
+    fn return_heuristic_skips_a_postdominating_return() {
+        // One arm returns at once, the other stores and reaches the same
+        // return block: that block postdominates the branch, so nothing
+        // votes against the direct edge.
+        let f = func(
+            "define i32 @r(ptr %p, i1 %c) {\nentry:\n  br i1 %c, label %done, label %st\n\
+             st:\n  store i32 1, ptr %p\n  br label %done\ndone:\n  ret i32 0\n}\n",
+        );
+        let p = prob_of(&f, &[], 0, 1);
+        assert!((p - 0.5).abs() < 1e-9, "{p}");
+    }
+
+    #[test]
+    fn switch_shares_are_per_edge() {
+        // The default and case 1 go to A, case 2 to B: A gets 2/3.
+        let f = func(
+            "define i32 @w(i32 %x) {\nentry:\n  switch i32 %x, label %a [ i32 1, label %a  i32 2, label %b ]\n\
+             a:\n  ret i32 1\nb:\n  ret i32 2\n}\n",
+        );
+        let (pa, pb) = (prob_of(&f, &[], 0, 1), prob_of(&f, &[], 0, 2));
+        assert!(
+            (pa - 2.0 / 3.0).abs() < 1e-9 && (pb - 1.0 / 3.0).abs() < 1e-9,
+            "{pa} {pb}"
+        );
+    }
+
+    #[test]
+    fn large_inputs_stay_linear() {
+        let t = std::time::Instant::now();
+        // A chain of 20000 branches ending in `unreachable` (coldness
+        // propagates backwards), and a switch with 20000 distinct targets
+        // plus as many unreferenced return blocks.
+        let n = 20000;
+        let mut ir = String::from("define i32 @chain(i1 %c) {\nentry:\n  br label %b0\n");
+        for i in 0..n {
+            ir += &format!("b{i}:\n  br label %b{}\n", i + 1);
+        }
+        ir += &format!("b{n}:\n  unreachable\n}}\n");
+        ir += "define i32 @sw(i32 %x) {\nentry:\n  switch i32 %x, label %d [";
+        for i in 0..n {
+            ir += &format!(" i32 {i}, label %t{i}");
+        }
+        ir += " ]\nd:\n  ret i32 0\n";
+        for i in 0..n {
+            ir += &format!("t{i}:\n  ret i32 {i}\n");
+        }
+        for i in 0..n {
+            ir += &format!("u{i}:\n  ret i32 {i}\n");
+        }
+        ir += "}\n";
+        let m = read_module(&ir).unwrap_or_else(|e| panic!("{e}"));
+        for f in &m.funcs {
+            let o = order(f, &HashSet::new(), ON);
+            assert_eq!(o.len(), f.blocks.len());
+            assert_eq!(o[0], BlockId(0));
+        }
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn rare_blocks_do_not_join_hot_chains() {
+        // 100 cases and the default: A (100 cases) reaches Y, the default
+        // B (1/101 of the flow) reaches X, which A's flow also makes hot.
+        // B must not be chained in front of X.
+        let mut ir =
+            String::from("define i32 @m(i32 %x, i1 %k) {\nentry:\n  switch i32 %x, label %b [");
+        for i in 0..100 {
+            ir += &format!(" i32 {i}, label %a");
+        }
+        ir += " ]\na:\n  br i1 %k, label %y, label %x2\nb:\n  br label %x2\n\
+               x2:\n  ret i32 1\ny:\n  ret i32 2\n}\n";
+        let f = func(&ir);
+        let n = names(&f, &[]);
+        assert_eq!(n.last().unwrap(), "b", "{n:?}");
     }
 }

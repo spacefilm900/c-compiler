@@ -69,7 +69,8 @@ pub struct Passes {
     pub inlining: bool,
     /// Block order by estimated branch frequency (M30): not a BIR pass;
     /// instruction selection emits the blocks in the order
-    /// [`super::super::blockorder`] chooses.
+    /// [`super::blockorder`] chooses, and only when `regalloc` is on too
+    /// (`--own-passes=regalloc,layout` is the smallest explicit list).
     pub layout: bool,
     pub licm: bool,
     pub mem2reg: bool,
@@ -148,7 +149,7 @@ impl Passes {
                 "simplify" => passes.simplify = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, align, layout, all or none"
+                        "unknown own back end pass '{name}'; use dispatch, mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, align, layout, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
