@@ -59,7 +59,7 @@ M29 `.text` (bytes): lua 255,886; sqlite 1,717,038; doom 305,774; qjs 1,530,542;
 
 `src/backend/blockorder.rs` (new), used by instruction selection (`isel.rs`) when
 `Passes.layout` (`--own-passes=layout`, part of `all`, so on at `-O1`) and register
-allocation are on. Steps, with the sources:
+allocation are both on (an explicit list needs `regalloc,layout`). Steps, with the sources:
 
 1. Branch probabilities. Ball–Larus heuristics [1] for each two-way branch: loop branch
    (back edge 0.88), loop exit (0.80), pointer (`== null`, `p == q` unlikely, 0.60), opcode
