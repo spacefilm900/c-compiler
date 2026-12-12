@@ -874,11 +874,23 @@ impl Gen<'_> {
             }
         };
         let s = suffix(bytes);
+        // M33: an address folded by fold_into_next_load may read %r10 (its
+        // base); the value then goes through %r11, which it leaves free.
+        let scratch = if mem.contains("%r10") {
+            Reg::R11
+        } else {
+            Reg::R10
+        };
         let src = match lv {
             Some(l @ (Loc::R(_) | Loc::I(_))) => l,
             _ => {
-                self.load(ty, val, Reg::R10)?;
-                Loc::R(Reg::R10)
+                if mem.contains(scratch.name(8)) {
+                    return Err(
+                        "internal error: a folded store address left no scratch register".into(),
+                    );
+                }
+                self.load(ty, val, scratch)?;
+                Loc::R(scratch)
             }
         };
         self.ins(&format!("mov{s} {}, {mem}", src.text(bytes)));
@@ -1095,7 +1107,7 @@ impl Gen<'_> {
         scale: i64,
         split: Option<(i64, i64)>,
     ) -> bool {
-        let Some((rb, off)) = self.adjacent_load_base(def, base) else {
+        let Some((rb, off, scratch)) = self.adjacent_load_base(def, base) else {
             return false;
         };
         let Some(d0) = def else {
@@ -1116,6 +1128,12 @@ impl Gen<'_> {
             _ => "%r11",
         };
         let bname = rb.map_or("%r10", |r| r.name(8));
+        // M33: a store whose value needs a scratch register takes the one
+        // of %r10/%r11 that the address leaves free (direct_store); with
+        // both in the address there is none, so no fold.
+        if scratch && bname == "%r10" && ix == "%r11" {
+            return false;
+        }
         let Ok(sc) = i32::try_from(sc) else {
             return false;
         };
@@ -1173,34 +1191,36 @@ impl Gen<'_> {
     /// into %r10) and the constant offset between, if the address's only
     /// use is the next instruction and that is a plain load, or a constant
     /// offset whose only use is a plain load right after it.
+    /// M33: the access may also be a store that [`Self::direct_store`]
+    /// emits (a plain integer or pointer of 1, 2, 4 or 8 bytes whose value
+    /// is not the address); the third field says whether its value needs a
+    /// scratch register (it is not in a register and is not a 32-bit
+    /// immediate at the store's position).
     #[allow(clippy::type_complexity)]
     fn adjacent_load_base(
-        &self,
+        &mut self,
         def: Option<VReg>,
         base: &Val,
-    ) -> Option<(Option<Reg>, Option<(VReg, i64)>)> {
+    ) -> Option<(Option<Reg>, Option<(VReg, i64)>, bool)> {
         let d = def?;
         if self.uses.get(d.0 as usize) != Some(&1) {
             return None;
         }
-        let block = &self.func.blocks[self.block.0 as usize];
-        let plain_load = |inst: &Inst, p: VReg| {
-            matches!(&inst.op, Op::Load { ty, ptr, atomic: None, .. }
-                if *ptr == Val::Reg(p) && !matches!(ty, Ty::Int(128) | Ty::F80))
-        };
-        let next = block.insts.get(self.inst_index + 1)?;
-        let off = match &next.op {
+        let i0 = self.inst_index;
+        let next = self.func.blocks[self.block.0 as usize]
+            .insts
+            .get(i0 + 1)?
+            .clone();
+        let (off, k) = match &next.op {
             Op::PtrOff {
                 base: Val::Reg(b0),
                 offset,
             } if *b0 == d => {
                 let pd = next.def?;
-                if self.uses.get(pd.0 as usize) != Some(&1)
-                    || !plain_load(block.insts.get(self.inst_index + 2)?, pd)
-                {
+                if self.uses.get(pd.0 as usize) != Some(&1) {
                     return None;
                 }
-                // The load may read pieces after the first (up to 16
+                // The access may touch pieces after the first (up to 16
                 // bytes for the widest), each at a further displacement;
                 // all of them must fit a signed 32-bit field.
                 if i32::try_from(*offset).is_err()
@@ -1208,16 +1228,67 @@ impl Gen<'_> {
                 {
                     return None;
                 }
-                Some((pd, *offset))
+                (Some((pd, *offset)), 2)
             }
-            _ if plain_load(next, d) => None,
-            _ => return None,
+            _ => (None, 1),
         };
+        let p = off.map_or(d, |(pd, _)| pd);
+        let access = self.func.blocks[self.block.0 as usize]
+            .insts
+            .get(i0 + k)?
+            .clone();
+        let scratch = self.plain_access(&access, p, k as u32)?;
         let rb = match self.loc(&Ty::Ptr, base) {
             Some(Loc::R(rb)) if !super::regalloc::TEMP.contains(&rb) => Some(rb),
             _ => None,
         };
-        Some((rb, off))
+        Some((rb, off, scratch))
+    }
+
+    /// M32/M33: whether `inst` (`ahead` instructions after the current
+    /// one) is a plain load through `p` (`Some(false)`), a store through
+    /// `p` that [`Self::direct_store`] emits (`Some(scratch)`, `scratch`
+    /// saying whether its value needs a scratch register there), or
+    /// neither (`None`). A store is only taken while no live range is
+    /// split into holes (M10's hole splitting, which is disabled), so
+    /// nothing is reloaded into a register between the address and the
+    /// store.
+    fn plain_access(&mut self, inst: &Inst, p: VReg, ahead: u32) -> Option<bool> {
+        match &inst.op {
+            Op::Load {
+                ty,
+                ptr,
+                atomic: None,
+                ..
+            } if *ptr == Val::Reg(p) && !matches!(ty, Ty::Int(128) | Ty::F80) => Some(false),
+            Op::Store {
+                ty,
+                val,
+                ptr,
+                atomic: None,
+                ..
+            } if *ptr == Val::Reg(p) && *val != Val::Reg(p) => {
+                if !self.alloc.holes.is_empty() {
+                    return None;
+                }
+                let (bytes, _) = plain_int(ty)?;
+                if mem_bytes(ty).ok()? != bytes {
+                    return None;
+                }
+                // The value's location at the store's own position.
+                let here = self.pos;
+                self.pos = here + ahead;
+                let lv = self.loc(ty, val);
+                let loadable = self.loadable(val);
+                self.pos = here;
+                match lv {
+                    Some(Loc::R(_) | Loc::I(_)) => Some(false),
+                    _ if loadable => Some(true),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn adjacent_address_base(&self, def: Option<VReg>, base: &Val) -> Option<Reg> {

@@ -818,3 +818,12 @@ fn m31_cold_part_in_text_unlikely() {
 fn m32_addr() {
     check_units_with(&["m32_addr.c"], "gnu11", &[]);
 }
+
+/// M33: stores through an address used only by that store, with values in
+/// registers, small and 64-bit immediates, stack slots and the index
+/// itself, scaled indices of every width and RIP-relative bases, run as
+/// the oracle does at -O0 and -O1.
+#[test]
+fn m33_store() {
+    check_units_with(&["m33_store.c"], "gnu11", &[]);
+}

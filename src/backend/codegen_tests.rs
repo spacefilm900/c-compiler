@@ -1638,3 +1638,106 @@ entry:
         assert!(s.contains("15(%rdi,%r11,8)"), "{s}");
     }
 }
+
+/// M33: an address used only by the next store folds into it; a value that
+/// needs a scratch register takes the one the address leaves free, and the
+/// fold is refused when the address needs both %r10 and %r11.
+mod m33_store {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn o1(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn scale_16_index_folds_into_the_next_store() {
+        let s = o1("define void @f(ptr %p, i64 %i, i64 %v) {
+entry:
+  %q = getelementptr [16 x i8], ptr %p, i64 %i
+  %r = getelementptr i8, ptr %q, i64 8
+  store i64 %v, ptr %r
+  ret void
+}
+");
+        assert!(!s.contains("imul"), "{s}");
+        assert!(s.contains("leaq (%rsi,%rsi,1), %r11"), "{s}");
+        assert!(s.contains(", 8(%rdi,%r11,8)"), "{s}");
+    }
+
+    #[test]
+    fn wide_constant_goes_through_r11_when_the_base_is_in_r10() {
+        let s = o1("@g = global [8 x i64] zeroinitializer
+define void @f(i64 %i) {
+entry:
+  %q = getelementptr i64, ptr @g, i64 %i
+  store i64 81985529216486895, ptr %q
+  ret void
+}
+");
+        // The base is the symbol's address (local or from the GOT) in %r10.
+        assert!(
+            s.contains("g(%rip), %r10") || s.contains("g@GOTPCREL(%rip), %r10"),
+            "{s}"
+        );
+        assert!(s.contains("movabsq $81985529216486895, %r11"), "{s}");
+        assert!(s.contains("movq %r11, (%r10,%rdi,8)"), "{s}");
+    }
+
+    #[test]
+    fn no_fold_when_base_and_index_take_both_scratch_registers() {
+        // A sign-extended index goes to %r11 and the symbol base to %r10,
+        // so the 64-bit constant has no scratch register left.
+        let s = o1("@g = global [8 x i64] zeroinitializer
+define void @f(i32 %i) {
+entry:
+  %q = getelementptr i64, ptr @g, i32 %i
+  store i64 81985529216486895, ptr %q
+  ret void
+}
+");
+        assert!(!s.contains("(%r10,%r11,"), "{s}");
+        assert!(s.contains("movabsq $81985529216486895"), "{s}");
+    }
+
+    #[test]
+    fn small_constant_needs_no_scratch_with_both_in_use() {
+        let s = o1("@g = global [8 x i64] zeroinitializer
+define void @f(i32 %i) {
+entry:
+  %q = getelementptr i64, ptr @g, i32 %i
+  store i64 7, ptr %q
+  ret void
+}
+");
+        assert!(s.contains("movq $7, (%r10,%r11,8)"), "{s}");
+    }
+
+    #[test]
+    fn offsets_near_the_displacement_limit_do_not_fold() {
+        let s = o1("define void @f(ptr %p, i64 %i, i64 %v) {
+entry:
+  %q = getelementptr [16 x i8], ptr %p, i64 %i
+  %r = getelementptr i8, ptr %q, i64 2147483640
+  store i64 %v, ptr %r
+  ret void
+}
+");
+        // The scaled fold needs 16 bytes of headroom above the offset, so
+        // the address takes a lea (the offset may still fold into it).
+        assert!(!s.contains("2147483640(%rdi,%r11,8)"), "{s}");
+        assert!(s.contains("leaq (%rdi,%r11,8)"), "{s}");
+    }
+
+    #[test]
+    fn storing_the_address_itself_does_not_fold() {
+        let s = o1("define void @f(ptr %p, i64 %i) {
+entry:
+  %q = getelementptr [16 x i8], ptr %p, i64 %i
+  store ptr %q, ptr %q
+  ret void
+}
+");
+        assert!(s.contains("leaq (%rdi,%r11,8)"), "{s}");
+    }
+}
