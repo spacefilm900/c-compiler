@@ -2889,3 +2889,7 @@ have that section created with the code's `"ax"` flags first; `aa7cd93` turns sp
 for such a module. The `-O1` assembly of Lua (33 files), SQLite (2), QuickJS (8), awk (9),
 zlib (12) and DOOM (82) is byte-identical between `eb030ad` and `aa7cd93` (`.file` lines
 aside), so every measurement above holds for `aa7cd93`, the final compiler.
+
+### Gates
+
+All 16 gates pass on the build of `aa7cd93` (`backend-notes/m31/gates-final2/SUMMARY.txt`): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M30 (`4386947`), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, all agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).

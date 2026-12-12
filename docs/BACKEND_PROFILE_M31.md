@@ -108,6 +108,9 @@ packing the hot code tighter does not show in wall time. The larger M30 growth c
 unlikely arms that do return (moved out of line by the layout, each with a jump back and a
 longer branch), which this split leaves where M30 put them.
 
+All gates:
+All 16 gates pass on the build of `aa7cd93` (`backend-notes/m31/gates-final2/SUMMARY.txt`): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M30 (`4386947`), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, all agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).
+
 ## Not done, and next
 
 - The `.text` growth from M30 (+0.6% to +6.3%) is not won back: the cold code moves, it does
