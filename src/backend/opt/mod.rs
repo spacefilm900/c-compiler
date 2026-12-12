@@ -38,7 +38,6 @@
 //! that breaks the SSA rules is an ordinary error naming the pass, not a
 //! miscompile.
 
-pub mod addrmode;
 pub mod branch;
 pub mod constfold;
 pub mod dce;
@@ -270,15 +269,6 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             })
         {
             check(func, "symbol address hoisting")?;
-        }
-        // M32: a local symbol base with a register index gets its own
-        // value so the access folds `(base, index, scale)`.
-        if passes.licm
-            && phase::time_func("opt/addrmode", &fname, Column::Opt, || {
-                addrmode::split_symbol_bases(func, &local, &tls)
-            })
-        {
-            check(func, "address-mode preparation")?;
         }
     }
     Ok(())
