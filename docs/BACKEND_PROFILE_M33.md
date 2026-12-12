@@ -39,7 +39,11 @@ Soundness checks common to all three: displacements go through `Mem::sib`/`Mem::
 
 ## Result
 
-@@RESULT@@
+Against M32 (`f17c875`), on the build of `8969965` (the last `src/` commit). Instruction counts and code size are deterministic; the layout-randomised wall time, compile time and `own_big_bench` runs are in progress and will be added here and to [docs/BACKEND_PERF.md](BACKEND_PERF.md).
+
+- `.text` −0.08% (awk) to −5.10% (QuickJS), every program smaller: Lua −0.26%, SQLite −0.13%, DOOM −0.22%, zlib −0.12%.
+- Callgrind `Ir`: QuickJS −4.09%, Lua −0.88% in total (`tables.lua` −1.49%, `gc.lua` −0.75%, `closures.lua` −0.53%, `strings.lua` −0.51%, `benchmarks.lua` −0.44%, `format.lua` +0.08%), SQLite −0.16%, awk −0.01%, zlib and DOOM unchanged.
+- Gates: all 16 pass on `8969965`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M32 on 716 files.
 
 ## References
 
