@@ -1992,3 +1992,67 @@ b:
         }
     }
 }
+
+mod m34_regions {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn o1(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn no_copy_after_a_loop_between_definition_and_use() {
+        // Copying %q after the loop would keep %p live around the loop.
+        let s = o1("define i64 @f(ptr %p, ptr %a, i64 %n) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 40
+  %x = load i64, ptr %q
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %e = getelementptr i64, ptr %a, i64 %i
+  store i64 %i, ptr %e
+  %i2 = add i64 %i, 1
+  %c = icmp slt i64 %i2, %n
+  br i1 %c, label %loop, label %done
+done:
+  store i64 %x, ptr %q
+  ret i64 %x
+}
+");
+        assert!(s.contains("leaq 40("), "{s}");
+    }
+
+    #[test]
+    fn a_copy_inside_one_loop_iteration_folds() {
+        let s = o1("define i64 @f(ptr %a, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %next ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %next ]
+  %e = getelementptr [2 x i64], ptr %a, i64 %i
+  %t = getelementptr i8, ptr %e, i64 8
+  %x = load i64, ptr %t
+  %z = icmp eq i64 %x, 0
+  br i1 %z, label %next, label %odd
+odd:
+  %y = load i64, ptr %t
+  %b = load i64, ptr %e
+  %y2 = add i64 %y, %b
+  store i64 %y2, ptr %t
+  store i64 0, ptr %e
+  br label %next
+next:
+  %acc2 = add i64 %acc, %x
+  %i2 = add i64 %i, 1
+  %c = icmp slt i64 %i2, %n
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %acc2
+}
+");
+        assert!(!s.contains("leaq 8("), "{s}");
+    }
+}
