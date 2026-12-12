@@ -2903,7 +2903,7 @@ spilled, symbol or GOT base loaded into `%r10` and a narrow or split-scale index
 Method, candidates and references are in [docs/BACKEND_PROFILE_M32.md](BACKEND_PROFILE_M32.md);
 design in [docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M32 as built. `-O0` assembly is
 byte-identical to M31 (`311a7a5`, gate "O0 identity"). Compiler: the build of `e9f9fda`;
-the last commit that changes `src/` is `f6504d9`, which emits the same code (see Code identity). Base: the build of
+the last commit that changes `src/` is `9c4cb58`, which emits the same code for these programs (see Code identity). Base: the build of
 `311a7a5`. Clang 19.1.7, GNU Binutils 2.44, 8 CPUs, 12 December 2026 (Europe/London).
 
 ### Code size (bytes)
@@ -2999,12 +2999,16 @@ SQLite 2.854 s, DOOM 0.434 s at own `-O1`.
 
 ### Code identity
 
-`f6504d9`, the last commit that changes `src/`, only merges a nested `if` that `clippy`
-flagged (gate 16 failed on `67655c6` for that alone). The `-O1` assembly of Lua (33 files),
-SQLite (2), QuickJS (8), awk (9), zlib (12) and DOOM (82) is byte-identical between the builds of
-`e9f9fda` and `f6504d9` (`.file` lines aside), so every measurement above holds for
-`f6504d9`, the final compiler.
+Two commits change `src/` after the measured build. `f6504d9` only merges a nested `if` that
+`clippy` flagged (gate 16 failed on `67655c6` for that alone). `9c4cb58`, from review, declines
+the fold through a constant offset when the offset, or the offset plus 16 (the furthest piece a
+load reads), does not fit a signed 32-bit displacement. The `-O1` assembly of Lua (33 files),
+SQLite (2), QuickJS (8), awk (9), zlib (12) and DOOM (82) is byte-identical between the builds
+of `e9f9fda`, `f6504d9` and `9c4cb58` (`.file` lines aside), so every measurement above holds
+for `9c4cb58`, the final compiler. (A load of an odd-sized integer such as `i24` at an offset
+within a few bytes of 2^31 is still refused with "an address offset that does not fit in 32
+bits" by the M12 folding path; M31 does the same, so it is not a regression.)
 
 ### Gates
 
-All 16 gates are running on the build of `f6504d9` (`backend-notes/m32/gates-final2/SUMMARY.txt`); this section is updated with the result before the pull request is marked ready.
+All 16 gates are running on the build of `9c4cb58` (`backend-notes/m32/gates-final2/SUMMARY.txt`); this section is updated with the result before the pull request is marked ready.
