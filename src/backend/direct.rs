@@ -1137,12 +1137,10 @@ impl Gen<'_> {
         if times > 0 {
             self.index_times(li, bytes, times);
         }
-        if rb.is_none() {
-            if self.load(&Ty::Ptr, base, Reg::R10).is_err() {
-                // Not reached: the caller checked loadable(base).
-                self.folded_ptrs.remove(&d0);
-                return false;
-            }
+        // Not reached on error: the caller checked loadable(base).
+        if rb.is_none() && self.load(&Ty::Ptr, base, Reg::R10).is_err() {
+            self.folded_ptrs.remove(&d0);
+            return false;
         }
         true
     }
