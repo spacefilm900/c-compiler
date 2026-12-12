@@ -21,25 +21,36 @@ The largest cross-block cost was hidden in the "same block" bucket: an offset wh
 
 ## Implementation (kept)
 
-A BIR pass at `-O1` only, `src/backend/opt/addrsink.rs`, run last in `opt::run` when the register allocator is on. For a `PtrOff` `p = base + c` with a register base whose every use is the address of a plain (non-atomic) load or store (no phi, terminator or stored-value use), each later block that uses `p` gets its own copy `p' = base + c` just before its first use, and that block's uses read `p'`. The copy is then an ordinary same-block offset, which M12/M33 folding turns into `c(%base)` operands with no `lea`. The copy computes the same value: `base` is an SSA value whose definition dominates `p`, which dominates the use (LLVM LangRef, SSA form and `getelementptr`). A pointer is rewritten only when all of these hold, so afterwards `p` is live only in its own block:
+A BIR pass at `-O1` only, `src/backend/opt/addrsink.rs`, run last in `opt::run` when the register allocator is on. For a `PtrOff` `p = base + c` with a register base whose every use is the address of a plain (non-atomic) load or store (no phi, terminator or stored-value use), each later block that uses `p` gets its own copy `p' = base + c` just before its first use, and that block's uses read `p'`. The copy is then an ordinary same-block offset, which M12/M33 folding turns into `c(%base)` operands with no `lea`. The copy computes the same value: `base` is an SSA value whose definition dominates `p`, which dominates the use (LLVM LangRef, SSA form and `getelementptr`). A pointer is rewritten only when every one of its later use blocks qualifies (so afterwards `p` is live only in its own block), under two rules ("freq-live"):
 
-1. every later block that uses `p` reads the base itself, so the base is already live into that block and on every path to it, and the copy lengthens its range only inside the block;
-2. the blocks between `p`'s block and each such block form an acyclic region of at most 32 blocks (a backward walk from the use, stopping at the definition, crosses no retreating edge in reverse postorder), so no copy lands in a loop that `p` was outside;
-3. no loop header lies between the base's definition and its last use in reverse postorder.
+1. **Frequency.** Every later use block runs at most as often as `p`'s block by static block frequency (`regalloc::cost::block_freqs`, M30): no loop-invariant address is moved back into its loop, and a copy that does not fold runs no more often than the original `lea`.
+2. **No idle loop crossed** (`idle_loop_crossed`). After the copies, the base must not be live on entry to any loop that does not read it. The live-in blocks are found exactly, by walking predecessors back from every block that reads the base (a phi use counts in its incoming block, and each copy's block counts too) and stopping at the base's definition; each loop header among them must belong to a natural loop that reads the base. A walk of more than 4,096 blocks, or a loop of more than 256 blocks, counts as crossing (the copy is refused).
 
-Rule 3 came from measurement. Without it (variants S1 to S3 below) zlib's `longest_match` ran 4% more instructions: with the copies the base `s` had more (folded) uses, so linear scan kept it in a register for its whole range, across the hot loop where it is not used, and the loop's `&s->window` pointer lost its register (one more load per iteration).
+Rule 2 comes from measurement. A copy keeps the base live up to it, and with more (folded) uses linear scan prefers to keep the base in a register over its whole interval (Poletto and Sarkar), loops included. When a hot loop never reads the base, the loop's own values lose their registers: zlib's `longest_match` kept `s` in a register across its match loop, and `&s->window` was then reloaded from the stack every iteration (+3% to +7% instructions for the variants without the rule). A loop that reads the base needs it in a register anyway.
 
-The work is linear in the size of the function (one scan for uses, reverse postorder, and at most 32 blocks walked per use block); the `cargo test --lib` scaling guard still passes.
+The work is linear in the size of the function for each base (one backward walk, bounded), and memoised per base; the `cargo test --lib` scaling guard still passes.
 
 ## Candidates
 
-- **S1 (dropped): copies into any later block no more frequent than the definition** (static block frequency). QuickJS `Ir` −3.57%, SQLite −2.46%, awk −2.49%, Lua −0.59%, DOOM −0.19%, `.text` QuickJS −3.23%, SQLite −2.39%; but zlib +2.99% (`longest_match` +4.13%). Dropped for the zlib loss.
-- **S2 (dropped): acyclic region instead of frequency.** zlib still +3.33%.
-- **S3 (dropped): also require the use block to read the base.** zlib +3.12%, Lua only −0.17%.
-- **S4 (kept): S3 plus rule 3.** Results below.
-- **Instruction-selection liveness check (dropped):** fold a later use only when the base is live there by exact liveness. Sound, but almost never applies (see above); no change on the reproducer.
-- **Not done: Lua's multi-use `TValue` index** (3.2% of Lua). Folding it into each use keeps both base and index live instead of one address register, raising pressure in `luaV_execute`, the function rule 3 is meant to protect; it needs a pressure-aware decision inside the allocator.
+Callgrind `Ir` of the whole program code against M33 (`d9d39cd`); a dash means not measured for that variant. Variants S6 and later were selected by a temporary environment switch (measurement only, removed before the final commit).
+
+| Variant | Rules | zlib | QuickJS | Others |
+|---|---|---|---|---|
+| S1 | frequency, each block on its own | +2.99% | −3.57% | SQLite −2.46%, awk −2.49%, Lua −0.59%, DOOM −0.19% |
+| S2 | acyclic region (no loop between the address and the use, at most 32 blocks) | +3.33% | – | – |
+| S3 | S2 + the use block reads the base | +3.12% | – | Lua −0.17% |
+| S4 | S3 + no loop header in the base's reverse-postorder span | −0.00% | −0.45% | Lua −0.10% |
+| S5 | S3 + only loops in that span that do not read the base | −0.12% | −0.50% | – |
+| no-cycle | acyclic region only | – | −1.42% | – |
+| S1 all-or-nothing | frequency, every later block or none | +6.98% | −3.80% | – |
+| **freq-live (kept)** | frequency + no idle loop crossed (exact liveness) | **−0.20%** | **−1.14%** | see Result |
+
+- **Dropped: S1 and its all-or-nothing form.** The largest QuickJS gain (in `JS_CallInternal`, −6.96%, and `lre_exec_backtrack`), but zlib +3% to +7%; both look like linear-scan side effects (see rule 2).
+- **Dropped: S2 to S5 and no-cycle.** Each protects zlib but gives up most of QuickJS's gain; the acyclic-region rule alone removes most of it, and the exact-liveness form of the loop rule measured the same as the reverse-postorder span.
+- **Dropped: an instruction-selection liveness check** (fold a later use only when the base is live there by exact liveness). Sound, but almost never applies: in the later block the base is usually already dead (see above).
+- **Not done: Lua's multi-use `TValue` index** (3.2% of Lua). Folding it into each use keeps both base and index live instead of one address register, raising pressure in `luaV_execute`; it needs a pressure-aware decision inside the allocator.
 - **Not done: in-place pointer bumps across blocks** (zlib `inflate_fast`, `longest_match`, 0.28% of zlib): they feed loop phis, so they are not address-only values.
+- **Next (M35):** recovering S1's QuickJS gain cleanly needs the allocator to split a value's interval around a loop that does not use it, so a base with more uses no longer holds a register through such a loop.
 
 ## Result
 
