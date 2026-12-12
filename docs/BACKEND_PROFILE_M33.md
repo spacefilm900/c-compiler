@@ -43,7 +43,7 @@ Against M32 (`f17c875`), measured on the build of `8969965`; full tables in [doc
 
 - `.text` −5.10% to −0.08%, every program smaller; largest change QuickJS.
 - Callgrind `Ir` (program code): QuickJS −3.61%, SQLite −0.18%, `lua/tables` −1.47%, awk +0.00%, zlib +0.00%, DOOM +0.00%; the other Lua scripts `lua/benchmarks` −0.43%, `lua/closures` −0.39%, `lua/coroutines` +1.33%, `lua/format` −0.15%, `lua/gc` −0.47%, `lua/math` +0.29%, `lua/objects` −0.44%, `lua/strings` −0.26%.
-- Wall time, 7 random layouts per build, median of 9: geomean −0.26%; beyond the layout spread: none.
+- Wall time, 7 random layouts per build, median of 9: geomean −0.08%; beyond the layout spread: none.
 - Compile time: DOOM 2.686 s → 2.683 s (−0.1%), SQLite 4.983 s → 4.889 s (−1.9%).
 - `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.19× → 1.17× by medians.
 - Gates: all 16 pass on `8969965`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M32 on 716 files.

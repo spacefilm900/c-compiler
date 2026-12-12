@@ -3038,7 +3038,7 @@ changes `src/`. Base: the build of `f17c875`. Clang 19.1.7, GNU Binutils 2.44, 8
 
 Every program is smaller; the cold parts (`.text.unlikely`) change by at most 2 bytes.
 
-### Instructions and taken branches (callgrind, program code only)
+### Instructions and taken branches (callgrind, whole process)
 
 | Workload | `Ir` M32 | `Ir` M33 | Change | Taken M32 | Taken M33 | Change |
 |---|---:|---:|---:|---:|---:|---:|
@@ -3079,7 +3079,7 @@ Median of the seven layout medians; spread is (slowest − fastest layout) / med
 | zlib | 0.886 | 2.8% | 0.880 | 2.3% | −0.8% |
 | doom | 1.781 | 2.0% | 1.783 | 2.5% | +0.1% |
 
-Geomean −0.26%. No change is beyond both builds' layout spread: every change is within it, so wall time is neutral.
+Geomean −0.08%. No change is beyond both builds' layout spread: every change is within it, so wall time is neutral.
 
 ### Compile time
 
