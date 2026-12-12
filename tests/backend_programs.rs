@@ -808,3 +808,13 @@ fn m31_cold_part_in_text_unlikely() {
         String::from_utf8_lossy(&built.stderr)
     );
 }
+
+/// M32: element sizes that are not 1, 2, 4 or 8 (a lea split of the
+/// scale, or imul for 48), signed and unsigned narrow and 64-bit indices,
+/// negative ones, an address with several uses, 32-bit index arithmetic
+/// that wraps before widening, and offsets at the 32-bit displacement
+/// limits run as the oracle does at -O0 and -O1.
+#[test]
+fn m32_addr() {
+    check_units_with(&["m32_addr.c"], "gnu11", &[]);
+}

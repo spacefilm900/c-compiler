@@ -725,6 +725,16 @@ impl Gen<'_> {
         }
         let d = dest.reg();
         let lbase = self.loc(&Ty::Ptr, base);
+        // M32: a scale a*b with a in {2, 3, 5, 9} and b in {1, 2, 4, 8}
+        // (16 for a 16-byte element, 12, 24, 40, ...) multiplies the index
+        // by a with one lea and leaves b for the addressing mode, instead of
+        // a 3-cycle imul (Intel SDM vol. 2, LEA and IMUL). Both wrap modulo
+        // 2^64 and neither result is read for flags, so the address is the
+        // same.
+        let split = if pow2 { None } else { lea_scale_split(scale) };
+        if self.fold_into_next_load(def, base, li, bytes, scale, split) {
+            return Ok(true);
+        }
         if let (8, Loc::R(ri), true) = (bytes, li, pow2) {
             if !super::regalloc::TEMP.contains(&ri) {
                 if let Some(rb) = self.adjacent_address_base(def, base) {
@@ -753,6 +763,11 @@ impl Gen<'_> {
         // the base does not need its register.
         let (ix, sc) = match (bytes, li, pow2) {
             (8, Loc::R(ri), true) => (ri, scale),
+            (8, Loc::R(_), false) if split.is_some() => {
+                let (a, b) = split.expect("checked");
+                self.index_times(li, bytes, a);
+                (Reg::R11, b)
+            }
             (8, _, false) => {
                 self.ins(&format!("imulq ${scale}, {}, %r11", li.text(8)));
                 (Reg::R11, 1)
@@ -767,6 +782,9 @@ impl Gen<'_> {
                 self.ins(&text);
                 if pow2 {
                     (Reg::R11, scale)
+                } else if let Some((a, b)) = split {
+                    self.ins(&format!("leaq (%r11,%r11,{}), %r11", a - 1));
+                    (Reg::R11, b)
                 } else {
                     self.ins(&format!("imulq ${scale}, %r11, %r11"));
                     (Reg::R11, 1)
@@ -1056,6 +1074,152 @@ impl Gen<'_> {
     /// nothing runs in between, so the base is still in it even if it
     /// dies here. `%rax`/`%rcx`/`%rdx` are refused, since the general
     /// load and store patterns fill them before using the address.
+    /// M32: when the address is used only by the load right after it
+    /// (possibly through one constant offset, also used only by that load),
+    /// emit no address at all: the index goes where the addressing mode can
+    /// read it (its own register when it is a 64-bit value in a home other
+    /// than %rax/%rcx/%rdx and the scale is 1, 2, 4 or 8; otherwise %r11,
+    /// sign-extended and, for a scale a*b, multiplied by a with one lea),
+    /// the base likewise (its home, or %r10 loaded from its slot, its
+    /// symbol or the GOT), and the load reads (base,index,scale) plus the
+    /// offset. Nothing between here and that load writes %r10 or %r11: the
+    /// offset emits nothing and a load's own pattern only evicts
+    /// %rax/%rcx/%rdx before reading its address. The displacement is
+    /// checked to fit 32 bits by [`Mem::plus`] (the fold is refused if not).
+    fn fold_into_next_load(
+        &mut self,
+        def: Option<VReg>,
+        base: &Val,
+        li: Loc,
+        bytes: u32,
+        scale: i64,
+        split: Option<(i64, i64)>,
+    ) -> bool {
+        let Some((rb, off)) = self.adjacent_load_base(def, base) else {
+            return false;
+        };
+        let Some(d0) = def else {
+            return false;
+        };
+        let pow2 = matches!(scale, 1 | 2 | 4 | 8);
+        // (times, sib scale): times 0 = the index's own register.
+        let (times, sc) = match (bytes, li) {
+            (8, Loc::R(ri)) if pow2 && !super::regalloc::TEMP.contains(&ri) => (0, scale),
+            _ if pow2 => (1, scale),
+            _ => match split {
+                Some(ab) => ab,
+                None => return false,
+            },
+        };
+        let ix = match (times, li) {
+            (0, Loc::R(ri)) => ri.name(8),
+            _ => "%r11",
+        };
+        let bname = rb.map_or("%r10", |r| r.name(8));
+        let Ok(sc) = i32::try_from(sc) else {
+            return false;
+        };
+        let Some(mem) = Mem::sib(0, bname).and_then(|m| m.with_index(ix, sc)) else {
+            return false;
+        };
+        self.folded_ptrs.insert(d0, mem);
+        let ok = match off {
+            None => true,
+            Some((pd, c)) => self.fold_away_ptr(pd, &Val::Reg(d0), c, None),
+        };
+        if !ok {
+            self.folded_ptrs.remove(&d0);
+            if let Some((pd, _)) = off {
+                self.folded_ptrs.remove(&pd);
+            }
+            return false;
+        }
+        if times > 0 {
+            self.index_times(li, bytes, times);
+        }
+        // Not reached on error: the caller checked loadable(base).
+        if rb.is_none() && self.load(&Ty::Ptr, base, Reg::R10).is_err() {
+            self.folded_ptrs.remove(&d0);
+            return false;
+        }
+        true
+    }
+
+    /// M32: `%r11` = the index (sign-extended from `bytes`) times `a`
+    /// (1, 2, 3, 5 or 9; 1 is just the copy or extension).
+    fn index_times(&mut self, li: Loc, bytes: u32, a: i64) {
+        let k = a - 1;
+        match (bytes, li) {
+            (8, Loc::R(ri)) if a > 1 => {
+                let r = ri.name(8);
+                self.ins(&format!("leaq ({r},{r},{k}), %r11"));
+            }
+            _ => {
+                let text = match bytes {
+                    1 => format!("movsbq {}, %r11", li.text(1)),
+                    2 => format!("movswq {}, %r11", li.text(2)),
+                    4 => format!("movslq {}, %r11", li.text(4)),
+                    _ => format!("movq {}, %r11", li.text(8)),
+                };
+                self.ins(&text);
+                if a > 1 {
+                    self.ins(&format!("leaq (%r11,%r11,{k}), %r11"));
+                }
+            }
+        }
+    }
+
+    /// M32: the base register for [`Self::fold_into_next_load`] (`None`: load it
+    /// into %r10) and the constant offset between, if the address's only
+    /// use is the next instruction and that is a plain load, or a constant
+    /// offset whose only use is a plain load right after it.
+    #[allow(clippy::type_complexity)]
+    fn adjacent_load_base(
+        &self,
+        def: Option<VReg>,
+        base: &Val,
+    ) -> Option<(Option<Reg>, Option<(VReg, i64)>)> {
+        let d = def?;
+        if self.uses.get(d.0 as usize) != Some(&1) {
+            return None;
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        let plain_load = |inst: &Inst, p: VReg| {
+            matches!(&inst.op, Op::Load { ty, ptr, atomic: None, .. }
+                if *ptr == Val::Reg(p) && !matches!(ty, Ty::Int(128) | Ty::F80))
+        };
+        let next = block.insts.get(self.inst_index + 1)?;
+        let off = match &next.op {
+            Op::PtrOff {
+                base: Val::Reg(b0),
+                offset,
+            } if *b0 == d => {
+                let pd = next.def?;
+                if self.uses.get(pd.0 as usize) != Some(&1)
+                    || !plain_load(block.insts.get(self.inst_index + 2)?, pd)
+                {
+                    return None;
+                }
+                // The load may read pieces after the first (up to 16
+                // bytes for the widest), each at a further displacement;
+                // all of them must fit a signed 32-bit field.
+                if i32::try_from(*offset).is_err()
+                    || i32::try_from(offset.saturating_add(16)).is_err()
+                {
+                    return None;
+                }
+                Some((pd, *offset))
+            }
+            _ if plain_load(next, d) => None,
+            _ => return None,
+        };
+        let rb = match self.loc(&Ty::Ptr, base) {
+            Some(Loc::R(rb)) if !super::regalloc::TEMP.contains(&rb) => Some(rb),
+            _ => None,
+        };
+        Some((rb, off))
+    }
+
     fn adjacent_address_base(&self, def: Option<VReg>, base: &Val) -> Option<Reg> {
         let def = def?;
         if self.uses.get(def.0 as usize) != Some(&1) {
@@ -1081,6 +1245,53 @@ impl Gen<'_> {
                 ..
             } if is_def(ptr) && !is_def(val) => Some(rb),
             _ => None,
+        }
+    }
+}
+
+/// M32: `scale` as `a * b` with `a` in {2, 3, 5, 9} (an index times `a`
+/// is one `lea (i,i,a-1)`) and `b` in {1, 2, 4, 8} (an addressing-mode
+/// scale), largest `b` first; `None` if there is no such split or the
+/// scale is already 1, 2, 4 or 8.
+pub(super) fn lea_scale_split(scale: i64) -> Option<(i64, i64)> {
+    if matches!(scale, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    for b in [8, 4, 2, 1] {
+        for a in [2, 3, 5, 9] {
+            if a * b == scale {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod m32_tests {
+    use super::lea_scale_split;
+
+    #[test]
+    fn lea_scale_split_covers_products_of_lea_and_sib_scales() {
+        for s in [1, 2, 4, 8] {
+            assert_eq!(lea_scale_split(s), None, "{s} is already a SIB scale");
+        }
+        assert_eq!(lea_scale_split(16), Some((2, 8)));
+        assert_eq!(lea_scale_split(3), Some((3, 1)));
+        assert_eq!(lea_scale_split(5), Some((5, 1)));
+        assert_eq!(lea_scale_split(9), Some((9, 1)));
+        assert_eq!(lea_scale_split(12), Some((3, 4)));
+        assert_eq!(lea_scale_split(24), Some((3, 8)));
+        assert_eq!(lea_scale_split(40), Some((5, 8)));
+        assert_eq!(lea_scale_split(72), Some((9, 8)));
+        for s in [0, -1, -16, 7, 11, 32, 48, 64, 144, i64::MAX, i64::MIN] {
+            assert_eq!(lea_scale_split(s), None, "{s}");
+        }
+        for s in 1..=200i64 {
+            if let Some((a, b)) = lea_scale_split(s) {
+                assert_eq!(a * b, s);
+                assert!(matches!(a, 2 | 3 | 5 | 9) && matches!(b, 1 | 2 | 4 | 8));
+            }
         }
     }
 }
