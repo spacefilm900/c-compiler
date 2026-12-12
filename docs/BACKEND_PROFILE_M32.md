@@ -1,7 +1,5 @@
 # M32 profile: address-mode folding at own `-O1` (base M31, `311a7a5`)
 
-DRAFT: numbers marked "pending" come from the final measurement run (`backend-notes/m32/pipeline.sh`) and are filled in before the pull request is opened.
-
 ## Question
 
 Where does own `-O1` still compute an address in a separate instruction that an x86-64 memory operand (`disp(base, index, scale)`) could absorb, and which of those cases can be folded soundly and profitably? Address folding already existed (M12, M14, M18, M21, M28; `src/backend/addr.rs`): an address used only by loads and stores of its own block, with its base and index in stable registers, folds into them. M32 measures what is left.
@@ -37,14 +35,15 @@ Soundness: the displacement is added with `Mem::plus`, which refuses the fold un
 
 ## Result
 
-Against M31 (`311a7a5`), measured on the build of `e9f9fda` (`src/` as `67655c6`); full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M32 results":
+Against M31 (`311a7a5`), measured on the build of `e9f9fda` (same code as `f6504d9`); full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M32 results":
 
 - `.text` −0.08% (QuickJS) to −0.33% (zlib), every program smaller.
 - Callgrind `Ir` (program code) lower on every workload: zlib −4.10%, `lua/math` −2.08%, `lua/benchmarks` −0.95%, SQLite −0.57%, awk −0.45%, QuickJS −0.41%, DOOM −0.10%; taken branches unchanged to within 0.5%.
 - Wall time, 7 random layouts per build, median of 9: geomean −0.95%; zlib −8.0% (beyond its 3.5–4.1% layout spread); every other workload within its spread (`lua/strings` +1.7%, `lua/coroutines` +1.1%, `lua/benchmarks` −1.9%).
 - Compile time within noise (DOOM −2.5%, SQLite −2.3%).
-- `own_big_bench`: BB_SUMMARY.
-- Gates: GATES_SUMMARY.
+- `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.19× → 1.20× by medians; geomean +1.2% by medians (one outlier, `lua/format.lua` +30.3%) and −1.0% by the fastest samples, i.e. single-layout noise.
+- `f6504d9` (the last `src/` change, a `clippy` fix) emits byte-identical `-O1` assembly for the six programs (146 files), so the numbers hold for it.
+- Gates: running on `f6504d9`; recorded in [docs/BACKEND_PERF.md](BACKEND_PERF.md) when done.
 
 ## Not done, and next
 

@@ -2902,8 +2902,8 @@ right after it (directly or through one constant offset) is not computed at all,
 spilled, symbol or GOT base loaded into `%r10` and a narrow or split-scale index in `%r11`.
 Method, candidates and references are in [docs/BACKEND_PROFILE_M32.md](BACKEND_PROFILE_M32.md);
 design in [docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M32 as built. `-O0` assembly is
-byte-identical to M31 (`311a7a5`, gate "O0 identity"). Compiler: the build of `e9f9fda`,
-whose `src/` is that of `67655c6`, the last commit that changes `src/`. Base: the build of
+byte-identical to M31 (`311a7a5`, gate "O0 identity"). Compiler: the build of `e9f9fda`;
+the last commit that changes `src/` is `f6504d9`, which emits the same code (see Code identity). Base: the build of
 `311a7a5`. Clang 19.1.7, GNU Binutils 2.44, 8 CPUs, 12 December 2026 (Europe/London).
 
 ### Code size (bytes)
@@ -2974,8 +2974,37 @@ noise. M32 looks at most two instructions ahead per address, so it adds no analy
 
 ### `own_big_bench` (one layout, median and fastest of 5 interleaved runs)
 
-BB_PLACEHOLDER
+The build of `e9f9fda` against M31's, run one after the other in one session (M32 first):
+
+| Workload | M31 own `-O1` (s) | M32 own `-O1` (s) | Change (median) | Change (fastest of 5) | M32 vs llvm `-O2` |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.058 | 0.994 | −6.1% | −4.5% | 1.24× |
+| lua/closures.lua | 0.155 | 0.148 | −4.7% | −10.4% | 1.12× |
+| lua/coroutines.lua | 0.090 | 0.093 | +3.8% | +4.6% | 1.24× |
+| lua/format.lua | 0.098 | 0.127 | +30.3% | +4.2% | 1.41× |
+| lua/gc.lua | 0.241 | 0.236 | −2.1% | −3.9% | 1.08× |
+| lua/math.lua | 1.024 | 0.993 | −3.1% | −1.2% | 1.19× |
+| lua/objects.lua | 0.218 | 0.229 | +4.7% | +0.8% | 1.22× |
+| lua/strings.lua | 0.056 | 0.057 | +2.1% | +5.3% | 1.04× |
+| lua/tables.lua | 1.870 | 1.776 | −5.0% | −2.2% | 1.28× |
+| sqlite/own_big_bench_sqlite.sql | 0.322 | 0.312 | −3.1% | −3.7% | 1.34× |
+| doom/freedoom2/demo1 | 1.872 | 1.885 | +0.7% | +0.9% | 1.13× |
+
+Geomean of own `-O1` time M32/M31: +1.2% by medians, −1.0% by the fastest samples; own `-O1` /
+llvm `-O2` geomean 1.19× (M31) → 1.20× (M32) by medians. This is a single layout, and the
+median geomean is pulled up by one outlier, `lua/format.lua` +30.3% (+4.2% by its fastest
+sample; −1.7% in the layout-randomised run above). The layout-randomised run is the speed
+result; this table records the ratio to llvm `-O2`. Compile wall in the same run: Lua 0.343 s,
+SQLite 2.854 s, DOOM 0.434 s at own `-O1`.
+
+### Code identity
+
+`f6504d9`, the last commit that changes `src/`, only merges a nested `if` that `clippy`
+flagged (gate 16 failed on `67655c6` for that alone). The `-O1` assembly of Lua (33 files),
+SQLite (2), QuickJS (8), awk (9), zlib (12) and DOOM (82) is byte-identical between the builds of
+`e9f9fda` and `f6504d9` (`.file` lines aside), so every measurement above holds for
+`f6504d9`, the final compiler.
 
 ### Gates
 
-GATES_PLACEHOLDER
+All 16 gates are running on the build of `f6504d9` (`backend-notes/m32/gates-final2/SUMMARY.txt`); this section is updated with the result before the pull request is marked ready.
