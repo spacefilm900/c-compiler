@@ -21,8 +21,9 @@
 //! path from `p` to it, and the copy lengthens the base's range only
 //! inside that block; and (2) the blocks between the definition and that
 //! block form a small acyclic region ([`acyclic_region`]), so no copy
-//! lands in a loop that `p` was outside. Without rule (1), longer base
-//! ranges changed the allocator's choices around loops (measured: zlib
+//! lands in a loop that `p` was outside; and (3) no loop header lies
+//! between the base's definition and its last use in reverse postorder. Without rules (1) and (3), a base
+//! with more uses kept a register across a loop it is not used in (measured: zlib
 //! `longest_match` +4% instructions). The copy computes the same value as `p`: the
 //! base is an SSA value whose definition dominates `p`, which dominates
 //! the use (LLVM LangRef, "SSA" / `getelementptr` semantics).
@@ -167,6 +168,62 @@ pub fn run(func: &mut Function) -> bool {
     for (i, b) in reverse_postorder(func).iter().enumerate() {
         rpo[b.0 as usize] = i as u32;
     }
+    // Loop headers (the target of a retreating edge in reverse postorder)
+    // counted by position, and the span of each value from its
+    // definition to its last use in that order.
+    let nb = func.blocks.len();
+    let mut headers_before = vec![0u32; nb + 1];
+    {
+        let mut is_header = vec![false; nb];
+        for (b, ps) in preds.iter().enumerate() {
+            if rpo[b] != u32::MAX && ps.iter().any(|p| rpo[p.0 as usize] >= rpo[b]) {
+                is_header[rpo[b] as usize] = true;
+            }
+        }
+        for i in 0..nb {
+            headers_before[i + 1] = headers_before[i] + u32::from(is_header[i]);
+        }
+    }
+    let mut span: Vec<(u32, u32)> = vec![(0, 0); nv];
+    for (b, block) in func.blocks.iter().enumerate() {
+        let at = rpo[b];
+        if at == u32::MAX {
+            continue;
+        }
+        for inst in &block.insts {
+            if let Some(d) = inst.def {
+                if let Some(sp) = span.get_mut(d.0 as usize) {
+                    sp.0 = at;
+                }
+            }
+            if !matches!(inst.op, Op::Phi { .. }) {
+                for_each_op_use(&inst.op, &mut |x| {
+                    if let Val::Reg(r) = x {
+                        if let Some(sp) = span.get_mut(r.0 as usize) {
+                            sp.1 = sp.1.max(at);
+                        }
+                    }
+                });
+            }
+        }
+        for_each_term_use(&block.term, &mut |x| {
+            if let Val::Reg(r) = x {
+                if let Some(sp) = span.get_mut(r.0 as usize) {
+                    sp.1 = sp.1.max(at);
+                }
+            }
+        });
+    }
+    // A base whose span holds a loop header is left alone: its uses would
+    // grow, the allocator would then rather keep it in a register for its
+    // whole range, loop included, and values used in the loop would lose
+    // theirs (zlib `longest_match`).
+    let spans_loop = |v: VReg| {
+        let (lo, hi) = span.get(v.0 as usize).copied().unwrap_or((0, u32::MAX - 1));
+        let hi = (hi as usize).min(nb.saturating_sub(1));
+        let lo = lo as usize;
+        lo < hi && headers_before[hi + 1] > headers_before[lo + 1]
+    };
     // A pointer is rewritten only if every later block that uses it
     // qualifies, so that afterwards it is live only in its own block.
     let mut order: Vec<(VReg, usize)> = Vec::new();
@@ -175,6 +232,9 @@ pub fn run(func: &mut Function) -> bool {
     for r in keys {
         let (db, _, _) = cand[r];
         let (_, base, _) = cand[r];
+        if spans_loop(base) {
+            continue;
+        }
         if later[r]
             .iter()
             .all(|&b| block_reads(&func.blocks[b], base) && acyclic_region(&preds, &rpo, db, b))
