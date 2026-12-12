@@ -1774,4 +1774,22 @@ entry:
 ");
         assert!(!s.contains("(%rcx)"), "{s}");
     }
+
+    #[test]
+    fn an_offset_sharing_its_base_register_folds_into_its_uses() {
+        // %q takes the register %b dies in; both uses read 8(%reg) and no
+        // lea is emitted.
+        let s = o1("define i64 @f(ptr %p, i64 %i) {
+entry:
+  %b = getelementptr [16 x i8], ptr %p, i64 %i
+  store i64 1, ptr %b
+  %q = getelementptr i8, ptr %b, i64 8
+  %x = load i64, ptr %q
+  %y = add i64 %x, 1
+  store i64 %y, ptr %q
+  ret i64 %x
+}
+");
+        assert!(!s.contains("leaq 8("), "{s}");
+    }
 }

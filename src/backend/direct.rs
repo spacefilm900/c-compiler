@@ -193,6 +193,9 @@ impl Gen<'_> {
                 if def.is_some_and(|d| self.fold_away_ptr(d, base, *offset, None)) {
                     return Ok(true);
                 }
+                if def.is_some_and(|d| self.fold_in_place(d, base, *offset)) {
+                    return Ok(true);
+                }
                 self.direct_ptroff(def, base, *offset)
             }
             Op::PtrIndex {
