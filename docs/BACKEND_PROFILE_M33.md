@@ -39,10 +39,13 @@ Soundness checks common to all three: displacements go through `Mem::sib`/`Mem::
 
 ## Result
 
-Against M32 (`f17c875`), on the build of `8969965` (the last `src/` commit). Instruction counts and code size are deterministic; the layout-randomised wall time, compile time and `own_big_bench` runs are in progress and will be added here and to [docs/BACKEND_PERF.md](BACKEND_PERF.md).
+Against M32 (`f17c875`), measured on the build of `8969965`; full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M33 results":
 
-- `.text` −0.08% (awk) to −5.10% (QuickJS), every program smaller: Lua −0.26%, SQLite −0.13%, DOOM −0.22%, zlib −0.12%.
-- Callgrind `Ir`: QuickJS −4.09%, Lua −0.88% in total (`tables.lua` −1.49%, `gc.lua` −0.75%, `closures.lua` −0.53%, `strings.lua` −0.51%, `benchmarks.lua` −0.44%, `format.lua` +0.08%), SQLite −0.16%, awk −0.01%, zlib and DOOM unchanged.
+- `.text` −5.10% to −0.08%, every program smaller; largest change QuickJS.
+- Callgrind `Ir` (program code): QuickJS −3.61%, SQLite −0.18%, `lua/tables` −1.47%, awk +0.00%, zlib +0.00%, DOOM +0.00%; the other Lua scripts `lua/benchmarks` −0.43%, `lua/closures` −0.39%, `lua/coroutines` +1.33%, `lua/format` −0.15%, `lua/gc` −0.47%, `lua/math` +0.29%, `lua/objects` −0.44%, `lua/strings` −0.26%.
+- Wall time, 7 random layouts per build, median of 9: geomean −0.26%; beyond the layout spread: none.
+- Compile time: DOOM 2.686 s → 2.683 s (−0.1%), SQLite 4.983 s → 4.889 s (−1.9%).
+- `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.19× → 1.17× by medians.
 - Gates: all 16 pass on `8969965`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M32 on 716 files.
 
 ## References
