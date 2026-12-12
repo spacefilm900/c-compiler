@@ -834,3 +834,11 @@ fn m33_store() {
 fn m33_pairs() {
     check_units_with(&["m33_pairs.c"], "gnu11", &[]);
 }
+
+/// M34: constant-offset addresses used in later blocks (branch arms,
+/// after calls, loops, phi-selected and redefined bases, register
+/// pressure, large displacements), run as the oracle does at -O0 and -O1.
+#[test]
+fn m34_xblock() {
+    check_units_with(&["m34_xblock.c"], "gnu11", &[]);
+}

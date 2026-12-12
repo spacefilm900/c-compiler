@@ -38,6 +38,7 @@
 //! that breaks the SSA rules is an ordinary error naming the pass, not a
 //! miscompile.
 
+pub mod addrsink;
 pub mod branch;
 pub mod constfold;
 pub mod dce;
@@ -269,6 +270,12 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             })
         {
             check(func, "symbol address hoisting")?;
+        }
+        // M34: needs the register allocator's folding to pay off.
+        if passes.regalloc
+            && phase::time_func("opt/addrsink", &fname, Column::Opt, || addrsink::run(func))
+        {
+            check(func, "address copies")?;
         }
     }
     Ok(())
