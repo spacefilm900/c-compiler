@@ -13,14 +13,17 @@
 //! base in its register up to that point, and the copy then folds like
 //! any same-block address (no `lea` is emitted for it).
 //!
-//! Register pressure does not grow: where the base is newly live (on a
-//! path from `p` to a rewritten use) `p` was live before, and afterwards
-//! `p` is live only within its own block. A pointer is rewritten only
-//! when, for every later block that uses it, the blocks between its
-//! definition and that block form a small acyclic region (no loop lies
-//! between, [`acyclic_region`]); otherwise extending the base's live range
-//! around a loop could raise pressure there (measured: zlib
-//! `longest_match` +4% instructions without this rule). The copy computes the same value as `p`: the
+//! Register pressure: where the base is newly live (on a path from `p`
+//! to a rewritten use) `p` was live before, and afterwards `p` is live
+//! only within its own block. A pointer is rewritten only when, for every
+//! later block that uses it, (1) that block reads the base itself
+//! ([`block_reads`]), so the base is already live into it and on every
+//! path from `p` to it, and the copy lengthens the base's range only
+//! inside that block; and (2) the blocks between the definition and that
+//! block form a small acyclic region ([`acyclic_region`]), so no copy
+//! lands in a loop that `p` was outside. Without rule (1), longer base
+//! ranges changed the allocator's choices around loops (measured: zlib
+//! `longest_match` +4% instructions). The copy computes the same value as `p`: the
 //! base is an SSA value whose definition dominates `p`, which dominates
 //! the use (LLVM LangRef, "SSA" / `getelementptr` semantics).
 //! Runs at `-O1` only, after the other BIR passes.
@@ -29,7 +32,7 @@ use std::collections::HashMap;
 
 use super::super::bir::*;
 use super::super::verify::{
-    for_each_op_use, for_each_term_and_edge_use, predecessors, reverse_postorder,
+    for_each_op_use, for_each_term_and_edge_use, for_each_term_use, predecessors, reverse_postorder,
 };
 
 /// Whether `op` uses `v` only as the address of a plain (non-atomic) load
@@ -81,6 +84,21 @@ fn acyclic_region(preds: &[Vec<BlockId>], rpo: &[u32], def: usize, used: usize) 
         }
     }
     true
+}
+
+/// Whether an instruction of `block` other than a phi, or its terminator,
+/// reads `v`: then `v` is live into the block already, and a copy there
+/// lengthens its live range only inside the block.
+fn block_reads(block: &Block, v: VReg) -> bool {
+    let mut hit = false;
+    let mut look = |x: &Val| hit |= matches!(x, Val::Reg(r) if *r == v);
+    for inst in &block.insts {
+        if !matches!(inst.op, Op::Phi { .. }) {
+            for_each_op_use(&inst.op, &mut look);
+        }
+    }
+    for_each_term_use(&block.term, &mut look);
+    hit
 }
 
 /// Rewrite the function; returns whether anything changed.
@@ -156,9 +174,10 @@ pub fn run(func: &mut Function) -> bool {
     keys.sort();
     for r in keys {
         let (db, _, _) = cand[r];
+        let (_, base, _) = cand[r];
         if later[r]
             .iter()
-            .all(|&b| acyclic_region(&preds, &rpo, db, b))
+            .all(|&b| block_reads(&func.blocks[b], base) && acyclic_region(&preds, &rpo, db, b))
         {
             order.extend(later[r].iter().map(|&b| (*r, b)));
         }

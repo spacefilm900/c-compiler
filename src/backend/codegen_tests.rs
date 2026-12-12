@@ -1951,7 +1951,9 @@ entry:
 a:
   %y = load i16, ptr %q
   %w = zext i16 %y to i64
-  %z = add i64 %x, %w
+  %b0 = load i64, ptr %p
+  %z0 = add i64 %x, %w
+  %z = add i64 %z0, %b0
   ret i64 %z
 b:
   ret i64 %x
@@ -1971,7 +1973,9 @@ entry:
 a:
   call void @g()
   %y = load i64, ptr %q
-  %z = add i64 %x, %y
+  %b0 = load i64, ptr %p
+  %z0 = add i64 %x, %y
+  %z = add i64 %z0, %b0
   ret i64 %z
 b:
   ret i64 %x
