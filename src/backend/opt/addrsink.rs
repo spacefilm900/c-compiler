@@ -21,8 +21,9 @@
 //! path from `p` to it, and the copy lengthens the base's range only
 //! inside that block; and (2) the blocks between the definition and that
 //! block form a small acyclic region ([`acyclic_region`]), so no copy
-//! lands in a loop that `p` was outside; and (3) no loop header lies
-//! between the base's definition and its last use in reverse postorder. Without rules (1) and (3), a base
+//! lands in a loop that `p` was outside; and (3) every loop whose header
+//! lies between the base's definition and its last use in reverse
+//! postorder reads the base. Without rules (1) and (3), a base
 //! with more uses kept a register across a loop it is not used in (measured: zlib
 //! `longest_match` +4% instructions). The copy computes the same value as `p`: the
 //! base is an SSA value whose definition dominates `p`, which dominates
@@ -32,6 +33,7 @@
 use std::collections::HashMap;
 
 use super::super::bir::*;
+use super::super::regalloc::cost::natural_loops;
 use super::super::verify::{
     for_each_op_use, for_each_term_and_edge_use, for_each_term_use, predecessors, reverse_postorder,
 };
@@ -52,6 +54,10 @@ fn address_only(op: &Op, v: VReg) -> bool {
 /// Most blocks [`acyclic_region`] looks at for one use, so the pass stays
 /// linear in the size of the function.
 const REGION_LIMIT: usize = 32;
+
+/// Largest loop body searched for a read of a base; a larger loop counts
+/// as not reading it (the copy is refused).
+const LOOP_BODY_LIMIT: usize = 256;
 
 /// Whether the blocks on paths from `def` to `used` (found walking
 /// predecessors back from `used` and stopping at `def`, which dominates it)
@@ -214,15 +220,48 @@ pub fn run(func: &mut Function) -> bool {
             }
         });
     }
-    // A base whose span holds a loop header is left alone: its uses would
+    // A base is left alone when a loop between its definition and its
+    // last use (a header inside its span) does not read it: its uses would
     // grow, the allocator would then rather keep it in a register for its
-    // whole range, loop included, and values used in the loop would lose
-    // theirs (zlib `longest_match`).
-    let spans_loop = |v: VReg| {
+    // whole range, that loop included, and values used in the loop would
+    // lose theirs (zlib `longest_match`). A loop that reads the base needs
+    // it in a register anyway.
+    let mut header_at = vec![usize::MAX; nb];
+    for (b, &at) in rpo.iter().enumerate() {
+        if at != u32::MAX && headers_before[at as usize + 1] > headers_before[at as usize] {
+            header_at[at as usize] = b;
+        }
+    }
+    let loops: HashMap<usize, Vec<usize>> = natural_loops(func)
+        .into_iter()
+        .map(|l| (l.header, l.body))
+        .collect();
+    let mut memo: HashMap<VReg, bool> = HashMap::new();
+    let mut spans_loop = |v: VReg| {
+        if let Some(&known) = memo.get(&v) {
+            return known;
+        }
         let (lo, hi) = span.get(v.0 as usize).copied().unwrap_or((0, u32::MAX - 1));
         let hi = (hi as usize).min(nb.saturating_sub(1));
         let lo = lo as usize;
-        lo < hi && headers_before[hi + 1] > headers_before[lo + 1]
+        let mut refuse = false;
+        if lo < hi && headers_before[hi + 1] > headers_before[lo + 1] {
+            for &h in &header_at[lo + 1..=hi] {
+                if h == usize::MAX {
+                    continue;
+                }
+                let reads = loops.get(&h).is_some_and(|body| {
+                    body.len() <= LOOP_BODY_LIMIT
+                        && body.iter().any(|&b| block_reads(&func.blocks[b], v))
+                });
+                if !reads {
+                    refuse = true;
+                    break;
+                }
+            }
+        }
+        memo.insert(v, refuse);
+        refuse
     };
     // A pointer is rewritten only if every later block that uses it
     // qualifies, so that afterwards it is live only in its own block.
