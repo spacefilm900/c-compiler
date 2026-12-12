@@ -50,14 +50,27 @@ __attribute__((noinline)) static unsigned wrap_s(E12 *base, int i, int k) {
     return base[i - k].b[11];
 }
 
-/* Offsets near the 32-bit displacement limits, compared but not used. */
+/* Address arithmetic near the 32-bit displacement limits, done on the
+   integer value of the pointer so no out-of-bounds pointer is formed
+   (C11 6.5.6p8). */
 __attribute__((noinline)) static long disp(char *p, long scale) {
+    unsigned long u = (unsigned long)p;
     long r = 0;
-    r += (p + 2147483647L) - p;
-    r += (p - 2147483648L) - p;
-    r += (p + 2147483648L) - p;
+    r += (long)((u + 2147483647ul) - u);
+    r += (long)(u - (u - 2147483648ul));
+    r += (long)((u + 2147483648ul) - u);
     r += (p + 16 * scale) - p;
     return r;
+}
+
+/* Folded loads at large but valid displacements: a 16-byte element
+   indexed from a base, plus a constant offset into a 256 KiB object. */
+static unsigned char big[262144];
+__attribute__((noinline)) static unsigned far16(const E16 *base, long i) {
+    return ((const unsigned char *)(base + i))[200000];
+}
+__attribute__((noinline)) static unsigned far_neg(const unsigned char *end, long i) {
+    return end[i * 4 - 131072];
 }
 
 int main(void) {
@@ -80,6 +93,11 @@ int main(void) {
     h = mix(h, wrap((E16 *)a16 + 1, 0xffffffffu));
     h = mix(h, wrap_s(a12 + 30, 5, 9));
     h = mix(h, (unsigned long)disp((char *)a3, 3));
+    for (int i = 0; i < 262144; i++) big[i] = (unsigned char)(i * 31 + (i >> 9));
+    for (long i = 0; i < 64; i++) {
+        h = mix(h, far16((const E16 *)big, i * 3));
+        h = mix(h, far_neg(big + 262144, -i));
+    }
     printf("%lx\n", h);
     return (int)(h & 63);
 }

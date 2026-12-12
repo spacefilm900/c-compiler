@@ -1200,6 +1200,14 @@ impl Gen<'_> {
                 {
                     return None;
                 }
+                // The load may read pieces after the first (up to 16
+                // bytes for the widest), each at a further displacement;
+                // all of them must fit a signed 32-bit field.
+                if i32::try_from(*offset).is_err()
+                    || i32::try_from(offset.saturating_add(16)).is_err()
+                {
+                    return None;
+                }
                 Some((pd, *offset))
             }
             _ if plain_load(next, d) => None,

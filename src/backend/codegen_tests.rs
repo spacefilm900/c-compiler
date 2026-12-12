@@ -1612,3 +1612,29 @@ mod m31_split {
         assert!(s.contains("call die"), "{s}");
     }
 }
+
+/// M32: an address used only by the next load folds into it; a scale of 16
+/// takes a lea instead of imul.
+mod m32_addr {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn o1(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn scale_16_index_folds_into_the_next_load() {
+        let s = o1("define i8 @f(ptr %p, i64 %i) {
+entry:
+  %q = getelementptr [16 x i8], ptr %p, i64 %i
+  %r = getelementptr i8, ptr %q, i64 15
+  %v = load i8, ptr %r
+  ret i8 %v
+}
+");
+        assert!(!s.contains("imul"), "{s}");
+        assert!(s.contains("leaq (%rsi,%rsi,1), %r11"), "{s}");
+        assert!(s.contains("15(%rdi,%r11,8)"), "{s}");
+    }
+}
