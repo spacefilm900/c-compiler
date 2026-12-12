@@ -3,8 +3,10 @@
    in later ones: on both arms of a branch, after a call, inside and after
    a loop (loop-carried bases), through a pointer that a phi selects, with
    the base itself redefined on some paths, with many values live at once
-   (register pressure), and with displacements near the end of a large
-   struct (odd-sized 1/2/4/8-byte accesses). Header-free: printf only. */
+   (register pressure), with displacements near the end of a large
+   struct (odd-sized 1/2/4/8-byte accesses), and with a base that a loop
+   between the address and its later use reads (the copy is allowed) or
+   does not read (the copy is refused). Header-free: printf only. */
 int printf(const char *, ...);
 
 typedef struct { long v; unsigned char tt; short s; int i; } TV;
@@ -79,6 +81,22 @@ __attribute__((noinline)) static long pressure(TV *p, long a, long b, long c, lo
     return r + p->tt + a + b + c + d + e + f + g + m + n + o + q;
 }
 
+/* The loop reads p, so p is live across it anyway; &p->i is copied after it. */
+__attribute__((noinline)) static long inloop(TV *p, int n) {
+    long acc = p->i;
+    for (int k = 0; k < n; k++) acc += p->v + k;
+    p->i = (int)acc;
+    return acc + p->v + p->s;
+}
+
+/* The loop does not read p: the copy after it is refused. */
+__attribute__((noinline)) static long idleloop(TV *p, long *a, int n) {
+    long acc = p->i;
+    for (int k = 0; k < n; k++) a[k] = acc + k;
+    p->i = (int)(acc + n);
+    return acc + p->v;
+}
+
 static Big big;
 __attribute__((noinline)) static long bigoff(Big *p, int c) {
     long x = p->b;
@@ -107,6 +125,9 @@ int main(void) {
     for (int c = 0; c < 3; c++) mix((unsigned long)sel(&a[c], &a[c + 3], c));
     for (int c = 0; c < 2; c++) mix((unsigned long)redef(&a[c + 5], c));
     for (int k = 0; k < 2; k++) mix((unsigned long)pressure(&a[k + 2], 1, 2, 3, 4, 5, k));
+    static long buf[16];
+    for (int n = 0; n < 5; n++) mix((unsigned long)inloop(&a[n + 8], n));
+    for (int n = 0; n < 5; n++) mix((unsigned long)idleloop(&a[n + 9], buf, n) + (unsigned long)buf[n]);
     big.b = 200; big.h = -5; big.w = 77; big.q = 1234567;
     for (int c = 0; c < 3; c++) mix((unsigned long)bigoff(&big, c));
     printf("%lu\n", h);

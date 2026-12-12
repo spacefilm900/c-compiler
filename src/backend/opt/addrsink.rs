@@ -11,29 +11,32 @@
 //! `p' = base + c`, placed just before the block's first use, and makes
 //! that block's uses read `p'`. The copy reads `base`, so liveness keeps the
 //! base in its register up to that point, and the copy then folds like
-//! any same-block address (no `lea` is emitted for it).
+//! any same-block address (no `lea` is emitted for it). The copy computes
+//! the same value as `p`: the base is an SSA value whose definition
+//! dominates `p`, which dominates the use (LLVM LangRef, SSA form and
+//! `getelementptr`).
 //!
-//! Register pressure: where the base is newly live (on a path from `p`
-//! to a rewritten use) `p` was live before, and afterwards `p` is live
-//! only within its own block. A pointer is rewritten only when, for every
-//! later block that uses it, (1) that block reads the base itself
-//! ([`block_reads`]), so the base is already live into it and on every
-//! path from `p` to it, and the copy lengthens the base's range only
-//! inside that block; and (2) the blocks between the definition and that
-//! block form a small acyclic region ([`acyclic_region`]), so no copy
-//! lands in a loop that `p` was outside; and (3) every loop whose header
-//! lies between the base's definition and its last use in reverse
-//! postorder reads the base. Without rules (1) and (3), a base
-//! with more uses kept a register across a loop it is not used in (measured: zlib
-//! `longest_match` +4% instructions). The copy computes the same value as `p`: the
-//! base is an SSA value whose definition dominates `p`, which dominates
-//! the use (LLVM LangRef, "SSA" / `getelementptr` semantics).
-//! Runs at `-O1` only, after the other BIR passes.
+//! A pointer is rewritten only when all its later use blocks qualify, so
+//! that afterwards it is live only in its own block, and only when:
+//!
+//! 1. every later use block runs at most as often as the pointer's block
+//!    by static frequency ([`crate::backend::regalloc::cost::block_freqs`]):
+//!    no loop-invariant address is moved back into its loop, and a copy
+//!    that does not fold costs no more often than the original `lea`;
+//! 2. after the copies, the base is live on entry to no loop that does not
+//!    read it ([`idle_loop_crossed`]). A copy makes the base live up to it;
+//!    and with more (folded) uses, linear scan prefers to keep the base in
+//!    a register over its whole interval, including a loop that never
+//!    reads it, where the loop's own values then lose theirs. Without this
+//!    rule zlib's `longest_match` ran 3% to 7% more instructions.
+//!
+//! Runs at `-O1` only (when the register allocator is on), after the other
+//! BIR passes; see docs/BACKEND_PROFILE_M34.md for the measurements.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::super::bir::*;
-use super::super::regalloc::cost::natural_loops;
+use super::super::regalloc::cost::{block_freqs, loop_depths, natural_loops};
 use super::super::verify::{
     for_each_op_use, for_each_term_and_edge_use, for_each_term_use, predecessors, reverse_postorder,
 };
@@ -51,10 +54,6 @@ fn address_only(op: &Op, v: VReg) -> bool {
     }
 }
 
-/// Most blocks [`acyclic_region`] looks at for one use, so the pass stays
-/// linear in the size of the function.
-const REGION_LIMIT: usize = 32;
-
 /// Largest loop body searched for a read of a base; a larger loop counts
 /// as not reading it (the copy is refused).
 const LOOP_BODY_LIMIT: usize = 256;
@@ -63,43 +62,8 @@ const LOOP_BODY_LIMIT: usize = 256;
 /// counts as crossing a loop that does not read it.
 const LIVE_LIMIT: usize = 4096;
 
-/// Whether the blocks on paths from `def` to `used` (found walking
-/// predecessors back from `used` and stopping at `def`, which dominates it)
-/// form an acyclic region of at most [`REGION_LIMIT`] blocks: no edge walked
-/// is a retreating edge in reverse postorder, so no loop lies between the
-/// two. In such a region the copy's base is live exactly where the
-/// pointer was (every path from `def` to the use), and the use runs at most
-/// once per run of `def`, so no loop-invariant address moves into a loop.
-fn acyclic_region(preds: &[Vec<BlockId>], rpo: &[u32], def: usize, used: usize) -> bool {
-    let mut seen = vec![used];
-    let mut work = vec![used];
-    while let Some(b) = work.pop() {
-        if b == def {
-            continue;
-        }
-        if rpo[b] == u32::MAX {
-            return false;
-        }
-        for p in &preds[b] {
-            let p = p.0 as usize;
-            if rpo[p] == u32::MAX || rpo[p] >= rpo[b] {
-                return false;
-            }
-            if !seen.contains(&p) {
-                if seen.len() == REGION_LIMIT {
-                    return false;
-                }
-                seen.push(p);
-                work.push(p);
-            }
-        }
-    }
-    true
-}
-
 /// Whether an instruction of `block` other than a phi, or its terminator,
-/// reads `v`: then `v` is live into the block already, and a copy there
-/// lengthens its live range only inside the block.
+/// reads `v`.
 fn block_reads(block: &Block, v: VReg) -> bool {
     let mut hit = false;
     let mut look = |x: &Val| hit |= matches!(x, Val::Reg(r) if *r == v);
@@ -110,6 +74,53 @@ fn block_reads(block: &Block, v: VReg) -> bool {
     }
     for_each_term_use(&block.term, &mut look);
     hit
+}
+
+/// Whether `v`, defined in block `def` and read at the end of the blocks
+/// `ends` (its uses, a phi use counted in the incoming block, and the
+/// blocks that will hold copies), is live on entry to a loop header whose
+/// natural loop does not read it. The live-in blocks are found by walking
+/// predecessors back from `ends`, stopping at `def` (which dominates every
+/// use, so `v` is never live into it). A walk longer than [`LIVE_LIMIT`]
+/// blocks, or a loop larger than [`LOOP_BODY_LIMIT`], counts as crossing.
+fn idle_loop_crossed(
+    func: &Function,
+    preds: &[Vec<BlockId>],
+    headers: &[bool],
+    loops: &HashMap<usize, Vec<usize>>,
+    v: VReg,
+    def: usize,
+    ends: &[usize],
+) -> bool {
+    let mut live_in = vec![false; func.blocks.len()];
+    let mut work: Vec<usize> = Vec::new();
+    for &b in ends {
+        if b != def && !live_in[b] {
+            live_in[b] = true;
+            work.push(b);
+        }
+    }
+    let mut walked = 0usize;
+    while let Some(b) = work.pop() {
+        walked += 1;
+        if walked > LIVE_LIMIT {
+            return true;
+        }
+        for p in &preds[b] {
+            let p = p.0 as usize;
+            if p != def && !live_in[p] {
+                live_in[p] = true;
+                work.push(p);
+            }
+        }
+    }
+    live_in.iter().enumerate().any(|(h, &live)| {
+        live && headers[h]
+            && !loops.get(&h).is_some_and(|body| {
+                body.len() <= LOOP_BODY_LIMIT
+                    && body.iter().any(|&b| block_reads(&func.blocks[b], v))
+            })
+    })
 }
 
 /// Rewrite the function; returns whether anything changed.
@@ -174,93 +185,37 @@ pub fn run(func: &mut Function) -> bool {
         return false;
     }
     let preds = predecessors(func);
-    let mut rpo = vec![u32::MAX; func.blocks.len()];
+    let nb = func.blocks.len();
+    // Loop headers: targets of a retreating edge in reverse postorder.
+    let mut rpo = vec![u32::MAX; nb];
     for (i, b) in reverse_postorder(func).iter().enumerate() {
         rpo[b.0 as usize] = i as u32;
     }
-    // Loop headers (the target of a retreating edge in reverse postorder)
-    // counted by position, and the span of each value from its
-    // definition to its last use in that order.
-    let nb = func.blocks.len();
-    let mut headers_before = vec![0u32; nb + 1];
-    {
-        let mut is_header = vec![false; nb];
-        for (b, ps) in preds.iter().enumerate() {
-            if rpo[b] != u32::MAX && ps.iter().any(|p| rpo[p.0 as usize] >= rpo[b]) {
-                is_header[rpo[b] as usize] = true;
-            }
-        }
-        for i in 0..nb {
-            headers_before[i + 1] = headers_before[i] + u32::from(is_header[i]);
-        }
-    }
-    let mut span: Vec<(u32, u32)> = vec![(0, 0); nv];
-    for (b, block) in func.blocks.iter().enumerate() {
-        let at = rpo[b];
-        if at == u32::MAX {
-            continue;
-        }
-        for inst in &block.insts {
-            if let Some(d) = inst.def {
-                if let Some(sp) = span.get_mut(d.0 as usize) {
-                    sp.0 = at;
-                }
-            }
-            if !matches!(inst.op, Op::Phi { .. }) {
-                for_each_op_use(&inst.op, &mut |x| {
-                    if let Val::Reg(r) = x {
-                        if let Some(sp) = span.get_mut(r.0 as usize) {
-                            sp.1 = sp.1.max(at);
-                        }
-                    }
-                });
-            }
-        }
-        for_each_term_use(&block.term, &mut |x| {
-            if let Val::Reg(r) = x {
-                if let Some(sp) = span.get_mut(r.0 as usize) {
-                    sp.1 = sp.1.max(at);
-                }
-            }
-        });
-    }
-    // A base is left alone when a loop between its definition and its
-    // last use (a header inside its span) does not read it: its uses would
-    // grow, the allocator would then rather keep it in a register for its
-    // whole range, that loop included, and values used in the loop would
-    // lose theirs (zlib `longest_match`). A loop that reads the base needs
-    // it in a register anyway.
-    let mut header_at = vec![usize::MAX; nb];
-    for (b, &at) in rpo.iter().enumerate() {
-        if at != u32::MAX && headers_before[at as usize + 1] > headers_before[at as usize] {
-            header_at[at as usize] = b;
-        }
-    }
+    let headers: Vec<bool> = (0..nb)
+        .map(|h| rpo[h] != u32::MAX && preds[h].iter().any(|p| rpo[p.0 as usize] >= rpo[h]))
+        .collect();
     let loops: HashMap<usize, Vec<usize>> = natural_loops(func)
         .into_iter()
         .map(|l| (l.header, l.body))
         .collect();
-    // Blocks that read each base (non-phi uses and terminators; a phi use
-    // counts at the end of its incoming block), and each value's
-    // defining block.
-    let mut def_block: Vec<usize> = vec![0; nv];
+    let freq = block_freqs(func, &loop_depths(func));
+    // For each base: its defining block, and the blocks at whose end it is
+    // read (its uses, phi uses in the incoming block, and the use blocks
+    // of its pointers, where the copies will read it).
+    let bases: HashSet<VReg> = later.keys().map(|r| cand[r].1).collect();
+    let mut def_block: HashMap<VReg, usize> = HashMap::new();
+    let mut ends: HashMap<VReg, Vec<usize>> = HashMap::new();
     for (b, block) in func.blocks.iter().enumerate() {
         for inst in &block.insts {
             if let Some(d) = inst.def {
-                if let Some(slot) = def_block.get_mut(d.0 as usize) {
-                    *slot = b;
+                if bases.contains(&d) {
+                    def_block.insert(d, b);
                 }
             }
-        }
-    }
-    let bases: std::collections::HashSet<VReg> = later.keys().map(|r| cand[r].1).collect();
-    let mut live_ends: HashMap<VReg, Vec<usize>> = HashMap::new();
-    for (b, block) in func.blocks.iter().enumerate() {
-        for inst in &block.insts {
             let mut note = |x: &Val, at: usize| {
                 if let Val::Reg(r) = x {
                     if bases.contains(r) {
-                        live_ends.entry(*r).or_default().push(at);
+                        ends.entry(*r).or_default().push(at);
                     }
                 }
             };
@@ -275,130 +230,35 @@ pub fn run(func: &mut Function) -> bool {
         for_each_term_use(&block.term, &mut |x| {
             if let Val::Reg(r) = x {
                 if bases.contains(r) {
-                    live_ends.entry(*r).or_default().push(b);
+                    ends.entry(*r).or_default().push(b);
                 }
             }
         });
     }
-    let mode = std::env::var("HCC_ADDRSINK").unwrap_or_default();
-    if mode.starts_with("freq") {
-        // The copies read the base in each later use block.
-        for (r, blocks) in &later {
-            live_ends
-                .entry(cand[r].1)
-                .or_default()
-                .extend(blocks.iter().copied());
-        }
+    for (r, blocks) in &later {
+        ends.entry(cand[r].1)
+            .or_default()
+            .extend(blocks.iter().copied());
     }
-    let freq = super::super::regalloc::cost::block_freqs(
-        func,
-        &super::super::regalloc::cost::loop_depths(func),
-    );
-    let mut memo: HashMap<VReg, bool> = HashMap::new();
-    let mut crosses_idle_loop = |v: VReg| {
-        if let Some(&known) = memo.get(&v) {
-            return known;
-        }
-        // Blocks where v is live on entry: walk predecessors back from
-        // every block that reads it, stopping at its definition.
-        let d = def_block.get(v.0 as usize).copied().unwrap_or(0);
-        let mut live_in = vec![false; nb];
-        let mut work: Vec<usize> = Vec::new();
-        let mut count = 0usize;
-        let mut refuse = false;
-        for &b in live_ends.get(&v).map(|x| &x[..]).unwrap_or(&[]) {
-            if b != d && !live_in[b] {
-                live_in[b] = true;
-                work.push(b);
-            }
-        }
-        while let Some(b) = work.pop() {
-            count += 1;
-            if count > LIVE_LIMIT {
-                refuse = true;
-                break;
-            }
-            for p in &preds[b] {
-                let p = p.0 as usize;
-                if p != d && !live_in[p] {
-                    live_in[p] = true;
-                    work.push(p);
-                }
-            }
-        }
-        if !refuse {
-            for (h, &live) in live_in.iter().enumerate() {
-                if !live
-                    || rpo[h] == u32::MAX
-                    || !preds[h].iter().any(|p| rpo[p.0 as usize] >= rpo[h])
-                {
-                    continue;
-                }
-                let reads = loops.get(&h).is_some_and(|body| {
-                    body.len() <= LOOP_BODY_LIMIT
-                        && body.iter().any(|&b| block_reads(&func.blocks[b], v))
-                });
-                if !reads {
-                    refuse = true;
-                    break;
-                }
-            }
-        }
-        memo.insert(v, refuse);
-        refuse
-    };
-    let mut memo2: HashMap<VReg, bool> = HashMap::new();
-    let mut spans_loop = |v: VReg| {
-        if let Some(&known) = memo2.get(&v) {
-            return known;
-        }
-        let (lo, hi) = span.get(v.0 as usize).copied().unwrap_or((0, u32::MAX - 1));
-        let hi = (hi as usize).min(nb.saturating_sub(1));
-        let lo = lo as usize;
-        let mut refuse = false;
-        if lo < hi && headers_before[hi + 1] > headers_before[lo + 1] {
-            for &h in &header_at[lo + 1..=hi] {
-                if h == usize::MAX {
-                    continue;
-                }
-                let reads = loops.get(&h).is_some_and(|body| {
-                    body.len() <= LOOP_BODY_LIMIT
-                        && body.iter().any(|&b| block_reads(&func.blocks[b], v))
-                });
-                if !reads {
-                    refuse = true;
-                    break;
-                }
-            }
-        }
-        memo2.insert(v, refuse);
-        refuse
-    };
-    // A pointer is rewritten only if every later block that uses it
-    // qualifies, so that afterwards it is live only in its own block.
+    let mut crossed: HashMap<VReg, bool> = HashMap::new();
     let mut order: Vec<(VReg, usize)> = Vec::new();
     let mut keys: Vec<&VReg> = later.keys().collect();
     keys.sort();
     for r in keys {
-        let (db, _, _) = cand[r];
-        let (_, base, _) = cand[r];
-        let refuse = match mode.as_str() {
-            "span" | "span-norule1" => spans_loop(base),
-            "none" | "none-norule1" | "freq" => false,
-            _ => crosses_idle_loop(base),
+        let (db, base, _) = cand[r];
+        let colder = |b: &usize| {
+            freq.get(*b).copied().unwrap_or(u64::MAX) <= freq.get(db).copied().unwrap_or(0)
         };
-        if refuse {
+        if !later[r].iter().all(colder) {
             continue;
         }
-        let rule1 = !mode.ends_with("norule1");
-        if later[r].iter().all(|&b| {
-            if mode.starts_with("freq") {
-                freq.get(b).copied().unwrap_or(u64::MAX) <= freq.get(db).copied().unwrap_or(0)
-            } else {
-                (!rule1 || block_reads(&func.blocks[b], base))
-                    && acyclic_region(&preds, &rpo, db, b)
-            }
-        }) {
+        // A parameter has no defining instruction: it is defined on entry.
+        let d = def_block.get(&base).copied().unwrap_or(0);
+        let idle = *crossed.entry(base).or_insert_with(|| {
+            let e = ends.get(&base).map(|x| &x[..]).unwrap_or(&[]);
+            idle_loop_crossed(func, &preds, &headers, &loops, base, d, e)
+        });
+        if !idle {
             order.extend(later[r].iter().map(|&b| (*r, b)));
         }
     }

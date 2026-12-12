@@ -2101,3 +2101,42 @@ done:
         assert!(s.contains("leaq 8("), "{s}");
     }
 }
+
+mod m34_live {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    #[test]
+    fn a_base_read_inside_the_loop_between_still_gets_its_copy() {
+        // %p is live across the loop anyway (the loop reads it), so the
+        // copy after the loop costs no register there and folds.
+        let s = compile_with(
+            &format!(
+                "{HEAD}define i64 @f(ptr %p, i64 %n) {{
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %x = load i64, ptr %q
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %acc = phi i64 [ %x, %entry ], [ %acc2, %loop ]
+  %v = load i64, ptr %p
+  %acc2 = add i64 %acc, %v
+  %i2 = add i64 %i, 1
+  %k = icmp slt i64 %i2, %n
+  br i1 %k, label %loop, label %done
+done:
+  store i64 %acc2, ptr %q
+  %w = load i64, ptr %p
+  %z = add i64 %acc2, %w
+  ret i64 %z
+}}
+"
+            ),
+            Passes::ALL,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(!s.contains("leaq 8("), "{s}");
+        assert_eq!(s.matches("8(%rdi)").count(), 2, "{s}");
+    }
+}
