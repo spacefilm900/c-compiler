@@ -1186,7 +1186,7 @@ impl Gen<'_> {
     }
 
     /// The offset and type of element `index` of an aggregate type.
-    fn element(&self, agg_ty: &Ty, index: u32) -> Result<(u64, Ty), String> {
+    pub(super) fn element(&self, agg_ty: &Ty, index: u32) -> Result<(u64, Ty), String> {
         match agg_ty {
             Ty::Array(len, elem) => {
                 if u64::from(index) >= *len {
@@ -1461,6 +1461,13 @@ impl Gen<'_> {
                 }
                 move_width(&ty)?;
                 match self.agg_base(agg)? {
+                    // M33: at -O1 the element is read straight from its
+                    // frame slot instead of through a %rcx address.
+                    Some(base) if self.info.regalloc => {
+                        let at = super::addr::Mem::sib(base + offset as i64, "%rbp")
+                            .ok_or("an aggregate element beyond a 32-bit frame offset")?;
+                        self.load_from(&ty, &at)?;
+                    }
                     Some(base) => {
                         self.ins(&format!("leaq {}(%rbp), %rcx", base + offset as i64));
                         self.load_mem_any(&ty)?;

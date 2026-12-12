@@ -214,6 +214,9 @@ impl Gen<'_> {
                 atomic: None,
                 ..
             } => self.direct_load(def, ty, ptr),
+            Op::ExtractValue { agg_ty, agg, index } => {
+                self.direct_extract(def, agg_ty, agg, *index)
+            }
             Op::Store {
                 ty,
                 val,
@@ -839,6 +842,55 @@ impl Gen<'_> {
                 format!("({})", d.name(8))
             }
         };
+        match bytes {
+            8 => self.ins(&format!("movq {mem}, {}", d.name(8))),
+            4 => self.ins(&format!("movl {mem}, {}", d.name(4))),
+            2 => self.ins(&format!("movzwl {mem}, {}", d.name(4))),
+            _ => self.ins(&format!("movzbl {mem}, {}", d.name(4))),
+        }
+        if is_bool {
+            self.ins(&format!("andl $1, {}", d.name(4)));
+        }
+        self.finish(dest, bytes);
+        Ok(true)
+    }
+
+    /// M33: an integer element of an aggregate kept in a frame slot (a
+    /// call's two-register result, for one) is one load from that slot
+    /// into the element's location, instead of an address in %rcx and a
+    /// copy through %rax.
+    fn direct_extract(
+        &mut self,
+        def: Option<VReg>,
+        agg_ty: &Ty,
+        agg: &Val,
+        index: u32,
+    ) -> Result<bool, String> {
+        let Val::Reg(_) = agg else {
+            return Ok(false);
+        };
+        let (offset, ty) = self.element(agg_ty, index)?;
+        let Some((bytes, is_bool)) = plain_int(&ty) else {
+            return Ok(false);
+        };
+        if mem_bytes(&ty)? != bytes {
+            return Ok(false);
+        }
+        let Some(dest) = self.dest(def) else {
+            return Ok(false);
+        };
+        let Some(base) = self.agg_base(agg)? else {
+            return Ok(false);
+        };
+        let Some(at) = i64::try_from(offset)
+            .ok()
+            .and_then(|o| base.checked_add(o))
+            .and_then(|a| Mem::sib(a, "%rbp"))
+        else {
+            return Ok(false);
+        };
+        let mem = at.operand();
+        let d = dest.reg();
         match bytes {
             8 => self.ins(&format!("movq {mem}, {}", d.name(8))),
             4 => self.ins(&format!("movl {mem}, {}", d.name(4))),

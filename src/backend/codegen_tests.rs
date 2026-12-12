@@ -1740,4 +1740,37 @@ entry:
 ");
         assert!(s.contains("leaq (%rdi,%r11,8)"), "{s}");
     }
+
+    #[test]
+    fn a_two_register_call_result_goes_to_its_slot_without_rcx() {
+        let s = o1("declare { i64, i64 } @mk(i64)
+define i64 @f(i64 %a) {
+entry:
+  %r = call { i64, i64 } @mk(i64 %a)
+  %x = extractvalue { i64, i64 } %r, 0
+  %y = extractvalue { i64, i64 } %r, 1
+  %s = add i64 %x, %y
+  ret i64 %s
+}
+");
+        assert!(!s.contains("%rcx"), "{s}");
+        assert!(s.contains("movq %r11, "), "{s}");
+        assert!(s.contains("movq %r10, "), "{s}");
+    }
+
+    #[test]
+    fn narrow_and_float_elements_of_a_call_result_still_work() {
+        let s = o1("declare { i32, double } @mk(i64)
+define i32 @f(i64 %a) {
+entry:
+  %r = call { i32, double } @mk(i64 %a)
+  %x = extractvalue { i32, double } %r, 0
+  %d = extractvalue { i32, double } %r, 1
+  %c = fptosi double %d to i32
+  %s = add i32 %x, %c
+  ret i32 %s
+}
+");
+        assert!(!s.contains("(%rcx)"), "{s}");
+    }
 }

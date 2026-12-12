@@ -827,3 +827,10 @@ fn m32_addr() {
 fn m33_store() {
     check_units_with(&["m33_store.c"], "gnu11", &[]);
 }
+
+/// M33: small structs returned in two registers, each field stored
+/// straight to its frame slot and read back from it at -O1.
+#[test]
+fn m33_pairs() {
+    check_units_with(&["m33_pairs.c"], "gnu11", &[]);
+}
