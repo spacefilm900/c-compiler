@@ -15,11 +15,12 @@
 //!
 //! Register pressure does not grow: where the base is newly live (on a
 //! path from `p` to a rewritten use) `p` was live before, and afterwards
-//! `p` is live only within its own block. A copy is only placed in a
-//! block whose static frequency ([`crate::backend::regalloc::cost::block_freqs`])
-//! is at most that of `p`'s block, so a copy that does not fold costs no
-//! more often than the original `lea` ran (no loop-invariant address is
-//! moved back into a loop). The copy computes the same value as `p`: the
+//! `p` is live only within its own block. A pointer is rewritten only
+//! when, for every later block that uses it, the blocks between its
+//! definition and that block form a small acyclic region (no loop lies
+//! between, [`acyclic_region`]); otherwise extending the base's live range
+//! around a loop could raise pressure there (measured: zlib
+//! `longest_match` +4% instructions without this rule). The copy computes the same value as `p`: the
 //! base is an SSA value whose definition dominates `p`, which dominates
 //! the use (LLVM LangRef, "SSA" / `getelementptr` semantics).
 //! Runs at `-O1` only, after the other BIR passes.
@@ -27,8 +28,9 @@
 use std::collections::HashMap;
 
 use super::super::bir::*;
-use super::super::regalloc::cost::{block_freqs, loop_depths};
-use super::super::verify::{for_each_op_use, for_each_term_and_edge_use};
+use super::super::verify::{
+    for_each_op_use, for_each_term_and_edge_use, predecessors, reverse_postorder,
+};
 
 /// Whether `op` uses `v` only as the address of a plain (non-atomic) load
 /// or store, and not as the stored value.
@@ -41,6 +43,44 @@ fn address_only(op: &Op, v: VReg) -> bool {
         } => is_v(ptr) && !is_v(val) && atomic.is_none(),
         _ => false,
     }
+}
+
+/// Most blocks [`acyclic_region`] looks at for one use, so the pass stays
+/// linear in the size of the function.
+const REGION_LIMIT: usize = 32;
+
+/// Whether the blocks on paths from `def` to `used` (found walking
+/// predecessors back from `used` and stopping at `def`, which dominates it)
+/// form an acyclic region of at most [`REGION_LIMIT`] blocks: no edge walked
+/// is a retreating edge in reverse postorder, so no loop lies between the
+/// two. In such a region the copy's base is live exactly where the
+/// pointer was (every path from `def` to the use), and the use runs at most
+/// once per run of `def`, so no loop-invariant address moves into a loop.
+fn acyclic_region(preds: &[Vec<BlockId>], rpo: &[u32], def: usize, used: usize) -> bool {
+    let mut seen = vec![used];
+    let mut work = vec![used];
+    while let Some(b) = work.pop() {
+        if b == def {
+            continue;
+        }
+        if rpo[b] == u32::MAX {
+            return false;
+        }
+        for p in &preds[b] {
+            let p = p.0 as usize;
+            if rpo[p] == u32::MAX || rpo[p] >= rpo[b] {
+                return false;
+            }
+            if !seen.contains(&p) {
+                if seen.len() == REGION_LIMIT {
+                    return false;
+                }
+                seen.push(p);
+                work.push(p);
+            }
+        }
+    }
+    true
 }
 
 /// Rewrite the function; returns whether anything changed.
@@ -104,17 +144,23 @@ pub fn run(func: &mut Function) -> bool {
     if later.is_empty() {
         return false;
     }
-    let freq = block_freqs(func, &loop_depths(func));
-    // (block, pointer) -> copy, inserted before the first use in block.
+    let preds = predecessors(func);
+    let mut rpo = vec![u32::MAX; func.blocks.len()];
+    for (i, b) in reverse_postorder(func).iter().enumerate() {
+        rpo[b.0 as usize] = i as u32;
+    }
+    // A pointer is rewritten only if every later block that uses it
+    // qualifies, so that afterwards it is live only in its own block.
     let mut order: Vec<(VReg, usize)> = Vec::new();
     let mut keys: Vec<&VReg> = later.keys().collect();
     keys.sort();
     for r in keys {
         let (db, _, _) = cand[r];
-        for &b in &later[r] {
-            if freq.get(b).copied().unwrap_or(u64::MAX) <= freq.get(db).copied().unwrap_or(0) {
-                order.push((*r, b));
-            }
+        if later[r]
+            .iter()
+            .all(|&b| acyclic_region(&preds, &rpo, db, b))
+        {
+            order.extend(later[r].iter().map(|&b| (*r, b)));
         }
     }
     if order.is_empty() {
