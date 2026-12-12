@@ -43,7 +43,7 @@ Against M31 (`311a7a5`), measured on the build of `e9f9fda` (same code as `9c4cb
 - Compile time within noise (DOOM −2.5%, SQLite −2.3%).
 - `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.19× → 1.20× by medians; geomean +1.2% by medians (one outlier, `lua/format.lua` +30.3%) and −1.0% by the fastest samples, i.e. single-layout noise.
 - `f6504d9` (a `clippy` fix) and `9c4cb58` (review: no fold through an offset whose load pieces could leave the 32-bit displacement) emit byte-identical `-O1` assembly for the six programs (146 files), so the numbers hold for `9c4cb58`, the last `src/` change.
-- Gates: running on `9c4cb58`; recorded in [docs/BACKEND_PERF.md](BACKEND_PERF.md) when done.
+- Gates: all 16 pass on `9c4cb58` (details in [docs/BACKEND_PERF.md](BACKEND_PERF.md)); Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M31 on 714 files.
 
 ## Not done, and next
 

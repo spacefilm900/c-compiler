@@ -3011,4 +3011,4 @@ bits" by the M12 folding path; M31 does the same, so it is not a regression.)
 
 ### Gates
 
-All 16 gates are running on the build of `9c4cb58` (`backend-notes/m32/gates-final2/SUMMARY.txt`); this section is updated with the result before the pull request is marked ready.
+All 16 gates pass on the build of `9c4cb58` (`backend-notes/m32/gates-final3/SUMMARY.txt`): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M31 (`311a7a5`: 714 files identical, 0 differ, 43 rejected by both), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, all agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons). An earlier run on `67655c6` failed only the CI-form gate (a `clippy` collapsible `if`, fixed in `f6504d9`); the gates were re-run in full after that and after the review fix `9c4cb58`.
