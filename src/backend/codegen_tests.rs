@@ -2060,3 +2060,44 @@ done:
         assert!(!s.contains("leaq 8("), "{s}");
     }
 }
+
+mod m34_spans {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    #[test]
+    fn a_base_also_used_after_a_later_loop_is_left_alone() {
+        let s = compile_with(
+            &format!(
+                "{HEAD}define i64 @f(ptr %p, ptr %a, i64 %n, i1 %c) {{
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %x = load i64, ptr %q
+  br i1 %c, label %t, label %head
+t:
+  %b = load i64, ptr %p
+  %y = load i64, ptr %q
+  %s = add i64 %b, %y
+  store i64 %s, ptr %a
+  br label %head
+head:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %head ], [ %i2, %loop ]
+  %e = getelementptr i64, ptr %a, i64 %i
+  store i64 %x, ptr %e
+  %i2 = add i64 %i, 1
+  %k = icmp slt i64 %i2, %n
+  br i1 %k, label %loop, label %done
+done:
+  %z = load i64, ptr %p
+  ret i64 %z
+}}
+"
+            ),
+            Passes::ALL,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.contains("leaq 8("), "{s}");
+    }
+}
