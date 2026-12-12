@@ -39,6 +39,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
     }
     let used: HashSet<String> = module.used.iter().cloned().collect();
     let sections = section_flags(module, &used)?;
+    let split = split_candidates(module, &used);
     let info = ModuleInfo {
         local,
         types: module.types.clone(),
@@ -53,6 +54,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
             .filter(|f| f.attrs.iter().any(|a| a == "noreturn"))
             .map(|f| f.name.clone())
             .collect(),
+        split,
     };
     let mut out = String::new();
     if let Some(name) = &module.source_filename {
@@ -135,6 +137,45 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
     }
     let _ = writeln!(out, "\n\t.section\t.note.GNU-stack,\"\",@progbits");
     Ok(out)
+}
+
+/// M31: the functions whose cold blocks may move to `.text.unlikely`:
+/// those in the plain `.text` section (not in a named section, and not in
+/// `llvm.used`, which gets a retained section of its own), and none in a
+/// module that puts a global in `.text.unlikely`. Each maps to
+/// the local symbol `NAME.cold` that labels its cold part for profilers
+/// and debuggers, or to `None` when that name is taken in the module or
+/// would need quoting (the cold part is then unnamed).
+fn split_candidates(module: &Module, used: &HashSet<String>) -> HashMap<String, Option<String>> {
+    // A global placed in `.text.unlikely` itself would give that section
+    // other flags than the code's `"ax"` (the assembler keeps the first
+    // flags it sees), so such a module is not split at all.
+    if module
+        .globals
+        .iter()
+        .any(|g| g.section.as_deref() == Some(".text.unlikely"))
+    {
+        return HashMap::new();
+    }
+    let names: HashSet<&str> = module
+        .funcs
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(module.globals.iter().map(|g| g.name.as_str()))
+        .chain(module.aliases.iter().map(|a| a.name.as_str()))
+        .collect();
+    module
+        .funcs
+        .iter()
+        .filter(|f| !f.is_declaration() && f.section.is_none() && !used.contains(&f.name))
+        .map(|f| {
+            let cold = format!("{}.cold", f.name);
+            let sym = (!names.contains(cold.as_str()))
+                .then(|| symbol(&cold).ok().filter(|s| *s == cold))
+                .flatten();
+            (f.name.clone(), sym)
+        })
+        .collect()
 }
 
 /// An `available_externally` function that must be inlined

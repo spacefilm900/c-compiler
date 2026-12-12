@@ -726,3 +726,85 @@ fn m30_cold_blocks_after_the_return() {
     let o1 = listing(&["-O1"], "o1.s");
     assert!(first_die_after_ret(&o1), "{o1}");
 }
+
+/// M31: with the cold part of functions in `.text.unlikely`, the cold
+/// paths (reached in child processes), a jump table and a computed `goto`
+/// with targets in both parts run as the oracle does.
+#[test]
+fn m31_split() {
+    check_units_with(&["m31_split.c"], "gnu11", &[]);
+}
+
+/// M31: at `-O1` `checked_sum`'s calls of the `noreturn` `fail` (or,
+/// inlined, `_exit`) are in
+/// its cold part, in `.text.unlikely` under the local symbol
+/// `checked_sum.cold`, with no jump after them; `-O0` has no cold part.
+#[test]
+fn m31_cold_part_in_text_unlikely() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m31_split.c");
+    let dir = Scratch::new("m31_cold");
+    let listing = |level: &str| -> String {
+        let out = dir.join(&format!("{level}.s"));
+        let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .args(["-std=gnu11", "--backend=own", "-S", level])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .expect("run hcc");
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        std::fs::read_to_string(&out).unwrap()
+    };
+    let o0 = listing("-O0");
+    assert!(!o0.contains(".text.unlikely"), "{o0}");
+    let o1 = listing("-O1");
+    let start = o1.find("\nchecked_sum:\n").expect("checked_sum");
+    let end = start
+        + o1[start..]
+            .find("\t.size\tchecked_sum, .-checked_sum")
+            .expect(".size");
+    let f = &o1[start..end];
+    let push = f
+        .find("\t.pushsection\t.text.unlikely,\"ax\",@progbits\n\t.type\tchecked_sum.cold, @function\nchecked_sum.cold:\n")
+        .expect("a cold part");
+    let pop = f
+        .find("\t.size\tchecked_sum.cold, .-checked_sum.cold\n\t.popsection\n")
+        .expect("popsection");
+    assert!(push < pop, "{f}");
+    let hot = &f[..push];
+    let cold = &f[push..pop];
+    // `fail` may be inlined, leaving its call of `_exit`.
+    let is_fail = |l: &str| l.starts_with("\tcall fail") || l.starts_with("\tcall _exit");
+    assert!(hot.contains("\tret\n") && !hot.lines().any(is_fail), "{f}");
+    assert!(cold.lines().any(is_fail), "{f}");
+    for (i, line) in cold.lines().enumerate() {
+        if is_fail(line) {
+            let next = cold.lines().nth(i + 1).unwrap_or("");
+            assert!(
+                !next.starts_with("\tjmp"),
+                "a jump after a noreturn call: {f}"
+            );
+        }
+    }
+    // The program's own objects assemble with the cold part.
+    let obj = dir.join("o1.o");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O1", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+}

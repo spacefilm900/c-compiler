@@ -239,6 +239,10 @@ pub struct ModuleInfo {
     pub layout: bool,
     /// Functions declared or defined `noreturn` in this module.
     pub noreturn: HashSet<String>,
+    /// M31: functions whose cold blocks may go to `.text.unlikely`
+    /// (defined in the plain `.text` section), with the local symbol that
+    /// names their cold part, when one can be made without a clash.
+    pub split: HashMap<String, Option<String>>,
 }
 
 /// Assembly-safe spelling of a symbol, or an error. A name with other
@@ -443,14 +447,28 @@ fn function_body_with(
     // a later block than a use of it, and emitting the use first would
     // miss the fold and also skip the lea.
     gen.prefold_ptrs();
-    let order: Vec<BlockId> =
-        if info.layout && info.regalloc && super::blockorder::selected(&func.name) {
-            phase::time("codegen/block-order", || {
-                super::blockorder::order(func, &info.noreturn, super::blockorder::Knobs::from_env())
-            })
-        } else {
-            (0..func.blocks.len() as u32).map(BlockId).collect()
-        };
+    let super::blockorder::Layout { order, cold_from } = if info.layout
+        && info.regalloc
+        && super::blockorder::selected(&func.name)
+    {
+        phase::time("codegen/block-order", || {
+            super::blockorder::layout(func, &info.noreturn, super::blockorder::Knobs::from_env())
+        })
+    } else {
+        let nb = func.blocks.len();
+        super::blockorder::Layout {
+            order: (0..nb as u32).map(BlockId).collect(),
+            cold_from: nb,
+        }
+    };
+    // M31: the cold part goes to `.text.unlikely` (the GNU linker gathers
+    // those input sections apart from the hot code); a function in a
+    // section of its own keeps it, at its end as in M30.
+    let cold_part = info.split.get(&func.name);
+    let cold_from = match cold_part {
+        Some(_) if cold_from > 0 && cold_from < order.len() => cold_from,
+        _ => order.len(),
+    };
     // M30: blocks may be emitted out of block order, and `call_i` counts
     // ABI calls in block order ([`super::regalloc::Alloc::calls`], one
     // run of positions per block), so each block starts at its own first.
@@ -470,9 +488,17 @@ fn function_body_with(
     for (k, &bid) in order.iter().enumerate() {
         let b = bid.0 as usize;
         let block = &func.blocks[b];
+        if k == cold_from {
+            gen.line("\t.pushsection\t.text.unlikely,\"ax\",@progbits");
+            if let Some(Some(sym)) = cold_part {
+                gen.line(&format!("\t.type\t{sym}, @function"));
+                gen.line(&format!("{sym}:"));
+            }
+        }
         gen.line(&format!("{}{b}:", gen.prefix));
         gen.block = bid;
-        gen.next_block = order.get(k + 1).copied();
+        // The last hot block cannot fall through into the cold part.
+        gen.next_block = order.get(k + 1).copied().filter(|_| k + 1 != cold_from);
         if let Some(start) = &call_start {
             gen.call_i = start[b];
         }
@@ -577,6 +603,12 @@ fn function_body_with(
         gen.region_reloads(b)?;
         gen.term(BlockId(b as u32), &block.term)?;
     }
+    if cold_from < order.len() {
+        if let Some(Some(sym)) = cold_part {
+            gen.line(&format!("\t.size\t{sym}, .-{sym}"));
+        }
+        gen.line("\t.popsection");
+    }
     if gen.def_saves_done != gen.alloc.def_saves.len() {
         return Err("internal error: a call-save store at a definition was not placed".into());
     }
@@ -600,6 +632,17 @@ fn function_body_with(
 }
 
 impl Gen<'_> {
+    /// Whether block `here` ends in a call of a `noreturn` function (only
+    /// asked with the M30 layout on, so `-O0` is unchanged).
+    fn after_noreturn_call(&self, here: BlockId) -> bool {
+        self.info.layout
+            && self.info.regalloc
+            && self.func.blocks[here.0 as usize]
+                .insts
+                .last()
+                .is_some_and(|i| super::blockorder::calls_noreturn(&i.op, &self.info.noreturn))
+    }
+
     pub(super) fn line(&mut self, text: &str) {
         self.out.push_str(text);
         self.out.push('\n');
@@ -1642,6 +1685,12 @@ impl Gen<'_> {
     }
 
     fn term(&mut self, here: BlockId, term: &Term) -> Result<(), String> {
+        // M31: nothing runs after a call of a `noreturn` function, so the
+        // jump (and the phi copies) that follow it in the IR are left out
+        // at `-O1`.
+        if matches!(term, Term::Br(_)) && self.after_noreturn_call(here) {
+            return Ok(());
+        }
         // A fused icmp's operands may still live in TEMP homes at the
         // icmp (the previous position). `edges` copies phi incomings
         // through `%rax` before the branch, which would clobber those

@@ -2771,3 +2771,125 @@ amalgamation +6.6% then +4.7% (the second run's fastest samples: 4.676 s against
 rest is the assembler padding the longer branches. `own_big_bench`'s compile table (separate
 runs) has lua 0.349 s vs 0.356 s, sqlite 4.958 s vs 5.085 s, doom 0.401 s vs 0.413 s for M30
 vs M29, which is the same size as the noise.
+
+## M31 results (after)
+
+M31 moves the part of each function at `-O1` that cannot return (blocks ending in
+`unreachable` or a call of a `noreturn` function, which M30 already puts last) to
+`.text.unlikely`, and emits nothing after a call of a `noreturn` function. Method,
+candidates and references are in [docs/BACKEND_PROFILE_M31.md](BACKEND_PROFILE_M31.md);
+design in [docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M31 as built. `-O0` assembly is
+byte-identical to M30 (`4386947`, gate "O0 identity"). Compiler: the build of `eb030ad`; the last
+commit that changes `src/` is `aa7cd93` (a review fix that emits the same code for these
+programs, see below), on whose build the gates ran. Base: the build of
+`4386947`. Clang 19.1.7, GNU Binutils 2.44, 8 CPUs, 11 December 2026 (Europe/London).
+
+### Code size (bytes)
+
+`.text` is the executable's whole `.text` output section, which holds both parts (the GNU
+linker gathers the `.text.unlikely` input sections at its start); the cold part is the sum
+of the objects' `.text.unlikely`; hot = `.text` − cold.
+
+| Program | M30 `.text` | M31 `.text` | Change | M31 cold part | M31 hot code vs M30 `.text` |
+|---|---:|---:|---:|---:|---:|
+| lua | 262,553 | 262,073 | −0.18% | 6,152 | −2.53% |
+| sqlite | 1,792,062 | 1,791,022 | −0.06% | 5,498 | −0.36% |
+| doom | 316,430 | 316,494 | +0.02% | 406 | −0.11% |
+| qjs | 1,539,726 | 1,537,150 | −0.17% | 7,447 | −0.65% |
+| zlib | 77,118 | 77,118 | 0.00% | 0 | 0.00% |
+| awk | 114,236 | 114,236 | 0.00% | 289 | −0.25% |
+
+M30's growth (+0.6% to +6.3% against M29) is not won back: splitting moves cold code, it
+does not shrink it. The `cold` candidate (also blocks estimated rare) shrinks the hot code
+4% to 25% at the same or slightly larger total size and was not faster (profile, Candidates).
+
+### Instructions and taken branches (callgrind, program code only)
+
+| Workload | `Ir` M30 | `Ir` M31 | Change | Taken M30 | Taken M31 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks | 19327.2M | 19277.6M | -0.257% | 1441.9M | 1437.9M | -0.277% |
+| lua/closures | 1540.8M | 1540.8M | +0.000% | 75.3M | 75.3M | +0.000% |
+| lua/coroutines | 990.3M | 990.3M | -0.000% | 46.1M | 46.1M | -0.000% |
+| lua/format | 1366.3M | 1363.9M | -0.177% | 25.1M | 24.9M | -0.809% |
+| lua/gc | 3430.5M | 3430.6M | +0.003% | 125.4M | 125.4M | +0.006% |
+| lua/math | 15968.8M | 16021.9M | +0.332% | 1193.6M | 1198.2M | +0.385% |
+| lua/objects | 3708.3M | 3660.3M | -1.294% | 186.6M | 182.6M | -2.144% |
+| lua/strings | 760.7M | 761.2M | +0.076% | 33.8M | 33.8M | +0.109% |
+| lua/tables | 40189.5M | 40176.7M | -0.032% | 1652.8M | 1652.7M | -0.004% |
+| sqlite | 4381.4M | 4381.4M | +0.000% | 249.7M | 249.7M | +0.000% |
+| qjs | 7364.2M | 7364.0M | -0.002% | 297.7M | 297.7M | +0.000% |
+| awk | 4444.4M | 4444.4M | +0.000% | 158.2M | 158.2M | +0.000% |
+| zlib | 5614.6M | 5614.6M | +0.000% | 291.5M | 291.5M | +0.000% |
+| doom | 28712.6M | 28712.6M | +0.000% | 1707.7M | 1707.7M | +0.000% |
+
+The only workloads that move are Lua scripts (−1.29% `Ir` on `objects.lua`, +0.33% on
+`math.lua`): where a block's cold arm used to follow it, the block now ends in a jump to the
+cold part and a jump back to the loop, and the M20 jump threading in the peephole pass sees
+different neighbours. Everything else is unchanged to within 0.01%.
+
+### Wall time (layout-randomised: 7 layouts per build, median of 9 interleaved runs each, pinned CPU 7, stall guard)
+
+Median of the seven layout medians; spread is (slowest − fastest layout) / median; noise is
+the range sampling alone would give (`lsum.py`).
+
+| Workload | M30 | spread | M31 | spread | Change |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks | 0.955 | 2.5% | 0.950 | 2.4% | −0.6% |
+| lua/closures | 0.122 | 1.7% | 0.122 | 0.7% | −0.2% |
+| lua/coroutines | 0.089 | 3.5% | 0.089 | 3.4% | +0.4% |
+| lua/format | 0.097 | 1.5% | 0.096 | 1.9% | −0.8% |
+| lua/gc | 0.226 | 4.9% | 0.221 | 2.5% | −2.4% |
+| lua/math | 0.944 | 1.1% | 0.944 | 1.2% | −0.1% |
+| lua/objects | 0.206 | 4.8% | 0.209 | 4.9% | +1.3% |
+| lua/strings | 0.054 | 3.6% | 0.054 | 4.5% | −0.6% |
+| lua/tables | 1.791 | 9.4% | 1.758 | 6.7% | −1.8% |
+| sqlite | 0.304 | 3.1% | 0.305 | 3.4% | +0.2% |
+| qjs | 0.626 | 0.7% | 0.625 | 0.4% | −0.2% |
+| awk | 0.368 | 2.7% | 0.362 | 1.5% | −1.7% |
+| zlib | 0.947 | 1.9% | 0.943 | 2.3% | −0.4% |
+| doom | 1.770 | 1.7% | 1.770 | 2.1% | 0.0% |
+
+Geomean −0.44%. Every change is within the layout spread; `lua/gc` (−2.4%) and `awk`
+(−1.7%) are just beyond their sampling noise, `lua/objects` (+1.3%, with 1.3% fewer
+instructions) is within its 4.8% spread. M31 is neutral in speed.
+
+### Compile time
+
+`ctime.py`, own `-O1`, M30 and M31 interleaved, 5 rounds, no stalls: DOOM 2.543 s → 2.555 s
+(+0.5%), SQLite amalgamation 4.915 s → 4.716 s (−4.0%; its samples span 4.58 s to 5.07 s, so
+both are noise). M31 adds no analysis: the cold part is a suffix of M30's order.
+
+### `own_big_bench` (one layout, median and fastest of 5 interleaved runs)
+
+The build of `eb030ad` against M30's, run one after the other in one session:
+
+| Workload | M30 own `-O1` (s) | M31 own `-O1` (s) | Change (median) | Change (fastest) | M31 vs llvm `-O2` |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 0.964 | 0.960 | −0.4% | −0.8% | 1.23× |
+| lua/closures.lua | 0.137 | 0.136 | −0.7% | +7.2% | 1.10× |
+| lua/coroutines.lua | 0.087 | 0.087 | +0.4% | +1.0% | 1.27× |
+| lua/format.lua | 0.094 | 0.097 | +3.3% | +1.4% | 1.13× |
+| lua/gc.lua | 0.225 | 0.222 | −1.2% | +0.2% | 1.15× |
+| lua/math.lua | 0.956 | 0.952 | −0.4% | −0.3% | 1.20× |
+| lua/objects.lua | 0.207 | 0.212 | +2.4% | +2.9% | 1.31× |
+| lua/strings.lua | 0.052 | 0.053 | +1.1% | +1.0% | 1.04× |
+| lua/tables.lua | 1.727 | 1.734 | +0.4% | 0.0% | 1.33× |
+| sqlite | 0.305 | 0.291 | −4.6% | −0.2% | 1.26× |
+| doom/freedoom2/demo1 | 1.767 | 1.761 | −0.3% | −0.5% | 1.12× |
+
+Geomean of own `-O1` time M31/M30: 0.0% by medians, +1.1% by the fastest samples; own `-O1` /
+llvm `-O2` geomean 1.20× (M30) → 1.19× (M31). A single layout, so these are within the
+layout noise the randomised run above measures. Compile wall in the same run: Lua 0.348 s,
+SQLite 4.758 s, DOOM 0.423 s at own `-O1` (llvm `-O2`: 0.993 s, 18.86 s, 0.911 s).
+
+### Review fix and code identity
+
+CodeRabbit's review found that a module placing a writable global in `.text.unlikely` would
+have that section created with the code's `"ax"` flags first; `aa7cd93` turns splitting off
+for such a module. The `-O1` assembly of Lua (33 files), SQLite (2), QuickJS (8), awk (9),
+zlib (12) and DOOM (82) is byte-identical between `eb030ad` and `aa7cd93` (`.file` lines
+aside), so every measurement above holds for `aa7cd93`, the final compiler.
+
+### Gates
+
+All 16 gates pass on the build of `aa7cd93` (`backend-notes/m31/gates-final2/SUMMARY.txt`): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M30 (`4386947`), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, all agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).

@@ -65,6 +65,13 @@ pub const CYCLIC_MAX: f64 = 0.99;
 pub const KEEP_BIAS: f64 = 0.0;
 /// Blocks run less often than this, relative to the entry, are cold.
 pub const COLD_FREQ: f64 = 0.01;
+/// M31 default for [`Knobs::split`]: only paths that cannot return leave
+/// the hot section. Moving every cold chain (`cold`) shrank the hot code
+/// most (4% to 25%) but was not faster in layout-randomised timing and
+/// grew the total code slightly, and a misestimated block would pay a
+/// far jump (docs/BACKEND_PROFILE_M31.md). `HCC_M30=split=off|noret|cold`
+/// overrides it for experiments.
+pub const SPLIT: Split = Split::NoReturn;
 
 /// Switches for experiments; all on by default.
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +84,32 @@ pub struct Knobs {
     /// A branch leaves its IR fall-through only for a successor at least
     /// this likely ([`KEEP_BIAS`]).
     pub bias: f64,
+    /// M31: which cold chains go to the function's cold part
+    /// ([`Layout::cold_from`]).
+    pub split: Split,
+}
+
+/// M31: which of the chains placed last (the cold ones) leave the hot
+/// section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// None: the function stays in one piece (M30).
+    Off,
+    /// Chains that cannot return (they end in `unreachable` or a call of
+    /// a `noreturn` function).
+    NoReturn,
+    /// Every cold chain: cannot return, or estimated below
+    /// [`COLD_FREQ`] of the entry.
+    Cold,
+}
+
+/// A function's block order and where its cold part starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    pub order: Vec<BlockId>,
+    /// `order[cold_from..]` is the cold part (empty when the function is
+    /// not split).
+    pub cold_from: usize,
 }
 
 /// Chain placement orders tried in M30.
@@ -112,6 +145,12 @@ impl Knobs {
                 .find_map(|k| k.strip_prefix("bias="))
                 .and_then(|x| x.parse().ok())
                 .unwrap_or(KEEP_BIAS),
+            split: match v.split(',').find_map(|k| k.strip_prefix("split=")) {
+                Some("off") => Split::Off,
+                Some("noret") => Split::NoReturn,
+                Some("cold") => Split::Cold,
+                _ => SPLIT,
+            },
         }
     }
 }
@@ -125,9 +164,17 @@ pub fn selected(name: &str) -> bool {
 /// The order to emit the blocks of `func` in; the entry stays first.
 /// `noreturn` names the functions that do not return.
 pub fn order(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Vec<BlockId> {
+    layout(func, noreturn, knobs).order
+}
+
+/// [`order`] with the start of the cold part (M31).
+pub fn layout(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Layout {
     let nb = func.blocks.len();
     if nb <= 2 {
-        return (0..nb as u32).map(BlockId).collect();
+        return Layout {
+            order: (0..nb as u32).map(BlockId).collect(),
+            cold_from: nb,
+        };
     }
     let est = Estimate::new(func, noreturn, knobs);
     let freq = est.block_freqs();
@@ -583,7 +630,7 @@ fn def_map(func: &Function) -> HashMap<VReg, (usize, usize)> {
     m
 }
 
-fn calls_noreturn(op: &Op, noreturn: &HashSet<String>) -> bool {
+pub(super) fn calls_noreturn(op: &Op, noreturn: &HashSet<String>) -> bool {
     matches!(op, Op::Call { callee: Callee::Direct(name), .. } if noreturn.contains(name))
 }
 
@@ -646,7 +693,7 @@ fn swap(pred: &str) -> &str {
 }
 
 /// Pettis and Hansen's chains and placement.
-fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<BlockId> {
+fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Layout {
     let nb = func.blocks.len();
     let entry_freq = freq[0].max(f64::MIN_POSITIVE);
     // Cold: cannot return, or runs below COLD_FREQ of the entry. The same
@@ -810,11 +857,26 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Vec<Blo
         place_chain(c, &mut out, &mut placed, &mut heap);
         last = c;
     }
-    for c in cold_later {
+    // M31: the chains that leave the hot section go after the cold ones
+    // that stay, each group in the order it was deferred.
+    let moves = |c: usize| match knobs.split {
+        Split::Off => false,
+        Split::NoReturn => chains[c].iter().all(|&b| est.cold[b]),
+        Split::Cold => true,
+    };
+    let (moved, stay): (Vec<usize>, Vec<usize>) = cold_later.into_iter().partition(|&c| moves(c));
+    for c in stay {
+        out.extend(chains[c].iter().copied());
+    }
+    let cold_from = out.len();
+    for c in moved {
         out.extend(chains[c].iter().copied());
     }
     debug_assert_eq!(out.len(), nb);
-    out.into_iter().map(|b| BlockId(b as u32)).collect()
+    Layout {
+        order: out.into_iter().map(|b| BlockId(b as u32)).collect(),
+        cold_from,
+    }
 }
 
 /// An edge weight ordered by `f64::total_cmp` (weights are finite).
@@ -843,6 +905,7 @@ mod tests {
         chains: true,
         placement: Placement::Heaviest,
         bias: KEEP_BIAS,
+        split: SPLIT,
     };
 
     fn func(ir: &str) -> Function {
@@ -1078,5 +1141,80 @@ mod tests {
         let f = func(&ir);
         let n = names(&f, &[]);
         assert_eq!(n.last().unwrap(), "b", "{n:?}");
+    }
+
+    #[test]
+    fn split_kinds_choose_the_cold_part() {
+        // `bad` cannot return; `rare` is only estimated rare (inside the
+        // loop's exit path behind a null test, well under 1% of entry
+        // when nested), so `noret` moves only `bad`, `cold` moves both.
+        let f = func(
+            "declare void @die()\n\
+             define i32 @g(i32 %x, ptr %p) {\nentry:\n  %c = icmp sgt i32 %x, 5\n  br i1 %c, label %bad, label %ok\n\
+             bad:\n  call void @die()\n  unreachable\n\
+             ok:\n  %y = add i32 %x, 1\n  br label %done\n\
+             done:\n  ret i32 %y\n}\n",
+        );
+        let nr: HashSet<String> = ["die".to_string()].into_iter().collect();
+        let off = layout(
+            &f,
+            &nr,
+            Knobs {
+                split: Split::Off,
+                ..ON
+            },
+        );
+        assert_eq!(off.cold_from, off.order.len());
+        for split in [Split::NoReturn, Split::Cold] {
+            let l = layout(&f, &nr, Knobs { split, ..ON });
+            // Same order as M30; the cold part is the `bad` block.
+            assert_eq!(l.order, off.order);
+            assert_eq!(l.cold_from, l.order.len() - 1, "{split:?}");
+            assert_eq!(l.order[l.cold_from], BlockId(1));
+        }
+        // Small functions are never split.
+        let s = func("define i32 @s(i1 %c) {\nentry:\n  br label %x\nx:\n  ret i32 0\n}\n");
+        let l = layout(&s, &HashSet::new(), ON);
+        assert_eq!(l.cold_from, 2);
+    }
+
+    #[test]
+    fn noret_split_keeps_rare_blocks_hot_side() {
+        // A deeply nested rare block (frequency below COLD_FREQ) stays in
+        // the hot section with `noret` and moves with `cold`.
+        let mut ir = String::from("define i32 @r(i32 %x) {\nentry:\n  br label %b0\n");
+        for k in 0..4 {
+            ir += &format!(
+                "b{k}:\n  %c{k} = icmp eq i32 %x, {k}\n  br i1 %c{k}, label %b{}, label %out\n",
+                k + 1
+            );
+        }
+        ir += "b4:\n  br label %out\nout:\n  ret i32 0\n}\n";
+        let f = func(&ir);
+        let none = HashSet::new();
+        let cold = layout(
+            &f,
+            &none,
+            Knobs {
+                split: Split::Cold,
+                ..ON
+            },
+        );
+        let noret = layout(
+            &f,
+            &none,
+            Knobs {
+                split: Split::NoReturn,
+                ..ON
+            },
+        );
+        assert!(cold.cold_from < cold.order.len(), "{cold:?}");
+        assert_eq!(noret.cold_from, noret.order.len(), "{noret:?}");
+        // Either way the cold part is a suffix of blocks that are cold.
+        let est = Estimate::new(&f, &none, ON);
+        let freq = est.block_freqs();
+        for b in &cold.order[cold.cold_from..] {
+            assert!(freq[b.0 as usize] < COLD_FREQ * freq[0], "{b:?} {freq:?}");
+        }
     }
 }

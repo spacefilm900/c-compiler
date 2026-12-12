@@ -1545,3 +1545,70 @@ slow:\n  %y = load i64, ptr %p\n  ret i64 %y\n\
         "folded load after the call reads a caller-saved argument register:\n{text}"
     );
 }
+
+/// M31: the cold part of a function at `-O1`.
+mod m31_split {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn o1(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    const BODY: &str = "declare void @die() noreturn\n\
+        define i32 @f(i32 %x) SECTION{\nentry:\n  %c = icmp sgt i32 %x, 5\n  br i1 %c, label %bad, label %ok\n\
+        bad:\n  call void @die()\n  br label %ok\n\
+        ok:\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n";
+
+    #[test]
+    fn noreturn_blocks_go_to_text_unlikely_without_a_jump() {
+        let s = o1(&BODY.replace("SECTION", ""));
+        let push = s.find("\t.pushsection\t.text.unlikely").expect(&s);
+        let pop = s.find("\t.popsection").expect(&s);
+        let size = s.find("\t.size\tf, .-f").expect(&s);
+        assert!(push < pop && pop < size, "{s}");
+        let cold = &s[push..pop];
+        assert!(cold.contains("f.cold:") && cold.contains("call die"), "{s}");
+        assert!(cold.contains("\t.size\tf.cold, .-f.cold"), "{s}");
+        // The IR's `br` after the noreturn call emits nothing.
+        assert!(!cold.contains("jmp"), "{s}");
+        assert!(!s[..push].contains("call die"), "{s}");
+        // -O0 is one piece.
+        let s0 = super::asm(&BODY.replace("SECTION", ""));
+        assert!(!s0.contains("pushsection"), "{s0}");
+    }
+
+    #[test]
+    fn a_function_in_its_own_section_is_not_split() {
+        let s = o1(&BODY.replace("SECTION", "section \"hot_fns\" "));
+        assert!(!s.contains(".text.unlikely"), "{s}");
+        assert!(s.contains("call die"), "{s}");
+    }
+
+    #[test]
+    fn a_taken_cold_name_leaves_the_part_unnamed() {
+        let body = format!(
+            "{}define i32 @f.cold() {{\nentry:\n  ret i32 0\n}}\n",
+            BODY.replace("SECTION", "")
+        );
+        let s = o1(&body);
+        assert!(s.contains("\t.pushsection\t.text.unlikely"), "{s}");
+        assert!(
+            !s.contains(".type\tf.cold, @function\nf.cold:\n\t.pushsection"),
+            "{s}"
+        );
+        assert_eq!(s.matches("\nf.cold:").count(), 1, "{s}");
+        assert!(!s.contains(".size\tf.cold, .-f.cold\n\t.popsection"), "{s}");
+    }
+
+    #[test]
+    fn a_global_in_text_unlikely_turns_splitting_off() {
+        let body = format!(
+            "@g = global i32 1, section \".text.unlikely\"\n{}",
+            BODY.replace("SECTION", "")
+        );
+        let s = o1(&body);
+        assert!(!s.contains("pushsection"), "{s}");
+        assert!(s.contains("call die"), "{s}");
+    }
+}
