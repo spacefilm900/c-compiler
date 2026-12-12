@@ -349,6 +349,62 @@ impl Gen<'_> {
         true
     }
 
+    /// M33: a constant offset `def = base + offset` whose home is the
+    /// register the base dies in (the allocator gave both the same
+    /// register, so `lea offset(%r), %r` would be emitted), and whose only
+    /// uses are load and store addresses in its own block, emits nothing:
+    /// the register keeps the base and every use reads `offset(%r)`. The
+    /// register belongs to `def` from here to its last use, so no other
+    /// value writes it; it is not a `TEMP` register, so no eviction touches
+    /// it; a save around a call or at the definition saves and restores
+    /// what it holds (the base), which the folded uses expect. Each use
+    /// must still find `def` in that register, the displacement (plus 16
+    /// bytes for the widest access) must fit 32 bits, and no definition
+    /// between may write the register (checked as for [`Self::fold_away_ptr`]).
+    pub(super) fn fold_in_place(&mut self, def: VReg, base: &Val, offset: i64) -> bool {
+        if !self.info.regalloc || offset == 0 {
+            return false;
+        }
+        let Val::Reg(b) = base else {
+            return false;
+        };
+        if self.evac.contains_key(b) || self.frame.fixed.contains_key(b) {
+            return false;
+        }
+        let (Some(rb), Some(rd)) = (self.home(*b), self.home(def)) else {
+            return false;
+        };
+        if rb != rd || TEMP.contains(&rb) {
+            return false;
+        }
+        if i32::try_from(offset.saturating_add(16)).is_err()
+            || i32::try_from(offset.saturating_sub(16)).is_err()
+        {
+            return false;
+        }
+        let Some(uses) = self.address_only_uses(def) else {
+            return false;
+        };
+        if uses.is_empty() || !self.same_block_address_uses(def) {
+            return false;
+        }
+        if uses
+            .iter()
+            .any(|&pos| self.usable_home_at(def, pos) != Some(rd))
+        {
+            return false;
+        }
+        let Some(mem) = Mem::sib(offset, rd.name(8)) else {
+            return false;
+        };
+        let uses = uses.to_vec();
+        if self.operand_reg_redefined(def, &mem, &uses) {
+            return false;
+        }
+        self.folded_ptrs.insert(def, mem);
+        true
+    }
+
     /// Positions of every load or store that uses `v` as its pointer,
     /// or `None` if `v` has some other use.
     fn address_only_uses(&self, v: VReg) -> Option<&[u32]> {

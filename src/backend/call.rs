@@ -967,9 +967,52 @@ impl Gen<'_> {
             let elements = self.ret_elements(ret)?;
             if let Some(def) = def {
                 let base = self.slot(def)?;
+                // M33: at -O1, when every element is an 8-byte integer in
+                // %rax/%rdx, each is stored from there directly.
+                let all_whole = self.info.regalloc
+                    && elements.iter().all(|(_, field, reg)| {
+                        matches!(reg, RetReg::Gp(_)) && matches!(field, Ty::Int(64) | Ty::Ptr)
+                    });
+                if all_whole {
+                    for (offset, _, reg) in &elements {
+                        let at = super::addr::Mem::sib(base + offset, "%rbp")
+                            .ok_or("a call result beyond a 32-bit frame offset")?;
+                        let r = if matches!(reg, RetReg::Gp(0)) {
+                            "%rax"
+                        } else {
+                            "%rdx"
+                        };
+                        self.ins(&format!("movq {r}, {}", at.operand()));
+                    }
+                    self.restore_leaf_for_call(&leaf, None, None);
+                    return Ok(());
+                }
                 self.ins("movq %rax, %r11");
                 self.ins("movq %rdx, %r10");
                 for (offset, field, reg) in &elements {
+                    // M33: at -O1 an element goes straight to its frame
+                    // slot, an 8-byte integer one without going through
+                    // %rax, instead of through a %rcx address.
+                    if self.info.regalloc {
+                        let at = super::addr::Mem::sib(base + offset, "%rbp")
+                            .ok_or("a call result beyond a 32-bit frame offset")?;
+                        let whole = matches!(field, Ty::Int(64) | Ty::Ptr);
+                        match reg {
+                            RetReg::Gp(0) if whole => {
+                                self.ins(&format!("movq %r11, {}", at.operand()));
+                                continue;
+                            }
+                            RetReg::Gp(_) if whole => {
+                                self.ins(&format!("movq %r10, {}", at.operand()));
+                                continue;
+                            }
+                            RetReg::Gp(0) => self.ins("movq %r11, %rax"),
+                            RetReg::Gp(_) => self.ins("movq %r10, %rax"),
+                            RetReg::Xmm(n) => self.ins(&format!("movq %xmm{n}, %rax")),
+                        }
+                        self.store_to(field, &at)?;
+                        continue;
+                    }
                     match reg {
                         RetReg::Gp(0) => self.ins("movq %r11, %rax"),
                         RetReg::Gp(_) => self.ins("movq %r10, %rax"),
