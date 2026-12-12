@@ -59,6 +59,10 @@ const REGION_LIMIT: usize = 32;
 /// as not reading it (the copy is refused).
 const LOOP_BODY_LIMIT: usize = 256;
 
+/// Most blocks walked to find where a base is live; beyond it the base
+/// counts as crossing a loop that does not read it.
+const LIVE_LIMIT: usize = 4096;
+
 /// Whether the blocks on paths from `def` to `used` (found walking
 /// predecessors back from `used` and stopping at `def`, which dominates it)
 /// form an acyclic region of at most [`REGION_LIMIT`] blocks: no edge walked
@@ -236,9 +240,116 @@ pub fn run(func: &mut Function) -> bool {
         .into_iter()
         .map(|l| (l.header, l.body))
         .collect();
+    // Blocks that read each base (non-phi uses and terminators; a phi use
+    // counts at the end of its incoming block), and each value's
+    // defining block.
+    let mut def_block: Vec<usize> = vec![0; nv];
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(d) = inst.def {
+                if let Some(slot) = def_block.get_mut(d.0 as usize) {
+                    *slot = b;
+                }
+            }
+        }
+    }
+    let bases: std::collections::HashSet<VReg> = later.keys().map(|r| cand[r].1).collect();
+    let mut live_ends: HashMap<VReg, Vec<usize>> = HashMap::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            let mut note = |x: &Val, at: usize| {
+                if let Val::Reg(r) = x {
+                    if bases.contains(r) {
+                        live_ends.entry(*r).or_default().push(at);
+                    }
+                }
+            };
+            if let Op::Phi { incoming, .. } = &inst.op {
+                for (x, from) in incoming {
+                    note(x, from.0 as usize);
+                }
+            } else {
+                for_each_op_use(&inst.op, &mut |x| note(x, b));
+            }
+        }
+        for_each_term_use(&block.term, &mut |x| {
+            if let Val::Reg(r) = x {
+                if bases.contains(r) {
+                    live_ends.entry(*r).or_default().push(b);
+                }
+            }
+        });
+    }
+    let mode = std::env::var("HCC_ADDRSINK").unwrap_or_default();
+    if mode.starts_with("freq") {
+        // The copies read the base in each later use block.
+        for (r, blocks) in &later {
+            live_ends
+                .entry(cand[r].1)
+                .or_default()
+                .extend(blocks.iter().copied());
+        }
+    }
+    let freq = super::super::regalloc::cost::block_freqs(
+        func,
+        &super::super::regalloc::cost::loop_depths(func),
+    );
     let mut memo: HashMap<VReg, bool> = HashMap::new();
-    let mut spans_loop = |v: VReg| {
+    let mut crosses_idle_loop = |v: VReg| {
         if let Some(&known) = memo.get(&v) {
+            return known;
+        }
+        // Blocks where v is live on entry: walk predecessors back from
+        // every block that reads it, stopping at its definition.
+        let d = def_block.get(v.0 as usize).copied().unwrap_or(0);
+        let mut live_in = vec![false; nb];
+        let mut work: Vec<usize> = Vec::new();
+        let mut count = 0usize;
+        let mut refuse = false;
+        for &b in live_ends.get(&v).map(|x| &x[..]).unwrap_or(&[]) {
+            if b != d && !live_in[b] {
+                live_in[b] = true;
+                work.push(b);
+            }
+        }
+        while let Some(b) = work.pop() {
+            count += 1;
+            if count > LIVE_LIMIT {
+                refuse = true;
+                break;
+            }
+            for p in &preds[b] {
+                let p = p.0 as usize;
+                if p != d && !live_in[p] {
+                    live_in[p] = true;
+                    work.push(p);
+                }
+            }
+        }
+        if !refuse {
+            for (h, &live) in live_in.iter().enumerate() {
+                if !live
+                    || rpo[h] == u32::MAX
+                    || !preds[h].iter().any(|p| rpo[p.0 as usize] >= rpo[h])
+                {
+                    continue;
+                }
+                let reads = loops.get(&h).is_some_and(|body| {
+                    body.len() <= LOOP_BODY_LIMIT
+                        && body.iter().any(|&b| block_reads(&func.blocks[b], v))
+                });
+                if !reads {
+                    refuse = true;
+                    break;
+                }
+            }
+        }
+        memo.insert(v, refuse);
+        refuse
+    };
+    let mut memo2: HashMap<VReg, bool> = HashMap::new();
+    let mut spans_loop = |v: VReg| {
+        if let Some(&known) = memo2.get(&v) {
             return known;
         }
         let (lo, hi) = span.get(v.0 as usize).copied().unwrap_or((0, u32::MAX - 1));
@@ -260,7 +371,7 @@ pub fn run(func: &mut Function) -> bool {
                 }
             }
         }
-        memo.insert(v, refuse);
+        memo2.insert(v, refuse);
         refuse
     };
     // A pointer is rewritten only if every later block that uses it
@@ -271,13 +382,23 @@ pub fn run(func: &mut Function) -> bool {
     for r in keys {
         let (db, _, _) = cand[r];
         let (_, base, _) = cand[r];
-        if spans_loop(base) {
+        let refuse = match mode.as_str() {
+            "span" | "span-norule1" => spans_loop(base),
+            "none" | "none-norule1" | "freq" => false,
+            _ => crosses_idle_loop(base),
+        };
+        if refuse {
             continue;
         }
-        if later[r]
-            .iter()
-            .all(|&b| block_reads(&func.blocks[b], base) && acyclic_region(&preds, &rpo, db, b))
-        {
+        let rule1 = !mode.ends_with("norule1");
+        if later[r].iter().all(|&b| {
+            if mode.starts_with("freq") {
+                freq.get(b).copied().unwrap_or(u64::MAX) <= freq.get(db).copied().unwrap_or(0)
+            } else {
+                (!rule1 || block_reads(&func.blocks[b], base))
+                    && acyclic_region(&preds, &rpo, db, b)
+            }
+        }) {
             order.extend(later[r].iter().map(|&b| (*r, b)));
         }
     }
