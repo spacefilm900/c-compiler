@@ -1754,8 +1754,9 @@ entry:
 }
 ");
         assert!(!s.contains("%rcx"), "{s}");
-        assert!(s.contains("movq %r11, "), "{s}");
-        assert!(s.contains("movq %r10, "), "{s}");
+        // Both elements are 8-byte integers: stored from %rax and %rdx.
+        assert!(!s.contains("movq %rax, %r11"), "{s}");
+        assert!(s.contains("movq %rdx, "), "{s}");
     }
 
     #[test]

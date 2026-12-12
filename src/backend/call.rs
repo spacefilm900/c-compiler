@@ -967,6 +967,26 @@ impl Gen<'_> {
             let elements = self.ret_elements(ret)?;
             if let Some(def) = def {
                 let base = self.slot(def)?;
+                // M33: at -O1, when every element is an 8-byte integer in
+                // %rax/%rdx, each is stored from there directly.
+                let all_whole = self.info.regalloc
+                    && elements.iter().all(|(_, field, reg)| {
+                        matches!(reg, RetReg::Gp(_)) && matches!(field, Ty::Int(64) | Ty::Ptr)
+                    });
+                if all_whole {
+                    for (offset, _, reg) in &elements {
+                        let at = super::addr::Mem::sib(base + offset, "%rbp")
+                            .ok_or("a call result beyond a 32-bit frame offset")?;
+                        let r = if matches!(reg, RetReg::Gp(0)) {
+                            "%rax"
+                        } else {
+                            "%rdx"
+                        };
+                        self.ins(&format!("movq {r}, {}", at.operand()));
+                    }
+                    self.restore_leaf_for_call(&leaf, None, None);
+                    return Ok(());
+                }
                 self.ins("movq %rax, %r11");
                 self.ins("movq %rdx, %r10");
                 for (offset, field, reg) in &elements {
