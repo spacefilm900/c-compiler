@@ -33,11 +33,18 @@ Soundness: the displacement is added with `Mem::plus`, which refuses the fold un
 ## Candidates
 
 - **Dropped: a separate value for a local symbol base** (an `-O1` pass giving `PtrIndex sym, i` a `PtrOff sym, 0` base before it). The dispatch load folded as planned, but the extra short-lived value changed register assignment in `luaV_execute`: `xchg` executions went from 5M to 67M and moves rose by 53M; Lua `Ir` +0.12% in total. Replaced by item 2, which uses `%r10` and adds no value.
-- **Kept: items 1 and 2** (screened as `v3`): callgrind `Ir` against M31 zlib −4.13%, Lua −1.21% (math −1.87%, benchmarks −1.17%, coroutines +0.38%, objects +0.44%); other programs pending.
+- **Kept: items 1 and 2** (screened as `v3`): callgrind `Ir` against M31 zlib −4.13%, Lua −0.69% (math −1.87%, benchmarks −1.17%, coroutines +0.38%, objects +0.44%), awk −0.78%, SQLite −0.60%, QuickJS −0.46%, DOOM −0.10%; `.text` −0.08% to −0.33%; 5-layout wall screen (median of 5) geomean −0.96%, zlib −9.5%, every other workload within its layout spread. Kept.
 
 ## Result
 
-Pending: `Ir` and taken branches (6 programs), `.text` (total, hot, cold), wall time (7 random layouts, median of 9), compile time (DOOM, SQLite), `own_big_bench`, and the 16 gates.
+Against M31 (`311a7a5`), measured on the build of `e9f9fda` (`src/` as `67655c6`); full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M32 results":
+
+- `.text` −0.08% (QuickJS) to −0.33% (zlib), every program smaller.
+- Callgrind `Ir` (program code) lower on every workload: zlib −4.10%, `lua/math` −2.08%, `lua/benchmarks` −0.95%, SQLite −0.57%, awk −0.45%, QuickJS −0.41%, DOOM −0.10%; taken branches unchanged to within 0.5%.
+- Wall time, 7 random layouts per build, median of 9: geomean −0.95%; zlib −8.0% (beyond its 3.5–4.1% layout spread); every other workload within its spread (`lua/strings` +1.7%, `lua/coroutines` +1.1%, `lua/benchmarks` −1.9%).
+- Compile time within noise (DOOM −2.5%, SQLite −2.3%).
+- `own_big_bench`: BB_SUMMARY.
+- Gates: GATES_SUMMARY.
 
 ## Not done, and next
 
