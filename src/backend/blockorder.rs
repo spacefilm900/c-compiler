@@ -460,6 +460,19 @@ impl<'a> Estimate<'a> {
         false
     }
 
+    /// M36: the probability of the true edge from the branch's
+    /// `branch_weights` (from `__builtin_expect`), when both targets
+    /// still have one.
+    fn hint(&self, b: usize, t: usize, f: usize) -> Option<f64> {
+        let w = &self.func.blocks[b].weights;
+        let get = |s: usize| {
+            let name = &self.func.blocks[s].name;
+            w.iter().find(|(n, _)| n == name).map(|(_, x)| f64::from(*x))
+        };
+        let (wt, wf) = (get(t)?, get(f)?);
+        (wt + wf > 0.0).then(|| (wt / (wt + wf)).clamp(COLD_PROB, 1.0 - COLD_PROB))
+    }
+
     fn is_back_edge(&self, from: usize, to: usize) -> bool {
         self.back.contains(&(from, to))
     }
@@ -503,6 +516,19 @@ impl<'a> Estimate<'a> {
                 // Dempster–Shafer: q is the probability of the true edge.
                 p = p * q / (p * q + (1.0 - p) * (1.0 - q));
             };
+            let (mode, strength) = m36_knob();
+            if let Some(h) = self.hint(b, t, f) {
+                let h = match strength {
+                    Some(s) if h > 0.5 => s,
+                    Some(s) if h < 0.5 => 1.0 - s,
+                    _ => h,
+                };
+                match mode {
+                    1 => add(h),
+                    2 => return vec![(t, h), (f, 1.0 - h)],
+                    _ => {}
+                }
+            }
             if knobs.heuristics {
                 self.heuristics(b, t, f, cond, pdom, defs, noreturn, &mut add);
             }
@@ -658,6 +684,26 @@ impl<'a> Estimate<'a> {
         }
         f
     }
+}
+
+/// TEMP M36 experiment knob: HCC_M36=hint=off|ds|over,hp=X.
+fn m36_knob() -> (u8, Option<f64>) {
+    static K: std::sync::OnceLock<(u8, Option<f64>)> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        let v = std::env::var("HCC_M36").unwrap_or_default();
+        let mode = if v.contains("hint=off") {
+            0
+        } else if v.contains("hint=over") {
+            2
+        } else {
+            1
+        };
+        let hp = v
+            .split(',')
+            .find_map(|k| k.strip_prefix("hp="))
+            .and_then(|x| x.parse().ok());
+        (mode, hp)
+    })
 }
 
 fn def_map(func: &Function) -> HashMap<VReg, (usize, usize)> {

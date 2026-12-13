@@ -155,5 +155,6 @@ fn funnel(func: &mut Function, dests: &[BlockId], sites: &[usize]) {
             addr: Val::Reg(addr_reg),
             dests: uniq,
         },
+        weights: Vec::new(),
     });
 }
