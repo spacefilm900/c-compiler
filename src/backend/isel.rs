@@ -53,7 +53,7 @@ use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
 use super::phase::{self, Column};
 use super::regalloc::liveness::{is_abi_call, number_positions};
-use super::regalloc::{allocate_with, Alloc, TEMP};
+use super::regalloc::{Alloc, TEMP};
 use super::verify::{op_uses, term_and_edge_uses};
 
 /// Registers for the first six integer arguments (psABI 3.2.3).
@@ -382,7 +382,7 @@ fn function_body_with(
     let layout = Layout::new(&info.types);
     let alloc = if info.regalloc {
         phase::time("codegen/regalloc", || {
-            allocate_with(func, &info.thread_locals, no_fp)
+            super::regalloc::allocate_in(func, &info.thread_locals, no_fp, &info.noreturn)
         })
     } else {
         Alloc {

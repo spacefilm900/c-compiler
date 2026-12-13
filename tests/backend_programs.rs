@@ -644,7 +644,10 @@ fn m29_branches_within_32_bytes() {
         let (mut all, mut bad) = (0, 0);
         for pair in insns.windows(2) {
             let ((start, insn), (end, _)) = (&pair[0], &pair[1]);
-            if insn.starts_with('j') {
+            // GNU as aligns direct jumps only ("jcc+fused+jmp"); an
+            // indirect "jmp *" is its own branch type ("indirect") that
+            // -mbranches-within-32B-boundaries leaves alone.
+            if insn.starts_with('j') && !insn.contains('*') {
                 all += 1;
                 if start / 32 != (end - 1) / 32 || end % 32 == 0 {
                     bad += 1;
@@ -654,7 +657,7 @@ fn m29_branches_within_32_bytes() {
         (all, bad)
     };
     let (all, bad) = jumps("o1.o");
-    assert!(all > 50, "only {all} jumps at -O1");
+    assert!(all > 40, "only {all} direct jumps at -O1");
     assert_eq!(
         bad, 0,
         "{bad} of {all} jumps cross or end on a 32-byte boundary at -O1"
@@ -857,4 +860,11 @@ fn m35_loops() {
 #[test]
 fn m36_expect() {
     check_units_with(&["m36_expect.c"], "gnu11", &[]);
+}
+
+/// M37: phis whose incoming values are live together, each joined to the
+/// value of its most frequent edge, run as the oracle does at -O0 and -O1.
+#[test]
+fn m37_phis() {
+    check_units_with(&["m37_phis.c"], "gnu11", &[]);
 }

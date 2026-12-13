@@ -85,14 +85,33 @@ pub fn prefer(allow: &mut Vec<Reg>, hints: &[Reg]) {
 /// not interfere. `allow[v]` is the physical set linear scan considered
 /// for `v`. Rebuilds [`Alloc::used`] from the resulting homes; the
 /// caller refreshes call-site saves.
-pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosSet]) {
+pub fn coalesce(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    noreturn: &HashSet<String>,
+) {
     let n = a.home.len();
     if n == 0 {
         return;
     }
-    let mut pairs: Vec<((VReg, VReg), bool)> =
-        copy_pairs(func).into_iter().map(|p| (p, false)).collect();
-    pairs.extend(op_pairs(func).into_iter().map(|p| (p, true)));
+    let mut copies = copy_pairs(func);
+    let mut ops = op_pairs(func);
+    let knob = m37_knob();
+    if knob != 1 {
+        // M37: the pairs whose copies run most often first, so a phi
+        // shares its register with the value of its most frequent
+        // incoming edge when not every pair can be joined.
+        let w = pair_weights(func, noreturn);
+        let key = |p: &(VReg, VReg)| w.get(p).copied().unwrap_or(0.0);
+        copies.sort_by(|x, y| key(y).total_cmp(&key(x)));
+        if knob == 2 {
+            ops.sort_by(|x, y| key(y).total_cmp(&key(x)));
+        }
+    }
+    let mut pairs: Vec<((VReg, VReg), bool)> = copies.into_iter().map(|p| (p, false)).collect();
+    pairs.extend(ops.into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
     let mut members = Members::new(&a.home, live);
     let mut parent: Vec<usize> = (0..n).collect();
@@ -130,7 +149,10 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
             if to >= allow.len() || !allow[to].contains(&r) {
                 return false;
             }
-            if strict && copied[to] {
+            // M37: nor (pairs now come hottest first) a value that a
+            // copy pair has already joined to its group; moving it alone
+            // would undo that more frequent pair.
+            if (strict || knob != 1) && copied[to] {
                 return false;
             }
             // An operation pair must not trade a callee-saved home (kept
@@ -169,6 +191,67 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
         .copied()
         .filter(|r| live_regs.contains(r))
         .collect();
+}
+
+/// TEMP M37 knob: HCC_M37=off (source order), ops (also order operation
+/// pairs by frequency).
+fn m37_knob() -> u8 {
+    static K: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *K.get_or_init(|| match std::env::var("HCC_M37").as_deref() {
+        Ok("off") => 1,
+        Ok("ops") => 2,
+        _ => 0,
+    })
+}
+
+/// M37: estimated execution count of each copy pair's copies, from the
+/// branch estimate of [`super::super::blockorder`] (static heuristics and
+/// `branch_weights`): for a phi and one of its incoming values, the
+/// frequency of the edges that carry that value; for an identity cast or
+/// an operation, the frequency of its block.
+fn pair_weights(
+    func: &Function,
+    noreturn: &HashSet<String>,
+) -> std::collections::HashMap<(VReg, VReg), f64> {
+    use super::super::blockorder::{Estimate, Knobs};
+    let est = Estimate::new(func, noreturn, Knobs::from_env());
+    let freq = est.block_freqs();
+    let mut out: std::collections::HashMap<(VReg, VReg), f64> = std::collections::HashMap::new();
+    let mut add = |a: VReg, b: VReg, w: f64| {
+        if a != b {
+            let key = if a < b { (a, b) } else { (b, a) };
+            *out.entry(key).or_insert(0.0) += w;
+        }
+    };
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            let Some(def) = inst.def else { continue };
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, pred) in incoming {
+                        if let Val::Reg(v) = val {
+                            let p = pred.0 as usize;
+                            let prob = est
+                                .probs
+                                .get(p)
+                                .and_then(|s| s.iter().find(|(t, _)| *t == bi).map(|(_, q)| *q));
+                            let f = freq.get(p).copied().unwrap_or(0.0);
+                            add(def, *v, f * prob.unwrap_or(0.0));
+                        }
+                    }
+                }
+                op => {
+                    let f = freq.get(bi).copied().unwrap_or(0.0);
+                    super::super::verify::for_each_op_use(op, &mut |u| {
+                        if let Val::Reg(v) = u {
+                            add(def, *v, f);
+                        }
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Integer and pointer call arguments that travel in the ABI registers,

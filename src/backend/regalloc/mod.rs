@@ -252,6 +252,17 @@ pub fn allocate(func: &Function) -> Alloc {
 /// With `no_fp` (M25), `%rbp` may be a home too: the caller has checked
 /// that the function can run without a frame pointer.
 pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bool) -> Alloc {
+    allocate_in(func, thread_locals, no_fp, &HashSet::new())
+}
+
+/// Like [`allocate_with`], with the module's `noreturn` functions, which
+/// the branch estimate uses to order copy coalescing (M37).
+pub fn allocate_in(
+    func: &Function,
+    thread_locals: &HashSet<String>,
+    no_fp: bool,
+    noreturn: &HashSet<String>,
+) -> Alloc {
     let pool: &[Reg] = if no_fp { &POOL } else { &POOL_FP };
     let n = func.vreg_types.len();
     if func.blocks.is_empty() || calls_setjmp(func) {
@@ -393,7 +404,7 @@ pub fn allocate_with(func: &Function, thread_locals: &HashSet<String>, no_fp: bo
         linear::scan_in(n, work, &POOL, cost)
     });
     phase::time("regalloc/coalesce", || {
-        coalesce::coalesce(func, &mut a, &allow_of, &live)
+        coalesce::coalesce(func, &mut a, &allow_of, &live, noreturn)
     });
     phase::time("regalloc/second-chance", || {
         coalesce::second_chance(func, &mut a, &allow_of, &live, cost)

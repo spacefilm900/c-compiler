@@ -55,6 +55,12 @@ const OPCODE: f64 = 0.84;
 const LOOP_HEADER: f64 = 0.75;
 const CALL: f64 = 0.78;
 const RETURN: f64 = 0.72;
+/// TEMP M37: Wu and Larus's guard heuristic, re-tested.
+const GUARD: f64 = 0.62;
+fn m37_guard() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("HCC_M37G").is_ok_and(|v| v == "guard"))
+}
 /// Probability of the edge into a path that cannot return normally.
 pub const COLD_PROB: f64 = 0.001;
 /// A loop's cyclic probability is capped so its header's frequency stays
@@ -623,6 +629,38 @@ impl<'a> Estimate<'a> {
         let (rt, rf) = (rets(t) && npd(t), rets(f) && npd(f));
         if rt != rf {
             add(if rt { 1.0 - RETURN } else { RETURN });
+        }
+        if m37_guard() {
+            // Guard: a successor that uses an operand of the compare and
+            // does not postdominate is taken.
+            let ops: Vec<VReg> = match cond {
+                Val::Reg(r) => match defs.get(r) {
+                    Some(&(db, di)) => match &self.func.blocks[db].insts[di].op {
+                        Op::ICmp { a, b: rhs, .. } => [a, rhs]
+                            .iter()
+                            .filter_map(|v| match v {
+                                Val::Reg(x) => Some(*x),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    None => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let guards = |s: usize| {
+                let blk = &self.func.blocks[s];
+                let used = |v: &Val| matches!(v, Val::Reg(x) if ops.contains(x));
+                blk.insts.iter().any(|i| {
+                    !matches!(i.op, Op::Phi { .. })
+                        && super::verify::op_uses(&i.op).into_iter().any(used)
+                }) || super::verify::term_uses(&blk.term).into_iter().any(used)
+            };
+            let (gt, gf) = (guards(t) && npd(t), guards(f) && npd(f));
+            if gt != gf {
+                add(if gt { GUARD } else { 1.0 - GUARD });
+            }
         }
     }
 
