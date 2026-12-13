@@ -1818,9 +1818,12 @@ impl Gen<'_> {
                     // so branch away on false (no jcc over a jmp).
                     let label = self.target(*else_to, &moves, &mut tramps);
                     self.ins(&format!("j{if_false} {label}"));
-                    if self.info.regalloc && !tramps.is_empty() {
-                        // M35: the false edge's moves go out of line, so
-                        // the true edge still falls through.
+                    if self.info.regalloc
+                        && !tramps.is_empty()
+                        && self.unlikely.contains(&(here.0, else_to.0))
+                    {
+                        // M35: the unlikely false edge's moves go out of
+                        // line, so the true edge still falls through.
                         let out_of_line = std::mem::take(&mut tramps);
                         self.goto(*then_to, &moves, &tramps)?;
                         self.defer_trampolines(&moves, out_of_line)?;

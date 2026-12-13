@@ -2154,13 +2154,6 @@ mod m35_layout {
         compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// The text of the function from its first block to its first @ret@.
-    fn hot_part(s: &str) -> &str {
-        let start = s.find(".LBB0_0:").expect("first block");
-        let end = s[start..].find("\tret").expect("a ret") + start;
-        &s[start..end]
-    }
-
     fn join(cond: &str, then_to: &str, else_to: &str) -> String {
         f(&format!(
             "define i64 @f(ptr %p, i64 %n) {{
@@ -2183,29 +2176,24 @@ join:
     }
 
     #[test]
-    fn an_unlikely_true_edge_with_moves_goes_out_of_line() {
-        // "a == 0" is unlikely (opcode heuristic), so entry -> hot is the
-        // fall-through and the move on the edge to join comes after the
-        // function's blocks.
+    fn a_mildly_unlikely_true_edge_keeps_its_moves_inline() {
+        // "a == 0" is only mildly unlikely (opcode heuristic, 0.16), above
+        // the M35 limit for out-of-line moves: an edge out of line costs
+        // two taken jumps when the estimate is wrong, so the move on the
+        // edge to join stays in the function's blocks.
         let s = join("eq", "join", "hot");
-        let hot = hot_part(&s);
-        assert!(hot.contains("8(%rdi)"), "{s}");
-        assert!(!hot.contains("jmp"), "{s}");
-        let ret = s.find("\tret").unwrap();
-        assert!(s[ret..].contains("_x1:"), "{s}");
+        let ret = s.find("	ret").unwrap();
+        assert!(!s[ret..].contains("_x1:"), "{s}");
+        assert!(s.contains("8(%rdi)"), "{s}");
     }
 
     #[test]
-    fn a_false_edge_with_moves_goes_out_of_line_under_a_fall_through() {
-        // The same branch written the other way round: the true edge
-        // falls through, and the false edge's moves no longer sit between
-        // the block and its successor behind a jmp.
+    fn a_mildly_unlikely_false_edge_keeps_its_moves_inline() {
+        // The same branch written the other way round.
         let s = join("ne", "hot", "join");
-        let hot = hot_part(&s);
-        assert!(hot.contains("8(%rdi)"), "{s}");
-        assert!(!hot.contains("jmp"), "{s}");
-        let ret = s.find("\tret").unwrap();
-        assert!(s[ret..].contains("_x1:"), "{s}");
+        let ret = s.find("	ret").unwrap();
+        assert!(!s[ret..].contains("_x1:"), "{s}");
+        assert!(s.contains("8(%rdi)"), "{s}");
     }
 
     #[test]

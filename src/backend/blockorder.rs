@@ -207,9 +207,17 @@ pub struct Estimate<'a> {
     edge: HashMap<(usize, usize), f64>,
 }
 
+/// M35: an edge counts as unlikely, so its phi moves may go out of line,
+/// only below this probability. An out-of-line edge costs two taken jumps
+/// when it runs instead of one, so a mild estimate such as the 0.16 of
+/// the opcode heuristic is not enough (it raised SQLite's taken branches
+/// by 6% when every less likely edge counted).
+const UNLIKELY_EDGE: f64 = 0.1;
+
 impl Estimate<'_> {
-    /// M35: the less likely edge of each two-way conditional branch whose
-    /// successors differ ([`Layout::unlikely`]).
+    /// M35: each edge of a two-way conditional branch (successors differ)
+    /// whose probability is below [`UNLIKELY_EDGE`], other than a loop's
+    /// back edge ([`Layout::unlikely`]).
     pub fn unlikely_edges(&self) -> HashSet<(u32, u32)> {
         let mut out = HashSet::new();
         for (b, block) in self.func.blocks.iter().enumerate() {
@@ -220,9 +228,12 @@ impl Estimate<'_> {
                 }
                 let pt = self.edge.get(&(b, t)).copied().unwrap_or(0.5);
                 let pe = self.edge.get(&(b, e)).copied().unwrap_or(0.5);
-                if pt < pe {
+                // A loop's back edge keeps its moves inline whatever the
+                // estimate says: out of line it would cost two taken
+                // jumps per iteration instead of one.
+                if pt < UNLIKELY_EDGE && !self.is_back_edge(b, t) {
                     out.insert((b as u32, t as u32));
-                } else if pe < pt {
+                } else if pe < UNLIKELY_EDGE && !self.is_back_edge(b, e) {
                     out.insert((b as u32, e as u32));
                 }
             }
@@ -972,6 +983,36 @@ mod tests {
         let ne = compare_prob("ne", &i64t, &x, &z).unwrap();
         assert!((ne - OPCODE).abs() < 1e-9, "{ne}");
         assert!(compare_prob("slt", &i64t, &x, &z).unwrap() < 0.5);
+    }
+
+    #[test]
+    fn a_loop_back_edge_is_never_an_unlikely_edge() {
+        // The latch branches back to the head or out. Whatever the
+        // estimate says about the back edge, moves on it stay inline
+        // (M35): it must not be in the unlikely set, while the less
+        // likely edge of an ordinary branch is.
+        let f = func(
+            "define i32 @l(i32 %n, i32 %x) {\nentry:\n  br label %head\n\
+             head:\n  %i = phi i32 [ 0, %entry ], [ %i1, %latch ]\n  %z = icmp eq i32 %x, 0\n  br i1 %z, label %latch, label %out\n\
+             latch:\n  %i1 = add i32 %i, 1\n  %c = icmp slt i32 %i1, %n\n  br i1 %c, label %head, label %out\n\
+             out:\n  ret i32 %i\n}\n",
+        );
+        let mut est = Estimate::new(&f, &HashSet::new(), ON);
+        let (head, latch, out) = (1usize, 2usize, 3usize);
+        assert!(est.is_back_edge(latch, head));
+        // Make the back edge very unlikely, and the head's exit test too.
+        est.edge.insert((latch, head), 0.05);
+        est.edge.insert((latch, out), 0.95);
+        est.edge.insert((head, latch), 0.05);
+        est.edge.insert((head, out), 0.95);
+        let u = est.unlikely_edges();
+        assert!(!u.contains(&(latch as u32, head as u32)), "{u:?}");
+        assert!(!u.contains(&(latch as u32, out as u32)), "{u:?}");
+        assert!(u.contains(&(head as u32, latch as u32)), "{u:?}");
+        // A mildly unlikely edge (the opcode heuristic's 0.16) does not count.
+        est.edge.insert((head, latch), 0.16);
+        est.edge.insert((head, out), 0.84);
+        assert!(est.unlikely_edges().is_empty());
     }
 
     #[test]
