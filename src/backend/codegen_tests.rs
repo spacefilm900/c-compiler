@@ -2310,7 +2310,8 @@ hot:
 join:
   %r = phi i64 [ %n, %entry ], [ %w, %hot ]
   %s = mul i64 %r, %a
-  ret i64 %s
+  %t = add i64 %s, %n
+  ret i64 %t
 }}
 ",
             weights.0, weights.1
