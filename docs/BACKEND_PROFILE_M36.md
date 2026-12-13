@@ -35,13 +35,13 @@ Callgrind against M35 (`31cfe31`), in percent, program code only. Candidates wer
 | X4: as X2, hint strength 0.98 | −0.64 | −0.08 | | | | Lua −2.4 to −20.4, QuickJS −5.1 |
 | Y1: Ball and Larus store heuristic (0.55) | −0.25 | +0.06 | −0.07 | +0.07 | −0.10 | up on 10 of 13 workloads, `lua/math` +4.0 |
 | Y2: Ball and Larus guard heuristic (0.62) | −0.04 | +0.02 | +0.08 | −0.12 | +0.05 | down on 11 of 13, `lua/math` +0.7 |
-@@Y3@@
+| Y3: store and guard together | −0.11 | +0.01 | +0.31 | −0.05 | +0.00 | mixed: QuickJS −2.6, SQLite −1.2, `lua/closures` +2.3, `lua/math` +1.5 |
 
 **Choice among the hint variants.** All four cut Lua's taken branches by 2% to 23% and QuickJS's by 4% to 5%; their `Ir` differs by at most 0.2 percentage points on Lua, within Lua's address-dependent noise (string hashing seeded by addresses), and X1 is best on QuickJS. X1 is also the simplest rule: the hint is weighed like every other heuristic, with no override and no strength of its own.
 
 **Store heuristic (dropped).** It raised taken branches on most workloads (`lua/math` +4.0%, `lua/closures` +2.6%, zlib +1.7%) for `Ir` changes within ±0.25%.
 
-**Guard heuristic (dropped for now).** It lowered taken branches on most workloads (QuickJS −2.6%, SQLite −1.0%, `lua/strings` −5.1%) but raised `lua/math` by 0.7% and `Ir` by up to 0.08% (SQLite), so it is not free of regressions on either count; it is a candidate for a later milestone with wall-time measurement.
+**Guard heuristic (dropped for now).** It lowered taken branches on most workloads (QuickJS −2.6%, SQLite −1.0%, `lua/strings` −5.1%) but raised `lua/math` by 0.7% and `Ir` by up to 0.08% (SQLite), so it is not free of regressions on either count; it is a candidate for a later milestone with wall-time measurement. Together with the store heuristic (Y3) it raised SQLite `Ir` by 0.31%.
 
 @@RESULT@@
 
