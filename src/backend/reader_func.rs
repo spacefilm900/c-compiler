@@ -24,6 +24,10 @@ struct Body {
     block_bodies: Vec<Option<(Vec<Inst>, Term)>>,
     /// Blocks in the order they are defined.
     order: Vec<BlockId>,
+    /// M36: `!prof` branch weights of the last conditional branch read,
+    /// then of each block (true weight, false weight).
+    pending_prof: Option<(u32, u32)>,
+    prof: HashMap<BlockId, (u32, u32)>,
 }
 
 impl Body {
@@ -253,6 +257,8 @@ impl Reader {
             block_names: Vec::new(),
             block_bodies: Vec::new(),
             order: Vec::new(),
+            pending_prof: None,
+            prof: HashMap::new(),
         };
         let mut params = Vec::new();
         let mut variadic = false;
@@ -334,6 +340,13 @@ impl Reader {
             let (mut insts, mut term) = body.block_bodies[old.0 as usize]
                 .take()
                 .unwrap_or_else(|| unreachable!("every block was checked above"));
+            let weights = match (&term, body.prof.get(&old)) {
+                (Term::CondBr(_, a, b), Some(&(wa, wb))) if a != b => vec![
+                    (body.block_names[a.0 as usize].clone(), wa),
+                    (body.block_names[b.0 as usize].clone(), wb),
+                ],
+                _ => Vec::new(),
+            };
             for inst in &mut insts {
                 if let Op::Phi { incoming, .. } = &mut inst.op {
                     incoming.iter_mut().for_each(|(_, id)| map(id));
@@ -356,6 +369,7 @@ impl Reader {
                 name: body.block_names[old.0 as usize].clone(),
                 insts,
                 term,
+                weights,
             });
         }
         Ok(blocks)
@@ -369,6 +383,29 @@ impl Reader {
         let ty = self.parse_type()?;
         let val = self.local_val(body, &ty)?;
         Ok((ty, val))
+    }
+
+    /// M36: `!prof !{!"branch_weights", i32 T, i32 F}` after a
+    /// conditional branch (LLVM Language Reference, metadata attachments;
+    /// only this inline form is read).
+    fn branch_weights(&mut self) -> Res<(u32, u32)> {
+        self.expect_punct('!')?;
+        self.expect_word("prof")?;
+        self.expect_punct('!')?;
+        self.expect_punct('{')?;
+        self.expect_punct('!')?;
+        if self.expect_str()? != b"branch_weights" {
+            return self.err("expected \"branch_weights\"");
+        }
+        let mut w = [0u32; 2];
+        for x in &mut w {
+            self.expect_punct(',')?;
+            self.expect_word("i32")?;
+            *x = u32::try_from(self.expect_u64()?)
+                .or_else(|_| self.err("a branch weight must fit in 32 bits"))?;
+        }
+        self.expect_punct('}')?;
+        Ok((w[0], w[1]))
     }
 
     fn label_ref(&mut self, body: &mut Body) -> Res<BlockId> {
@@ -436,6 +473,9 @@ impl Reader {
                     if let Some(term) = self.terminator(body, func)? {
                         let insts = std::mem::take(insts);
                         body.block_bodies[id.0 as usize] = Some((insts, term));
+                        if let Some(w) = body.pending_prof.take() {
+                            body.prof.insert(id, w);
+                        }
                         current = None;
                         body.order.push(id);
                     } else {
@@ -475,6 +515,9 @@ impl Reader {
                     let then_to = self.label_ref(body)?;
                     self.expect_punct(',')?;
                     let else_to = self.label_ref(body)?;
+                    if self.eat_punct(',') {
+                        body.pending_prof = Some(self.branch_weights()?);
+                    }
                     Term::CondBr(cond, then_to, else_to)
                 }
             }

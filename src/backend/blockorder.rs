@@ -23,6 +23,11 @@
 //!    Dempster–Shafer rule, `p = a·b / (a·b + (1−a)(1−b))`. In addition a
 //!    successor from which every path ends in `unreachable` or in a call to
 //!    a `noreturn` function is taken with probability [`COLD_PROB`].
+//!    M36: a branch that carries `branch_weights` metadata (the front end
+//!    writes 9 to 1 for a condition hinted with `__builtin_expect`) adds
+//!    the weights' probability as one more piece of evidence in the same
+//!    combination, so a hint that agrees with a heuristic can make an edge
+//!    unlikely enough for out-of-line moves ([`Layout::unlikely`]).
 //! 2. *Block frequencies* by Wu and Larus's propagation: each natural loop,
 //!    innermost first, with its header at frequency 1, gives the loop's
 //!    cyclic probability (the frequency that returns to the header); then
@@ -460,6 +465,21 @@ impl<'a> Estimate<'a> {
         false
     }
 
+    /// M36: the probability of the true edge from the branch's
+    /// `branch_weights` (from `__builtin_expect`), when both targets
+    /// still have one.
+    fn hint(&self, b: usize, t: usize, f: usize) -> Option<f64> {
+        let w = &self.func.blocks[b].weights;
+        let get = |s: usize| {
+            let name = &self.func.blocks[s].name;
+            w.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, x)| f64::from(*x))
+        };
+        let (wt, wf) = (get(t)?, get(f)?);
+        (wt + wf > 0.0).then(|| (wt / (wt + wf)).clamp(COLD_PROB, 1.0 - COLD_PROB))
+    }
+
     fn is_back_edge(&self, from: usize, to: usize) -> bool {
         self.back.contains(&(from, to))
     }
@@ -503,6 +523,12 @@ impl<'a> Estimate<'a> {
                 // Dempster–Shafer: q is the probability of the true edge.
                 p = p * q / (p * q + (1.0 - p) * (1.0 - q));
             };
+            // M36: a `branch_weights` hint (from `__builtin_expect`) is
+            // one more piece of evidence in the same combination as the
+            // heuristics below.
+            if let Some(h) = self.hint(b, t, f) {
+                add(h);
+            }
             if knobs.heuristics {
                 self.heuristics(b, t, f, cond, pdom, defs, noreturn, &mut add);
             }
@@ -1289,5 +1315,38 @@ mod tests {
         for b in &cold.order[cold.cold_from..] {
             assert!(freq[b.0 as usize] < COLD_FREQ * freq[0], "{b:?} {freq:?}");
         }
+    }
+
+    #[test]
+    fn branch_weights_set_the_edge_probability() {
+        // M36: the 9 to 1 hint of __builtin_expect, combined with the
+        // opcode heuristic that agrees (eq is unlikely), puts the true
+        // edge below the 0.1 limit for out-of-line moves.
+        let ir = |w: &str| {
+            format!(
+                "define i64 @f(i64 %a) {{
+entry:
+  %c = icmp eq i64 %a, 0
+  br i1 %c, label %t, label %e{w}
+t:
+  br label %j
+e:
+  br label %j
+j:
+  ret i64 %a
+}}
+"
+            )
+        };
+        let hinted = func(&ir(", !prof !{!\"branch_weights\", i32 1, i32 9}"));
+        let plain = func(&ir(""));
+        let p = prob_of(&hinted, &[], 0, 1);
+        assert!(p < 0.1, "{p}");
+        assert!((prob_of(&plain, &[], 0, 1) - 0.16).abs() < 1e-9);
+        // The hint follows the target names, so it is dropped when the
+        // branch no longer goes to the named blocks.
+        let mut moved = hinted.clone();
+        moved.blocks[0].weights[0].0 = "other".to_string();
+        assert!((prob_of(&moved, &[], 0, 1) - 0.16).abs() < 1e-9);
     }
 }

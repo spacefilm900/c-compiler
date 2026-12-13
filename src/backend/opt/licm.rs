@@ -379,9 +379,20 @@ fn ensure_preheader(func: &mut Function, lp: &Loop) -> Option<(BlockId, bool)> {
         name,
         insts: pre_phis,
         term: Term::Br(header),
+        weights: Vec::new(),
     });
+    let (header_name, pre_name) = (
+        func.blocks[header.0 as usize].name.clone(),
+        func.blocks[pre.0 as usize].name.clone(),
+    );
     for p in outside {
         retarget(&mut func.blocks[p.0 as usize].term, header, pre);
+        // M36: a branch weight follows the edge to the preheader.
+        for (to, _) in &mut func.blocks[p.0 as usize].weights {
+            if *to == header_name {
+                to.clone_from(&pre_name);
+            }
+        }
     }
     Some((pre, true))
 }

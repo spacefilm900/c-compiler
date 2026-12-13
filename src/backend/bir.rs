@@ -391,6 +391,11 @@ pub struct Block {
     pub name: String,
     pub insts: Vec<Inst>,
     pub term: Term,
+    /// M36: `branch_weights` of a conditional branch's `!prof`
+    /// attachment, by the target block's name (so they survive block
+    /// renumbering; a pass that retargets the branch drops the hint, as
+    /// [`super::blockorder`] then finds no weight for the new target).
+    pub weights: Vec<(String, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -833,7 +833,32 @@ fn inline_site(
                 term
             }
         };
-        new_blocks.push(Block { name, insts, term });
+        new_blocks.push(Block {
+            name,
+            insts,
+            term,
+            weights: Vec::new(),
+        });
+    }
+    // M36: the callee's branch weights, by the copies' names.
+    let renamed: HashMap<&str, &str> = callee
+        .blocks
+        .iter()
+        .zip(&new_blocks)
+        .map(|(s, n)| (s.name.as_str(), n.name.as_str()))
+        .collect();
+    let weights: Vec<Vec<(String, u32)>> = callee
+        .blocks
+        .iter()
+        .map(|s| {
+            s.weights
+                .iter()
+                .filter_map(|(to, w)| renamed.get(to.as_str()).map(|n| (n.to_string(), *w)))
+                .collect()
+        })
+        .collect();
+    for (n, w) in new_blocks.iter_mut().zip(weights) {
+        n.weights = w;
     }
 
     let rest: Vec<Inst> = caller.blocks[block.0 as usize].insts.split_off(inst + 1);
@@ -924,10 +949,12 @@ fn inline_site(
     }
 
     caller.blocks.extend(new_blocks);
+    let cont_weights = std::mem::take(&mut caller.blocks[block.0 as usize].weights);
     caller.blocks.push(Block {
         name: cont_name,
         insts: cont_insts,
         term: old_term,
+        weights: cont_weights,
     });
 }
 

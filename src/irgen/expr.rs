@@ -826,11 +826,12 @@ impl Gen {
     }
 
     pub(super) fn gen_and(&mut self, left: &Expr, right: &Expr) -> String {
+        let hint = expected_truth(left);
         let left = self.gen_cond(left);
         let rhs_label = self.label();
         let false_label = self.label();
         let end_label = self.label();
-        self.br_cond(&left, &rhs_label, &false_label);
+        self.br_cond_hint(&left, &rhs_label, &false_label, hint);
         self.start(rhs_label);
         let right = self.gen_cond(right);
         let rhs_block = self.cur.clone();
@@ -854,11 +855,12 @@ impl Gen {
         else_expr: &Expr,
         result: CType,
     ) -> Option<String> {
+        let hint = expected_truth(cond);
         let cond = self.gen_cond(cond);
         let then_label = self.label();
         let else_label = self.label();
         let end_label = self.label();
-        self.br_cond(&cond, &then_label, &else_label);
+        self.br_cond_hint(&cond, &then_label, &else_label, hint);
         self.start(then_label);
         let then_val = self
             .gen_expr(then_expr)
@@ -894,11 +896,12 @@ impl Gen {
     }
 
     pub(super) fn gen_or(&mut self, left: &Expr, right: &Expr) -> String {
+        let hint = expected_truth(left);
         let left = self.gen_cond(left);
         let true_label = self.label();
         let rhs_label = self.label();
         let end_label = self.label();
-        self.br_cond(&left, &true_label, &rhs_label);
+        self.br_cond_hint(&left, &true_label, &rhs_label, hint);
         self.start(rhs_label);
         let right = self.gen_cond(right);
         let rhs_block = self.cur.clone();
@@ -1039,5 +1042,53 @@ pub(super) fn cmp_pred(op: BinOp, signed: bool) -> &'static str {
             }
         }
         _ => unreachable!("comparison"),
+    }
+}
+
+/// M36: the truth value `__builtin_expect` predicts for a condition, or
+/// `None` without a usable hint. The call must be the condition itself,
+/// possibly under `!`, casts and a compare with zero, and its expected
+/// value 0 or 1 (so a cast keeps it). GCC documents the builtin as a hint
+/// for branch prediction (GCC manual, "Other Built-in Functions").
+pub(super) fn expected_truth(expr: &Expr) -> Option<bool> {
+    fn zero(e: &Expr) -> bool {
+        match e {
+            Expr::Int { bits: 0, .. } => true,
+            Expr::Cast { expr, .. } => zero(expr),
+            _ => false,
+        }
+    }
+    fn bit(e: &Expr) -> Option<bool> {
+        match e {
+            Expr::Int { bits: 0, .. } => Some(false),
+            Expr::Int { bits: 1, .. } => Some(true),
+            Expr::Cast { expr, .. } => bit(expr),
+            _ => None,
+        }
+    }
+    match expr {
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => expected_truth(expr).map(|b| !b),
+        Expr::Cast { expr, .. } => expected_truth(expr),
+        Expr::Bin {
+            op: BinOp::Ne,
+            left,
+            right,
+            ..
+        } if zero(right) => expected_truth(left),
+        Expr::Bin {
+            op: BinOp::Eq,
+            left,
+            right,
+            ..
+        } if zero(right) => expected_truth(left).map(|b| !b),
+        Expr::Call { callee, args, .. } if args.len() == 2 => match callee.as_ref() {
+            Expr::Var { name, .. } if name == "__builtin_expect" => bit(&args[1]),
+            _ => None,
+        },
+        _ => None,
     }
 }

@@ -275,14 +275,15 @@ impl Gen {
         else_stmt: Option<&Stmt>,
     ) -> Result<(), Ice> {
         self.ensure_block();
+        let hint = expected_truth(cond);
         let cond = self.gen_cond(cond);
         let then_label = self.label();
         let else_label = self.label();
         let end_label = self.label();
         if else_stmt.is_some() {
-            self.br_cond(&cond, &then_label, &else_label);
+            self.br_cond_hint(&cond, &then_label, &else_label, hint);
         } else {
-            self.br_cond(&cond, &then_label, &end_label);
+            self.br_cond_hint(&cond, &then_label, &end_label, hint);
         }
         self.start(then_label);
         self.gen_stmt(then_stmt)?;
@@ -307,8 +308,9 @@ impl Gen {
         let end_label = self.label();
         self.br(&cond_label);
         self.start(cond_label.clone());
+        let hint = expected_truth(cond);
         let cond = self.gen_cond(cond);
-        self.br_cond(&cond, &body_label, &end_label);
+        self.br_cond_hint(&cond, &body_label, &end_label, hint);
         self.start(body_label);
         self.continue_vla.push(self.vla_depth());
         self.continues.push(cond_label.clone());
@@ -348,8 +350,9 @@ impl Gen {
             self.br(&cond_label);
         }
         self.start(cond_label);
+        let hint = expected_truth(cond);
         let cond = self.gen_cond(cond);
-        self.br_cond(&cond, &body_label, &end_label);
+        self.br_cond_hint(&cond, &body_label, &end_label, hint);
         self.start(end_label);
         Ok(())
     }
@@ -381,8 +384,9 @@ impl Gen {
         self.br(&cond_label);
         self.start(cond_label.clone());
         if let Some(cond) = cond {
+            let hint = expected_truth(cond);
             let cond = self.gen_cond(cond);
-            self.br_cond(&cond, &body_label, &end_label);
+            self.br_cond_hint(&cond, &body_label, &end_label, hint);
         } else {
             self.br(&body_label);
         }

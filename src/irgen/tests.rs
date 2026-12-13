@@ -2299,3 +2299,39 @@ int main(void) {
     let ir = crate::compile_to_ir(source, "images.c").unwrap();
     assert_eq!(run_binary(&ir), run_reference(source));
 }
+
+/// M36: a condition that is a `__builtin_expect` call (under `!`, a cast
+/// or a compare with zero) gets `branch_weights` 9 to 1 for the edge it
+/// predicts; other conditions get none.
+#[test]
+fn builtin_expect_conditions_carry_branch_weights() {
+    let ir = crate::compile_to_ir(
+        "\
+int g(int);
+int f(int x, int *p) {
+    int s = 0;
+    if (__builtin_expect(x > 3, 0)) s += g(1);
+    if (__builtin_expect(!!p, 1)) s += *p;
+    if (!__builtin_expect(x, 0)) s += 2;
+    while (__builtin_expect(x != 0, 1) && s < 100) s += g(x--);
+    if (x == 7) s++;
+    if (__builtin_expect(x, 5)) s++;
+    return s;
+}
+",
+        "e.c",
+    )
+    .unwrap();
+    let w = |t: u32, f: u32| format!(", !prof !{{!\"branch_weights\", i32 {t}, i32 {f}}}");
+    let lines: Vec<&str> = ir.lines().filter(|l| l.contains("br i1")).collect();
+    assert_eq!(lines.len(), 7, "{ir}");
+    assert!(lines[0].ends_with(&w(1, 9)), "{ir}");
+    assert!(lines[1].ends_with(&w(9, 1)), "{ir}");
+    assert!(lines[2].ends_with(&w(9, 1)), "{ir}");
+    assert!(lines[3].ends_with(&w(9, 1)), "{ir}");
+    // A plain condition and an expected value other than 0 or 1: no hint.
+    assert!(
+        !lines[4].contains("!prof") && !lines[5].contains("!prof"),
+        "{ir}"
+    );
+}

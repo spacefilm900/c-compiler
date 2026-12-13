@@ -679,6 +679,8 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
                     None => v.clone(),
                 };
                 func.blocks[pi].term = Term::CondBr(c, t, f);
+                // M36: the copied branch keeps its weights.
+                func.blocks[pi].weights = func.blocks[me.0 as usize].weights.clone();
             }
             uses = use_counts(func);
             gone.push(p);

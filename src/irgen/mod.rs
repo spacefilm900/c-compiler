@@ -355,6 +355,24 @@ impl Gen {
         self.terminated = true;
     }
 
+    /// M36: [`Self::br_cond`] with `branch_weights` when `__builtin_expect`
+    /// predicts the condition ([`expr::expected_truth`]): 9 to 1 for the
+    /// predicted edge, the 90% the GCC manual gives as the default of its
+    /// `builtin-expect-probability` parameter.
+    fn br_cond_hint(&mut self, cond: &str, then_label: &str, else_label: &str, hint: Option<bool>) {
+        let Some(likely) = hint else {
+            return self.br_cond(cond, then_label, else_label);
+        };
+        if self.terminated {
+            self.ice("branch after the end of a block");
+        }
+        let (t, f) = if likely { (9, 1) } else { (1, 9) };
+        self.emit(&format!(
+            "  br i1 {cond}, label %{then_label}, label %{else_label}, !prof !{{!\"branch_weights\", i32 {t}, i32 {f}}}"
+        ));
+        self.terminated = true;
+    }
+
     fn br_cond(&mut self, cond: &str, then_label: &str, else_label: &str) {
         if self.terminated {
             self.ice("branch after the end of a block");
@@ -367,7 +385,7 @@ impl Gen {
 }
 
 /// LLVM string constant. The Language Reference ends the string at the first
-/// `"`. The only escapes are `\\` and `\xx` (two hex digits); a quote is `\22`.
+/// `"`. The only escapes are `\` and `\xx` (two hex digits); a quote is `\22`.
 fn llvm_string(text: &str) -> String {
     llvm_bytes(text.as_bytes())
 }
