@@ -3223,3 +3223,120 @@ layout-randomised run above is the speed result (here `lua/closures` reads −15
 ### Gates
 
 All 16 gates pass on the build of `90cabb2` (`backend-notes/m34/gates-final/SUMMARY.txt`: 16 OK, 0 FAIL): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M33 (`d9d39cd`: 717 files identical, 0 differ, 43 rejected by both), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, 909 agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).
+
+## M35 results (after)
+
+M35 makes two changes at `-O1`. (1) An address `base + c` used in a later block
+is copied next to its uses there, where same-block folding absorbs it, now also into a hotter
+block when every loop that holds that block but not the address reads the base (M34's "no idle
+loop crossed" rule is gone). (2) The register moves of an unlikely conditional edge, and of a
+false edge when the true edge falls through, are emitted after the function's blocks, so the
+likely successor follows its branch. The register-allocator candidate (evicting a value around
+a loop that does not use it) was measured and dropped. Method, candidates and
+references are in [docs/BACKEND_PROFILE_M35.md](BACKEND_PROFILE_M35.md); design in
+[docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M35 as built. `-O0` assembly is byte-identical to
+M34 (`879e11d`, gate "O0 identity"). Compiler: the build of `c1b298f`, the last commit that
+changes `src/`. Base: the build of `879e11d`. Clang 19.1.7, GNU Binutils 2.44, 8 CPUs,
+13 December 2026 (Europe/London).
+
+### Code size (bytes)
+
+| Program | M34 `.text` | M35 `.text` | Change |
+|---|---:|---:|---:|
+| lua | 259,330 | 258,466 | −0.33% |
+| sqlite | 1,765,038 | 1,741,886 | −1.31% |
+| doom | 312,430 | 310,094 | −0.75% |
+| qjs | 1,422,094 | 1,403,454 | −1.31% |
+| zlib | 76,286 | 74,669 | −2.12% |
+| awk | 113,596 | 112,860 | −0.65% |
+
+Every program is smaller; the cold parts (`.text.unlikely`) change by at most 104 bytes.
+
+### Instructions and taken branches (callgrind, program code only)
+
+| Workload | `Ir` M34 | `Ir` M35 | Change | Taken M34 | Taken M35 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks | 17.636G | 17.612G | −0.13% | 1439.9M | 1543.8M | +7.22% |
+| lua/closures | 1.178G | 1.166G | −0.99% | 75.3M | 80.1M | +6.26% |
+| lua/coroutines | 0.910G | 0.893G | −1.86% | 45.5M | 48.5M | +6.60% |
+| lua/format | 0.468G | 0.466G | −0.39% | 24.9M | 25.9M | +4.05% |
+| lua/gc | 2.200G | 2.183G | −0.77% | 125.3M | 128.2M | +2.32% |
+| lua/math | 15.270G | 15.216G | −0.35% | 1193.3M | 1216.3M | +1.92% |
+| lua/objects | 3.193G | 3.204G | +0.35% | 184.2M | 194.5M | +5.59% |
+| lua/strings | 0.642G | 0.629G | −1.96% | 33.8M | 33.8M | −0.22% |
+| lua/tables | 39.367G | 39.332G | −0.09% | 2191.3M | 1681.6M | −23.26% |
+| sqlite | 4.202G | 4.134G | −1.63% | 250.9M | 265.8M | +5.96% |
+| qjs | 6.141G | 5.964G | −2.89% | 298.1M | 298.6M | +0.17% |
+| awk | 2.509G | 2.488G | −0.80% | 158.2M | 155.3M | −1.88% |
+| zlib | 5.326G | 5.241G | −1.59% | 291.5M | 289.4M | −0.72% |
+| doom | 28.597G | 28.584G | −0.05% | 1707.5M | 1713.5M | +0.35% |
+
+Lua's per-script deltas include address-dependent behaviour (string hashing seeded by
+addresses), as in M32 and M34. `Ir` counts the program's own code only; taken branches are
+conditional branches taken plus unconditional and indirect jumps.
+
+The taken-branch increase that M34 recorded is gone: `lua/tables` took 32% more branches in
+M34 than in M33 (1652M → 2188M), all in `lua_geti` and `lua_seti`, because the phi copy for
+the cold path sat between two hot blocks. With the moves of that edge emitted out of line the hot
+path falls through again: 2191M (M34) → 1682M (M35), −23.3%; M33 had 1652M.
+
+The other direction is a cost that M35 introduces and does not remove: taken branches rise by more than
+3% in lua/benchmarks +7.2%, lua/closures +6.3%, lua/coroutines +6.6%, lua/format +4.1%, lua/objects +5.6%, sqlite +6.0%. The cause was not measured; a likely one is that an edge the static estimate calls unlikely is
+taken often in these workloads, so its moves now cost a taken branch to the out-of-line code and another back. Wall time does not show it (geomean
+below, within layout spread except QuickJS), but it is the first thing to look at in M36 (a threshold on the
+estimated probability, or placing the moves after the target block when the edge is not clearly cold).
+
+### Wall time (layout-randomised: 7 layouts per build, median of 9 interleaved runs each, pinned CPU 7, stall guard)
+
+Median of the seven layout medians; spread is (slowest − fastest layout) / median.
+
+| Workload | M34 | spread | M35 | spread | Change |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks | 0.935 | 2.1% | 0.945 | 3.0% | +1.1% |
+| lua/closures | 0.121 | 4.2% | 0.122 | 5.8% | +0.7% |
+| lua/coroutines | 0.090 | 2.0% | 0.091 | 8.1% | +0.7% |
+| lua/format | 0.096 | 1.2% | 0.097 | 2.0% | +0.8% |
+| lua/gc | 0.220 | 3.2% | 0.222 | 3.3% | +1.0% |
+| lua/math | 0.955 | 5.4% | 0.943 | 2.6% | −1.3% |
+| lua/objects | 0.206 | 10.6% | 0.213 | 3.6% | +3.5% |
+| lua/strings | 0.054 | 3.5% | 0.054 | 1.8% | +0.0% |
+| lua/tables | 1.821 | 9.2% | 1.802 | 4.9% | −1.0% |
+| sqlite | 0.293 | 1.4% | 0.290 | 2.5% | −0.9% |
+| qjs | 0.624 | 1.7% | 0.610 | 1.4% | −2.3% |
+| awk | 0.367 | 3.3% | 0.364 | 2.9% | −0.8% |
+| zlib | 0.878 | 1.6% | 0.877 | 2.2% | −0.1% |
+| doom | 1.771 | 2.3% | 1.769 | 3.2% | −0.2% |
+
+Geomean +0.12%. Changes beyond both builds' layout spread: qjs −2.3%; every other change is within its layout spread.
+
+### Compile time
+
+`ctime.py`, own `-O1`, M34 and M35 interleaved, 5 rounds (stalls: none): DOOM 2.518 s → 2.528 s (+0.4%),
+SQLite amalgamation 4.669 s → 4.668 s (−0.0%). The new pass walks each candidate base's live range once (bounded),
+so it adds no measurable analysis.
+
+### `own_big_bench` (one layout, median and fastest of 5 interleaved runs)
+
+The M35 build against M34's, run one after the other in one session (M35 first):
+
+| Workload | M34 own -O1 (s) | M35 own -O1 (s) | Change (median) | Change (fastest of 5) | M35 vs llvm -O2 |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 0.944 | 0.946 | +0.2% | −0.4% | 1.21× |
+| lua/closures.lua | 0.141 | 0.138 | −2.2% | −1.7% | 1.05× |
+| lua/coroutines.lua | 0.091 | 0.088 | −3.8% | −3.3% | 1.27× |
+| lua/format.lua | 0.097 | 0.096 | −0.8% | −1.0% | 1.11× |
+| lua/gc.lua | 0.231 | 0.228 | −1.5% | −0.2% | 1.15× |
+| lua/math.lua | 0.954 | 0.955 | +0.2% | −1.9% | 1.16× |
+| lua/objects.lua | 0.207 | 0.223 | +7.7% | +5.9% | 1.38× |
+| lua/strings.lua | 0.053 | 0.054 | +2.7% | +1.6% | 1.08× |
+| lua/tables.lua | 1.850 | 1.822 | −1.5% | −1.9% | 1.36× |
+| sqlite/own_big_bench_sqlite.sql | 0.295 | 0.301 | +2.1% | +2.8% | 1.24× |
+| doom/freedoom2/demo1 | 1.795 | 1.775 | −1.1% | −1.5% | 1.12× |
+
+Geomean of own `-O1` time M35/M34: +0.1% by medians, −0.2% by the fastest samples;
+own `-O1` / llvm `-O2` geomean 1.20× (M34) → 1.19× (M35) by medians. This is a single layout; the
+layout-randomised run above is the speed result. Here `lua/objects` reads +7.7% by median (+5.9% fastest); in the layout-randomised run it is +3.5%, inside the M34 build's own 10.6% spread, and its `Ir` is +0.35% and its taken branches +5.6%, so it is the one script M35 may make slower; single-layout rows of a few percent are otherwise noise.
+
+### Gates
+
+All 16 gates pass on the build of `c1b298f` (`backend-notes/m35/gates-final/SUMMARY.txt`: 16 OK, 0 FAIL): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M34 (`879e11d`: 718 files identical, 0 differ, 43 rejected by both), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, 909 agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).

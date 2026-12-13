@@ -42,7 +42,15 @@ Callgrind `Ir` of the program code against M34 (`879e11d`), in percent; a blank 
 
 ## Result
 
-@@RESULT@@
+Against M34 (`879e11d`), measured on the build of `c1b298f`; full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M35 results":
+
+- `.text` −2.12% to −0.33%, every program smaller; largest change zlib.
+- Callgrind `Ir` (program code): awk −0.80%, SQLite −1.63%, QuickJS −2.89%, DOOM −0.05%, zlib −1.59%; Lua scripts `lua/benchmarks` −0.13%, `lua/closures` −0.99%, `lua/coroutines` −1.86%, `lua/format` −0.39%, `lua/gc` −0.77%, `lua/math` −0.35%, `lua/objects` +0.35%, `lua/strings` −1.96%, `lua/tables` −0.09%.
+- Wall time, 7 random layouts per build, median of 9: geomean +0.12%; beyond the layout spread: qjs −2.3%.
+- Taken branches: `lua/tables` 2191M (M34) → 1682M (M35), −23.3%; M33 had 1652M; but more than +3% in lua/benchmarks +7.2%, lua/closures +6.3%, lua/coroutines +6.6%, lua/format +4.1%, lua/objects +5.6%, sqlite +6.0% (see [docs/BACKEND_PERF.md](BACKEND_PERF.md)); the cause was not investigated, M36 candidate.
+- Compile time: DOOM 2.518 s → 2.528 s (+0.4%), SQLite 4.669 s → 4.668 s (−0.0%).
+- `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.20× → 1.19× by medians.
+- Gates: all 16 pass on `c1b298f`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M34 on 718 files.
 
 ## References
 
