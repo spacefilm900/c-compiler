@@ -2006,8 +2006,11 @@ mod m34_regions {
     }
 
     #[test]
-    fn no_copy_after_a_loop_between_definition_and_use() {
-        // Copying %q after the loop would keep %p live around the loop.
+    fn a_copy_after_a_loop_between_definition_and_use_folds() {
+        // M34 refused this copy (it keeps %p live around a loop that does
+        // not read it). M35 dropped that rule: %q itself no longer holds a
+        // register across the loop, and the six programs ran fewer
+        // instructions without it (docs/BACKEND_PROFILE_M35.md).
         let s = o1("define i64 @f(ptr %p, ptr %a, i64 %n) {
 entry:
   %q = getelementptr i8, ptr %p, i64 40
@@ -2025,7 +2028,7 @@ done:
   ret i64 %x
 }
 ");
-        assert!(s.contains("leaq 40("), "{s}");
+        assert!(!s.contains("leaq 40("), "{s}");
     }
 
     #[test]
@@ -2066,7 +2069,9 @@ mod m34_spans {
     use crate::backend::{compile_with, opt::Passes};
 
     #[test]
-    fn a_base_also_used_after_a_later_loop_is_left_alone() {
+    fn a_base_also_used_after_a_later_loop_gets_its_copies() {
+        // M34 left %q alone here (rule "no idle loop crossed"); M35 folds
+        // the copy in %t, as in m34_regions above.
         let s = compile_with(
             &format!(
                 "{HEAD}define i64 @f(ptr %p, ptr %a, i64 %n, i1 %c) {{
@@ -2098,7 +2103,7 @@ done:
             Passes::ALL,
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        assert!(s.contains("leaq 8("), "{s}");
+        assert!(!s.contains("leaq 8("), "{s}");
     }
 }
 
@@ -2138,5 +2143,157 @@ done:
         .unwrap_or_else(|e| panic!("{e}"));
         assert!(!s.contains("leaq 8("), "{s}");
         assert_eq!(s.matches("8(%rdi)").count(), 2, "{s}");
+    }
+}
+
+mod m35_layout {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn f(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The text of the function from its first block to its first @ret@.
+    fn hot_part(s: &str) -> &str {
+        let start = s.find(".LBB0_0:").expect("first block");
+        let end = s[start..].find("\tret").expect("a ret") + start;
+        &s[start..end]
+    }
+
+    fn join(cond: &str, then_to: &str, else_to: &str) -> String {
+        f(&format!(
+            "define i64 @f(ptr %p, i64 %n) {{
+entry:
+  %a = load i64, ptr %p
+  %q = getelementptr i8, ptr %p, i64 8
+  %c = icmp {cond} i64 %a, 0
+  br i1 %c, label %{then_to}, label %{else_to}
+hot:
+  %v = load i64, ptr %q
+  %w = add i64 %v, %n
+  br label %join
+join:
+  %r = phi i64 [ %n, %entry ], [ %w, %hot ]
+  %s = mul i64 %r, %a
+  ret i64 %s
+}}
+"
+        ))
+    }
+
+    #[test]
+    fn an_unlikely_true_edge_with_moves_goes_out_of_line() {
+        // "a == 0" is unlikely (opcode heuristic), so entry -> hot is the
+        // fall-through and the move on the edge to join comes after the
+        // function's blocks.
+        let s = join("eq", "join", "hot");
+        let hot = hot_part(&s);
+        assert!(hot.contains("8(%rdi)"), "{s}");
+        assert!(!hot.contains("jmp"), "{s}");
+        let ret = s.find("\tret").unwrap();
+        assert!(s[ret..].contains("_x1:"), "{s}");
+    }
+
+    #[test]
+    fn a_false_edge_with_moves_goes_out_of_line_under_a_fall_through() {
+        // The same branch written the other way round: the true edge
+        // falls through, and the false edge's moves no longer sit between
+        // the block and its successor behind a jmp.
+        let s = join("ne", "hot", "join");
+        let hot = hot_part(&s);
+        assert!(hot.contains("8(%rdi)"), "{s}");
+        assert!(!hot.contains("jmp"), "{s}");
+        let ret = s.find("\tret").unwrap();
+        assert!(s[ret..].contains("_x1:"), "{s}");
+    }
+
+    #[test]
+    fn a_loop_back_edge_keeps_its_moves_inline() {
+        // The back edge is the likely one, so its moves stay inline and
+        // the iteration costs one jump, as before M35.
+        let s = f("define i64 @f(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %x = phi i64 [ 1, %entry ], [ %y, %loop ]
+  %y = phi i64 [ 2, %entry ], [ %x2, %loop ]
+  %v = load i64, ptr %p
+  %x2 = add i64 %x, %v
+  %i2 = add i64 %i, 1
+  %k = icmp slt i64 %i2, %n
+  br i1 %k, label %loop, label %done
+done:
+  %z = add i64 %x2, %y
+  ret i64 %z
+}
+");
+        let ret = s.find("\tret").unwrap();
+        assert!(!s[ret..].contains("_x"), "{s}");
+        assert!(s.contains("jl .LBB0_1") || s.contains("jge .LBB0_2"), "{s}");
+    }
+}
+
+mod m35_hot {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn o1(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_copy_into_a_loop_that_reads_the_base_folds() {
+        // %p is read in the loop, so it is live there anyway: the copy of
+        // %q in the loop folds into 8(%p) and %q needs no register across
+        // the loop.
+        let s = o1("define i64 @f(ptr %p, i64 %n) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %x = load i64, ptr %q
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %acc = phi i64 [ %x, %entry ], [ %acc2, %loop ]
+  %v = load i64, ptr %p
+  %w = load i64, ptr %q
+  %t = add i64 %v, %w
+  %acc2 = add i64 %acc, %t
+  %i2 = add i64 %i, 1
+  %k = icmp slt i64 %i2, %n
+  br i1 %k, label %loop, label %done
+done:
+  ret i64 %acc2
+}
+");
+        assert!(!s.contains("leaq 8("), "{s}");
+        assert_eq!(s.matches("8(%rdi)").count(), 2, "{s}");
+    }
+
+    #[test]
+    fn a_loop_invariant_address_stays_out_of_a_loop_that_ignores_the_base() {
+        // The loop does not read %p, so the copy would move a loop-invariant
+        // address into it: rule 1 (frequency) refuses, as in M34.
+        let s = o1("define i64 @f(ptr %p, ptr %a, i64 %n) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %x = load i64, ptr %q
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %acc = phi i64 [ %x, %entry ], [ %acc2, %loop ]
+  %w = load i64, ptr %q
+  %e = getelementptr i64, ptr %a, i64 %i
+  store i64 %w, ptr %e
+  %acc2 = add i64 %acc, %w
+  %i2 = add i64 %i, 1
+  %k = icmp slt i64 %i2, %n
+  br i1 %k, label %loop, label %done
+done:
+  ret i64 %acc2
+}
+");
+        assert!(s.contains("leaq 8("), "{s}");
     }
 }

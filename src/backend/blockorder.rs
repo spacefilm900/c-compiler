@@ -110,6 +110,10 @@ pub struct Layout {
     /// `order[cold_from..]` is the cold part (empty when the function is
     /// not split).
     pub cold_from: usize,
+    /// M35: edges `(from, to)` of a two-way conditional branch that are
+    /// less likely than the branch's other edge. Instruction selection
+    /// moves the register moves of such an edge out of line.
+    pub unlikely: HashSet<(u32, u32)>,
 }
 
 /// Chain placement orders tried in M30.
@@ -174,11 +178,14 @@ pub fn layout(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Layo
         return Layout {
             order: (0..nb as u32).map(BlockId).collect(),
             cold_from: nb,
+            unlikely: HashSet::new(),
         };
     }
     let est = Estimate::new(func, noreturn, knobs);
     let freq = est.block_freqs();
-    place(func, &est, &freq, knobs)
+    let mut out = place(func, &est, &freq, knobs);
+    out.unlikely = est.unlikely_edges();
+    out
 }
 
 /// Branch probabilities and the CFG facts they come from.
@@ -198,6 +205,30 @@ pub struct Estimate<'a> {
     pub cold: Vec<bool>,
     /// `probs` by `(from, to)`.
     edge: HashMap<(usize, usize), f64>,
+}
+
+impl Estimate<'_> {
+    /// M35: the less likely edge of each two-way conditional branch whose
+    /// successors differ ([`Layout::unlikely`]).
+    pub fn unlikely_edges(&self) -> HashSet<(u32, u32)> {
+        let mut out = HashSet::new();
+        for (b, block) in self.func.blocks.iter().enumerate() {
+            if let Term::CondBr(_, t, e) = &block.term {
+                let (t, e) = (t.0 as usize, e.0 as usize);
+                if t == e {
+                    continue;
+                }
+                let pt = self.edge.get(&(b, t)).copied().unwrap_or(0.5);
+                let pe = self.edge.get(&(b, e)).copied().unwrap_or(0.5);
+                if pt < pe {
+                    out.insert((b as u32, t as u32));
+                } else if pe < pt {
+                    out.insert((b as u32, e as u32));
+                }
+            }
+        }
+        out
+    }
 }
 
 impl<'a> Estimate<'a> {
@@ -876,6 +907,7 @@ fn place(func: &Function, est: &Estimate, freq: &[f64], knobs: Knobs) -> Layout 
     Layout {
         order: out.into_iter().map(|b| BlockId(b as u32)).collect(),
         cold_from,
+        unlikely: HashSet::new(),
     }
 }
 
