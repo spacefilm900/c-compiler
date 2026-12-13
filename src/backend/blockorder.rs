@@ -471,7 +471,9 @@ impl<'a> Estimate<'a> {
         let w = &self.func.blocks[b].weights;
         let get = |s: usize| {
             let name = &self.func.blocks[s].name;
-            w.iter().find(|(n, _)| n == name).map(|(_, x)| f64::from(*x))
+            w.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, x)| f64::from(*x))
         };
         let (wt, wf) = (get(t)?, get(f)?);
         (wt + wf > 0.0).then(|| (wt / (wt + wf)).clamp(COLD_PROB, 1.0 - COLD_PROB))
