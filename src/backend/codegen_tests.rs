@@ -1793,3 +1793,350 @@ entry:
         assert!(!s.contains("leaq 8("), "{s}");
     }
 }
+
+mod m34_xblock {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn o1(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn o0(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::NONE).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A Lua 'lua_geti' shape: the tag address is read in its own block and
+    /// again in the next one, while the base is read there too.
+    const GETI: &str = "define i64 @f(ptr %s, ptr %d) {
+entry:
+  %tt = getelementptr i8, ptr %s, i64 8
+  %t = load i8, ptr %tt
+  %m = and i8 %t, 15
+  %z = icmp eq i8 %m, 0
+  br i1 %z, label %no, label %yes
+yes:
+  %v = load i64, ptr %s
+  store i64 %v, ptr %d
+  %t2 = load i8, ptr %tt
+  %dt = getelementptr i8, ptr %d, i64 8
+  store i8 %t2, ptr %dt
+  ret i64 1
+no:
+  ret i64 0
+}
+";
+
+    #[test]
+    fn an_offset_used_in_a_later_block_folds_into_both_loads() {
+        let s = o1(GETI);
+        assert!(!s.contains("leaq 8(%rdi)"), "{s}");
+        assert_eq!(s.matches("movzbl 8(%rdi)").count(), 2, "{s}");
+    }
+
+    #[test]
+    fn o0_keeps_the_pointer() {
+        let s = o0(GETI);
+        assert!(s.contains("leaq") || s.contains("addq $8"), "{s}");
+        assert!(!s.contains("8(%rdi)"), "{s}");
+    }
+
+    #[test]
+    fn a_store_in_a_later_block_folds_too() {
+        let s = o1("define void @f(ptr %p, i64 %v, i1 %c) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 24
+  store i64 %v, ptr %q
+  br i1 %c, label %a, label %b
+a:
+  store i64 0, ptr %q
+  store i64 1, ptr %p
+  ret void
+b:
+  ret void
+}
+");
+        assert!(!s.contains("leaq 24("), "{s}");
+        assert!(s.contains("$0, 24(%rdi)"), "{s}");
+    }
+
+    #[test]
+    fn a_loop_invariant_offset_stays_outside_the_loop() {
+        // The block inside the loop runs more often than the definition,
+        // so no copy goes there (it would undo loop-invariant motion).
+        let s = o1("declare void @g(ptr)
+define i64 @f(ptr %p, i64 %n) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 40
+  call void @g(ptr %p)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %loop ]
+  %x = load i64, ptr %q
+  %acc2 = add i64 %acc, %x
+  store i64 %acc2, ptr %q
+  %i2 = add i64 %i, 1
+  %c = icmp slt i64 %i2, %n
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %acc2
+}
+");
+        assert!(s.contains("leaq 40("), "{s}");
+    }
+
+    #[test]
+    fn a_pointer_that_is_also_stored_as_a_value_is_left_alone() {
+        let s = o1("define void @f(ptr %p, ptr %out, i1 %c) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 16
+  %x = load i64, ptr %q
+  br i1 %c, label %a, label %b
+a:
+  store ptr %q, ptr %out
+  store i64 %x, ptr %q
+  ret void
+b:
+  ret void
+}
+");
+        assert!(s.contains("leaq 16("), "{s}");
+    }
+
+    #[test]
+    fn a_pointer_flowing_into_a_phi_is_left_alone() {
+        let s = o1("define i64 @f(ptr %p, ptr %r, i1 %c) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 16
+  %x = load i64, ptr %q
+  br i1 %c, label %a, label %b
+a:
+  br label %b
+b:
+  %m = phi ptr [ %q, %a ], [ %r, %entry ]
+  %y = load i64, ptr %m
+  %z = add i64 %x, %y
+  ret i64 %z
+}
+");
+        assert!(s.contains("leaq 16("), "{s}");
+    }
+
+    #[test]
+    fn an_atomic_load_in_a_later_block_keeps_its_pointer() {
+        let s = o1("define i64 @f(ptr %p, i1 %c) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %x = load i64, ptr %q
+  br i1 %c, label %a, label %b
+a:
+  %y = load atomic i64, ptr %q seq_cst, align 8
+  %z = add i64 %x, %y
+  ret i64 %z
+b:
+  ret i64 %x
+}
+");
+        assert!(s.contains("leaq 8("), "{s}");
+    }
+
+    #[test]
+    fn a_large_displacement_still_fits_its_field() {
+        let s = o1("define i64 @f(ptr %p, i1 %c) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 2147483000
+  %x = load i64, ptr %q
+  br i1 %c, label %a, label %b
+a:
+  %y = load i16, ptr %q
+  %w = zext i16 %y to i64
+  %b0 = load i64, ptr %p
+  %z0 = add i64 %x, %w
+  %z = add i64 %z0, %b0
+  ret i64 %z
+b:
+  ret i64 %x
+}
+");
+        assert!(s.contains("2147483000(%rdi)"), "{s}");
+    }
+
+    #[test]
+    fn a_call_between_keeps_the_base_in_a_saved_register() {
+        let s = o1("declare void @g()
+define i64 @f(ptr %p, i1 %c) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 32
+  %x = load i64, ptr %q
+  br i1 %c, label %a, label %b
+a:
+  call void @g()
+  %y = load i64, ptr %q
+  %b0 = load i64, ptr %p
+  %z0 = add i64 %x, %y
+  %z = add i64 %z0, %b0
+  ret i64 %z
+b:
+  ret i64 %x
+}
+");
+        // After the call the base is read from a callee-saved register
+        // (or reloaded), never from a caller-saved one the call clobbered.
+        for bad in [
+            "32(%rdi)\n",
+            "32(%rsi)",
+            "32(%rdx)",
+            "32(%rcx)",
+            "32(%r8)",
+            "32(%r9)",
+        ] {
+            let after = s.split("call").nth(1).unwrap_or("");
+            assert!(!after.contains(bad), "{s}");
+        }
+    }
+}
+
+mod m34_regions {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn o1(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn no_copy_after_a_loop_between_definition_and_use() {
+        // Copying %q after the loop would keep %p live around the loop.
+        let s = o1("define i64 @f(ptr %p, ptr %a, i64 %n) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 40
+  %x = load i64, ptr %q
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %e = getelementptr i64, ptr %a, i64 %i
+  store i64 %i, ptr %e
+  %i2 = add i64 %i, 1
+  %c = icmp slt i64 %i2, %n
+  br i1 %c, label %loop, label %done
+done:
+  store i64 %x, ptr %q
+  ret i64 %x
+}
+");
+        assert!(s.contains("leaq 40("), "{s}");
+    }
+
+    #[test]
+    fn a_copy_inside_one_loop_iteration_folds() {
+        let s = o1("define i64 @f(ptr %a, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %next ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %next ]
+  %e = getelementptr [2 x i64], ptr %a, i64 %i
+  %t = getelementptr i8, ptr %e, i64 8
+  %x = load i64, ptr %t
+  %z = icmp eq i64 %x, 0
+  br i1 %z, label %next, label %odd
+odd:
+  %y = load i64, ptr %t
+  %b = load i64, ptr %e
+  %y2 = add i64 %y, %b
+  store i64 %y2, ptr %t
+  store i64 0, ptr %e
+  br label %next
+next:
+  %acc2 = add i64 %acc, %x
+  %i2 = add i64 %i, 1
+  %c = icmp slt i64 %i2, %n
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %acc2
+}
+");
+        assert!(!s.contains("leaq 8("), "{s}");
+    }
+}
+
+mod m34_spans {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    #[test]
+    fn a_base_also_used_after_a_later_loop_is_left_alone() {
+        let s = compile_with(
+            &format!(
+                "{HEAD}define i64 @f(ptr %p, ptr %a, i64 %n, i1 %c) {{
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %x = load i64, ptr %q
+  br i1 %c, label %t, label %head
+t:
+  %b = load i64, ptr %p
+  %y = load i64, ptr %q
+  %s = add i64 %b, %y
+  store i64 %s, ptr %a
+  br label %head
+head:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %head ], [ %i2, %loop ]
+  %e = getelementptr i64, ptr %a, i64 %i
+  store i64 %x, ptr %e
+  %i2 = add i64 %i, 1
+  %k = icmp slt i64 %i2, %n
+  br i1 %k, label %loop, label %done
+done:
+  %z = load i64, ptr %p
+  ret i64 %z
+}}
+"
+            ),
+            Passes::ALL,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.contains("leaq 8("), "{s}");
+    }
+}
+
+mod m34_live {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    #[test]
+    fn a_base_read_inside_the_loop_between_still_gets_its_copy() {
+        // %p is live across the loop anyway (the loop reads it), so the
+        // copy after the loop costs no register there and folds.
+        let s = compile_with(
+            &format!(
+                "{HEAD}define i64 @f(ptr %p, i64 %n) {{
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %x = load i64, ptr %q
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %acc = phi i64 [ %x, %entry ], [ %acc2, %loop ]
+  %v = load i64, ptr %p
+  %acc2 = add i64 %acc, %v
+  %i2 = add i64 %i, 1
+  %k = icmp slt i64 %i2, %n
+  br i1 %k, label %loop, label %done
+done:
+  store i64 %acc2, ptr %q
+  %w = load i64, ptr %p
+  %z = add i64 %acc2, %w
+  ret i64 %z
+}}
+"
+            ),
+            Passes::ALL,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(!s.contains("leaq 8("), "{s}");
+        assert_eq!(s.matches("8(%rdi)").count(), 2, "{s}");
+    }
+}
