@@ -19,9 +19,11 @@ M34 ([docs/BACKEND_PROFILE_M34.md](BACKEND_PROFILE_M34.md)) left two findings. F
 
 1. **Copies into loops that read the base** (`src/backend/opt/addrsink.rs`). A later use block that runs more often than the pointer's block now qualifies when every natural loop that holds the use block but not the pointer's block reads the base itself. The base is then live through that loop anyway, so the copy folds into `c(%base)` at no cost in instructions or registers, and the pointer no longer holds a register across the loop. M34's rule 2 ("no idle loop crossed") is removed: with the new rule it only cost instructions (see Candidates).
 2. **Cold edge moves out of line** (`src/backend/isel.rs`, `edges.rs`, `blockorder.rs`). For a conditional branch where one edge needs register moves:
-   - if the true edge falls through to the next block and the false edge has moves, the moves' code (a "trampoline") is emitted after the function's blocks instead of right after this block, so the fall-through stays (before, the trampoline followed the block and the true edge needed a `jmp`);
-   - if the true edge has moves, the false edge is the next block, and the branch estimate of M30 says the true edge is the less likely one (`Layout::unlikely`), the branch jumps to an out-of-line trampoline and falls through to the false edge.
-   Out-of-line code of the hot part is placed before the cold section (`.text.unlikely`), so it never crosses into it. A loop back edge, which is the likely edge, keeps its moves inline as in M14.
+   - if the true edge falls through to the next block and the false edge has moves and is unlikely (below), the moves' code (a "trampoline") is emitted after the function's blocks instead of right after this block, so the fall-through stays (before, the trampoline followed the block and the true edge needed a `jmp`);
+   - if the true edge has moves and is unlikely, and the false edge is the next block, the branch jumps to an out-of-line trampoline and falls through to the false edge.
+
+   An edge is unlikely (`Layout::unlikely`) when the branch estimate of M30 gives it a probability below 0.1 (`UNLIKELY_EDGE`) and it is not a loop's back edge; see "Review follow-up" for why.
+   Out-of-line code of the hot part is placed before the cold section (`.text.unlikely`), so it never crosses into it. A loop's back edge keeps its moves inline as in M14.
 
 Both changes are `-O1` only; `-O0` emits no edge moves and does not run `addrsink`.
 
@@ -40,17 +42,23 @@ Callgrind `Ir` of the program code against M34 (`879e11d`), in percent; a blank 
 
 **Eviction (dropped).** Extending the M27 loop split (`regalloc/region.rs`): when the register a loop split wants is held in the loop by a value that the loop never uses, store that value to its slot at the end of the preheader and reload it at the top of each loop exit where it is live (only exits whose predecessors are all in the loop), instead of spilling it for its whole life; chosen when the preheader's and exits' frequency is below the value's spill cost (splitting at loop boundaries as in Traub, Holloway and Smith, and Wimmer and Mössenböck). It was correct on the unit tests and `backend_programs`, but it did not touch the zlib case (above) and cost QuickJS and SQLite about 0.5 percentage points against the same build without it, so it was removed.
 
+## Review follow-up
+
+The build first put up for review (`c1b298f`) called the less likely edge of every two-way branch unlikely, and moved the false edge's moves out of line under a fall-through whatever the estimate said. CodeRabbit pointed out that a loop's back edge could then be called unlikely, which would give each iteration two taken jumps instead of one. Excluding back edges changed no measured code (callgrind `Ir` and taken branches equal on all six programs, Lua within its address noise), so back edges were not the cause of what the taken-branch counts of `c1b298f` showed against M34: SQLite +6.0% (mostly `vdbeSorterCompareInt` and `sqlite3BtreeTableMoveto`), `lua/benchmarks` +7.2%, `lua/objects` +5.8%.
+
+Those came from edges the estimate rates only mildly unlikely. In `vdbeSorterCompareInt` the edge of a test `(a ^ b) & 128` against zero is rated 0.16 by the opcode heuristic but is common in the workload; out of line, its moves cost a taken jump there and another back, where the inline trampoline cost one. A probability threshold alone (0.10, 0.05, 0.02) changed nothing, because the false-edge case did not consult the estimate. Requiring the false edge to be unlikely too, with unlikely meaning a probability below 0.1, removed most of the increase (SQLite keeps +1.9%). Taken branches in millions, M34 / `c1b298f` / `466c97c`, from `taken.py` in the full measurement run of each build: SQLite 250.9 / 265.8 / 255.7, `lua/benchmarks` 1439.9 / 1543.8 / 1439.3, `lua/objects` 183.8 / 194.5 / 183.1, `lua/tables` 2188.5 / 1681.6 / 1651.0. `Ir` against `c1b298f` is nearly unchanged (SQLite +0.01%, QuickJS −0.00%, zlib −0.02%, awk +0.22%, Lua total +0.01%). Two probes, not final measurements, chose the details: limits of 0.16 and 0.1 gave identical code on these workloads, and gating the false edge without a limit still left SQLite at 260.2M. The final build `466c97c` uses 0.1 and excludes back edges; the Result below is measured on it.
+
 ## Result
 
-Against M34 (`879e11d`), measured on the build of `c1b298f`; full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M35 results":
+Against M34 (`879e11d`), measured on the build of `466c97c`; full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M35 results":
 
-- `.text` −2.12% to −0.33%, every program smaller; largest change zlib.
-- Callgrind `Ir` (program code): awk −0.80%, SQLite −1.63%, QuickJS −2.89%, DOOM −0.05%, zlib −1.59%; Lua scripts `lua/benchmarks` −0.13%, `lua/closures` −0.99%, `lua/coroutines` −1.86%, `lua/format` −0.39%, `lua/gc` −0.77%, `lua/math` −0.35%, `lua/objects` +0.35%, `lua/strings` −1.96%, `lua/tables` −0.09%.
-- Wall time, 7 random layouts per build, median of 9: geomean +0.12%; beyond the layout spread: qjs −2.3%.
-- Taken branches: `lua/tables` 2191M (M34) → 1682M (M35), −23.3%; M33 had 1652M; but more than +3% in lua/benchmarks +7.2%, lua/closures +6.3%, lua/coroutines +6.6%, lua/format +4.1%, lua/objects +5.6%, sqlite +6.0% (see [docs/BACKEND_PERF.md](BACKEND_PERF.md)); the cause was not investigated, M36 candidate.
-- Compile time: DOOM 2.518 s → 2.528 s (+0.4%), SQLite 4.669 s → 4.668 s (−0.0%).
-- `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.20× → 1.19× by medians.
-- Gates: all 16 pass on `c1b298f`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M34 on 718 files.
+- `.text` −2.73% to −0.73%, every program smaller; largest change zlib.
+- Callgrind `Ir` (program code): awk −0.59%, SQLite −1.63%, QuickJS −2.89%, DOOM −0.02%, zlib −1.60%; Lua scripts `lua/benchmarks` −0.28%, `lua/closures` −0.97%, `lua/coroutines` −0.31%, `lua/format` +0.16%, `lua/gc` −0.67%, `lua/math` +0.04%, `lua/objects` −0.85%, `lua/strings` −2.51%, `lua/tables` −0.09%.
+- Wall time, 7 random layouts per build, median of 9: geomean −0.45%; beyond the layout spread: qjs −2.5%.
+- Taken branches: `lua/tables` 2189M (M34) → 1651M (M35), −24.6%; M33 had 1652M; more than 3% more in lua/strings +3.5% (largest change `lua/strings` +3.5%; see "Review follow-up").
+- Compile time: DOOM 2.543 s → 2.484 s (−2.3%), SQLite 4.540 s → 4.524 s (−0.4%).
+- `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.20× → 1.18× by medians.
+- Gates: all 16 pass on `466c97c`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M34 on 718 files.
 
 ## References
 
