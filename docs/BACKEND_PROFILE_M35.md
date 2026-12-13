@@ -56,11 +56,11 @@ Callgrind `Ir` of the program code against M34 (`879e11d`), in percent; a blank 
    *Used for:* the branch probabilities that decide which edge is unlikely (already computed by `src/backend/blockorder.rs`, M30).
 5. Karl Pettis and Robert C. Hansen. "Profile Guided Code Positioning". PLDI 1990, pages 16–27. doi:10.1145/93542.93550.
    *Used for:* keeping the likely successor as the fall-through (the M30 layout these edge moves now respect).
-6. Josef Weidendorfer and the Valgrind Developers. *Valgrind User Manual*, release 3.24.0, chapter 6, "Callgrind" (`--dump-instr=yes`, `--collect-jumps=yes`). https://valgrind.org/docs/manual/cl-manual.html.
+6. Josef Weidendorfer and the Valgrind Developers. *Valgrind User Manual*, release 3.24.0 (the version on the box, `valgrind --version`), chapter 6, "Callgrind" (`--dump-instr=yes`, `--collect-jumps=yes`). https://valgrind.org/docs/manual/cl-manual.html.
    *Used for:* instruction and taken-branch counts. (As in M31 to M34.)
 7. Todd Mytkowicz, Amer Diwan, Matthias Hauswirth and Peter F. Sweeney. "Producing Wrong Data Without Doing Anything Obviously Wrong!". ASPLOS XIV, 2009, pages 265–276. doi:10.1145/1508244.1508275.
    *Used for:* judging wall time over several random link orders. (As in M31 to M34.)
-8. LLVM Project. *LLVM Language Reference Manual* (LLVM 18), "Introduction" (static single assignment form) and "'`getelementptr`' Instruction". https://llvm.org/docs/LangRef.html.
+8. LLVM Project. *LLVM Language Reference Manual* (edition not recorded, as in `docs/REFERENCES.md` L1), "Introduction" (static single assignment form) and "'`getelementptr`' Instruction". https://llvm.org/docs/LangRef.html.
    *Used for:* why a copy of `base + c` computes the same address where the base is available. Already listed in `docs/REFERENCES.md` on `main`.
 
-All papers were used from their published text as recalled and as already summarised in this repository; no compiler source code was read.
+Verification (2026-12-13): the DOI, title, authors, venue, year and pages of references 1 to 5 and 7 were checked against the Crossref record of each DOI (7: both the proceedings DOI used here and the *SIGPLAN Notices* DOI 10.1145/1508284.1508275 that `docs/REFERENCES.md` P20 lists resolve to the same paper, pages 265–276); they match the entries P1, P2, P3, P14, P19, P20 and P23 of `docs/REFERENCES.md` on `main`. The Valgrind options were checked against the Callgrind manual page. No compiler source code was read.
