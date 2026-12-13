@@ -23,6 +23,11 @@
 //!    Dempster–Shafer rule, `p = a·b / (a·b + (1−a)(1−b))`. In addition a
 //!    successor from which every path ends in `unreachable` or in a call to
 //!    a `noreturn` function is taken with probability [`COLD_PROB`].
+//!    M36: a branch that carries `branch_weights` metadata (the front end
+//!    writes 9 to 1 for a condition hinted with `__builtin_expect`) adds
+//!    the weights' probability as one more piece of evidence in the same
+//!    combination, so a hint that agrees with a heuristic can make an edge
+//!    unlikely enough for out-of-line moves ([`Layout::unlikely`]).
 //! 2. *Block frequencies* by Wu and Larus's propagation: each natural loop,
 //!    innermost first, with its header at frequency 1, gives the loop's
 //!    cyclic probability (the frequency that returns to the header); then
@@ -50,10 +55,6 @@ const OPCODE: f64 = 0.84;
 const LOOP_HEADER: f64 = 0.75;
 const CALL: f64 = 0.78;
 const RETURN: f64 = 0.72;
-/// M36: the store and guard heuristics (same sources, Table 1 of Wu and
-/// Larus).
-const STORE: f64 = 0.55;
-const GUARD: f64 = 0.62;
 /// Probability of the edge into a path that cannot return normally.
 pub const COLD_PROB: f64 = 0.001;
 /// A loop's cyclic probability is capped so its header's frequency stays
@@ -522,18 +523,11 @@ impl<'a> Estimate<'a> {
                 // Dempster–Shafer: q is the probability of the true edge.
                 p = p * q / (p * q + (1.0 - p) * (1.0 - q));
             };
-            let (mode, strength, _, _) = m36_knob();
+            // M36: a `branch_weights` hint (from `__builtin_expect`) is
+            // one more piece of evidence in the same combination as the
+            // heuristics below.
             if let Some(h) = self.hint(b, t, f) {
-                let h = match strength {
-                    Some(s) if h > 0.5 => s,
-                    Some(s) if h < 0.5 => 1.0 - s,
-                    _ => h,
-                };
-                match mode {
-                    1 => add(h),
-                    2 => return vec![(t, h), (f, 1.0 - h)],
-                    _ => {}
-                }
+                add(h);
             }
             if knobs.heuristics {
                 self.heuristics(b, t, f, cond, pdom, defs, noreturn, &mut add);
@@ -630,53 +624,6 @@ impl<'a> Estimate<'a> {
         if rt != rf {
             add(if rt { 1.0 - RETURN } else { RETURN });
         }
-        let k = m36_knob();
-        if k.2 {
-            // Store: a successor that stores and does not postdominate is
-            // not taken.
-            let stores = |s: usize| {
-                self.func.blocks[s]
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i.op, Op::Store { .. }))
-            };
-            let (st, sf) = (stores(t) && npd(t), stores(f) && npd(f));
-            if st != sf {
-                add(if st { 1.0 - STORE } else { STORE });
-            }
-        }
-        if k.3 {
-            // Guard: a successor that uses an operand of the compare (SSA:
-            // before any definition) and does not postdominate is taken.
-            let ops: Vec<VReg> = match cond {
-                Val::Reg(r) => match defs.get(r) {
-                    Some(&(db, di)) => match &self.func.blocks[db].insts[di].op {
-                        Op::ICmp { a, b: rhs, .. } => [a, rhs]
-                            .iter()
-                            .filter_map(|v| match v {
-                                Val::Reg(x) => Some(*x),
-                                _ => None,
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    },
-                    None => Vec::new(),
-                },
-                _ => Vec::new(),
-            };
-            let guards = |s: usize| {
-                let blk = &self.func.blocks[s];
-                let used = |v: &Val| matches!(v, Val::Reg(x) if ops.contains(x));
-                blk.insts.iter().any(|i| {
-                    !matches!(i.op, Op::Phi { .. })
-                        && super::verify::op_uses(&i.op).into_iter().any(used)
-                }) || super::verify::term_uses(&blk.term).into_iter().any(used)
-            };
-            let (gt, gf) = (guards(t) && npd(t), guards(f) && npd(f));
-            if gt != gf {
-                add(if gt { GUARD } else { 1.0 - GUARD });
-            }
-        }
     }
 
     /// Wu and Larus's frequency propagation; the entry has frequency 1.
@@ -737,26 +684,6 @@ impl<'a> Estimate<'a> {
         }
         f
     }
-}
-
-/// TEMP M36 experiment knob: HCC_M36=hint=off|ds|over,hp=X.
-fn m36_knob() -> (u8, Option<f64>, bool, bool) {
-    static K: std::sync::OnceLock<(u8, Option<f64>, bool, bool)> = std::sync::OnceLock::new();
-    *K.get_or_init(|| {
-        let v = std::env::var("HCC_M36").unwrap_or_default();
-        let mode = if v.contains("hint=off") {
-            0
-        } else if v.contains("hint=over") {
-            2
-        } else {
-            1
-        };
-        let hp = v
-            .split(',')
-            .find_map(|k| k.strip_prefix("hp="))
-            .and_then(|x| x.parse().ok());
-        (mode, hp, v.contains("store"), v.contains("guard"))
-    })
 }
 
 fn def_map(func: &Function) -> HashMap<VReg, (usize, usize)> {
