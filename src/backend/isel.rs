@@ -284,6 +284,12 @@ pub(super) struct Gen<'a> {
     pub(super) labels: u32,
     /// The block emitted after the current one, when there is one.
     pub(super) next_block: Option<BlockId>,
+    /// M35: the less likely edges of conditional branches
+    /// ([`super::blockorder::Layout::unlikely`]).
+    pub(super) unlikely: std::collections::HashSet<(u32, u32)>,
+    /// M35: edge-move code placed after the function's blocks
+    /// ([`Gen::defer_trampolines`]).
+    pub(super) deferred: String,
     pub(super) out: String,
     /// Index into [`Alloc::call_saves`] for the next ABI call.
     pub(super) call_i: usize,
@@ -410,6 +416,8 @@ fn function_body_with(
         va: None,
         labels: 0,
         next_block: None,
+        unlikely: std::collections::HashSet::new(),
+        deferred: String::new(),
         out: String::new(),
         call_i: 0,
         evac: HashMap::new(),
@@ -447,10 +455,11 @@ fn function_body_with(
     // a later block than a use of it, and emitting the use first would
     // miss the fold and also skip the lea.
     gen.prefold_ptrs();
-    let super::blockorder::Layout { order, cold_from } = if info.layout
-        && info.regalloc
-        && super::blockorder::selected(&func.name)
-    {
+    let super::blockorder::Layout {
+        order,
+        cold_from,
+        unlikely,
+    } = if info.layout && info.regalloc && super::blockorder::selected(&func.name) {
         phase::time("codegen/block-order", || {
             super::blockorder::layout(func, &info.noreturn, super::blockorder::Knobs::from_env())
         })
@@ -459,8 +468,10 @@ fn function_body_with(
         super::blockorder::Layout {
             order: (0..nb as u32).map(BlockId).collect(),
             cold_from: nb,
+            unlikely: std::collections::HashSet::new(),
         }
     };
+    gen.unlikely = unlikely;
     // M31: the cold part goes to `.text.unlikely` (the GNU linker gathers
     // those input sections apart from the hot code); a function in a
     // section of its own keeps it, at its end as in M30.
@@ -489,6 +500,9 @@ fn function_body_with(
         let b = bid.0 as usize;
         let block = &func.blocks[b];
         if k == cold_from {
+            // M35: out-of-line edge moves of the hot part stay hot.
+            let deferred = std::mem::take(&mut gen.deferred);
+            gen.out.push_str(&deferred);
             gen.line("\t.pushsection\t.text.unlikely,\"ax\",@progbits");
             if let Some(Some(sym)) = cold_part {
                 gen.line(&format!("\t.type\t{sym}, @function"));
@@ -603,6 +617,8 @@ fn function_body_with(
         gen.region_reloads(b)?;
         gen.term(BlockId(b as u32), &block.term)?;
     }
+    let deferred = std::mem::take(&mut gen.deferred);
+    gen.out.push_str(&deferred);
     if cold_from < order.len() {
         if let Some(Some(sym)) = cold_part {
             gen.line(&format!("\t.size\t{sym}, .-{sym}"));
@@ -1802,7 +1818,33 @@ impl Gen<'_> {
                     // so branch away on false (no jcc over a jmp).
                     let label = self.target(*else_to, &moves, &mut tramps);
                     self.ins(&format!("j{if_false} {label}"));
-                    self.goto(*then_to, &moves, &tramps)?;
+                    if self.info.regalloc
+                        && !tramps.is_empty()
+                        && self.unlikely.contains(&(here.0, else_to.0))
+                    {
+                        // M35: the unlikely false edge's moves go out of
+                        // line, so the true edge still falls through.
+                        let out_of_line = std::mem::take(&mut tramps);
+                        self.goto(*then_to, &moves, &tramps)?;
+                        self.defer_trampolines(&moves, out_of_line)?;
+                    } else {
+                        self.goto(*then_to, &moves, &tramps)?;
+                    }
+                } else if has(then_to)
+                    && !has(else_to)
+                    && self.info.fall_through
+                    && self.info.regalloc
+                    && self.next_block == Some(*else_to)
+                    && self.unlikely.contains(&(here.0, then_to.0))
+                {
+                    // M35: the likely false edge falls through to the
+                    // next block; the unlikely true edge's moves go out
+                    // of line.
+                    let label = self.target(*then_to, &moves, &mut tramps);
+                    self.ins(&format!("j{if_true} {label}"));
+                    let out_of_line = std::mem::take(&mut tramps);
+                    self.goto(*else_to, &moves, &tramps)?;
+                    self.defer_trampolines(&moves, out_of_line)?;
                 } else if has(then_to) && !has(else_to) {
                     // Branch away on false and make the moves inline: a
                     // loop's back edge then costs one jump.

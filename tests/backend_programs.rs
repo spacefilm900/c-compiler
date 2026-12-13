@@ -842,3 +842,12 @@ fn m33_pairs() {
 fn m34_xblock() {
     check_units_with(&["m34_xblock.c"], "gnu11", &[]);
 }
+
+/// M35: a field address copied into a loop that reads its base (zlib's
+/// longest_match shape) and a conditional branch whose unlikely edge
+/// carries phi moves (Lua's lua_geti shape), run as the oracle does at -O0
+/// and -O1.
+#[test]
+fn m35_loops() {
+    check_units_with(&["m35_loops.c"], "gnu11", &[]);
+}

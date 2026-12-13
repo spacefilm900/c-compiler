@@ -149,6 +149,29 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// M35: like [`Gen::trampolines`], but the code goes after the
+    /// function's blocks (or after its hot part) instead of after this
+    /// block, so the block's likely successor can follow it directly.
+    /// Each edge ends in an explicit jump.
+    pub(super) fn defer_trampolines(
+        &mut self,
+        moves: &[EdgeMoves],
+        tramps: Vec<(String, BlockId)>,
+    ) -> Result<(), String> {
+        let mark = self.out.len();
+        for (label, to) in tramps {
+            self.line(&format!("{label}:"));
+            if let Some((_, list, xmm_list)) = moves.iter().find(|(t, _, _)| *t == to) {
+                self.parallel_move(list.clone())?;
+                self.parallel_move_xmm(xmm_list.clone())?;
+            }
+            self.ins(&format!("jmp {}{}", self.prefix, to.0));
+        }
+        let code = self.out.split_off(mark);
+        self.deferred.push_str(&code);
+        Ok(())
+    }
+
     /// Set each register to its value as if all at once: register sources
     /// are read before any is overwritten, using `%rax` to break a cycle;
     /// other sources (slots, constants) are loaded last.
