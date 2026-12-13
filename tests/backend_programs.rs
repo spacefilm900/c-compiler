@@ -851,3 +851,10 @@ fn m34_xblock() {
 fn m35_loops() {
     check_units_with(&["m35_loops.c"], "gnu11", &[]);
 }
+
+/// M36: branches hinted with `__builtin_expect` whose unlikely edge
+/// carries phi moves, run as the oracle does at -O0 and -O1.
+#[test]
+fn m36_expect() {
+    check_units_with(&["m36_expect.c"], "gnu11", &[]);
+}

@@ -1389,4 +1389,37 @@ mod tests {
             assert!(freq[b.0 as usize] < COLD_FREQ * freq[0], "{b:?} {freq:?}");
         }
     }
+
+    #[test]
+    fn branch_weights_set_the_edge_probability() {
+        // M36: the 9 to 1 hint of __builtin_expect, combined with the
+        // opcode heuristic that agrees (eq is unlikely), puts the true
+        // edge below the 0.1 limit for out-of-line moves.
+        let ir = |w: &str| {
+            format!(
+                "define i64 @f(i64 %a) {{
+entry:
+  %c = icmp eq i64 %a, 0
+  br i1 %c, label %t, label %e{w}
+t:
+  br label %j
+e:
+  br label %j
+j:
+  ret i64 %a
+}}
+"
+            )
+        };
+        let hinted = func(&ir(", !prof !{!\"branch_weights\", i32 1, i32 9}"));
+        let plain = func(&ir(""));
+        let p = prob_of(&hinted, &[], 0, 1);
+        assert!(p < 0.1, "{p}");
+        assert!((prob_of(&plain, &[], 0, 1) - 0.16).abs() < 1e-9);
+        // The hint follows the target names, so it is dropped when the
+        // branch no longer goes to the named blocks.
+        let mut moved = hinted.clone();
+        moved.blocks[0].weights[0].0 = "other".to_string();
+        assert!((prob_of(&moved, &[], 0, 1) - 0.16).abs() < 1e-9);
+    }
 }
