@@ -2285,3 +2285,70 @@ done:
         assert!(s.contains("leaq 8("), "{s}");
     }
 }
+
+mod m36_deferral {
+    use super::HEAD;
+    use crate::backend::{compile_with, opt::Passes};
+
+    fn f(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The M35 join shape with the probability set by `branch_weights`.
+    fn join(cond: &str, then_to: &str, else_to: &str, weights: (u32, u32)) -> String {
+        f(&format!(
+            "define i64 @f(ptr %p, i64 %n) {{
+entry:
+  %a = load i64, ptr %p
+  %q = getelementptr i8, ptr %p, i64 8
+  %c = icmp {cond} i64 %a, 0
+  br i1 %c, label %{then_to}, label %{else_to}, !prof !{{!\"branch_weights\", i32 {}, i32 {}}}
+hot:
+  %v = load i64, ptr %q
+  %w = add i64 %v, %n
+  br label %join
+join:
+  %r = phi i64 [ %n, %entry ], [ %w, %hot ]
+  %s = mul i64 %r, %a
+  ret i64 %s
+}}
+",
+            weights.0, weights.1
+        ))
+    }
+
+    /// The edge's moves (copy %n into the phi's register) sit in a
+    /// trampoline after the function's last block: the branch jumps there
+    /// and the likely successor follows the branch directly.
+    fn assert_out_of_line(s: &str) {
+        let ret = s.find("\tret").unwrap_or_else(|| panic!("{s}"));
+        let (body, after) = s.split_at(ret);
+        assert!(body.contains("\tje .LBB0_x1\n.LBB0_1:"), "{s}");
+        assert!(!body.contains("_x1:"), "{s}");
+        let tramp = &after[after.find(".LBB0_x1:").unwrap_or_else(|| panic!("{s}"))..];
+        assert!(tramp.contains("movq %rsi,"), "{s}");
+        assert!(tramp.contains("\tjmp .LBB0_2"), "{s}");
+    }
+
+    #[test]
+    fn an_unlikely_true_edge_moves_out_of_line() {
+        // Probability 0.01, below the M35 limit of 0.1: case A of
+        // Term::CondBr in isel (the likely false edge falls through).
+        assert_out_of_line(&join("eq", "join", "hot", (1, 99)));
+    }
+
+    #[test]
+    fn an_unlikely_false_edge_moves_out_of_line() {
+        // Case B: the true edge falls through and the false edge, with
+        // probability 0.01, keeps its moves out of line.
+        assert_out_of_line(&join("ne", "hot", "join", (99, 1)));
+    }
+
+    #[test]
+    fn even_weights_keep_the_moves_inline() {
+        // At 0.5 neither edge is unlikely: no trampoline after the return.
+        let s = join("ne", "hot", "join", (1, 1));
+        let ret = s.find("\tret").unwrap();
+        assert!(!s[ret..].contains("_x1:"), "{s}");
+    }
+}
