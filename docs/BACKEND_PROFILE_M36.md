@@ -43,7 +43,17 @@ Callgrind against M35 (`31cfe31`), in percent, program code only. Candidates wer
 
 **Guard heuristic (dropped for now).** It lowered taken branches on most workloads (QuickJS −2.6%, SQLite −1.0%, `lua/strings` −5.1%) but raised `lua/math` by 0.7% and `Ir` by up to 0.08% (SQLite), so it is not free of regressions on either count; it is a candidate for a later milestone with wall-time measurement. Together with the store heuristic (Y3) it raised SQLite `Ir` by 0.31%.
 
-@@RESULT@@
+## Result
+
+Against M35 (`31cfe31`), measured on the build of `2d3a17c`; full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M36 results":
+
+- Taken branches: `lua/benchmarks` −19.2%, `lua/closures` −20.4%, `lua/coroutines` −21.9%, `lua/format` −8.1%, `lua/gc` −7.7%, `lua/math` −10.2%, `lua/objects` −11.3%, `lua/strings` −3.0%, `lua/tables` −2.4%, `sqlite` +0.0%, `qjs` −4.3%, `awk` +0.0%, `zlib` +0.0%, `doom` +0.0%.
+- Callgrind `Ir` (program code): QuickJS −0.12%, SQLite +0.00%, zlib +0.00%, awk +0.00%, DOOM +0.00%; Lua scripts `lua/benchmarks` −1.08%, `lua/closures` −0.76%, `lua/coroutines` −1.31%, `lua/format` −0.68%, `lua/gc` +0.13%, `lua/math` −2.28%, `lua/objects` −0.12%, `lua/strings` −0.17%, `lua/tables` +0.14%.
+- `.text` +0.00% to +0.30%.
+- Wall time, 7 random layouts per build, median of 9: geomean −1.09%; beyond the layout spread: none.
+- Compile time: DOOM 3.160 s → 3.106 s (−1.7%), SQLite 5.818 s → 5.705 s (−1.9%).
+- `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.20× → 1.19× by medians.
+- Gates: all 16 pass on `2d3a17c`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M35 on 719 files.
 
 ## References
 

@@ -3342,3 +3342,111 @@ layout-randomised run above is the speed result. Single-layout rows can move far
 ### Gates
 
 All 16 gates pass on the build of `466c97c` (`backend-notes/m35/gates-final2/SUMMARY.txt`: 16 OK, 0 FAIL): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M34 (`879e11d`: 718 files identical, 0 differ, 43 rejected by both), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, 909 agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).
+
+## M36 results (after)
+
+M36 makes `__builtin_expect` count. The front end now writes the hint as `branch_weights`
+metadata (9 to 1, the GCC manual's 90% default) on the branch it controls, and at `-O1` the own
+back end keeps those weights through its passes and adds them to the Dempster–Shafer combination of
+its static branch heuristics (M30), which decides block order and, below probability 0.1, out-of-line
+edge moves (M35). Lua and QuickJS mark their likely and unlikely branches this way; SQLite, zlib, awk
+and DOOM do not, so their code changes little. The Ball and Larus store and guard heuristics were
+measured and not added. Method, candidates and references are in
+[docs/BACKEND_PROFILE_M36.md](BACKEND_PROFILE_M36.md); design in [docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md),
+M36 as built. `-O0` assembly is byte-identical to M35 (`31cfe31`, gate "O0 identity"). Compiler: the
+build of `2d3a17c`, the last commit that changes `src/`. Base: the build of `31cfe31`. Clang 19.1.7,
+GNU Binutils 2.44, 8 CPUs, 13 December 2026 (Europe/London).
+
+### Code size (bytes)
+
+| Program | M35 `.text` | M36 `.text` | Change |
+|---|---:|---:|---:|
+| lua | 257,378 | 258,146 | +0.30% |
+| sqlite | 1,734,190 | 1,734,190 | +0.00% |
+| doom | 309,038 | 309,038 | +0.00% |
+| qjs | 1,401,614 | 1,402,382 | +0.05% |
+| zlib | 74,206 | 74,206 | +0.00% |
+| awk | 112,764 | 112,764 | +0.00% |
+
+The cold parts (`.text.unlikely`) change by at most 15 bytes.
+
+### Instructions and taken branches (callgrind, program code only)
+
+| Workload | `Ir` M35 | `Ir` M36 | Change | Taken M35 | Taken M36 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks | 17.587G | 17.396G | −1.08% | 1439.3M | 1163.6M | −19.16% |
+| lua/closures | 1.166G | 1.158G | −0.76% | 75.3M | 60.0M | −20.43% |
+| lua/coroutines | 0.907G | 0.895G | −1.31% | 46.1M | 36.0M | −21.93% |
+| lua/format | 0.469G | 0.465G | −0.68% | 24.9M | 22.9M | −8.07% |
+| lua/gc | 2.185G | 2.188G | +0.13% | 125.3M | 115.7M | −7.73% |
+| lua/math | 15.275G | 14.928G | −2.28% | 1198.2M | 1075.6M | −10.23% |
+| lua/objects | 3.165G | 3.162G | −0.12% | 183.1M | 162.4M | −11.32% |
+| lua/strings | 0.626G | 0.625G | −0.17% | 35.0M | 34.0M | −3.04% |
+| lua/tables | 39.331G | 39.387G | +0.14% | 1651.0M | 1611.1M | −2.41% |
+| sqlite | 4.134G | 4.134G | +0.00% | 255.7M | 255.7M | +0.00% |
+| qjs | 5.964G | 5.957G | −0.12% | 298.3M | 285.5M | −4.28% |
+| awk | 2.494G | 2.494G | +0.00% | 155.0M | 155.0M | +0.00% |
+| zlib | 5.240G | 5.240G | +0.00% | 291.5M | 291.5M | +0.00% |
+| doom | 28.592G | 28.592G | +0.00% | 1707.5M | 1707.5M | +0.00% |
+
+Lua's per-script deltas include address-dependent behaviour (string hashing seeded by
+addresses), as in M32 to M35. `Ir` counts the program's own code only; taken branches are
+conditional branches taken plus unconditional and indirect jumps.
+
+Taken branches against M35 on every measured workload: `lua/benchmarks` −19.2%, `lua/closures` −20.4%, `lua/coroutines` −21.9%, `lua/format` −8.1%, `lua/gc` −7.7%, `lua/math` −10.2%, `lua/objects` −11.3%, `lua/strings` −3.0%, `lua/tables` −2.4%, `sqlite` +0.0%, `qjs` −4.3%, `awk` +0.0%, `zlib` +0.0%, `doom` +0.0%. No workload takes more than 3% more branches.
+M35's `lua/strings` increase (+3.5% against M34, from one register move on a common edge of `match`) is
+undone: `lua/strings` −3.0%.
+
+### Wall time (layout-randomised: 7 layouts per build, median of 9 interleaved runs each, pinned CPU 7, stall guard)
+
+Median of the seven layout medians; spread is (slowest − fastest layout) / median.
+
+| Workload | M35 | spread | M36 | spread | Change |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks | 1.165 | 1.6% | 1.153 | 2.3% | −1.0% |
+| lua/closures | 0.152 | 2.0% | 0.148 | 5.4% | −3.2% |
+| lua/coroutines | 0.118 | 3.1% | 0.116 | 4.3% | −1.5% |
+| lua/format | 0.120 | 1.9% | 0.119 | 1.5% | −0.5% |
+| lua/gc | 0.272 | 1.6% | 0.266 | 3.0% | −2.3% |
+| lua/math | 1.168 | 3.2% | 1.152 | 2.1% | −1.4% |
+| lua/objects | 0.255 | 7.5% | 0.244 | 4.4% | −4.2% |
+| lua/strings | 0.066 | 4.5% | 0.066 | 4.5% | −0.1% |
+| lua/tables | 2.189 | 5.0% | 2.172 | 2.8% | −0.8% |
+| sqlite | 0.350 | 3.3% | 0.349 | 2.6% | −0.4% |
+| qjs | 0.791 | 0.5% | 0.791 | 0.8% | +0.0% |
+| awk | 0.446 | 2.5% | 0.446 | 3.0% | −0.0% |
+| zlib | 1.099 | 2.1% | 1.099 | 2.3% | −0.0% |
+| doom | 2.204 | 1.3% | 2.203 | 1.0% | −0.0% |
+
+Geomean −1.09%. No change is beyond both builds' layout spread: every change is within it.
+
+### Compile time
+
+`ctime.py`, own `-O1`, M35 and M36 interleaved, 5 rounds (stalls: none): DOOM 3.160 s → 3.106 s (−1.7%),
+SQLite amalgamation 5.818 s → 5.705 s (−1.9%). Reading the weights and one more term per branch add no measurable work.
+
+### `own_big_bench` (one layout, median and fastest of 5 interleaved runs)
+
+The M36 build against M35's, run one after the other in one session (M36 first):
+
+| Workload | M35 own -O1 (s) | M36 own -O1 (s) | Change (median) | Change (fastest of 5) | M36 vs llvm -O2 |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.203 | 1.164 | −3.2% | −3.4% | 1.22× |
+| lua/closures.lua | 0.158 | 0.185 | +17.0% | +2.7% | 1.12× |
+| lua/coroutines.lua | 0.120 | 0.115 | −4.4% | −5.3% | 1.32× |
+| lua/format.lua | 0.122 | 0.118 | −3.1% | −1.6% | 1.11× |
+| lua/gc.lua | 0.281 | 0.269 | −4.3% | −3.8% | 1.05× |
+| lua/math.lua | 1.201 | 1.159 | −3.5% | −2.5% | 1.25× |
+| lua/objects.lua | 0.255 | 0.238 | −6.4% | −4.7% | 1.18× |
+| lua/strings.lua | 0.067 | 0.065 | −2.8% | −2.2% | 1.10× |
+| lua/tables.lua | 2.327 | 2.173 | −6.6% | −6.0% | 1.31× |
+| sqlite/own_big_bench_sqlite.sql | 0.353 | 0.355 | +0.6% | +0.7% | 1.30× |
+| doom/freedoom2/demo1 | 2.275 | 2.268 | −0.3% | +0.4% | 1.15× |
+
+Geomean of own `-O1` time M36/M35: −1.7% by medians, −2.4% by the fastest samples;
+own `-O1` / llvm `-O2` geomean 1.20× (M35) → 1.19× (M36) by medians. This is a single layout; the
+layout-randomised run above is the speed result. Single-layout rows can move far more than the code does: `lua/closures` reads +17.0% by medians but +2.7% by the fastest samples and −3.2% across the seven layouts (`Ir` −0.76%). The seven-layout geomean of −1.09% is made of changes that each lie inside their layout spread, so it shows no loss and a probable small gain, not a proven speed-up; the measured effect is the drop in taken branches. `.text` grows by 0.30% in Lua and 0.05% in QuickJS (the two programs whose code the hints change) and is unchanged in the other four.
+
+### Gates
+
+All 16 gates pass on the build of `2d3a17c` (`backend-notes/m36/gates-final/SUMMARY.txt`: 16 OK, 0 FAIL): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M35 (`31cfe31`: 719 files identical, 0 differ, 43 rejected by both), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, 909 agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).
