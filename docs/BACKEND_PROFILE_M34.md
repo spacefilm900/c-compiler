@@ -50,11 +50,20 @@ Callgrind `Ir` of the whole program code against M33 (`d9d39cd`); a dash means n
 - **Dropped: an instruction-selection liveness check** (fold a later use only when the base is live there by exact liveness). Sound, but almost never applies: in the later block the base is usually already dead (see above).
 - **Not done: Lua's multi-use `TValue` index** (3.2% of Lua). Folding it into each use keeps both base and index live instead of one address register, raising pressure in `luaV_execute`; it needs a pressure-aware decision inside the allocator.
 - **Not done: in-place pointer bumps across blocks** (zlib `inflate_fast`, `longest_match`, 0.28% of zlib): they feed loop phis, so they are not address-only values.
+- **Also for M35:** place a phi-copy block that serves only a cold edge out of line, so the hot path falls through (the `lua/tables` taken-branch increase above).
 - **Next (M35):** recovering S1's QuickJS gain cleanly needs the allocator to split a value's interval around a loop that does not use it, so a base with more uses no longer holds a register through such a loop.
 
 ## Result
 
-@@RESULT@@
+Against M33 (`d9d39cd`), measured on the build of `90cabb2`; full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M34 results":
+
+- `.text` −2.43% to −0.31%, every program smaller; largest change QuickJS.
+- Callgrind `Ir` (program code): awk −2.24%, SQLite −1.58%, QuickJS −1.14%, DOOM −0.18%, zlib −0.20%; Lua scripts `lua/benchmarks` −0.28%, `lua/closures` −0.13%, `lua/coroutines` −0.88%, `lua/format` −1.95%, `lua/gc` −1.20%, `lua/math` −0.28%, `lua/objects` −2.04%, `lua/strings` −1.21%, `lua/tables` −0.10%.
+- Wall time, 7 random layouts per build, median of 9: geomean −0.45%; beyond the layout spread: none.
+- Compile time: DOOM 2.646 s → 2.676 s (+1.1%), SQLite 5.004 s → 4.953 s (−1.0%).
+- `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.20× → 1.19× by medians.
+- Taken branches (conditional taken plus jumps): unchanged within 2% everywhere except `lua/tables`, +32% (1652M → 2188M), all of it in `lua_geti` and `lua_seti` (the phi copy for the cold path now has its own block, so the hot path jumps to the value copy where M33 fell through). Wall time for that script is within the layout spread (+0.2%, spreads 7% and 10%). Not fixed in M34.
+- Gates: all 16 pass on `90cabb2`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M33 on 717 files.
 
 ## References
 

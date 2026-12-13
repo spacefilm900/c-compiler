@@ -119,7 +119,11 @@ int main(void) {
     }
     Tab t = {16, a};
     TV d = {0, 0, 0, 0};
-    for (long k = -2; k < 20; k++) mix((unsigned long)geti(&t, k, &d) + (unsigned long)d.v + d.tt + (unsigned long)d.s);
+    for (long k = -2; k < 20; k++) {
+        /* Sequenced: geti writes d, so its result is stored before d is read. */
+        long r = geti(&t, k, &d);
+        mix((unsigned long)r + (unsigned long)d.v + d.tt + (unsigned long)d.s);
+    }
     for (int c = 0; c < 8; c++) mix((unsigned long)arms(&a[c], c));
     for (int n = 0; n < 16; n++) mix((unsigned long)loopy(a, n));
     for (int c = 0; c < 3; c++) mix((unsigned long)sel(&a[c], &a[c + 3], c));
