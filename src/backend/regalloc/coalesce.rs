@@ -173,7 +173,37 @@ pub fn coalesce(
             a.home[to] = Some(r);
             true
         };
-        if try_recolor(a, &mut members, y, rx) || try_recolor(a, &mut members, x, ry) {
+        let mut joined = try_recolor(a, &mut members, y, rx) || try_recolor(a, &mut members, x, ry);
+        // M37: a value already in a group moves only with its whole group,
+        // into the partner's register, when no member clashes there.
+        if !joined && !strict && knob != 1 {
+            for (from, r) in [(y, rx), (x, ry)] {
+                let root = find(&mut parent, from);
+                let mut group = Vec::new();
+                for v in 0..n {
+                    if find(&mut parent, v) == root {
+                        group.push(v);
+                    }
+                }
+                let ok = group.iter().all(|&m| {
+                    m < allow.len()
+                        && allow[m].contains(&r)
+                        && a.home[m].is_some()
+                        && !members.any_overlapping(r, &live[m], |w| {
+                            !group.contains(&w) && interfere(m, w, live, &exclude)
+                        })
+                });
+                if ok {
+                    for &m in &group {
+                        members.recolor(m, a.home[m], r, &live[m]);
+                        a.home[m] = Some(r);
+                    }
+                    joined = true;
+                    break;
+                }
+            }
+        }
+        if joined {
             let px = find(&mut parent, x);
             let py = find(&mut parent, y);
             parent[py] = px;
