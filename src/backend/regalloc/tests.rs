@@ -1131,3 +1131,43 @@ join:
         assert_eq!(a.home[p], a.home[hot], "x_hot={x_hot}: {:?}", a.home);
     }
 }
+
+#[test]
+fn a_phi_takes_the_register_that_saves_the_most_copies_over_all_its_edges() {
+    // M38: %x is live with both %y and %z (stored after each is
+    // defined), so %p can share a register with %x or with %y and %z,
+    // which sit in one register (live on different arms). The edge from
+    // %ea carries 40% of the flow, the edges from %eb and %ec 30% each.
+    // Joined pair by pair, the hottest pair (%p, %x) wins and both 30%
+    // edges keep a copy; weighed together, %y's register saves 60%.
+    let f = func(
+        "define i64 @f(i64 %a, i64 %b, i1 %c, i1 %d, ptr %m) {
+entry:
+  %x = add i64 %a, 1
+  br i1 %c, label %ea, label %rest, !prof !{!\"branch_weights\", i32 400, i32 600}
+rest:
+  br i1 %d, label %eb, label %ec, !prof !{!\"branch_weights\", i32 300, i32 300}
+ea:
+  br label %join
+eb:
+  %y = add i64 %b, 2
+  store i64 %x, ptr %m
+  br label %join
+ec:
+  %z = add i64 %b, 3
+  store i64 %x, ptr %m
+  br label %join
+join:
+  %p = phi i64 [ %x, %ea ], [ %y, %eb ], [ %z, %ec ]
+  ret i64 %p
+}
+",
+    );
+    let def = |b: usize, i: usize| f.blocks[b].insts[i].def.expect("a definition").0 as usize;
+    let (x, y, z, p) = (def(0, 0), def(3, 0), def(4, 0), def(5, 0));
+    let a = allocate(&f);
+    assert!(a.home[p].is_some(), "{:?}", a.home);
+    assert_ne!(a.home[x], a.home[y], "{:?}", a.home);
+    assert_eq!(a.home[y], a.home[z], "{:?}", a.home);
+    assert_eq!(a.home[p], a.home[y], "{:?}", a.home);
+}

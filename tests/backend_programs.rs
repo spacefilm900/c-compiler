@@ -869,3 +869,57 @@ fn m36_expect() {
 fn m37_phis() {
     check_units_with(&["m37_phis.c"], "gnu11", &[]);
 }
+
+/// M38: a phi's register chosen over all of its incoming edges, and a
+/// phi's group moved with its start value into a third register, run as
+/// the oracle does at -O0 and -O1.
+#[test]
+fn m38_phis() {
+    check_units_with(&["m38_phis.c"], "gnu11", &[]);
+}
+
+/// M38: the register-to-register moves own -O1 leaves in the two
+/// functions of tests/backend/m38_phis.c. M37 (pair by pair, and a group
+/// moved only into its partner's register) left 5 in each: in pick, a
+/// copy on each of the three cold arms; in rows, a copy of the source
+/// row's start value into the phi's register. M38 leaves 4 in pick (the
+/// two copies of x, on 40% of the flow) and 3 in rows.
+#[test]
+fn m38_phi_moves() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m38_phis.c");
+    let dir = Scratch::new("m38_phi_moves");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O1", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o1.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o1.s")).unwrap();
+    let moves = |name: &str| -> usize {
+        let start = format!("{name}:");
+        let end = format!(".size\t{name},");
+        listing
+            .lines()
+            .skip_while(|l| *l != start)
+            .take_while(|l| !l.trim_start().starts_with(&end[..]))
+            .filter(|l| {
+                let ops: Vec<&str> = l.trim().splitn(2, ' ').collect();
+                ops.len() == 2
+                    && ops[0] == "movq"
+                    && ops[1].split(", ").count() == 2
+                    && ops[1].split(", ").all(|o| o.starts_with("%r"))
+            })
+            .count()
+    };
+    assert_eq!(moves("pick"), 4, "{listing}");
+    assert_eq!(moves("rows"), 3, "{listing}");
+}
