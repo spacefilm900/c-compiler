@@ -2,9 +2,11 @@
    At own -O1, pick's phi takes the register its three cold-arm values
    share (60% of the flow) rather than the one value of the hottest pair
    (40%, carried on two arms). In rows, the loop counter's phi now shares
-   a callee-saved register with its start value; pair by pair (M37) it
-   kept a caller-saved register that was stored and reloaded round the
-   memcpy on every iteration. The choice never changes the result.
+   a callee-saved register with its start value (pair by pair, M37 kept
+   it in a caller-saved register stored and reloaded round the memcpy on
+   every iteration), and the source row's phi and its start value move
+   together into a register neither had. The choice never changes the
+   result.
    Header-free: printf and memcpy only. */
 int printf(const char *, ...);
 void *memcpy(void *, const void *, unsigned long);
