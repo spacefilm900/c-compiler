@@ -13,6 +13,7 @@
 //! register, or `%rax` for a returned value (the hint of Wimmer and
 //! Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010).
 
+use super::super::blockorder::{Estimate, Knobs};
 use std::collections::HashSet;
 
 use super::super::fasthash::FastMap;
@@ -90,7 +91,7 @@ pub fn coalesce(
     a: &mut Alloc,
     allow: &[Vec<Reg>],
     live: &[PosSet],
-    noreturn: &HashSet<String>,
+    est: Option<&Estimate>,
 ) {
     let n = a.home.len();
     if n == 0 {
@@ -101,9 +102,21 @@ pub fn coalesce(
     // M37: the pairs whose copies run most often first (a stable sort, so
     // ties keep their order), so a phi shares its register with the value
     // of its most frequent incoming edge when not every pair can be joined.
-    let w = pair_weights(func, noreturn);
-    let key = |p: &(VReg, VReg)| w.get(p).copied().unwrap_or(0.0);
-    copies.sort_by(|x, y| key(y).total_cmp(&key(x)));
+    // (One pair has no order to choose; the estimate is the layout's, built
+    // once for both, or built here when the caller has none.)
+    if copies.len() > 1 {
+        let own;
+        let est = match est {
+            Some(e) => e,
+            None => {
+                own = Estimate::new(func, &HashSet::new(), Knobs::from_env());
+                &own
+            }
+        };
+        let w = pair_weights(func, est, &copies);
+        let key = |p: &(VReg, VReg)| w.get(p).copied().unwrap_or(0.0);
+        copies.sort_by(|x, y| key(y).total_cmp(&key(x)));
+    }
     let mut pairs: Vec<((VReg, VReg), bool)> = copies.into_iter().map(|p| (p, false)).collect();
     pairs.extend(ops.into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
@@ -115,6 +128,18 @@ pub fn coalesce(
             x = parent[x];
         }
         x
+    }
+    // The members of each group, by the group's root (M37: a group moves
+    // as a whole, and finding its members must not scan every value).
+    let mut groups: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
+    fn union(parent: &mut [usize], groups: &mut [Vec<usize>], x: usize, y: usize) {
+        let px = find(parent, x);
+        let py = find(parent, y);
+        if px != py {
+            parent[py] = px;
+            let moved = std::mem::take(&mut groups[py]);
+            groups[px].extend(moved);
+        }
     }
     // M27: values a copy pair (phi or identity cast) has joined, and
     // values an operation pair has joined to one of those. An operation
@@ -130,9 +155,7 @@ pub fn coalesce(
         let Some(rx) = hx else { continue };
         let Some(ry) = hy else { continue };
         if rx == ry {
-            let px = find(&mut parent, x);
-            let py = find(&mut parent, y);
-            parent[py] = px;
+            union(&mut parent, &mut groups, x, y);
             if !strict {
                 copied[x] = true;
                 copied[y] = true;
@@ -174,18 +197,14 @@ pub fn coalesce(
         if !joined && !strict {
             for (from, r) in [(y, rx), (x, ry)] {
                 let root = find(&mut parent, from);
-                let mut group = Vec::new();
-                for v in 0..n {
-                    if find(&mut parent, v) == root {
-                        group.push(v);
-                    }
-                }
+                let mut group = groups[root].clone();
+                group.sort_unstable();
                 let ok = group.iter().all(|&m| {
                     m < allow.len()
                         && allow[m].contains(&r)
                         && a.home[m].is_some()
                         && !members.any_overlapping(r, &live[m], |w| {
-                            !group.contains(&w) && interfere(m, w, live, &exclude)
+                            group.binary_search(&w).is_err() && interfere(m, w, live, &exclude)
                         })
                 });
                 if ok {
@@ -199,9 +218,7 @@ pub fn coalesce(
             }
         }
         if joined {
-            let px = find(&mut parent, x);
-            let py = find(&mut parent, y);
-            parent[py] = px;
+            union(&mut parent, &mut groups, x, y);
             // An operation pair that joined a value of such a group
             // keeps its partner in the group's register too.
             if !strict || copied[x] || copied[y] {
@@ -219,20 +236,24 @@ pub fn coalesce(
 }
 
 /// M37: estimated execution count of each copy pair's copies, from the
-/// branch estimate of [`super::super::blockorder`] (static heuristics and
+/// branch estimate of the block layout (static heuristics and
 /// `branch_weights`): for a phi and one of its incoming values, the
 /// frequency of the edges that carry that value (its predecessor's
 /// frequency times the edge's probability); and, for every other
 /// instruction, the frequency of its block on the pair of its result and
-/// each operand, which weighs an identity cast and also a loop-carried
-/// value's update (`%i.next = add %i, 1` beside `%i = phi [%i.next, ...]`).
+/// each operand when both are in copy pairs, which weighs an identity cast
+/// and also a loop-carried value's update beside its phi.
 fn pair_weights(
     func: &Function,
-    noreturn: &HashSet<String>,
+    est: &Estimate,
+    copies: &[(VReg, VReg)],
 ) -> std::collections::HashMap<(VReg, VReg), f64> {
-    use super::super::blockorder::{Estimate, Knobs};
-    let est = Estimate::new(func, noreturn, Knobs::from_env());
-    let freq = est.block_freqs();
+    let freq = est.freqs();
+    let mut member = vec![false; func.vreg_types.len()];
+    for &(a, b) in copies {
+        member[a.0 as usize] = true;
+        member[b.0 as usize] = true;
+    }
     let mut out: std::collections::HashMap<(VReg, VReg), f64> = std::collections::HashMap::new();
     let mut add = |a: VReg, b: VReg, w: f64| {
         if a != b {
@@ -258,10 +279,18 @@ fn pair_weights(
                     }
                 }
                 op => {
+                    // Only a pair of two values that are in copy pairs can
+                    // be one (a loop-carried update beside its phi, or an
+                    // identity cast); skip the rest cheaply.
+                    if !member[def.0 as usize] {
+                        continue;
+                    }
                     let f = freq.get(bi).copied().unwrap_or(0.0);
                     super::super::verify::for_each_op_use(op, &mut |u| {
                         if let Val::Reg(v) = u {
-                            add(def, *v, f);
+                            if member[v.0 as usize] {
+                                add(def, *v, f);
+                            }
                         }
                     });
                 }

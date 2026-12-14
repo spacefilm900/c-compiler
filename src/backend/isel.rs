@@ -380,9 +380,14 @@ fn function_body_with(
     no_fp: bool,
 ) -> Result<String, String> {
     let layout = Layout::new(&info.types);
+    // M37: one branch estimate for the register allocator and the block
+    // layout.
+    let est = info.regalloc.then(|| {
+        super::blockorder::Estimate::new(func, &info.noreturn, super::blockorder::Knobs::from_env())
+    });
     let alloc = if info.regalloc {
         phase::time("codegen/regalloc", || {
-            super::regalloc::allocate_in(func, &info.thread_locals, no_fp, &info.noreturn)
+            super::regalloc::allocate_in(func, &info.thread_locals, no_fp, est.as_ref())
         })
     } else {
         Alloc {
@@ -461,7 +466,11 @@ fn function_body_with(
         unlikely,
     } = if info.layout && info.regalloc && super::blockorder::selected(&func.name) {
         phase::time("codegen/block-order", || {
-            super::blockorder::layout(func, &info.noreturn, super::blockorder::Knobs::from_env())
+            super::blockorder::layout_with(
+                func,
+                est.as_ref().expect("estimate made with the allocator"),
+                super::blockorder::Knobs::from_env(),
+            )
         })
     } else {
         let nb = func.blocks.len();

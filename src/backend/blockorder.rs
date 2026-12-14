@@ -191,9 +191,21 @@ pub fn layout(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Layo
             unlikely: HashSet::new(),
         };
     }
-    let est = Estimate::new(func, noreturn, knobs);
-    let freq = est.block_freqs();
-    let mut out = place(func, &est, &freq, knobs);
+    layout_with(func, &Estimate::new(func, noreturn, knobs), knobs)
+}
+
+/// [`layout`] with the branch estimate of the function already made
+/// (M37: the register allocator uses the same one).
+pub fn layout_with(func: &Function, est: &Estimate, knobs: Knobs) -> Layout {
+    let nb = func.blocks.len();
+    if nb <= 2 {
+        return Layout {
+            order: (0..nb as u32).map(BlockId).collect(),
+            cold_from: nb,
+            unlikely: HashSet::new(),
+        };
+    }
+    let mut out = place(func, est, est.freqs(), knobs);
     out.unlikely = est.unlikely_edges();
     out
 }
@@ -215,6 +227,9 @@ pub struct Estimate<'a> {
     pub cold: Vec<bool>,
     /// `probs` by `(from, to)`.
     edge: HashMap<(usize, usize), f64>,
+    /// M37: the block frequencies, made once for the layout and for the
+    /// register allocator (see freqs).
+    freqs: std::cell::OnceCell<Vec<f64>>,
 }
 
 /// M35: an edge counts as unlikely, so its phi moves may go out of line,
@@ -298,6 +313,7 @@ impl<'a> Estimate<'a> {
             inner,
             cold: Vec::new(),
             edge: HashMap::new(),
+            freqs: std::cell::OnceCell::new(),
         };
         let cold = if knobs.cold {
             est.cold_blocks(noreturn)
@@ -664,6 +680,13 @@ impl<'a> Estimate<'a> {
     }
 
     /// Wu and Larus's frequency propagation; the entry has frequency 1.
+    /// Made once per estimate (M37: the block layout and the register
+    /// allocator share it).
+    pub fn freqs(&self) -> &[f64] {
+        self.freqs.get_or_init(|| self.block_freqs())
+    }
+
+    /// [`Self::freqs`], made afresh.
     pub fn block_freqs(&self) -> Vec<f64> {
         let nb = self.func.blocks.len();
         let mut cyclic = vec![0f64; nb];
