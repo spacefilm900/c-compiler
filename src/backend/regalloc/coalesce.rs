@@ -16,7 +16,7 @@
 use super::super::blockorder::{Estimate, Knobs};
 use std::collections::HashSet;
 
-use super::super::fasthash::FastMap;
+use super::super::fasthash::{FastMap, FastSet};
 
 use super::super::bir::*;
 use super::super::isel::{Reg, ARG_REGS};
@@ -454,7 +454,7 @@ impl Join<'_> {
         // Roots of the incoming groups already taken: a later input of the
         // same group joins with it (the group moves whole), and must not
         // be tested against its own group.
-        let mut taken: Vec<usize> = Vec::new();
+        let mut taken: FastSet<usize> = FastSet::default();
         for &(v, wv) in ins {
             let gv = self.find(v);
             let ok = if gv == gp || taken.contains(&gv) {
@@ -472,8 +472,8 @@ impl Join<'_> {
                 false
             };
             if ok {
-                if gv != gp && !taken.contains(&gv) {
-                    taken.push(gv);
+                if gv != gp {
+                    taken.insert(gv);
                 }
                 sum += wv;
                 count += 1;
