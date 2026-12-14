@@ -1096,3 +1096,38 @@ fn m27_region_home_lookup() {
     assert_eq!(at(1, 7), None);
     assert_eq!(at(2, 7), Some(Reg::Bx));
 }
+
+#[test]
+fn a_phi_shares_its_register_with_the_value_of_its_most_frequent_edge() {
+    // M37: %x and %y are live together, so %p can share a register with
+    // only one of them. The branch weights decide which edge into %join
+    // is frequent; %p takes the register of the value that edge carries,
+    // and the copy lands on the rare edge, whichever incoming value is
+    // listed first.
+    for x_hot in [true, false] {
+        let (wt, wf) = if x_hot { (2000, 1) } else { (1, 2000) };
+        let f = func(&format!(
+            "define i64 @f(i64 %a, i64 %b, i1 %c) {{
+entry:
+  %x = add i64 %a, 1
+  %y = add i64 %b, 2
+  br i1 %c, label %l, label %r, !prof !{{!\"branch_weights\", i32 {wt}, i32 {wf}}}
+l:
+  br label %join
+r:
+  br label %join
+join:
+  %p = phi i64 [ %x, %l ], [ %y, %r ]
+  ret i64 %p
+}}
+"
+        ));
+        let def = |b: usize, i: usize| f.blocks[b].insts[i].def.expect("a definition").0 as usize;
+        let (x, y, p) = (def(0, 0), def(0, 1), def(3, 0));
+        let a = allocate(&f);
+        assert!(a.home[p].is_some(), "{:?}", a.home);
+        assert_ne!(a.home[x], a.home[y], "{:?}", a.home);
+        let hot = if x_hot { x } else { y };
+        assert_eq!(a.home[p], a.home[hot], "x_hot={x_hot}: {:?}", a.home);
+    }
+}

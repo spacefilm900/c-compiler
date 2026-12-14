@@ -13,6 +13,7 @@
 //! register, or `%rax` for a returned value (the hint of Wimmer and
 //! Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010).
 
+use super::super::blockorder::{Estimate, Knobs};
 use std::collections::HashSet;
 
 use super::super::fasthash::FastMap;
@@ -85,14 +86,39 @@ pub fn prefer(allow: &mut Vec<Reg>, hints: &[Reg]) {
 /// not interfere. `allow[v]` is the physical set linear scan considered
 /// for `v`. Rebuilds [`Alloc::used`] from the resulting homes; the
 /// caller refreshes call-site saves.
-pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosSet]) {
+pub fn coalesce(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    est: Option<&Estimate>,
+) {
     let n = a.home.len();
     if n == 0 {
         return;
     }
-    let mut pairs: Vec<((VReg, VReg), bool)> =
-        copy_pairs(func).into_iter().map(|p| (p, false)).collect();
-    pairs.extend(op_pairs(func).into_iter().map(|p| (p, true)));
+    let mut copies = copy_pairs(func);
+    let ops = op_pairs(func);
+    // M37: the pairs whose copies run most often first (a stable sort, so
+    // ties keep their order), so a phi shares its register with the value
+    // of its most frequent incoming edge when not every pair can be joined.
+    // (One pair has no order to choose; the estimate is the layout's, built
+    // once for both, or built here when the caller has none.)
+    if copies.len() > 1 {
+        let own;
+        let est = match est {
+            Some(e) => e,
+            None => {
+                own = Estimate::new(func, &HashSet::new(), Knobs::from_env());
+                &own
+            }
+        };
+        let w = pair_weights(func, est, &copies);
+        let key = |p: &(VReg, VReg)| w.get(p).copied().unwrap_or(0.0);
+        copies.sort_by(|x, y| key(y).total_cmp(&key(x)));
+    }
+    let mut pairs: Vec<((VReg, VReg), bool)> = copies.into_iter().map(|p| (p, false)).collect();
+    pairs.extend(ops.into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
     let mut members = Members::new(&a.home, live);
     let mut parent: Vec<usize> = (0..n).collect();
@@ -102,6 +128,18 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
             x = parent[x];
         }
         x
+    }
+    // The members of each group, by the group's root (M37: a group moves
+    // as a whole, and finding its members must not scan every value).
+    let mut groups: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
+    fn union(parent: &mut [usize], groups: &mut [Vec<usize>], x: usize, y: usize) {
+        let px = find(parent, x);
+        let py = find(parent, y);
+        if px != py {
+            parent[py] = px;
+            let moved = std::mem::take(&mut groups[py]);
+            groups[px].extend(moved);
+        }
     }
     // M27: values a copy pair (phi or identity cast) has joined, and
     // values an operation pair has joined to one of those. An operation
@@ -117,9 +155,7 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
         let Some(rx) = hx else { continue };
         let Some(ry) = hy else { continue };
         if rx == ry {
-            let px = find(&mut parent, x);
-            let py = find(&mut parent, y);
-            parent[py] = px;
+            union(&mut parent, &mut groups, x, y);
             if !strict {
                 copied[x] = true;
                 copied[y] = true;
@@ -130,7 +166,11 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
             if to >= allow.len() || !allow[to].contains(&r) {
                 return false;
             }
-            if strict && copied[to] {
+            // A value that a copy pair has already joined to its group
+            // does not move alone (M37: pairs come hottest first, so that
+            // would undo a more frequent pair); its group may move as a
+            // whole (below). Operation pairs (M27) never move it.
+            if copied[to] {
                 return false;
             }
             // An operation pair must not trade a callee-saved home (kept
@@ -151,10 +191,34 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
             a.home[to] = Some(r);
             true
         };
-        if try_recolor(a, &mut members, y, rx) || try_recolor(a, &mut members, x, ry) {
-            let px = find(&mut parent, x);
-            let py = find(&mut parent, y);
-            parent[py] = px;
+        let mut joined = try_recolor(a, &mut members, y, rx) || try_recolor(a, &mut members, x, ry);
+        // M37: a value already in a group moves only with its whole group,
+        // into the partner's register, when no member clashes there.
+        if !joined && !strict {
+            for (from, r) in [(y, rx), (x, ry)] {
+                let root = find(&mut parent, from);
+                let mut group = groups[root].clone();
+                group.sort_unstable();
+                let ok = group.iter().all(|&m| {
+                    m < allow.len()
+                        && allow[m].contains(&r)
+                        && a.home[m].is_some()
+                        && !members.any_overlapping(r, &live[m], |w| {
+                            group.binary_search(&w).is_err() && interfere(m, w, live, &exclude)
+                        })
+                });
+                if ok {
+                    for &m in &group {
+                        members.recolor(m, a.home[m], r, &live[m]);
+                        a.home[m] = Some(r);
+                    }
+                    joined = true;
+                    break;
+                }
+            }
+        }
+        if joined {
+            union(&mut parent, &mut groups, x, y);
             // An operation pair that joined a value of such a group
             // keeps its partner in the group's register too.
             if !strict || copied[x] || copied[y] {
@@ -169,6 +233,71 @@ pub fn coalesce(func: &Function, a: &mut Alloc, allow: &[Vec<Reg>], live: &[PosS
         .copied()
         .filter(|r| live_regs.contains(r))
         .collect();
+}
+
+/// M37: estimated execution count of each copy pair's copies, from the
+/// branch estimate of the block layout (static heuristics and
+/// `branch_weights`): for a phi and one of its incoming values, the
+/// frequency of the edges that carry that value (its predecessor's
+/// frequency times the edge's probability); and, for every other
+/// instruction, the frequency of its block on the pair of its result and
+/// each operand when both are in copy pairs, which weighs an identity cast
+/// and also a loop-carried value's update beside its phi.
+fn pair_weights(
+    func: &Function,
+    est: &Estimate,
+    copies: &[(VReg, VReg)],
+) -> std::collections::HashMap<(VReg, VReg), f64> {
+    let freq = est.freqs();
+    let mut member = vec![false; func.vreg_types.len()];
+    for &(a, b) in copies {
+        member[a.0 as usize] = true;
+        member[b.0 as usize] = true;
+    }
+    let mut out: std::collections::HashMap<(VReg, VReg), f64> = std::collections::HashMap::new();
+    let mut add = |a: VReg, b: VReg, w: f64| {
+        if a != b {
+            let key = if a < b { (a, b) } else { (b, a) };
+            *out.entry(key).or_insert(0.0) += w;
+        }
+    };
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            let Some(def) = inst.def else { continue };
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, pred) in incoming {
+                        if let Val::Reg(v) = val {
+                            let p = pred.0 as usize;
+                            let prob = est
+                                .probs
+                                .get(p)
+                                .and_then(|s| s.iter().find(|(t, _)| *t == bi).map(|(_, q)| *q));
+                            let f = freq.get(p).copied().unwrap_or(0.0);
+                            add(def, *v, f * prob.unwrap_or(0.0));
+                        }
+                    }
+                }
+                op => {
+                    // Only a pair of two values that are in copy pairs can
+                    // be one (a loop-carried update beside its phi, or an
+                    // identity cast); skip the rest cheaply.
+                    if !member[def.0 as usize] {
+                        continue;
+                    }
+                    let f = freq.get(bi).copied().unwrap_or(0.0);
+                    super::super::verify::for_each_op_use(op, &mut |u| {
+                        if let Val::Reg(v) = u {
+                            if member[v.0 as usize] {
+                                add(def, *v, f);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Integer and pointer call arguments that travel in the ABI registers,

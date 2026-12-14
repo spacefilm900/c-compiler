@@ -53,7 +53,7 @@ use super::frame::{is_aggregate, plan, Frame};
 use super::layout::{align_up, Layout};
 use super::phase::{self, Column};
 use super::regalloc::liveness::{is_abi_call, number_positions};
-use super::regalloc::{allocate_with, Alloc, TEMP};
+use super::regalloc::{Alloc, TEMP};
 use super::verify::{op_uses, term_and_edge_uses};
 
 /// Registers for the first six integer arguments (psABI 3.2.3).
@@ -380,9 +380,14 @@ fn function_body_with(
     no_fp: bool,
 ) -> Result<String, String> {
     let layout = Layout::new(&info.types);
+    // M37: one branch estimate for the register allocator and the block
+    // layout.
+    let est = info.regalloc.then(|| {
+        super::blockorder::Estimate::new(func, &info.noreturn, super::blockorder::Knobs::from_env())
+    });
     let alloc = if info.regalloc {
         phase::time("codegen/regalloc", || {
-            allocate_with(func, &info.thread_locals, no_fp)
+            super::regalloc::allocate_in(func, &info.thread_locals, no_fp, est.as_ref())
         })
     } else {
         Alloc {
@@ -461,7 +466,11 @@ fn function_body_with(
         unlikely,
     } = if info.layout && info.regalloc && super::blockorder::selected(&func.name) {
         phase::time("codegen/block-order", || {
-            super::blockorder::layout(func, &info.noreturn, super::blockorder::Knobs::from_env())
+            super::blockorder::layout_with(
+                func,
+                est.as_ref().expect("estimate made with the allocator"),
+                super::blockorder::Knobs::from_env(),
+            )
         })
     } else {
         let nb = func.blocks.len();

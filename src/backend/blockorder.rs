@@ -55,6 +55,11 @@ const OPCODE: f64 = 0.84;
 const LOOP_HEADER: f64 = 0.75;
 const CALL: f64 = 0.78;
 const RETURN: f64 = 0.72;
+/// M37: Ball and Larus's guard heuristic, with the 62% hit rate that Wu
+/// and Larus give for it (their Table 1). Dropped in M36 on `Ir` and
+/// taken branches alone; kept in M37 after layout-randomised wall time
+/// (docs/BACKEND_PROFILE_M37.md).
+const GUARD: f64 = 0.62;
 /// Probability of the edge into a path that cannot return normally.
 pub const COLD_PROB: f64 = 0.001;
 /// A loop's cyclic probability is capped so its header's frequency stays
@@ -186,9 +191,21 @@ pub fn layout(func: &Function, noreturn: &HashSet<String>, knobs: Knobs) -> Layo
             unlikely: HashSet::new(),
         };
     }
-    let est = Estimate::new(func, noreturn, knobs);
-    let freq = est.block_freqs();
-    let mut out = place(func, &est, &freq, knobs);
+    layout_with(func, &Estimate::new(func, noreturn, knobs), knobs)
+}
+
+/// [`layout`] with the branch estimate of the function already made
+/// (M37: the register allocator uses the same one).
+pub fn layout_with(func: &Function, est: &Estimate, knobs: Knobs) -> Layout {
+    let nb = func.blocks.len();
+    if nb <= 2 {
+        return Layout {
+            order: (0..nb as u32).map(BlockId).collect(),
+            cold_from: nb,
+            unlikely: HashSet::new(),
+        };
+    }
+    let mut out = place(func, est, est.freqs(), knobs);
     out.unlikely = est.unlikely_edges();
     out
 }
@@ -210,6 +227,9 @@ pub struct Estimate<'a> {
     pub cold: Vec<bool>,
     /// `probs` by `(from, to)`.
     edge: HashMap<(usize, usize), f64>,
+    /// M37: the block frequencies, made once for the layout and for the
+    /// register allocator (see freqs).
+    freqs: std::cell::OnceCell<Vec<f64>>,
 }
 
 /// M35: an edge counts as unlikely, so its phi moves may go out of line,
@@ -293,6 +313,7 @@ impl<'a> Estimate<'a> {
             inner,
             cold: Vec::new(),
             edge: HashMap::new(),
+            freqs: std::cell::OnceCell::new(),
         };
         let cold = if knobs.cold {
             est.cold_blocks(noreturn)
@@ -624,9 +645,48 @@ impl<'a> Estimate<'a> {
         if rt != rf {
             add(if rt { 1.0 - RETURN } else { RETURN });
         }
+        {
+            // Guard (M37): a successor that uses an operand of the compare
+            // and does not postdominate is taken.
+            let ops: Vec<VReg> = match cond {
+                Val::Reg(r) => match defs.get(r) {
+                    Some(&(db, di)) => match &self.func.blocks[db].insts[di].op {
+                        Op::ICmp { a, b: rhs, .. } => [a, rhs]
+                            .iter()
+                            .filter_map(|v| match v {
+                                Val::Reg(x) => Some(*x),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    None => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let guards = |s: usize| {
+                let blk = &self.func.blocks[s];
+                let used = |v: &Val| matches!(v, Val::Reg(x) if ops.contains(x));
+                blk.insts.iter().any(|i| {
+                    !matches!(i.op, Op::Phi { .. })
+                        && super::verify::op_uses(&i.op).into_iter().any(used)
+                }) || super::verify::term_uses(&blk.term).into_iter().any(used)
+            };
+            let (gt, gf) = (guards(t) && npd(t), guards(f) && npd(f));
+            if gt != gf {
+                add(if gt { GUARD } else { 1.0 - GUARD });
+            }
+        }
     }
 
     /// Wu and Larus's frequency propagation; the entry has frequency 1.
+    /// Made once per estimate (M37: the block layout and the register
+    /// allocator share it).
+    pub fn freqs(&self) -> &[f64] {
+        self.freqs.get_or_init(|| self.block_freqs())
+    }
+
+    /// [`Self::freqs`], made afresh.
     pub fn block_freqs(&self) -> Vec<f64> {
         let nb = self.func.blocks.len();
         let mut cyclic = vec![0f64; nb];
