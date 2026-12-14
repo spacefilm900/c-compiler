@@ -1,10 +1,11 @@
-/* M38: a phi's register chosen over all of its incoming edges together,
-   and a phi's group moved with its incoming value into a third register.
+/* M38: a phi's register chosen over all of its incoming edges together.
    At own -O1, pick's phi takes the register its three cold-arm values
    share (60% of the flow) rather than the one value of the hottest pair
-   (40%, carried on two arms); in rows, a pointer phi and its start value
-   meet in a callee-saved register that neither had. The choice never
-   changes the result. Header-free: printf and memcpy only. */
+   (40%, carried on two arms). In rows, the loop counter's phi now shares
+   a callee-saved register with its start value; pair by pair (M37) it
+   kept a caller-saved register that was stored and reloaded round the
+   memcpy on every iteration. The choice never changes the result.
+   Header-free: printf and memcpy only. */
 int printf(const char *, ...);
 void *memcpy(void *, const void *, unsigned long);
 
@@ -29,11 +30,9 @@ static unsigned char src[320 * 40], dst[400 * 40];
 static unsigned char *src_buffer, *dest_buffer;
 static int dest_pitch = 400;
 
-/* DOOM's I_Scale1x (i_scale.c): two row pointers advance round a loop
-   that calls memcpy. The pointer phis cross the call, so they need
-   callee-saved homes; at -O1 the source row's start value is computed
-   in a register that is busy where the phi's register is taken, and the
-   phi and its start value meet in a third register. */
+/* DOOM's I_Scale1x (i_scale.c): two row pointers and a counter advance
+   round a loop that calls memcpy, so their phis need callee-saved
+   homes. */
 __attribute__((noinline)) int rows(int x1, int y1, int x2, int y2) {
     unsigned char *bufp, *screenp;
     int y;

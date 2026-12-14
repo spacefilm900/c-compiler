@@ -870,8 +870,7 @@ fn m37_phis() {
     check_units_with(&["m37_phis.c"], "gnu11", &[]);
 }
 
-/// M38: a phi's register chosen over all of its incoming edges, and a
-/// phi's group moved with its start value into a third register, run as
+/// M38: phi registers chosen over all incoming edges together, run as
 /// the oracle does at -O0 and -O1.
 #[test]
 fn m38_phis() {
@@ -879,11 +878,11 @@ fn m38_phis() {
 }
 
 /// M38: the register-to-register moves own -O1 leaves in the two
-/// functions of tests/backend/m38_phis.c. M37 (pair by pair, and a group
-/// moved only into its partner's register) left 5 in each: in pick, a
-/// copy on each of the three cold arms; in rows, a copy of the source
-/// row's start value into the phi's register. M38 leaves 4 in pick (the
-/// two copies of x, on 40% of the flow) and 3 in rows.
+/// functions of tests/backend/m38_phis.c. M37 (pair by pair) left 5 in
+/// each: in pick, a copy on each of the three cold arms; in rows, a copy
+/// of the counter's start value into a caller-saved register (which was
+/// then stored and reloaded round every call). M38 leaves 4 in pick (the
+/// two copies of x, on 40% of the flow) and 4 in rows.
 #[test]
 fn m38_phi_moves() {
     if !supported() {
@@ -921,5 +920,5 @@ fn m38_phi_moves() {
             .count()
     };
     assert_eq!(moves("pick"), 4, "{listing}");
-    assert_eq!(moves("rows"), 3, "{listing}");
+    assert_eq!(moves("rows"), 4, "{listing}");
 }

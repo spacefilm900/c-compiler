@@ -118,15 +118,7 @@ pub fn coalesce(
         let key = if x < y { (x, y) } else { (y, x) };
         w.get(&key).copied().unwrap_or(0.0)
     };
-    let mode = std::env::var("HCC_M38").unwrap_or_default();
-    let units = if mode == "off" {
-        // M37: copy pairs hottest first (a stable sort, ties in IR order).
-        let mut copies = copies;
-        copies.sort_by(|x, y| weight(y.0, y.1).total_cmp(&weight(x.0, x.1)));
-        copies.into_iter().map(Unit::Pair).collect()
-    } else {
-        copy_units(func, n, &weight, mode == "max")
-    };
+    let units = copy_units(func, n, &weight);
     let exclude = copy_positions(func);
     let members = Members::new(&a.home, live);
     let mut j = Join {
@@ -138,7 +130,7 @@ pub fn coalesce(
         parent: (0..n).collect(),
         groups: (0..n).map(|v| vec![v]).collect(),
         copied: vec![false; n],
-        extra_left: if mode == "noext" { 0 } else { EXTRA_MAX },
+        extra_left: EXTRA_MAX,
     };
     for unit in &units {
         match unit {
@@ -175,12 +167,7 @@ enum Unit {
 /// frequency of its copies (the copies at stake when choosing its
 /// register), a cast by its own. The sort is stable, so ties keep IR
 /// order.
-fn copy_units(
-    func: &Function,
-    n: usize,
-    weight: &dyn Fn(VReg, VReg) -> f64,
-    by_max: bool,
-) -> Vec<Unit> {
+fn copy_units(func: &Function, n: usize, weight: &dyn Fn(VReg, VReg) -> f64) -> Vec<Unit> {
     let mut keyed: Vec<(f64, Unit)> = Vec::new();
     let mut seen = HashSet::new();
     for block in &func.blocks {
@@ -200,11 +187,7 @@ fn copy_units(
                         continue;
                     }
                     ins.sort_by(|x, y| y.1.total_cmp(&x.1));
-                    let key = if by_max {
-                        ins[0].1
-                    } else {
-                        ins.iter().map(|e| e.1).sum()
-                    };
+                    let key = ins.iter().map(|e| e.1).sum();
                     keyed.push((key, Unit::Phi(def.0 as usize, ins)));
                 }
                 (
@@ -387,7 +370,6 @@ impl Join<'_> {
     fn place_phi(&mut self, p: usize, ins: &[(usize, f64)]) {
         let Some(hp) = self.home[p] else { return };
         let gp = self.find(p);
-        let total: f64 = ins.iter().map(|e| e.1).sum();
         let mut cands: Vec<Reg> = vec![hp];
         for &(v, _) in ins {
             if let Some(r) = self.home[v] {
@@ -411,7 +393,11 @@ impl Join<'_> {
             if best.is_some_and(|(_, _, bc)| bc == ins.len()) {
                 break;
             }
-            if i == own && self.extra_left > 0 && best.is_none_or(|(_, bw, _)| bw < total) {
+            if i == own && self.extra_left > 0 {
+                // Every other register the phi may use. A callee-saved
+                // one that the group does not need is emptied again later
+                // ([`free_callee_saved`]), which moves joined values only
+                // together.
                 if let Some(al) = self.allow.get(p) {
                     for &r in al {
                         if !cands.contains(&r) {
@@ -1363,8 +1349,9 @@ pub const SECOND_CHANCE_MAX: usize = 4096;
 /// ([`super::LEAF`]). For each register in [`Alloc::used`], fewest
 /// values first, every value it holds is moved to the first leaf
 /// register of its allowed set whose current members are never live at
-/// the same position (the interference test of [`second_chance`]); if
-/// one value cannot move, the register keeps all of them. Registers that
+/// the same position (the interference test of [`second_chance`]); values
+/// joined by a copy move together into one register (M38); if one value
+/// cannot move, the register keeps all of them. Registers that
 /// hold a loop split ([`Alloc::regions`]) are left alone. Returns how
 /// many registers were freed.
 pub fn free_callee_saved(
@@ -1401,29 +1388,97 @@ pub fn free_callee_saved(
     by_reg.sort_by_key(|(r, vs)| (vs.len(), super::POOL.iter().position(|p| p == r)));
     let exclude = copy_positions(func);
     let mut members = Members::new(&a.home, live);
+    // M38: values that coalescing joined (copy partners, a phi and an
+    // incoming value or an identity cast and its source, sharing the
+    // register being emptied) move only together, into one leaf register
+    // that fits them all; if none does, the register keeps its values, so
+    // emptying it never splits what coalescing joined (a split puts a
+    // copy back, possibly inside a loop, to save one save and restore).
+    let mut partners: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (x, y) in copy_pairs(func) {
+        let (x, y) = (x.0 as usize, y.0 as usize);
+        if x < n && y < n {
+            partners[x].push(y);
+            partners[y].push(x);
+        }
+    }
     let mut freed = 0;
     for (r, vs) in by_reg {
         let mut moved: Vec<(usize, Reg)> = Vec::new();
         let mut ok = true;
-        for &v in &vs {
-            let to = allow[v]
-                .iter()
-                .copied()
-                .filter(|x| super::LEAF.contains(x))
-                .find(|&x| {
-                    !members
-                        .any_overlapping(x, &live[v], |w| w != v && interfere(v, w, live, &exclude))
-                });
-            match to {
-                Some(x) => {
-                    members.recolor(v, Some(r), x, &live[v]);
-                    a.home[v] = Some(x);
-                    moved.push((v, x));
+        // The values of `vs` in components joined by copy partners, each
+        // component in `vs` order.
+        let mut seen = vec![false; vs.len()];
+        let mut comps: Vec<Vec<usize>> = Vec::new();
+        for i in 0..vs.len() {
+            if seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            let mut comp = vec![vs[i]];
+            let mut k = 0;
+            while k < comp.len() {
+                let v = comp[k];
+                k += 1;
+                for (j, &u) in vs.iter().enumerate() {
+                    if !seen[j] && partners[v].contains(&u) {
+                        seen[j] = true;
+                        comp.push(u);
+                    }
                 }
-                None => {
-                    ok = false;
-                    break;
+            }
+            comps.push(comp);
+        }
+        for comp in &comps {
+            if comp.len() > 1 {
+                let fits = |x: Reg, members: &Members| {
+                    comp.iter().all(|&v| {
+                        allow[v].contains(&x)
+                            && !members.any_overlapping(x, &live[v], |w| {
+                                w != v && interfere(v, w, live, &exclude)
+                            })
+                    })
+                };
+                let to = allow[comp[0]]
+                    .iter()
+                    .copied()
+                    .filter(|x| super::LEAF.contains(x))
+                    .find(|&x| fits(x, &members));
+                if let Some(x) = to {
+                    for &v in comp {
+                        members.recolor(v, Some(r), x, &live[v]);
+                        a.home[v] = Some(x);
+                        moved.push((v, x));
+                    }
+                    continue;
                 }
+                ok = false;
+                break;
+            }
+            for &v in comp {
+                let to = allow[v]
+                    .iter()
+                    .copied()
+                    .filter(|x| super::LEAF.contains(x))
+                    .find(|&x| {
+                        !members.any_overlapping(x, &live[v], |w| {
+                            w != v && interfere(v, w, live, &exclude)
+                        })
+                    });
+                match to {
+                    Some(x) => {
+                        members.recolor(v, Some(r), x, &live[v]);
+                        a.home[v] = Some(x);
+                        moved.push((v, x));
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
             }
         }
         if ok {

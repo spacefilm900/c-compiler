@@ -1171,3 +1171,53 @@ join:
     assert_eq!(a.home[y], a.home[z], "{:?}", a.home);
     assert_eq!(a.home[p], a.home[y], "{:?}", a.home);
 }
+
+#[test]
+fn a_phi_and_its_incoming_value_move_together_into_a_third_register() {
+    // M38: from a colouring where %p (in %rsi) cannot move to %v's %rdi
+    // (%x, live beside %p, is there) and %v cannot move to %rsi (%y,
+    // live beside %v, is there), coalescing moves both into %r8, which
+    // neither had. One pair by one, they stayed apart (M37).
+    let f = func(
+        "define i64 @f(i64 %a, i64 %b) {
+entry:
+  %v = add i64 %a, 1
+  %y = add i64 %b, 4
+  %y2 = add i64 %y, %v
+  store i64 %y2, ptr null
+  br label %join
+join:
+  %p = phi i64 [ %v, %entry ]
+  %x = add i64 %b, 3
+  %u = add i64 %p, %x
+  ret i64 %u
+}
+",
+    );
+    let def = |b: usize, i: usize| f.blocks[b].insts[i].def.expect("a definition").0 as usize;
+    let (v, y, y2, p, x, u) = (
+        def(0, 0),
+        def(0, 1),
+        def(0, 2),
+        def(1, 0),
+        def(1, 1),
+        def(1, 2),
+    );
+    let n = f.vreg_types.len();
+    let live = super::coalesce::live_for_coalesce(&f, n);
+    let mut a = Alloc {
+        home: vec![None; n],
+        ..Alloc::default()
+    };
+    let b = f.params[1].reg.0 as usize;
+    a.home[b] = Some(Reg::R9);
+    a.home[v] = Some(Reg::Di);
+    a.home[y] = Some(Reg::Si);
+    a.home[p] = Some(Reg::Si);
+    a.home[x] = Some(Reg::Di);
+    let _ = (y2, u);
+    let allow = vec![vec![Reg::Di, Reg::Si, Reg::R8, Reg::R9]; n];
+    super::coalesce::coalesce(&f, &mut a, &allow, &live, None);
+    assert_eq!(a.home[p], Some(Reg::R8), "{:?}", a.home);
+    assert_eq!(a.home[v], Some(Reg::R8), "{:?}", a.home);
+}
