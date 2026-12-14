@@ -175,10 +175,11 @@ fn copy_units(func: &Function, n: usize, weight: &dyn Fn(VReg, VReg) -> f64) -> 
             match (&inst.op, inst.def) {
                 (Op::Phi { incoming, .. }, Some(def)) if (def.0 as usize) < n => {
                     let mut ins: Vec<(usize, f64)> = Vec::new();
+                    let mut have: HashSet<usize> = HashSet::new();
                     for (val, _) in incoming {
                         if let Val::Reg(v) = val {
                             let vi = v.0 as usize;
-                            if *v != def && vi < n && !ins.iter().any(|e| e.0 == vi) {
+                            if *v != def && vi < n && have.insert(vi) {
                                 ins.push((vi, weight(def, *v)));
                             }
                         }
@@ -383,6 +384,14 @@ impl Join<'_> {
         let mut i = 0;
         while i < cands.len() {
             let r = cands[i];
+            if i >= own {
+                // An extra candidate is paid for before it is scored,
+                // whether or not it turns out to join every edge.
+                if self.extra_left == 0 {
+                    break;
+                }
+                self.extra_left -= 1;
+            }
             i += 1;
             if let Some(s) = self.score(p, gp, r, ins) {
                 if best.is_none_or(|(_, bw, bc)| s.0 > bw || (s.0 == bw && s.1 > bc)) {
@@ -406,18 +415,11 @@ impl Join<'_> {
                     }
                 }
             }
-            if i > own {
-                self.extra_left = self.extra_left.saturating_sub(1);
-                if self.extra_left == 0 {
-                    break;
-                }
-            }
         }
         let Some((r, _, _)) = best else { return };
         if hp != r {
             self.move_group(gp, r);
         }
-        self.copied[p] = true;
         for &(v, _) in ins {
             if self.home[v].is_none() || self.find(v) == self.find(p) {
                 continue;
@@ -426,6 +428,7 @@ impl Join<'_> {
             if self.home[v] == Some(r) || self.group_fits(gv, r, &[]) {
                 self.move_group(gv, r);
                 self.union(p, v);
+                self.copied[p] = true;
                 self.copied[v] = true;
             }
         }
@@ -448,9 +451,13 @@ impl Join<'_> {
             Vec::new()
         };
         let (mut sum, mut count) = (0.0, 0);
+        // Roots of the incoming groups already taken: a later input of the
+        // same group joins with it (the group moves whole), and must not
+        // be tested against its own group.
+        let mut taken: Vec<usize> = Vec::new();
         for &(v, wv) in ins {
             let gv = self.find(v);
-            let ok = if gv == gp {
+            let ok = if gv == gp || taken.contains(&gv) {
                 true
             } else if self.home[v].is_none() {
                 false
@@ -465,6 +472,9 @@ impl Join<'_> {
                 false
             };
             if ok {
+                if gv != gp && !taken.contains(&gv) {
+                    taken.push(gv);
+                }
                 sum += wv;
                 count += 1;
             }
