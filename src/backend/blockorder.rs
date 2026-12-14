@@ -55,12 +55,11 @@ const OPCODE: f64 = 0.84;
 const LOOP_HEADER: f64 = 0.75;
 const CALL: f64 = 0.78;
 const RETURN: f64 = 0.72;
-/// TEMP M37: Wu and Larus's guard heuristic, re-tested.
+/// M37: Ball and Larus's guard heuristic, with the 62% hit rate that Wu
+/// and Larus give for it (their Table 1). Dropped in M36 on `Ir` and
+/// taken branches alone; kept in M37 after layout-randomised wall time
+/// (docs/BACKEND_PROFILE_M37.md).
 const GUARD: f64 = 0.62;
-fn m37_guard() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("HCC_M37G").is_ok_and(|v| v == "guard"))
-}
 /// Probability of the edge into a path that cannot return normally.
 pub const COLD_PROB: f64 = 0.001;
 /// A loop's cyclic probability is capped so its header's frequency stays
@@ -630,9 +629,9 @@ impl<'a> Estimate<'a> {
         if rt != rf {
             add(if rt { 1.0 - RETURN } else { RETURN });
         }
-        if m37_guard() {
-            // Guard: a successor that uses an operand of the compare and
-            // does not postdominate is taken.
+        {
+            // Guard (M37): a successor that uses an operand of the compare
+            // and does not postdominate is taken.
             let ops: Vec<VReg> = match cond {
                 Val::Reg(r) => match defs.get(r) {
                     Some(&(db, di)) => match &self.func.blocks[db].insts[di].op {

@@ -644,9 +644,10 @@ fn m29_branches_within_32_bytes() {
         let (mut all, mut bad) = (0, 0);
         for pair in insns.windows(2) {
             let ((start, insn), (end, _)) = (&pair[0], &pair[1]);
-            // GNU as aligns direct jumps only ("jcc+fused+jmp"); an
-            // indirect "jmp *" is its own branch type ("indirect") that
-            // -mbranches-within-32B-boundaries leaves alone.
+            // Direct jumps only: -mbranches-within-32B-boundaries is
+            // -malign-branch=jcc+fused+jmp, and the GNU as manual (i386
+            // options, -malign-branch=TYPE[+TYPE...]) lists indirect jumps
+            // as a type of their own ('indirect') that it leaves alone.
             if insn.starts_with('j') && !insn.contains('*') {
                 all += 1;
                 if start / 32 != (end - 1) / 32 || end % 32 == 0 {

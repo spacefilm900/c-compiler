@@ -97,19 +97,13 @@ pub fn coalesce(
         return;
     }
     let mut copies = copy_pairs(func);
-    let mut ops = op_pairs(func);
-    let knob = m37_knob();
-    if knob != 1 {
-        // M37: the pairs whose copies run most often first, so a phi
-        // shares its register with the value of its most frequent
-        // incoming edge when not every pair can be joined.
-        let w = pair_weights(func, noreturn);
-        let key = |p: &(VReg, VReg)| w.get(p).copied().unwrap_or(0.0);
-        copies.sort_by(|x, y| key(y).total_cmp(&key(x)));
-        if knob == 2 {
-            ops.sort_by(|x, y| key(y).total_cmp(&key(x)));
-        }
-    }
+    let ops = op_pairs(func);
+    // M37: the pairs whose copies run most often first (a stable sort, so
+    // ties keep their order), so a phi shares its register with the value
+    // of its most frequent incoming edge when not every pair can be joined.
+    let w = pair_weights(func, noreturn);
+    let key = |p: &(VReg, VReg)| w.get(p).copied().unwrap_or(0.0);
+    copies.sort_by(|x, y| key(y).total_cmp(&key(x)));
     let mut pairs: Vec<((VReg, VReg), bool)> = copies.into_iter().map(|p| (p, false)).collect();
     pairs.extend(ops.into_iter().map(|p| (p, true)));
     let exclude = copy_positions(func);
@@ -149,10 +143,11 @@ pub fn coalesce(
             if to >= allow.len() || !allow[to].contains(&r) {
                 return false;
             }
-            // M37: nor (pairs now come hottest first) a value that a
-            // copy pair has already joined to its group; moving it alone
-            // would undo that more frequent pair.
-            if (strict || knob != 1) && copied[to] {
+            // A value that a copy pair has already joined to its group
+            // does not move alone (M37: pairs come hottest first, so that
+            // would undo a more frequent pair); its group may move as a
+            // whole (below). Operation pairs (M27) never move it.
+            if copied[to] {
                 return false;
             }
             // An operation pair must not trade a callee-saved home (kept
@@ -176,7 +171,7 @@ pub fn coalesce(
         let mut joined = try_recolor(a, &mut members, y, rx) || try_recolor(a, &mut members, x, ry);
         // M37: a value already in a group moves only with its whole group,
         // into the partner's register, when no member clashes there.
-        if !joined && !strict && knob != 1 {
+        if !joined && !strict {
             for (from, r) in [(y, rx), (x, ry)] {
                 let root = find(&mut parent, from);
                 let mut group = Vec::new();
@@ -223,22 +218,14 @@ pub fn coalesce(
         .collect();
 }
 
-/// TEMP M37 knob: HCC_M37=off (source order), ops (also order operation
-/// pairs by frequency).
-fn m37_knob() -> u8 {
-    static K: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *K.get_or_init(|| match std::env::var("HCC_M37").as_deref() {
-        Ok("off") => 1,
-        Ok("ops") => 2,
-        _ => 0,
-    })
-}
-
 /// M37: estimated execution count of each copy pair's copies, from the
 /// branch estimate of [`super::super::blockorder`] (static heuristics and
 /// `branch_weights`): for a phi and one of its incoming values, the
-/// frequency of the edges that carry that value; for an identity cast or
-/// an operation, the frequency of its block.
+/// frequency of the edges that carry that value (its predecessor's
+/// frequency times the edge's probability); and, for every other
+/// instruction, the frequency of its block on the pair of its result and
+/// each operand, which weighs an identity cast and also a loop-carried
+/// value's update (`%i.next = add %i, 1` beside `%i = phi [%i.next, ...]`).
 fn pair_weights(
     func: &Function,
     noreturn: &HashSet<String>,
