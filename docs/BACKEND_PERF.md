@@ -3450,3 +3450,115 @@ layout-randomised run above is the speed result. Single-layout rows can move far
 ### Gates
 
 All 16 gates pass on the build of `2d3a17c` (`backend-notes/m36/gates-final/SUMMARY.txt`: 16 OK, 0 FAIL): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M35 (`31cfe31`: 719 files identical, 0 differ, 43 rejected by both), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, 909 agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).
+
+## M37 results (after)
+
+M37 chooses phi registers by edge frequency. After linear scan, coalescing now tries a phi's copy pairs
+hottest first, using the block layout's branch estimate (static heuristics, M36's `branch_weights`),
+never moves a value a copy pair has joined except together with its whole group, and moves a group
+whole into a partner's register when nothing clashes. The most frequent incoming edge of a phi therefore
+gets no register move when the values allow it; Lua's `match` edge `p == ms->p_end` is a plain `je`
+again. The Ball and Larus guard heuristic, dropped in M36, is added to the branch estimate (see below).
+Method, candidates and references are in [docs/BACKEND_PROFILE_M37.md](BACKEND_PROFILE_M37.md); design in
+[docs/BACKEND_DESIGN.md](BACKEND_DESIGN.md), M37 as built. `-O0` assembly is byte-identical to M36
+(`221975d`, gate "O0 identity"). Compiler: the build of `451d645`, the last commit that changes `src/`.
+Base: the build of `221975d`. Clang 19.1.7, GNU Binutils 2.44, 8 CPUs, 14 December 2026 (Europe/London).
+
+### Code size (bytes)
+
+| Program | M36 `.text` | M37 `.text` | Change |
+|---|---:|---:|---:|
+| lua | 258,146 | 257,570 | −0.22% |
+| sqlite | 1,734,190 | 1,730,382 | −0.22% |
+| doom | 309,038 | 308,942 | −0.03% |
+| qjs | 1,402,382 | 1,399,566 | −0.20% |
+| zlib | 74,206 | 73,948 | −0.35% |
+| awk | 112,764 | 112,348 | −0.37% |
+
+The cold parts (`.text.unlikely`) change by at most 44 bytes.
+
+### Instructions and taken branches (callgrind, program code only)
+
+| Workload | `Ir` M36 | `Ir` M37 | Change | Taken M36 | Taken M37 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| lua/benchmarks | 17.396G | 17.214G | −1.05% | 1163.6M | 1161.9M | −0.14% |
+| lua/closures | 1.158G | 1.148G | −0.80% | 60.0M | 60.0M | −0.00% |
+| lua/coroutines | 0.895G | 0.880G | −1.62% | 36.0M | 35.6M | −1.11% |
+| lua/format | 0.465G | 0.461G | −1.04% | 22.9M | 22.3M | −2.66% |
+| lua/gc | 2.188G | 2.152G | −1.66% | 115.7M | 113.6M | −1.75% |
+| lua/math | 14.928G | 14.718G | −1.40% | 1075.6M | 1071.8M | −0.35% |
+| lua/objects | 3.162G | 3.109G | −1.66% | 162.4M | 162.0M | −0.22% |
+| lua/strings | 0.625G | 0.617G | −1.26% | 34.0M | 31.6M | −6.84% |
+| lua/tables | 39.387G | 39.294G | −0.23% | 1611.1M | 1611.5M | +0.02% |
+| sqlite | 4.134G | 4.084G | −1.21% | 255.7M | 251.3M | −1.71% |
+| qjs | 5.957G | 5.950G | −0.12% | 285.5M | 278.2M | −2.57% |
+| awk | 2.494G | 2.490G | −0.16% | 155.0M | 154.6M | −0.27% |
+| zlib | 5.240G | 5.228G | −0.24% | 291.5M | 290.0M | −0.50% |
+| doom | 28.592G | 28.592G | −0.00% | 1707.5M | 1705.8M | −0.10% |
+
+Lua's per-script deltas include address-dependent behaviour (string hashing seeded by
+addresses), as in M32 to M36. `Ir` counts the program's own code only; taken branches are
+conditional branches taken plus unconditional and indirect jumps.
+
+Taken branches against M36 on every measured workload: `lua/benchmarks` −0.1%, `lua/closures` −0.0%, `lua/coroutines` −1.1%, `lua/format` −2.7%, `lua/gc` −1.7%, `lua/math` −0.4%, `lua/objects` −0.2%, `lua/strings` −6.8%, `lua/tables` +0.0%, `sqlite` −1.7%, `qjs` −2.6%, `awk` −0.3%, `zlib` −0.5%, `doom` −0.1%. No workload takes more than 3% more branches.
+Lua per script: `lua/benchmarks` −0.1%, `lua/closures` −0.0%, `lua/coroutines` −1.1%, `lua/format` −2.7%, `lua/gc` −1.7%, `lua/math` −0.4%, `lua/objects` −0.2%, `lua/strings` −6.8%, `lua/tables` +0.0%.
+
+### Wall time (layout-randomised: 7 layouts per build, median of 9 interleaved runs each, pinned CPU 7, stall guard)
+
+Median of the seven layout medians; spread is (slowest − fastest layout) / median.
+
+| Workload | M36 | spread | M37 | spread | Change |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks | 1.165 | 1.3% | 1.164 | 1.4% | −0.1% |
+| lua/closures | 0.165 | 4.9% | 0.167 | 5.0% | +1.3% |
+| lua/coroutines | 0.116 | 4.9% | 0.116 | 3.2% | +0.4% |
+| lua/format | 0.120 | 1.9% | 0.119 | 1.7% | −1.4% |
+| lua/gc | 0.276 | 3.0% | 0.273 | 3.6% | −1.1% |
+| lua/math | 1.154 | 3.0% | 1.143 | 1.0% | −0.9% |
+| lua/objects | 0.244 | 5.9% | 0.246 | 2.4% | +0.7% |
+| lua/strings | 0.067 | 3.9% | 0.065 | 6.6% | −3.1% |
+| lua/tables | 2.175 | 2.1% | 2.167 | 5.3% | −0.4% |
+| sqlite | 0.351 | 2.5% | 0.350 | 1.3% | −0.5% |
+| qjs | 0.794 | 1.0% | 0.797 | 0.7% | +0.3% |
+| awk | 0.453 | 2.5% | 0.449 | 2.8% | −0.9% |
+| zlib | 1.104 | 1.8% | 1.107 | 1.4% | +0.3% |
+| doom | 2.215 | 1.4% | 2.224 | 3.9% | +0.4% |
+
+Geomean −0.32%. No change is beyond both builds' layout spread: every change is within it.
+
+**Guard heuristic.** The guard heuristic (kept) lowers wall time by 0.33% (geomean, 7 layouts, median of 9) against the same build without it. That gain is within layout spread: no workload moved by more than its layout spread, so it is a small expected gain, not a measured win beyond noise. It costs no `Ir` and none on SQLite (details in [docs/BACKEND_PROFILE_M37.md](BACKEND_PROFILE_M37.md)).
+
+### Compile time
+
+`ctime.py`, own `-O1`, M36 and M37 interleaved, 5 rounds (stalls: none): DOOM 3.022 s → 3.072 s (+1.7%),
+SQLite amalgamation 5.898 s → 5.794 s (−1.8%). The medians of 5 rounds differ by less than the round-to-round spread (about 3%), so they show no measurable change; the instruction count of the compiler itself is the sharper measure. It rises a little: coalescing weighs every copy pair and the register allocator builds the function's branch estimate (shared with the block layout, which needs it anyway). A first version (f8223ef) built it twice, scanned every value to find a group's members, and compiled sqlite3.c in 33.79 G instructions against M36's 32.70 G (callgrind, +3.3%); `451d645` shares the estimate and its frequencies, keeps group members per root and needs 33.00 G (+0.9%). Both give byte-identical assembly.
+
+### `own_big_bench` (one layout, median and fastest of 5 interleaved runs)
+
+The M37 build against M36's, run one after the other in one session (M37 first):
+
+| Workload | M36 own -O1 (s) | M37 own -O1 (s) | Change (median) | Change (fastest of 5) | M37 vs llvm -O2 |
+|---|---:|---:|---:|---:|---:|
+| lua/benchmarks.lua | 1.211 | 1.212 | +0.1% | −2.2% | 1.26× |
+| lua/closures.lua | 0.201 | 0.172 | −14.3% | −12.2% | 1.04× |
+| lua/coroutines.lua | 0.115 | 0.119 | +2.9% | +2.2% | 1.38× |
+| lua/format.lua | 0.118 | 0.118 | −0.5% | +0.1% | 1.11× |
+| lua/gc.lua | 0.269 | 0.270 | +0.4% | −0.5% | 1.13× |
+| lua/math.lua | 1.164 | 1.147 | −1.5% | −1.5% | 1.22× |
+| lua/objects.lua | 0.243 | 0.238 | −2.2% | −0.3% | 1.14× |
+| lua/strings.lua | 0.066 | 0.067 | +1.5% | −1.6% | 1.12× |
+| lua/tables.lua | 2.154 | 2.168 | +0.7% | −1.1% | 1.28× |
+| sqlite/own_big_bench_sqlite.sql | 0.367 | 0.349 | −4.9% | −3.2% | 1.27× |
+| doom/freedoom2/demo1 | 2.289 | 2.254 | −1.5% | −1.6% | 1.14× |
+
+Geomean of own `-O1` time M37/M36: −1.9% by medians, −2.1% by the fastest samples;
+own `-O1` / llvm `-O2` geomean 1.20× (M36) → 1.19× (M37) by medians. This is a single layout; the
+layout-randomised run above is the speed result. The M36 run's lua/closures time (0.201 s, 14% above the M37 build's) is noise: the layout-randomised run has it within spread.
+
+### Figures carried over from f8223ef
+
+The instruction, taken-branch, code-size, wall-time and own_big_bench figures above were measured on the build of `f8223ef`, the commit before the compile-time fix `451d645` (shared estimate, group members per root). The fix changes no generated code: own `-O1` assembly from the two builds is byte-identical for all 146 translation units of the six benchmark programs (the QuickJS `repl.s` differs only in its `.file` line, which holds the build directory), for sqlite3.c as one unit, and for 1,752 test programs (`tests/*.c`, `tests/backend`, the GCC torture suite; 362 more are rejected by both). Each figure therefore stands for `451d645`; only compile time and the gates were measured again on it. (own_big_bench ran while one 30-second build was running on the machine, which adds noise to that single-layout figure.)
+
+### Gates
+
+All 16 gates pass on the build of `451d645` (`backend-notes/m37/gates-final/SUMMARY.txt`: 16 OK, 0 FAIL): CI form (`cargo fmt --check`, `clippy -D warnings`, debug `cargo test --lib`, `tools/check_docs.py`), cargo release tests with the scaling guard, harness own O0 / LLVM / own O1, torture O0/O1, Csmith CI O0/O1, abi_fuzz (1000), constfold_fuzz, Lua, SQLite, DOOM at own O1, `-O0` identity with M36 (`221975d`: 720 files identical, 0 differ, 43 rejected by both), and the 1000-seed Csmith campaign at own `-O1` (909 valid comparisons, 909 agree, 0 candidate failures; 91 seeds crash the reference compiler and are not comparisons).

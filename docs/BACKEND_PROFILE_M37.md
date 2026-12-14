@@ -24,7 +24,11 @@ M36 ([docs/BACKEND_PROFILE_M36.md](BACKEND_PROFILE_M36.md)) traced the `lua/stri
 4. **Guard heuristic** (`src/backend/blockorder.rs`). Ball and Larus's guard heuristic (a successor that uses an operand of the compare and does not postdominate is taken), at the 62% hit rate that Wu and Larus give for it, joins the Dempster–Shafer combination; see the wall-time test below.
 5. **Tests.** `regalloc/tests.rs` `a_phi_shares_its_register_with_the_value_of_its_most_frequent_edge`: two values live together reach a phi over a hot and a cold edge (`branch_weights` 2000 to 1, in both orders); the phi must take the hot value's register. With the frequency order switched off (IR order, the M36 behaviour) the case where the hot value is listed first fails. `tests/backend/m37_phis.c` (header-free) with `m37_phis` in `tests/backend_programs.rs` against the oracle at `-O0` and `-O1`.
 
+6. **Compile time** (`regalloc/coalesce.rs`, `blockorder.rs`, `isel.rs`). The first version (f8223ef) cost 3.3% more instructions to compile sqlite3.c (callgrind, 32.70 G to 33.79 G): it built the branch estimate and its frequencies a second time in the allocator, scanned every value to find a joined group's members, and put every operand pair of every instruction in a hash map. The final commit (451d645) builds one estimate per function for both the allocator and the layout, caches its frequencies, keeps group members per root, and records only pairs whose two values are in copy pairs: 33.00 G (+0.9%), with byte-identical assembly (own `-O1` assembly of all six programs' sources, sqlite3.c as one unit and 1,752 test programs compared).
+
 ### Changed existing tests
+
+Three existing tests changed (the two M36 deferral tests share one IR helper):
 
 - `m29_branches_within_32_bytes` now counts direct jumps only, and needs more than 40 of them (it was more than 50 jumps of any kind). The assembler option hcc passes, `-mbranches-within-32B-boundaries`, is `-malign-branch=jcc+fused+jmp`; the GNU `as` manual's i386 option `-malign-branch=TYPE[+TYPE...]` lists indirect jumps as a type of their own (`indirect`), which that option does not align. M37's assignment moved an indirect `jmp *%r8` (a 3-byte encoding) across a boundary in `m29_align.c`; earlier passes were by chance.
 - `m36_deferral` (two positive tests and the even-weights test share one IR function): `%n` now stays live after the join (`%t = add i64 %s, %n`). M37 had joined the phi with both incoming values, so the edge had no move left to defer. The tests check the same thing as before (a move on an edge below 0.1 goes to a trampoline after the last block), and with the deferral switched off in a scratch copy of the compiler (`UNLIKELY_EDGE` 0) the two positive tests fail again and the even-weights test passes.
@@ -46,7 +50,16 @@ In C3, `lua/strings` `Ir` fell 1.78%: the `p == ms->p_end` edge of `match` is no
 
 ## Result
 
-@@RESULT@@
+Against M36 (`221975d`), measured on the build of `451d645`; full tables in [docs/BACKEND_PERF.md](BACKEND_PERF.md), "M37 results":
+
+- Taken branches: `lua/benchmarks` −0.1%, `lua/closures` −0.0%, `lua/coroutines` −1.1%, `lua/format` −2.7%, `lua/gc` −1.7%, `lua/math` −0.4%, `lua/objects` −0.2%, `lua/strings` −6.8%, `lua/tables` +0.0%, `sqlite` −1.7%, `qjs` −2.6%, `awk` −0.3%, `zlib` −0.5%, `doom` −0.1%.
+- Callgrind `Ir` (program code): QuickJS −0.12%, SQLite −1.21%, zlib −0.24%, awk −0.16%, DOOM −0.00%; Lua scripts `lua/benchmarks` −1.05%, `lua/closures` −0.80%, `lua/coroutines` −1.62%, `lua/format` −1.04%, `lua/gc` −1.66%, `lua/math` −1.40%, `lua/objects` −1.66%, `lua/strings` −1.26%, `lua/tables` −0.23%.
+- `.text` −0.37% to −0.03%.
+- Wall time, 7 random layouts per build, median of 9: geomean −0.32%; beyond the layout spread: none.
+- Guard heuristic alone: `−0.33%` wall-time geomean, which is within layout spread (see above).
+- Compile time: DOOM 3.022 s → 3.072 s (+1.7%), SQLite 5.898 s → 5.794 s (−1.8%).
+- `own_big_bench` (one layout): own `-O1` / llvm `-O2` 1.20× → 1.19× by medians.
+- Gates: all 16 pass on `451d645`; Csmith campaign at own `-O1`: 909 valid comparisons, all agree, 0 candidate failures, 91 reference-compiler crashes; `-O0` byte-identical to M36 on 720 files.
 
 ## References
 
