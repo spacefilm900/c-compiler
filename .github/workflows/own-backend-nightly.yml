@@ -3,8 +3,8 @@
 #
 # Every job compares the own back end, at -O0 and at -O1, with Clang:
 # - programs: Lua 5.4.7 with its test suite, SQLite shell workloads, DOOM
-#   demo frame hashes, and QuickJS (qjsc bytecode, its tests, and test262
-#   at -O1), one job each;
+#   demo frame hashes, and QuickJS (qjsc bytecode, its tests, and
+#   test262), one job each;
 # - csmith and yarpgen: a fresh batch of random programs every night, one
 #   job per level. The first seed is the night's date as days since
 #   1970-01-01, times 1000 (tools/own_nightly.py seeds), so a night's seeds
@@ -23,8 +23,8 @@
 # - The nightly schedule needs a small dispatcher workflow on main that
 #   runs this one on own-backend with only_if_changed=true; it is described
 #   in docs/BACKEND_TESTING.md and is not part of this branch.
-# Runs on the public ubuntu-24.04 runner (4 cores); each job takes 10 to
-# 35 minutes.
+# Runs on the public ubuntu-24.04 runner (4 cores); each job takes 2 to
+# 20 minutes, and they run in parallel.
 
 name: own-backend-nightly
 
@@ -38,11 +38,11 @@ on:
       csmith_count:
         description: "Csmith programs per level (at most 1000)"
         required: false
-        default: "400"
+        default: "1000"
       yarpgen_count:
         description: "YARPGen programs per level (at most 1000)"
         required: false
-        default: "400"
+        default: "1000"
       only_if_changed:
         description: "Skip when the branch has had no commit in the last 25 hours"
         type: boolean
@@ -83,8 +83,8 @@ jobs:
         env:
           ONLY_IF_CHANGED: ${{ inputs.only_if_changed || false }}
           SEED_DATE: ${{ inputs.date || '' }}
-          CSMITH_COUNT: ${{ inputs.csmith_count || '400' }}
-          YARPGEN_COUNT: ${{ inputs.yarpgen_count || '400' }}
+          CSMITH_COUNT: ${{ inputs.csmith_count || '1000' }}
+          YARPGEN_COUNT: ${{ inputs.yarpgen_count || '1000' }}
         run: |
           set -euo pipefail
           for n in "${CSMITH_COUNT}" "${YARPGEN_COUNT}"; do
@@ -148,8 +148,7 @@ jobs:
             apt: clang llvm make python3
             cache: tests/external/quickjs
             fetch: scripts/fetch_quickjs.sh
-            # test262 at -O1 only: the -O0 build is too slow for 83,500 tests.
-            run: python3 harness/run_quickjs.py --test262 O1 --threads "$(nproc)"
+            run: python3 harness/run_quickjs.py --test262 O0 --test262 O1 --threads "$(nproc)"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -258,6 +257,11 @@ jobs:
           OUT: ${{ runner.temp }}/csmith-${{ matrix.backend }}
         run: |
           set -euo pipefail
+          # The own back end's -O0 code can run tens of times slower than
+          # Clang's -O0 on a hot loop (seed 20802273: 27 s against 0.7 s),
+          # so its programs get 60 s of CPU time; the references keep 8 s.
+          candidate_timeout=8
+          [ "${BACKEND}" = own ] && candidate_timeout=60
           shards="$(nproc)"
           per=$(( (COUNT + shards - 1) / shards ))
           pids=""
@@ -267,7 +271,7 @@ jobs:
             [ "${n}" -gt "${per}" ] && n="${per}"
             [ "${n}" -le 0 ] && break
             python3 tools/csmith_campaign.py --backend "${BACKEND}" --seed-start "${first}" --count "${n}" \
-              --discard-binaries --out "${OUT}" > "${RUNNER_TEMP}/csmith-shard-${i}.log" 2>&1 &
+              --candidate-timeout "${candidate_timeout}" --discard-binaries --out "${OUT}" > "${RUNNER_TEMP}/csmith-shard-${i}.log" 2>&1 &
             pids="${pids} $!"
           done
           status=0
@@ -348,8 +352,13 @@ jobs:
           OUT: ${{ runner.temp }}/yarpgen-${{ matrix.backend }}
         run: |
           status=0
+          # Own -O0 code can run 40 times slower than Clang's -O0 on a hot
+          # loop (seeds 4123 and 4488: 60 s and 80 s, against 1.3 s and
+          # 2.2 s), so those runs get 300 s; -O1 keeps the default 60 s.
+          timeout=60
+          [ "${BACKEND}" = own ] && timeout=300
           python3 tools/yarpgen_campaign.py --backend "${BACKEND}" --seed-start "${START}" --count "${COUNT}" \
-            --jobs "$(nproc)" --out "${OUT}" > "${RUNNER_TEMP}/yarpgen.log" 2>&1 || status=$?
+            --timeout "${timeout}" --jobs "$(nproc)" --out "${OUT}" > "${RUNNER_TEMP}/yarpgen.log" 2>&1 || status=$?
           tail -n 15 "${RUNNER_TEMP}/yarpgen.log"
           exit "${status}"
 

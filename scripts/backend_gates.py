@@ -161,10 +161,12 @@ def csmith_campaign_check(ctx: Context) -> str | None:
 
 
 def yarpgen_commands(ctx: Context) -> list[list[str]]:
+    # Own -O0 code can run about 40 times slower than Clang's -O0 on a hot
+    # loop, so its runs get 300 s instead of the default 60 s.
     return [py("tools/yarpgen_campaign.py", "--compiler", ctx.compiler, "--backend", backend,
                "--seed-start", str(ctx.args.yarpgen_seed_start), "--count", str(ctx.args.yarpgen_count),
-               "--jobs", ctx.jobs, "--out", str(ctx.log_dir / f"yarpgen-{backend}"))
-            for backend in ("own", "own-O1")]
+               "--timeout", timeout, "--jobs", ctx.jobs, "--out", str(ctx.log_dir / f"yarpgen-{backend}"))
+            for backend, timeout in (("own", "300"), ("own-O1", "60"))]
 
 
 GATES = (

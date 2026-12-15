@@ -607,5 +607,38 @@ class SummarizeAndToolTests(unittest.TestCase):
             self.assertEqual(summary["totals"]["O0"]["generation-failed"], 0)
 
 
+
+class CpuLimit(unittest.TestCase):
+    """A program that uses up its CPU time is a timeout, not a crash: the
+    hard limit sits above the soft one so the kernel sends SIGXCPU (with
+    equal limits it sends SIGKILL, which looked like a crash)."""
+
+    BUSY = [sys.executable, "-c", "while True: pass"]
+
+    def test_campaign_reports_a_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = camp.call(self.BUSY, Path(tmp), 30, limit=True, cpu=1)
+        self.assertEqual(rec["code"], "timeout")
+        self.assertEqual(rec["cpu_limit"], 1)
+
+    def test_candidate_cpu_timeout_is_classified_as_timeout(self):
+        done = {"code": 0, "stdout_sha256": "x"}
+        status = camp.classify_seed(
+            gcc_build={"code": 0}, clang_build={"code": 0}, candidate_build={"code": 0},
+            candidate_link={"code": 0}, gcc_run=done, clang_run=done,
+            candidate_run={"code": "timeout", "cpu_limit": 8},
+        )
+        self.assertEqual(status, "candidate-timeout")
+
+    def test_ci_runner_reports_a_timeout(self):
+        saved = ci_csmith.RUN_TIMEOUT
+        ci_csmith.RUN_TIMEOUT = 1
+        try:
+            code, _, _ = ci_csmith.run(self.BUSY, 30, limit=True)
+        finally:
+            ci_csmith.RUN_TIMEOUT = saved
+        self.assertEqual(code, "timeout")
+
+
 if __name__ == "__main__":
     unittest.main()
