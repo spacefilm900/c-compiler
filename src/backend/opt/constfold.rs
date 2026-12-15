@@ -16,9 +16,8 @@
 //! the results into every use and deletes the folded instructions; it
 //! stops when a round changes nothing.
 
-use std::collections::{HashMap, HashSet};
-
 use super::super::bir::*;
+use super::super::fasthash::{FastMap, FastSet};
 use super::super::verify::reverse_postorder;
 
 /// Fold `func` until nothing changes. Returns whether anything did.
@@ -32,7 +31,7 @@ pub fn run(func: &mut Function) -> bool {
 
 /// One round. Returns whether it changed anything.
 fn round(func: &mut Function) -> bool {
-    let mut subst: HashMap<VReg, Val> = HashMap::new();
+    let mut subst: FastMap<VReg, Val> = FastMap::default();
     let mut changed = false;
     // Reverse postorder visits a definition before the uses it dominates,
     // so a chain of constant operations folds in one round.
@@ -70,7 +69,7 @@ fn round(func: &mut Function) -> bool {
 }
 
 /// `val` with every substituted register replaced, following chains.
-fn resolve(val: &Val, subst: &HashMap<VReg, Val>) -> Option<Val> {
+fn resolve(val: &Val, subst: &FastMap<VReg, Val>) -> Option<Val> {
     let Val::Reg(mut reg) = val else { return None };
     let mut out = None;
     // A chain is at most as long as the map; the bound only guards against
@@ -88,13 +87,13 @@ fn resolve(val: &Val, subst: &HashMap<VReg, Val>) -> Option<Val> {
     out
 }
 
-fn rewrite(val: &mut Val, subst: &HashMap<VReg, Val>) {
+fn rewrite(val: &mut Val, subst: &FastMap<VReg, Val>) {
     if let Some(new) = resolve(val, subst) {
         *val = new;
     }
 }
 
-pub(super) fn rewrite_op(op: &mut Op, subst: &HashMap<VReg, Val>) {
+pub(super) fn rewrite_op(op: &mut Op, subst: &FastMap<VReg, Val>) {
     if subst.is_empty() {
         return;
     }
@@ -151,7 +150,7 @@ pub(super) fn rewrite_op(op: &mut Op, subst: &HashMap<VReg, Val>) {
     }
 }
 
-pub(super) fn rewrite_term(term: &mut Term, subst: &HashMap<VReg, Val>) {
+pub(super) fn rewrite_term(term: &mut Term, subst: &FastMap<VReg, Val>) {
     match term {
         Term::Ret(Some((_, v))) | Term::CondBr(v, ..) => rewrite(v, subst),
         Term::Switch { val, .. } => rewrite(val, subst),
@@ -480,7 +479,7 @@ fn fold_branch(func: &mut Function, b: BlockId) -> bool {
         }
         _ => return false,
     };
-    let old: HashSet<BlockId> = block.term.successors().into_iter().collect();
+    let old: FastSet<BlockId> = block.term.successors().into_iter().collect();
     func.blocks[b.0 as usize].term = Term::Br(target);
     for lost in old {
         if lost == target {

@@ -16,9 +16,8 @@
 //! (a load needs alias information; a phi may depend on a back edge
 //! that has not been numbered yet). `-O0` does not run the pass.
 
-use std::collections::HashMap;
-
 use super::super::bir::*;
+use super::super::fasthash::FastMap;
 use super::super::verify::{dominates, dominators, predecessors, reverse_postorder};
 use super::constfold::{rewrite_op, rewrite_term};
 
@@ -70,15 +69,15 @@ enum Expr {
 pub fn run(func: &mut Function) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
-    let mut vn_of: HashMap<VReg, Vn> = HashMap::new();
-    let mut expr_vn: HashMap<Expr, Vn> = HashMap::new();
-    let mut leader: HashMap<Vn, (VReg, BlockId, u32)> = HashMap::new();
+    let mut vn_of: FastMap<VReg, Vn> = FastMap::default();
+    let mut expr_vn: FastMap<Expr, Vn> = FastMap::default();
+    let mut leader: FastMap<Vn, (VReg, BlockId, u32)> = FastMap::default();
     let mut next = 0u32;
-    let mut subst: HashMap<VReg, Val> = HashMap::new();
+    let mut subst: FastMap<VReg, Val> = FastMap::default();
 
     let number_val = |val: &Val,
-                      vn_of: &mut HashMap<VReg, Vn>,
-                      expr_vn: &mut HashMap<Expr, Vn>,
+                      vn_of: &mut FastMap<VReg, Vn>,
+                      expr_vn: &mut FastMap<Expr, Vn>,
                       next: &mut u32|
      -> Vn {
         match val {

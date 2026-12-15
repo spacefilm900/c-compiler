@@ -46,8 +46,10 @@ pub mod dispatch;
 pub mod gvn;
 pub mod inline;
 pub mod licm;
+pub mod loadelim;
 pub mod mem2reg;
 pub mod simplify;
+pub mod sra;
 
 use std::collections::{HashMap, HashSet};
 
@@ -74,9 +76,14 @@ pub struct Passes {
     /// (`--own-passes=regalloc,layout` is the smallest explicit list).
     pub layout: bool,
     pub licm: bool,
+    /// Redundant load elimination (M39, [`loadelim`]).
+    pub loadelim: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
     pub simplify: bool,
+    /// Scalar replacement of small aggregates (M39, [`sra`]), before
+    /// register promotion.
+    pub sra: bool,
 }
 
 impl Passes {
@@ -91,9 +98,11 @@ impl Passes {
         inlining: false,
         layout: false,
         licm: false,
+        loadelim: false,
         mem2reg: false,
         regalloc: false,
         simplify: false,
+        sra: false,
     };
     /// Every pass implemented so far.
     pub const ALL: Passes = Passes {
@@ -106,9 +115,11 @@ impl Passes {
         inlining: true,
         layout: true,
         licm: true,
+        loadelim: true,
         mem2reg: true,
         regalloc: true,
         simplify: true,
+        sra: true,
     };
 
     /// The passes for an optimisation level (`-O0` is 0).
@@ -145,12 +156,14 @@ impl Passes {
                 "inline" => passes.inlining = true,
                 "layout" => passes.layout = true,
                 "licm" => passes.licm = true,
+                "loadelim" => passes.loadelim = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
                 "simplify" => passes.simplify = true,
+                "sra" => passes.sra = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, mem2reg, constfold, simplify, branch, dce, gvn, licm, inline, regalloc, align, layout, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, inline, regalloc, align, layout, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -182,6 +195,9 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         {
             check(func, "computed-goto dispatch")?;
         }
+        if passes.sra && phase::time_func("opt/sra", &fname, Column::Opt, || sra::run(func)) {
+            check(func, "scalar replacement")?;
+        }
         if passes.mem2reg
             && phase::time_func("opt/mem2reg", &fname, Column::Opt, || mem2reg::run(func))
         {
@@ -197,6 +213,11 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     }
     let local = super::emit::local_symbols(module);
     let tls = super::emit::thread_local_symbols(module);
+    let globals = if passes.loadelim {
+        loadelim::globals(module)
+    } else {
+        loadelim::Globals::default()
+    };
     for func in &mut module.funcs {
         if func.is_declaration() {
             continue;
@@ -233,6 +254,15 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 changed |= phase::time_func("opt/gvn", &fname, Column::Opt, || gvn::run(func));
                 check(func, "value numbering")?;
             }
+            if passes.loadelim
+                && phase::time_func("opt/loadelim", &fname, Column::Opt, || {
+                    loadelim::run(func, &globals)
+                })
+            {
+                // Checked only when it changed something.
+                check(func, "load elimination")?;
+                changed = true;
+            }
             if passes.licm {
                 changed |= phase::time_func("opt/licm", &fname, Column::Opt, || licm::run(func));
                 check(func, "loop-invariant motion")?;
@@ -247,6 +277,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                     || passes.simplify
                     || passes.branch
                     || passes.gvn
+                    || passes.loadelim
                     || passes.licm)
                 && passes.dce)
             {

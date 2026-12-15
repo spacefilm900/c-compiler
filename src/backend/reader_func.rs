@@ -8,18 +8,17 @@
 //! variable indices and one [`Op::PtrOff`] for the sum of its constant
 //! ones; an aggregate `zeroinitializer` store becomes [`Op::MemZero`].
 
-use std::collections::HashMap;
-
 use super::bir::*;
+use super::fasthash::FastMap;
 use super::lex::Tok;
 use super::reader::{describe, Reader, Res};
 
 /// Per-function name tables.
 struct Body {
-    vregs: HashMap<String, VReg>,
+    vregs: FastMap<String, VReg>,
     defined: Vec<bool>,
     types: Vec<Ty>,
-    blocks: HashMap<String, BlockId>,
+    blocks: FastMap<String, BlockId>,
     block_names: Vec<String>,
     block_bodies: Vec<Option<(Vec<Inst>, Term)>>,
     /// Blocks in the order they are defined.
@@ -27,7 +26,7 @@ struct Body {
     /// M36: `!prof` branch weights of the last conditional branch read,
     /// then of each block (true weight, false weight).
     pending_prof: Option<(u32, u32)>,
-    prof: HashMap<BlockId, (u32, u32)>,
+    prof: FastMap<BlockId, (u32, u32)>,
 }
 
 impl Body {
@@ -250,15 +249,15 @@ impl Reader {
         let name = self.expect_global()?;
         self.expect_punct('(')?;
         let mut body = Body {
-            vregs: HashMap::new(),
+            vregs: FastMap::default(),
             defined: Vec::new(),
             types: Vec::new(),
-            blocks: HashMap::new(),
+            blocks: FastMap::default(),
             block_names: Vec::new(),
             block_bodies: Vec::new(),
             order: Vec::new(),
             pending_prof: None,
-            prof: HashMap::new(),
+            prof: FastMap::default(),
         };
         let mut params = Vec::new();
         let mut variadic = false;

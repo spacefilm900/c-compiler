@@ -46,16 +46,15 @@
 //! Only plain integer types of 8, 16, 32 and 64 bits are rewritten.
 //! `-O0` does not run this pass, so its assembly stays byte-identical.
 
-use std::collections::{HashMap, HashSet};
-
 use super::super::bir::*;
+use super::super::fasthash::{FastMap, FastSet};
 use super::super::verify::reverse_postorder;
 use super::constfold::{rewrite_op, rewrite_term};
 
 /// Simplify `func`. Returns whether anything changed.
 pub fn run(func: &mut Function) -> bool {
-    let mut subst: HashMap<VReg, Val> = HashMap::new();
-    let mut nonneg: HashSet<VReg> = HashSet::new();
+    let mut subst: FastMap<VReg, Val> = FastMap::default();
+    let mut nonneg: FastSet<VReg> = FastSet::default();
     let mut changed = false;
     // Liveness before any rewrite: a compare is only rebased onto a sum
     // the function already needs.
@@ -64,7 +63,7 @@ pub fn run(func: &mut Function) -> bool {
         let old = std::mem::take(&mut func.blocks[b.0 as usize].insts);
         let mut insts = Vec::with_capacity(old.len());
         // `y = x + c` seen earlier in this block, by `x`.
-        let mut sums: HashMap<VReg, (VReg, u128)> = HashMap::new();
+        let mut sums: FastMap<VReg, (VReg, u128)> = FastMap::default();
         for mut inst in old {
             rewrite_op(&mut inst.op, &subst);
             if compare_sum(&mut inst.op, &sums) {
@@ -338,7 +337,7 @@ fn offset_of(op: &Op) -> Option<(VReg, u128)> {
 /// Rewrite `icmp eq|ne x, k` into `icmp eq|ne y, k + c` for an earlier
 /// `y = x + c` of the same type in `sums`, keeping the constant within a
 /// 32-bit immediate. Returns whether it did.
-fn compare_sum(op: &mut Op, sums: &HashMap<VReg, (VReg, u128)>) -> bool {
+fn compare_sum(op: &mut Op, sums: &FastMap<VReg, (VReg, u128)>) -> bool {
     let Op::ICmp { pred, ty, a, b } = op else {
         return false;
     };
@@ -461,7 +460,7 @@ fn divide(func: &mut Function, out: &mut Vec<Inst>, def: VReg, op: &Op) -> bool 
 
 /// Whether the result of `op` has its sign bit clear, given the
 /// registers already known to.
-fn known_nonneg(op: &Op, nonneg: &HashSet<VReg>) -> bool {
+fn known_nonneg(op: &Op, nonneg: &FastSet<VReg>) -> bool {
     let pos = |v: &Val, bits: u32| match v {
         Val::Reg(r) => nonneg.contains(r),
         Val::Int(x) => (x & mask(bits)) >> (bits - 1) == 0,

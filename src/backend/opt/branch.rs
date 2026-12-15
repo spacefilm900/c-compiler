@@ -52,9 +52,10 @@
 //! a block that dominates the threaded block, so it also dominates every
 //! predecessor of it.
 
+use super::super::bir::*;
 use std::collections::HashSet;
 
-use super::super::bir::*;
+use super::super::fasthash::{FastMap, FastSet};
 use super::super::verify::{
     dominates, dominators, for_each_op_use, for_each_term_use, predecessors,
 };
@@ -389,7 +390,7 @@ const CARRY_BLOCKS_MAX: usize = 300;
 /// Where each use of the registers in `regs` is: the block holding the
 /// instruction or terminator, or for a phi operand the incoming block,
 /// with the phi's block. Returns `(reg, site, Some(phi block))`.
-fn use_sites(func: &Function, regs: &HashSet<VReg>) -> Vec<(VReg, usize, Option<usize>)> {
+fn use_sites(func: &Function, regs: &FastSet<VReg>) -> Vec<(VReg, usize, Option<usize>)> {
     let mut out = Vec::new();
     for (bi, block) in func.blocks.iter().enumerate() {
         for inst in &block.insts {
@@ -430,7 +431,7 @@ fn rename_in(func: &mut Function, from: VReg, to: VReg, region: &[bool]) {
             *v = Val::Reg(to);
         }
     };
-    let mut subst = std::collections::HashMap::new();
+    let mut subst = FastMap::default();
     subst.insert(from, Val::Reg(to));
     for (bi, block) in func.blocks.iter_mut().enumerate() {
         for inst in &mut block.insts {
@@ -476,7 +477,7 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
     // Later blocks first: threading the end of a chain makes the block
     // before it a candidate in the same round, and it is pushed next.
     let mut work: Vec<usize> = cands;
-    let mut pushed: HashSet<usize> = HashSet::new();
+    let mut pushed: FastSet<usize> = FastSet::default();
     while let Some(b) = work.pop() {
         let me = BlockId(b as u32);
         let Some((test, cond, t, f, at)) = candidate(func, &uses, b) else {
@@ -514,7 +515,7 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
         }
         let mut sites = Vec::new();
         if extra {
-            let regs: HashSet<VReg> = carried.iter().map(|(r, _)| *r).collect();
+            let regs: FastSet<VReg> = carried.iter().map(|(r, _)| *r).collect();
             sites = use_sites(func, &regs);
             // Every use below `T` or `F`, or a phi operand on an edge from
             // the block into `T` or `F`.
@@ -539,7 +540,7 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
         let saved = extra.then(|| func.clone());
         // Targets that already have their joins, and the carrier phis made
         // so far: (region, carried value, carrier).
-        let mut joined: HashSet<BlockId> = HashSet::new();
+        let mut joined: FastSet<BlockId> = FastSet::default();
         let mut carriers: Vec<(Vec<bool>, VReg, VReg)> = Vec::new();
         let mut gone = Vec::new();
         for (v, p) in incoming {
@@ -560,7 +561,7 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
             };
             // Carried values used below a target need a join there.
             let needs =
-                |joined: &HashSet<BlockId>, sites: &[(VReg, usize, Option<usize>)], x: BlockId| {
+                |joined: &FastSet<BlockId>, sites: &[(VReg, usize, Option<usize>)], x: BlockId| {
                     extra
                         && !joined.contains(&x)
                         && sites.iter().any(|&(_, site, _)| {
@@ -650,7 +651,7 @@ fn thread(func: &mut Function, keep: &HashSet<String>) -> bool {
                         }
                         joined.insert(x);
                         made = true;
-                        let regs: HashSet<VReg> = carried.iter().map(|(r, _)| *r).collect();
+                        let regs: FastSet<VReg> = carried.iter().map(|(r, _)| *r).collect();
                         sites = use_sites(func, &regs);
                     }
                 }
@@ -939,7 +940,7 @@ pub(super) fn inverse(pred: &str, fp: bool) -> Option<&'static str> {
 fn fold_negations(func: &mut Function) -> bool {
     let defs = def_sites(func);
     let uses = use_counts(func);
-    let mut subst: std::collections::HashMap<VReg, Val> = std::collections::HashMap::new();
+    let mut subst: FastMap<VReg, Val> = FastMap::default();
     let mut changed = false;
     for b in 0..func.blocks.len() {
         for i in 0..func.blocks[b].insts.len() {
