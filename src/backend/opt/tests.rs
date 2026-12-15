@@ -56,7 +56,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,mem2reg,constfold,simplify,branch,dce,gvn,licm,inline,regalloc,align,layout"
+            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,inline,regalloc,align,layout"
         ),
         Ok(Passes::ALL)
     );
@@ -1828,4 +1828,208 @@ fn a_got_address_used_once_per_call_stays_in_the_loop() {
     );
     let body = text.split("body:").nth(1).unwrap();
     assert!(body.contains("load i32, ptr @ext"), "{text}");
+}
+
+/// M39: scalar replacement, then register promotion.
+fn split(body: &str) -> String {
+    after(
+        body,
+        Passes {
+            sra: true,
+            mem2reg: true,
+            ..Passes::NONE
+        },
+    )
+}
+
+#[test]
+fn sra_splits_a_struct_copied_in_and_read_by_field() {
+    // The DOOM cmap_to_fb shape: c = colors[i] (a 4-byte memmove into a
+    // local struct), then reads of a field through an offset.
+    let body = concat!(
+        "@colors = internal global [256 x i32] zeroinitializer\n",
+        "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "define i32 @f(i64 %i) {\n",
+        "entry:\n",
+        "  %c = alloca [4 x i8], align 4\n",
+        "  %s = getelementptr inbounds [256 x i32], ptr @colors, i64 0, i64 %i\n",
+        "  call void @llvm.memmove.p0.p0.i64(ptr %c, ptr %s, i64 4, i1 false)\n",
+        "  %p = getelementptr inbounds i8, ptr %c, i64 0\n",
+        "  %a = load i16, ptr %p, align 4\n",
+        "  %q = getelementptr inbounds i8, ptr %c, i64 2\n",
+        "  %b = load i8, ptr %q, align 1\n",
+        "  %y = zext i16 %a to i32\n",
+        "  %z = zext i8 %b to i32\n",
+        "  %r = add i32 %y, %z\n",
+        "  ret i32 %r\n",
+        "}\n",
+    );
+    let text = split(body);
+    assert!(!text.contains("alloca"), "{text}");
+    assert!(!text.contains("call void @llvm.memmove"), "{text}");
+    // Each field is loaded from the source of the copy.
+    assert_eq!(text.matches("load i16").count(), 1, "{text}");
+    assert_eq!(text.matches("load i8").count(), 1, "{text}");
+}
+
+#[test]
+fn sra_copies_a_struct_out_field_by_field_when_the_fields_cover_it() {
+    let body = concat!(
+        "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "define void @f(ptr %out, i32 %x, i32 %y) {\n",
+        "entry:\n",
+        "  %s = alloca [8 x i8], align 4\n",
+        "  store i32 %x, ptr %s, align 4\n",
+        "  %q = getelementptr inbounds i8, ptr %s, i64 4\n",
+        "  store i32 %y, ptr %q, align 4\n",
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %s, i64 8, i1 false)\n",
+        "  ret void\n",
+        "}\n",
+    );
+    let text = split(body);
+    assert!(!text.contains("alloca"), "{text}");
+    assert!(text.contains("store i32 %r1, ptr %r0"), "{text}");
+    assert_eq!(text.matches("store i32").count(), 2, "{text}");
+}
+
+#[test]
+fn sra_leaves_aggregates_it_cannot_prove_alone() {
+    for (why, body) in [
+        (
+            "the address escapes to a call",
+            "declare void @g(ptr)\ndefine i32 @f() {\nentry:\n  %s = alloca [8 x i8], align 4\n  \
+             call void @g(ptr %s)\n  %q = getelementptr inbounds i8, ptr %s, i64 4\n  \
+             %r = load i32, ptr %q\n  ret i32 %r\n}\n",
+        ),
+        (
+            "a copy out would lose bytes no field covers",
+            "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n\
+             define void @f(ptr %out, ptr %in) {\nentry:\n  %s = alloca [8 x i8], align 4\n  \
+             call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %in, i64 8, i1 false)\n  \
+             store i32 1, ptr %s\n  \
+             call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %s, i64 8, i1 false)\n  ret void\n}\n",
+        ),
+        (
+            "two fields overlap",
+            "define i32 @f(i64 %x) {\nentry:\n  %s = alloca [8 x i8], align 8\n  \
+             store i64 %x, ptr %s\n  %q = getelementptr inbounds i8, ptr %s, i64 4\n  \
+             %r = load i32, ptr %q\n  ret i32 %r\n}\n",
+        ),
+        (
+            "a volatile copy",
+            "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n\
+             define i32 @f(ptr %in) {\nentry:\n  %s = alloca [8 x i8], align 4\n  \
+             call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %in, i64 8, i1 true)\n  \
+             %q = getelementptr inbounds i8, ptr %s, i64 4\n  \
+             %r = load i32, ptr %q\n  ret i32 %r\n}\n",
+        ),
+        (
+            "a variable index",
+            "define i32 @f(i64 %i) {\nentry:\n  %s = alloca [2 x i32], align 4\n  \
+             store i32 1, ptr %s\n  %q = getelementptr inbounds [2 x i32], ptr %s, i64 0, i64 %i\n  \
+             %r = load i32, ptr %q\n  ret i32 %r\n}\n",
+        ),
+    ] {
+        let text = split(body);
+        assert!(text.contains("alloca"), "{why}:\n{text}");
+    }
+}
+
+/// M39: load elimination alone (value numbering off).
+fn loads_removed(body: &str) -> String {
+    after(
+        body,
+        Passes {
+            loadelim: true,
+            ..Passes::NONE
+        },
+    )
+}
+
+#[test]
+fn loadelim_reuses_a_dominating_load_and_a_stored_value() {
+    let body = concat!(
+        "@g = internal global [4 x i32] zeroinitializer\n",
+        "define i32 @f(ptr %p, i1 %c) {\n",
+        "entry:\n",
+        "  %a = load i32, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 1)\n",
+        "  store i32 7, ptr %p\n",
+        "  br i1 %c, label %t, label %e\n",
+        "t:\n",
+        "  %b = load i32, ptr getelementptr inbounds ([4 x i32], ptr @g, i64 0, i64 1)\n",
+        "  %v = load i32, ptr %p\n",
+        "  %s = add i32 %b, %v\n",
+        "  ret i32 %s\n",
+        "e:\n",
+        "  ret i32 %a\n",
+        "}\n",
+    );
+    let text = loads_removed(body);
+    // @g is internal and only loaded, so the store through %p cannot
+    // change it; the load of %p reads the 7 just stored.
+    assert_eq!(text.matches("load i32").count(), 1, "{text}");
+    assert!(text.contains("add i32 %r2, 7"), "{text}");
+}
+
+#[test]
+fn loadelim_keeps_loads_that_may_see_a_new_value() {
+    for (why, body) in [
+        (
+            "a store through a pointer may write an external global",
+            "@g = global i32 0\ndefine i32 @f(ptr %p) {\nentry:\n  %a = load i32, ptr @g\n  \
+             store i32 1, ptr %p\n  %b = load i32, ptr @g\n  %s = add i32 %a, %b\n  ret i32 %s\n}\n",
+        ),
+        (
+            "a call may write a global",
+            "@g = internal global i32 0\ndeclare void @h()\ndefine i32 @f() {\nentry:\n  \
+             %a = load i32, ptr @g\n  call void @h()\n  %b = load i32, ptr @g\n  \
+             %s = add i32 %a, %b\n  ret i32 %s\n}\n",
+        ),
+        (
+            "a volatile load",
+            "define i32 @f(ptr %p) {\nentry:\n  %a = load i32, ptr %p\n  \
+             %b = load volatile i32, ptr %p\n  %s = add i32 %a, %b\n  ret i32 %s\n}\n",
+        ),
+        (
+            "two different pointers",
+            "define i32 @f(ptr %p, ptr %q) {\nentry:\n  %a = load i32, ptr %p\n  \
+             store i32 1, ptr %q\n  %b = load i32, ptr %p\n  %s = add i32 %a, %b\n  ret i32 %s\n}\n",
+        ),
+        (
+            "a loop back edge",
+            "define i32 @f(ptr %p, ptr %q) {\nentry:\n  %a = load i32, ptr %p\n  br label %l\n\
+             l:\n  %b = load i32, ptr %p\n  store i32 %b, ptr %q\n  %c = icmp eq i32 %b, %a\n  \
+             br i1 %c, label %l, label %x\nx:\n  ret i32 %b\n}\n",
+        ),
+        (
+            "a local whose address escapes",
+            "declare void @h(ptr)\ndefine i32 @f() {\nentry:\n  %v = alloca [2 x i32], align 4\n  \
+             call void @h(ptr %v)\n  %a = load i32, ptr %v\n  call void @h(ptr null)\n  \
+             %b = load i32, ptr %v\n  %s = add i32 %a, %b\n  ret i32 %s\n}\n",
+        ),
+    ] {
+        let text = loads_removed(body);
+        assert_eq!(text.matches(" load ").count(), 2, "{why}:\n{text}");
+    }
+}
+
+#[test]
+fn loadelim_keeps_a_private_local_across_calls_and_stores_through_pointers() {
+    let body = concat!(
+        "declare void @h(ptr)\n",
+        "define i32 @f(ptr %p, i64 %i) {\n",
+        "entry:\n",
+        "  %v = alloca [2 x i32], align 4\n",
+        "  %e = getelementptr inbounds [2 x i32], ptr %v, i64 0, i64 1\n",
+        "  store i32 5, ptr %e\n",
+        "  call void @h(ptr %p)\n",
+        "  store i32 6, ptr %p\n",
+        "  %x = getelementptr inbounds [2 x i32], ptr %v, i64 0, i64 %i\n",
+        "  %a = load i32, ptr %e\n",
+        "  ret i32 %a\n",
+        "}\n",
+    );
+    let text = loads_removed(body);
+    assert!(!text.contains("load i32"), "{text}");
+    assert!(text.contains("ret i32 5"), "{text}");
 }
