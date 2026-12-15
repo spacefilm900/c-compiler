@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import sys
 from datetime import date, datetime, timezone
@@ -64,9 +65,10 @@ def yarpgen_records(out: Path) -> tuple[str, list[dict]]:
 GENERATOR_FAILURES = ("generation-failed",)
 
 
-def timeout_options(kind: str, out: Path) -> str:
-    """The run-time limits the campaign used, so that a reproduction gets
-    the same budget (the nightly raises them for own -O0)."""
+def campaign_options(kind: str, out: Path) -> str:
+    """The run-time limits (and YARPGen's generator options) the campaign
+    used, so that a reproduction gets the same budget and the same program
+    (the nightly raises the limits for own -O0)."""
     try:
         if kind == "csmith":
             opts = json.loads((out / "options.json").read_text())
@@ -74,7 +76,12 @@ def timeout_options(kind: str, out: Path) -> str:
             if opts.get("candidate_timeout") is not None:
                 text += f" --candidate-timeout {opts['candidate_timeout']:g}"
             return text
-        return f" --timeout {json.loads((out / 'SUMMARY.json').read_text())['timeout']}"
+        summary = json.loads((out / "SUMMARY.json").read_text())
+        text = f" --timeout {summary['timeout']}"
+        if "yarpgen_options" in summary:
+            text += " --no-default-yarpgen-options" + "".join(
+                " " + shlex.quote(f"--yarpgen-option={opt}") for opt in summary["yarpgen_options"])
+        return text
     except (OSError, ValueError, KeyError, TypeError):
         return ""
 
@@ -96,7 +103,9 @@ def copy_failure(kind: str, backend: str, rec: dict, dest: Path, limits: str = "
         f"`make` and `scripts/fetch_{kind}.sh`:\n\n"
         f"    python3 {script} --backend {backend}{limits} --seed-start {rec['seed']} --count 1"
         f" --out /tmp/repro-{rec['seed']}\n\n"
-        "The generator is pinned, so the seed gives the same program. Then reduce\n"
+        "The generator is pinned, so the seed gives the same program"
+        + (" (or run the copied repro.sh, which uses the saved sources)" if kind == "yarpgen" else "")
+        + ". Then reduce\n"
         "it (docs/FUZZING.md) and add the reduced program as a regression test.\n"
     )
 
@@ -127,7 +136,7 @@ def verdict(kind: str, out: Path, expect: int, dest: Path | None) -> int:
             f.write(text + "\n")
     if dest is not None:
         dest.mkdir(parents=True, exist_ok=True)
-        limits = timeout_options(kind, out)
+        limits = campaign_options(kind, out)
         for rec in failures:
             copy_failure(kind, backend, rec, dest, limits)
     return 1 if problems else 0

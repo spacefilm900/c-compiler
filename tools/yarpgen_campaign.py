@@ -275,6 +275,16 @@ def main():
         parser.error(f"{out} holds results for --backend {previous}; "
                      f"use another --out for --backend {args.backend}")
     marker.write_text(args.backend + "\n")
+    # Recorded seeds are not run again, so a resume must use the settings
+    # they were run with: other generator options make other programs, and
+    # the time limit is part of each seed's result.
+    settings = {"timeout": args.timeout, "yarpgen_options": args.yarpgen_options}
+    settings_file = out / "SETTINGS.json"
+    if settings_file.is_file():
+        previous_settings = json.loads(settings_file.read_text())
+        if previous_settings != settings:
+            parser.error(f"{out} was run with {previous_settings}; use the same settings or another --out")
+    settings_file.write_text(json.dumps(settings) + "\n")
     done = set()
     if results.is_file():
         for line in results.read_text().splitlines():

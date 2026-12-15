@@ -89,10 +89,11 @@ class YarpgenVerdict(unittest.TestCase):
 
     def test_reproduction_keeps_the_time_limit(self) -> None:
         self.write([{"seed": 6, "status": "candidate-wrong-output"}])
-        (self.out / "SUMMARY.json").write_text(json.dumps({"timeout": 300}))
+        (self.out / "SUMMARY.json").write_text(json.dumps({"timeout": 300, "yarpgen_options": ["--max-array-dims=1"]}))
         code, dest = self.verdict(1)
         self.assertEqual(code, 1)
-        self.assertIn("--backend own-O1 --timeout 300 --seed-start 6",
+        self.assertIn("--backend own-O1 --timeout 300 --no-default-yarpgen-options"
+                      " --yarpgen-option=--max-array-dims=1 --seed-start 6",
                       (dest / "yarpgen-own-O1" / "6" / "REPRODUCE.md").read_text())
 
 
@@ -119,8 +120,8 @@ class CsmithVerdict(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             (out / "options.json").write_text(json.dumps({"timeout": 8.0, "candidate_timeout": 60.0}))
-            self.assertEqual(own_nightly.timeout_options("csmith", out), " --timeout 8 --candidate-timeout 60")
-            self.assertEqual(own_nightly.timeout_options("yarpgen", out), "")
+            self.assertEqual(own_nightly.campaign_options("csmith", out), " --timeout 8 --candidate-timeout 60")
+            self.assertEqual(own_nightly.campaign_options("yarpgen", out), "")
 
 
 if __name__ == "__main__":

@@ -151,19 +151,35 @@ def csmith_campaign_commands(ctx: Context) -> list[list[str]]:
                "--discard-binaries", "--out", str(out))]
 
 
+def csmith_range_totals(out: Path, seeds: range) -> dict[str, dict[str, int]]:
+    """Totals by -O level and status over the requested seeds only: a
+    reused log directory may also hold other seeds' results."""
+    totals: dict[str, dict[str, int]] = {}
+    for seed in seeds:
+        for result in sorted((out / "seeds" / str(seed)).glob("*/result.json")):
+            rec = json.loads(result.read_text())
+            level = totals.setdefault(str(rec.get("opt", result.parent.name)), {})
+            level[rec["status"]] = level.get(rec["status"], 0) + 1
+    return totals
+
+
 def csmith_campaign_check(ctx: Context) -> str | None:
-    """csmith_campaign.py exits 0 whatever it finds; the verdict is in
-    SUMMARY.json. Any candidate-* result, or a seed without a result,
-    fails the gate."""
-    path = ctx.log_dir / "csmith-campaign" / "SUMMARY.json"
+    """csmith_campaign.py exits 0 whatever it finds, so the gate reads the
+    results of the requested seeds itself. Any candidate-* result, a seed
+    without a result, a generator failure, or no comparison at all fails
+    the gate."""
+    out = ctx.log_dir / "csmith-campaign"
+    path = out / "SUMMARY.json"
     if not path.is_file():
         return f"{path} was not written"
-    summary = json.loads(path.read_text())
-    totals = summary["totals"]
-    backend = summary.get("backend", "own-O1")
+    backend = json.loads(path.read_text()).get("backend", "own-O1")
+    first, count = ctx.args.csmith_seed_start, ctx.args.csmith_count
+    totals = csmith_range_totals(out, range(first, first + count))
+    if not totals:
+        return f"no results for seeds {first} to {first + count - 1}"
     lines, problem = [], None
     for opt, counts in totals.items():
-        # The campaign keys its totals by its own -O level, which is O0 for
+        # The campaign keys its results by its own -O level, which is O0 for
         # the own back ends; name the back end the gate tested instead.
         label = backend if len(totals) == 1 else f"{backend} {opt}"
         bad = {k: v for k, v in counts.items() if k.startswith("candidate-") and v}
@@ -177,10 +193,26 @@ def csmith_campaign_check(ctx: Context) -> str | None:
             problem = f"Csmith failed to generate {counts['generation-failed']} programs"
         elif not counts.get("agreement"):
             problem = "no program was compared"
-        elif done < ctx.args.csmith_count:
-            problem = f"only {done} of {ctx.args.csmith_count} seeds have a result"
+        elif done < count:
+            problem = f"only {done} of {count} seeds have a result"
     ctx.notes["csmith-campaign"] = "; ".join(lines)
     return problem
+
+
+def yarpgen_range_totals(out: Path, seeds: range) -> dict[str, int]:
+    """Totals by status over the requested seeds only (the last record of
+    each seed counts)."""
+    latest: dict[int, str] = {}
+    results = out / "results.jsonl"
+    for line in results.read_text().splitlines() if results.is_file() else []:
+        if line.strip():
+            rec = json.loads(line)
+            if rec["seed"] in seeds:
+                latest[rec["seed"]] = rec["status"]
+    totals: dict[str, int] = {}
+    for status in latest.values():
+        totals[status] = totals.get(status, 0) + 1
+    return totals
 
 
 def yarpgen_check(ctx: Context) -> str | None:
@@ -193,18 +225,16 @@ def yarpgen_check(ctx: Context) -> str | None:
     if len(lines) != 2:
         return f"expected a YARPGEN summary line for each of the 2 levels, found {len(lines)}"
     # The campaign exits 0 when no program could be generated or built by
-    # the reference, so check that the programs were really compared.
+    # the reference, so check that the requested programs were compared.
+    first, count = ctx.args.yarpgen_seed_start, ctx.args.yarpgen_count
     for backend, _ in YARPGEN_LEVELS:
-        path = ctx.log_dir / f"yarpgen-{backend}" / "SUMMARY.json"
-        if not path.is_file():
-            return f"{path} was not written"
-        summary = json.loads(path.read_text())
-        seeds = sum(summary["totals"].values())
-        if summary["totals"].get("generation-failed"):
-            return f"{backend}: YARPGen failed to generate {summary['totals']['generation-failed']} programs"
-        if seeds < ctx.args.yarpgen_count:
-            return f"{backend}: only {seeds} of {ctx.args.yarpgen_count} seeds have a result"
-        if not summary["agreement"]:
+        totals = yarpgen_range_totals(ctx.log_dir / f"yarpgen-{backend}", range(first, first + count))
+        seeds = sum(totals.values())
+        if totals.get("generation-failed"):
+            return f"{backend}: YARPGen failed to generate {totals['generation-failed']} programs"
+        if seeds < count:
+            return f"{backend}: only {seeds} of {count} seeds have a result"
+        if not totals.get("agreement"):
             return f"{backend}: no program was compared"
     return None
 

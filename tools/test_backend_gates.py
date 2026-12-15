@@ -102,11 +102,23 @@ class YarpgenCheck(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = context(["--yarpgen-count", str(count)], Path(tmp))
             (Path(tmp) / "yarpgen.log").write_text(log)
+            statuses = [status for status, n in totals.items() for _ in range(n)]
             for backend in ("own", "own-O1"):
                 (Path(tmp) / f"yarpgen-{backend}").mkdir()
-                (Path(tmp) / f"yarpgen-{backend}" / "SUMMARY.json").write_text(json.dumps(
-                    {"totals": totals, "agreement": totals.get("agreement", 0)}))
+                (Path(tmp) / f"yarpgen-{backend}" / "results.jsonl").write_text("".join(
+                    json.dumps({"seed": seed, "status": status}) + "\n"
+                    for seed, status in enumerate(statuses, start=1)))
             return gates.yarpgen_check(ctx), ctx.notes["yarpgen"]
+
+    def test_only_the_requested_seeds_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "yarpgen.log").write_text("YARPGEN own: 1\nYARPGEN own-O1: 1\n")
+            for backend in ("own", "own-O1"):
+                (Path(tmp) / f"yarpgen-{backend}").mkdir()
+                (Path(tmp) / f"yarpgen-{backend}" / "results.jsonl").write_text(
+                    '{"seed": 1, "status": "agreement"}\n{"seed": 2, "status": "reference-run-failed"}\n')
+            ctx = context(["--yarpgen-seed-start", "2", "--yarpgen-count", "1"], Path(tmp))
+            self.assertEqual(gates.yarpgen_check(ctx), "own: no program was compared")
 
     def test_no_comparison_fails(self) -> None:
         log = "YARPGEN own: 0 compared\nYARPGEN own-O1: 0 compared\n"
@@ -124,13 +136,31 @@ class YarpgenCheck(unittest.TestCase):
         self.assertIn("found 1", problem or "")
 
 
+def write_csmith_results(out: Path, statuses: dict[int, str]) -> None:
+    for seed, status in statuses.items():
+        d = out / "seeds" / str(seed) / "O0"
+        d.mkdir(parents=True)
+        (d / "result.json").write_text(json.dumps({"seed": seed, "opt": "O0", "status": status}))
+
+
 class CsmithCampaignCheck(unittest.TestCase):
     def run_check(self, totals: dict, count: int = 3) -> str | None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "csmith-campaign"
             out.mkdir()
             (out / "SUMMARY.json").write_text(json.dumps({"totals": {"O0": totals}}))
+            statuses = [status for status, n in totals.items() for _ in range(n)]
+            write_csmith_results(out, {seed: status for seed, status in enumerate(statuses, start=1)})
             return gates.csmith_campaign_check(context(["--csmith-count", str(count)], Path(tmp)))
+
+    def test_only_the_requested_seeds_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "csmith-campaign"
+            out.mkdir()
+            (out / "SUMMARY.json").write_text(json.dumps({"totals": {}}))
+            write_csmith_results(out, {1: "agreement", 2: "reference-timeout"})
+            ctx = context(["--csmith-seed-start", "2", "--csmith-count", "1"], Path(tmp))
+            self.assertEqual(gates.csmith_campaign_check(ctx), "no program was compared")
 
     def test_agreement_and_reference_failures_pass(self) -> None:
         self.assertIsNone(self.run_check({"agreement": 2, "reference-crash": 1, "candidate-bad-ir": 0}))
@@ -150,7 +180,8 @@ class CsmithCampaignCheck(unittest.TestCase):
             out = Path(tmp) / "csmith-campaign"
             out.mkdir()
             (out / "SUMMARY.json").write_text(
-                json.dumps({"backend": "own-O1", "totals": {"O0": {"agreement": 2, "reference-timeout": 1}}}))
+                json.dumps({"backend": "own-O1", "totals": {}}))
+            write_csmith_results(out, {1: "agreement", 2: "agreement", 3: "reference-timeout"})
             ctx = context(["--csmith-count", "3"], Path(tmp))
             self.assertIsNone(gates.csmith_campaign_check(ctx))
             self.assertEqual(ctx.notes["csmith-campaign"],

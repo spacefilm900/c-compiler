@@ -95,6 +95,16 @@ class YarpgenResume(unittest.TestCase):
 
 
 class YarpgenBackends(unittest.TestCase):
+    def test_a_resume_keeps_the_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "BACKEND").write_text("own\n")
+            (Path(tmp) / "SETTINGS.json").write_text(json.dumps(
+                {"timeout": 300, "yarpgen_options": ["--max-array-dims=4"]}))
+            sys.argv = ["yarpgen_campaign.py", "--backend", "own", "--yarpgen", "/nonexistent",
+                        "--timeout", "60", "--count", "1", "--out", tmp]
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                yarpgen_campaign.main()
+
     def test_unmarked_results_are_llvm_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "results.jsonl").write_text('{"seed": 1, "status": "agreement"}\n')

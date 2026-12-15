@@ -101,7 +101,7 @@ fetched and built at a pinned commit by `scripts/fetch_yarpgen.sh` (needs
 CMake and a C++17 compiler); it is not vendored. The generator is run with
 `--max-array-dims=4` by default: its own default gives about one program
 in five a data segment of gigabytes that no run can map. A failing seed
-keeps its sources, both outputs and a `repro.sh` in `OUT/fail/<seed>/`.
+keeps its sources, both outputs and a `repro.sh` in `OUT/fail/<seed>/`. A rerun into the same `OUT` skips the seeds it has, so it must use the same back end, `--timeout` and generator options (recorded in `OUT/BACKEND` and `OUT/SETTINGS.json`).
 
     scripts/fetch_yarpgen.sh
     python3 tools/yarpgen_campaign.py --seed-start 1 --count 500 --jobs 4 \
