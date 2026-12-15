@@ -484,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
         if status == "OK" and gate.check:
             try:
                 problem = gate.check(ctx)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 # A truncated or malformed record (a run killed mid-write)
                 # fails this gate; the other gates still run.
                 problem = f"could not read the results: {exc!r}"

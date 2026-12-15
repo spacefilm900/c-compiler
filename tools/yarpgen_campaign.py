@@ -292,7 +292,12 @@ def main():
             parser.error(f"{out} was run with {previous_settings}; use the same settings or another --out")
     elif results.is_file() and results.read_text().strip():
         parser.error(f"{out} holds results whose settings were not recorded; use another --out")
-    settings_file.write_text(json.dumps(settings) + "\n")
+    else:
+        # Written once, before the first seed, and atomically: a resume
+        # with the same settings leaves it alone.
+        partial = settings_file.with_suffix(".json.tmp")
+        partial.write_text(json.dumps(settings) + "\n")
+        partial.replace(settings_file)
     done = set()
     if results.is_file():
         for line in results.read_text().splitlines():

@@ -68,6 +68,7 @@ class YarpgenVerdict(unittest.TestCase):
         (fail / "func.c").write_text("int f;\n")
         (fail / "hcc-own").write_text("binary")
         (fail / "candidate.o").write_text("object")
+        (self.out / "SETTINGS.json").write_text(json.dumps({"timeout": 60, "yarpgen_options": []}))
         code, dest = self.verdict(2)
         self.assertEqual(code, 1)
         kept = dest / "yarpgen-own-O1" / "6"
@@ -86,6 +87,15 @@ class YarpgenVerdict(unittest.TestCase):
     def test_no_comparison_fails(self) -> None:
         self.write([{"seed": 5, "status": "reference-run-failed"}])
         self.assertEqual(self.verdict(1)[0], 1)
+
+    def test_unreadable_settings_fail_and_give_no_command(self) -> None:
+        self.write([{"seed": 6, "status": "candidate-wrong-output"}])
+        (self.out / "SETTINGS.json").write_text("{")
+        code, dest = self.verdict(1)
+        self.assertEqual(code, 1)
+        text = (dest / "yarpgen-own-O1" / "6" / "REPRODUCE.md").read_text()
+        self.assertIn("could not be read", text)
+        self.assertNotIn("--seed-start", text)
 
     def test_reproduction_keeps_the_time_limit(self) -> None:
         self.write([{"seed": 6, "status": "candidate-wrong-output"}])
@@ -121,8 +131,10 @@ class CsmithVerdict(unittest.TestCase):
             out = Path(tmp)
             (out / "options.json").write_text(json.dumps({"timeout": 8.0, "candidate_timeout": 60.0}))
             self.assertEqual(own_nightly.campaign_options("csmith", out), " --timeout 8 --candidate-timeout 60")
-            self.assertEqual(own_nightly.campaign_options("yarpgen", out), "")
-            (out / "SETTINGS.json").write_text(json.dumps({"timeout": 300, "yarpgen_options": []}))
+            with self.assertRaises(own_nightly.SettingsError):
+                own_nightly.campaign_options("yarpgen", out)
+            (out / "SUMMARY.json").write_text(json.dumps({"timeout": 300, "yarpgen_options": []}))
+            (out / "SETTINGS.json").write_text("{")  # cut off: SUMMARY.json still answers
             self.assertEqual(own_nightly.campaign_options("yarpgen", out), " --timeout 300 --no-default-yarpgen-options")
 
 

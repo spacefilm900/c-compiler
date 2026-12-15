@@ -84,17 +84,20 @@ class Runner(unittest.TestCase):
     def test_a_check_that_cannot_read_its_results_fails_only_its_gate(self) -> None:
         broken = gates.Gate("broken", "a check that meets a truncated record", lambda ctx: [], r"^x",
                             check=lambda ctx: json.loads("{"))
+        shaped = gates.Gate("shaped", "a check that meets a list where it wants an object", lambda ctx: [],
+                            r"^x", check=lambda ctx: json.loads("[]").get("backend"))
         fine = gates.Gate("fine", "a gate with nothing to do", lambda ctx: [], r"^x")
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(gates, "GATES", (broken, fine)), \
-                mock.patch.object(gates, "GATE_NAMES", ["broken", "fine"]), \
+                mock.patch.object(gates, "GATES", (broken, shaped, fine)), \
+                mock.patch.object(gates, "GATE_NAMES", ["broken", "shaped", "fine"]), \
                 mock.patch.object(gates.shutil, "which", lambda tool: "/usr/bin/" + tool), \
                 redirect_stdout(io.StringIO()):
             code = gates.main(["--compiler", fake_compiler(Path(tmp)), "--log-dir", str(Path(tmp) / "logs")])
             summary = json.loads((Path(tmp) / "logs" / "summary.json").read_text())
         self.assertEqual(code, 1)
-        self.assertEqual([g["status"] for g in summary["gates"]], ["FAIL", "OK"])
+        self.assertEqual([g["status"] for g in summary["gates"]], ["FAIL", "FAIL", "OK"])
         self.assertIn("could not read the results", summary["gates"][0]["detail"])
+        self.assertIn("AttributeError", summary["gates"][1]["detail"])
 
 
 class CampaignDirectory(unittest.TestCase):

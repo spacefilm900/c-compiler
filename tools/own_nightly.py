@@ -65,31 +65,38 @@ def yarpgen_records(out: Path) -> tuple[str, list[dict]]:
 GENERATOR_FAILURES = ("generation-failed",)
 
 
+class SettingsError(Exception):
+    """The campaign's recorded settings could not be read."""
+
+
 def campaign_options(kind: str, out: Path) -> str:
     """The run-time limits (and YARPGen's generator options) the campaign
     used, so that a reproduction gets the same budget and the same program
-    (the nightly raises the limits for own -O0)."""
-    try:
-        if kind == "csmith":
-            opts = json.loads((out / "options.json").read_text())
-            text = f" --timeout {opts['timeout']:g}"
-            if opts.get("candidate_timeout") is not None:
-                text += f" --candidate-timeout {opts['candidate_timeout']:g}"
-            return text
-        # SETTINGS.json is written before the first seed runs; SUMMARY.json
-        # only when the campaign ends.
-        source = out / "SETTINGS.json" if (out / "SETTINGS.json").is_file() else out / "SUMMARY.json"
-        summary = json.loads(source.read_text())
-        text = f" --timeout {summary['timeout']}"
-        if "yarpgen_options" in summary:
+    (the nightly raises the limits for own -O0). Raises SettingsError when
+    no record of them can be read: a command with the defaults could make
+    another program or another verdict."""
+    # Csmith writes options.json when it starts. YARPGen writes SETTINGS.json
+    # before the first seed and SUMMARY.json when it ends; either will do.
+    sources = ["options.json"] if kind == "csmith" else ["SETTINGS.json", "SUMMARY.json"]
+    errors = []
+    for name in sources:
+        try:
+            opts = json.loads((out / name).read_text())
+            if kind == "csmith":
+                text = f" --timeout {float(opts['timeout']):g}"
+                if opts.get("candidate_timeout") is not None:
+                    text += f" --candidate-timeout {float(opts['candidate_timeout']):g}"
+                return text
+            text = f" --timeout {int(opts['timeout'])}"
             text += " --no-default-yarpgen-options" + "".join(
-                " " + shlex.quote(f"--yarpgen-option={opt}") for opt in summary["yarpgen_options"])
-        return text
-    except (OSError, ValueError, KeyError, TypeError):
-        return ""
+                " " + shlex.quote(f"--yarpgen-option={opt}") for opt in opts["yarpgen_options"])
+            return text
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            errors.append(f"{name}: {exc!r}")
+    raise SettingsError("; ".join(errors))
 
 
-def copy_failure(kind: str, backend: str, rec: dict, dest: Path, limits: str = "") -> None:
+def copy_failure(kind: str, backend: str, rec: dict, dest: Path, limits: str | None = "") -> None:
     target = dest / f"{kind}-{backend}" / str(rec["seed"])
     target.mkdir(parents=True, exist_ok=True)
     src = rec["dir"]
@@ -100,6 +107,15 @@ def copy_failure(kind: str, backend: str, rec: dict, dest: Path, limits: str = "
                 (target / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(path, target / rel)
     script = "tools/csmith_campaign.py" if kind == "csmith" else "tools/yarpgen_campaign.py"
+    if limits is None:
+        (target / "REPRODUCE.md").write_text(
+            f"# {kind} seed {rec['seed']}: {rec['status']} (--backend {backend})\n\n"
+            "The campaign's recorded settings (time limits and generator options)\n"
+            "could not be read, so no command is given here: one with the defaults\n"
+            "could make another program or another verdict. The sources beside this\n"
+            "file are what the generator wrote" + (" (repro.sh rebuilds them)" if kind == "yarpgen" else "") + ".\n"
+        )
+        return
     (target / "REPRODUCE.md").write_text(
         f"# {kind} seed {rec['seed']}: {rec['status']} (--backend {backend})\n\n"
         "From the repository root at the commit the nightly run tested, after\n"
@@ -132,6 +148,13 @@ def verdict(kind: str, out: Path, expect: int, dest: Path | None) -> int:
         problems.append(f"only {len(seeds)} of {expect} seeds have a result")
     if expect and not agreement + len(failures):
         problems.append("no program was compared")
+    limits: str | None = ""
+    if failures and dest is not None:
+        try:
+            limits = campaign_options(kind, out)
+        except SettingsError as exc:
+            limits = None
+            problems.append(f"the campaign's settings could not be read ({exc}); REPRODUCE.md has no command")
     text = line + "".join(f"\n  - **{p}**" for p in problems)
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -139,7 +162,6 @@ def verdict(kind: str, out: Path, expect: int, dest: Path | None) -> int:
             f.write(text + "\n")
     if dest is not None:
         dest.mkdir(parents=True, exist_ok=True)
-        limits = campaign_options(kind, out)
         for rec in failures:
             copy_failure(kind, backend, rec, dest, limits)
     return 1 if problems else 0
