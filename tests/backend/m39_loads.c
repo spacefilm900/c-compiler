@@ -9,7 +9,9 @@
    read, and the static config field tested twice is loaded once. The
    other functions check that the reuse stops where memory may change:
    a store through a pointer that may point at a global, a call, a
-   volatile, and a struct copy whose source changes afterwards.
+   volatile, and a struct copy whose source changes afterwards. press
+   checks that 32-bit values spilled with 4-byte stores are reloaded
+   with 4-byte loads.
    Header-free: printf only. */
 int printf(const char *, ...);
 
@@ -72,6 +74,20 @@ __attribute__((noinline)) int copy_then_change(struct pair *src) {
     return c.x * 3 + d.y + src->x;
 }
 
+/* press: sixteen 32-bit values live round a loop, more than the
+   registers, so some are spilled with 4-byte stores; reading them back
+   with 8-byte loads would stall on every iteration. */
+unsigned press(const unsigned *a, unsigned n) {
+    unsigned s0 = a[0], s1 = a[1], s2 = a[2], s3 = a[3], s4 = a[4], s5 = a[5], s6 = a[6], s7 = a[7];
+    unsigned s8 = a[8], s9 = a[9], s10 = a[10], s11 = a[11], s12 = a[12], s13 = a[13], s14 = a[14], s15 = a[15];
+    for (unsigned i = 0; i < n; i++) {
+        unsigned t = s0;
+        s0 = s1 + i; s1 = s2 ^ t; s2 = s3 + s15; s3 = s4 * 3u; s4 = s5 + s0; s5 = s6 ^ s1; s6 = s7 + 7u; s7 = s8 + s2;
+        s8 = s9 ^ s3; s9 = s10 + s4; s10 = s11 + s5; s11 = s12 ^ s6; s12 = s13 + s7; s13 = s14 + s8; s14 = s15 ^ s9; s15 = t + s10;
+    }
+    return s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7 ^ s8 ^ s9 ^ s10 ^ s11 ^ s12 ^ s13 ^ s14 ^ s15;
+}
+
 int main(void) {
     static const char *words[] = {"alpha", "beta", "", "gamma delta", "z"};
     for (int i = 0; i < 5; i++)
@@ -106,6 +122,10 @@ int main(void) {
     struct pair p = {4, 9};
     mix((unsigned long)copy_then_change(&p));
     mix((unsigned long)p.x);
+    unsigned seeds[16];
+    for (int i = 0; i < 16; i++)
+        seeds[i] = (unsigned)(i * 2654435761u);
+    mix((unsigned long)press(seeds, 1000));
     printf("%lu\n", h);
     return 0;
 }

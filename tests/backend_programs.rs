@@ -944,7 +944,9 @@ fn m39_loads() {
 /// multiplying it in through, and kept copy_then_change's two structs in
 /// memory (seven stack references; now none). The loads that must stay
 /// do: the global after a store through a pointer, the static after a
-/// call, and both volatile reads.
+/// call, and both volatile reads. press reloads its 4-byte spills with 4-byte
+/// loads (the first M39 build used 8-byte loads, which a narrower store
+/// cannot forward to).
 #[test]
 fn m39_load_counts() {
     if !supported() {
@@ -1007,4 +1009,22 @@ fn m39_load_counts() {
         0,
         "{listing}"
     );
+    // press spills 32-bit values with 4-byte stores: no slot so written
+    // is read back with an 8-byte load (which could not be forwarded from
+    // the store).
+    let press = body("press");
+    let narrow: Vec<String> = press
+        .iter()
+        .filter(|l| l.starts_with("movl %") && l.ends_with("(%rsp)"))
+        .map(|l| l.rsplit(", ").next().unwrap_or("").to_string())
+        .collect();
+    assert!(!narrow.is_empty(), "press spills nothing: {listing}");
+    for slot in &narrow {
+        assert!(
+            !press
+                .iter()
+                .any(|l| l.starts_with(&format!("movq {slot}, %"))),
+            "{slot} stored as 4 bytes and loaded as 8: {listing}"
+        );
+    }
 }
