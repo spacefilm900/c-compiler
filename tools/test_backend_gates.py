@@ -71,6 +71,23 @@ class Commands(unittest.TestCase):
             self.assertEqual(cmd[-4:-2], ["/opt/old-hcc", "/opt/hcc"])
 
 
+class YarpgenCheck(unittest.TestCase):
+    def run_check(self, log: str) -> tuple[str | None, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = context([], Path(tmp))
+            (Path(tmp) / "yarpgen.log").write_text(log)
+            return gates.yarpgen_check(ctx), ctx.notes["yarpgen"]
+
+    def test_both_levels_are_noted(self) -> None:
+        problem, note = self.run_check("SEED 1 agreement\nYARPGEN own: 1 compared\nYARPGEN own-O1: 1 compared\n")
+        self.assertIsNone(problem)
+        self.assertEqual(note, "YARPGEN own: 1 compared; YARPGEN own-O1: 1 compared")
+
+    def test_a_missing_level_fails(self) -> None:
+        problem, _ = self.run_check("YARPGEN own: 1 compared\n")
+        self.assertIn("found 1", problem or "")
+
+
 class CsmithCampaignCheck(unittest.TestCase):
     def run_check(self, totals: dict, count: int = 3) -> str | None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,6 +104,17 @@ class CsmithCampaignCheck(unittest.TestCase):
 
     def test_missing_seeds_fail(self) -> None:
         self.assertIn("only 2 of 3", self.run_check({"agreement": 2}))
+
+    def test_note_names_the_back_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "csmith-campaign"
+            out.mkdir()
+            (out / "SUMMARY.json").write_text(
+                json.dumps({"backend": "own-O1", "totals": {"O0": {"agreement": 2, "reference-timeout": 1}}}))
+            ctx = context(["--csmith-count", "3"], Path(tmp))
+            self.assertIsNone(gates.csmith_campaign_check(ctx))
+            self.assertEqual(ctx.notes["csmith-campaign"],
+                             "own-O1: 2 agreement / 0 candidate failures / 1 not comparable (reference or generator), 3 seeds")
 
 
 if __name__ == "__main__":

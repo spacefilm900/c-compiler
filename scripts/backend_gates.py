@@ -144,13 +144,18 @@ def csmith_campaign_check(ctx: Context) -> str | None:
     path = ctx.log_dir / "csmith-campaign" / "SUMMARY.json"
     if not path.is_file():
         return f"{path} was not written"
-    totals = json.loads(path.read_text())["totals"]
+    summary = json.loads(path.read_text())
+    totals = summary["totals"]
+    backend = summary.get("backend", "own-O1")
     lines, problem = [], None
     for opt, counts in totals.items():
+        # The campaign keys its totals by its own -O level, which is O0 for
+        # the own back ends; name the back end the gate tested instead.
+        label = backend if len(totals) == 1 else f"{backend} {opt}"
         bad = {k: v for k, v in counts.items() if k.startswith("candidate-") and v}
         reference = sum(v for k, v in counts.items() if not k.startswith("candidate-") and k != "agreement")
         done = sum(counts.values())
-        lines.append(f"{opt}: {counts.get('agreement', 0)} agreement / {sum(bad.values())} candidate failures"
+        lines.append(f"{label}: {counts.get('agreement', 0)} agreement / {sum(bad.values())} candidate failures"
                      f" / {reference} not comparable (reference or generator), {done} seeds")
         if bad:
             problem = f"candidate failures {bad}"
@@ -158,6 +163,18 @@ def csmith_campaign_check(ctx: Context) -> str | None:
             problem = f"only {done} of {ctx.args.csmith_count} seeds have a result"
     ctx.notes["csmith-campaign"] = "; ".join(lines)
     return problem
+
+
+def yarpgen_check(ctx: Context) -> str | None:
+    """Both levels must have printed their summary line; both lines go in
+    the gate's note (the campaign's exit status already fails the gate on
+    a candidate failure)."""
+    log = ctx.log_dir / "yarpgen.log"
+    lines = [ln.strip() for ln in log.read_text(errors="replace").splitlines() if ln.startswith("YARPGEN ")]
+    ctx.notes["yarpgen"] = "; ".join(lines)
+    if len(lines) != 2:
+        return f"expected a YARPGEN summary line for each of the 2 levels, found {len(lines)}"
+    return None
 
 
 def yarpgen_commands(ctx: Context) -> list[list[str]]:
@@ -221,7 +238,7 @@ GATES = (
     Gate("quickjs", "QuickJS: qjsc bytecode and the test programs against Clang, own back end",
          program("harness/run_quickjs.py", "quickjs"), r"^QUICKJS: ", ("quickjs",)),
     Gate("yarpgen", "YARPGen campaign, own back end at -O0 and -O1, against Clang",
-         yarpgen_commands, r"^YARPGEN ", ("yarpgen",)),
+         yarpgen_commands, r"^YARPGEN ", ("yarpgen",), yarpgen_check),
 )
 GATE_NAMES = [g.name for g in GATES]
 

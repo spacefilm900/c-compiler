@@ -72,6 +72,21 @@ python3 tools/csmith_campaign.py \
 
 `--mode strict` compiles the candidate as default C11 and the references with `-std=c11`. Tests for the command lines, the `-lm` fix, and the classification are in `tools/test_csmith_campaign.py`.
 
+## YARPGen
+
+A second random-program generator (Intel's Yet Another Random Program Generator), used only as a differential input generator, mainly for the own back end (step 18). It is built from a pinned commit and is not vendored.
+
+- Source: https://github.com/intel/yarpgen
+- Pin: `95bbeab657f1dbcbc37d3b55c6f06455aed02b54` (`main` on 2026-12-15)
+- Licence: Apache License 2.0 (`LICENSE.txt` in the fetched tree; it also covers a Boost-licensed hash function)
+
+```sh
+scripts/fetch_yarpgen.sh                      # needs git, CMake and a C++17 compiler
+python3 tools/yarpgen_campaign.py --backend own-O1 --count 200 --jobs 4 --out /tmp/yarpgen-own-O1
+```
+
+`scripts/fetch_yarpgen.sh` fetches the pinned commit into `tests/external/yarpgen/src`, builds it with CMake and copies the binary to `tests/external/yarpgen/bin/yarpgen`. See [docs/FUZZING.md](../../docs/FUZZING.md) and [docs/BACKEND_TESTING.md](../../docs/BACKEND_TESTING.md).
+
 ## One True AWK
 
 The flagship real program. The tree is fetched, not vendored. `bison -d` produces the parser the way the upstream makefile does. `maketab` is compiled with the host `cc` and writes `proctab.c`.

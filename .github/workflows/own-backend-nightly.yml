@@ -23,8 +23,9 @@
 # - The nightly schedule needs a small dispatcher workflow on main that
 #   runs this one on own-backend with only_if_changed=true; it is described
 #   in docs/BACKEND_TESTING.md and is not part of this branch.
-# Runs on the public ubuntu-24.04 runner (4 cores); each job takes 2 to
-# 20 minutes, and they run in parallel.
+# Runs on the public ubuntu-24.04 runner (4 cores). The jobs run in
+# parallel and take 1 to 41 minutes (QuickJS with test262 and own -O0
+# Csmith are the longest), so those two kinds get 90 minutes.
 
 name: own-backend-nightly
 
@@ -122,7 +123,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -207,7 +208,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

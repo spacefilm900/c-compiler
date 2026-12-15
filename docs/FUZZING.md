@@ -1,8 +1,11 @@
 # Fuzzing and random-program testing
 
-Step 14 of `PLAN.md` (hardening). None of this runs in pull-request CI.
-It runs locally, or by hand through the manual-only `fuzz` workflow, so
-it costs nothing unless someone starts it.
+Step 14 of `PLAN.md` (hardening). Most of this does not run in pull-request
+CI. It runs locally, or by hand through the manual-only `fuzz` workflow, so
+it costs nothing unless someone starts it. The exceptions are the own back
+end's fixed Csmith and YARPGen seeds, which run on every pull request into
+`own-backend`, and its nightly fresh seeds; see
+[BACKEND_TESTING.md](BACKEND_TESTING.md).
 
 All the tools here are used as black boxes. Their source is not read or
 adapted into this compiler: cargo-fuzz and libFuzzer drive the fuzz
@@ -89,14 +92,26 @@ locally in shards:
 ### YARPGen
 
 `tools/yarpgen_campaign.py` builds each `yarpgen --std=c` program with
-Clang at `-O0` and `-O2` as the reference, then with this compiler (IR
-linked by Clang at `-O0` and `-O2`), and compares the printed checksums.
-YARPGen is fetched and built separately (CMake); it is not vendored:
+Clang at `-O0` and `-O2` as the reference, then with this compiler, and
+compares the printed checksums. `--backend llvm` (the default) links this
+compiler's IR with Clang at `-O0` and `-O2`; `--backend own` and
+`--backend own-O1` build objects with the own back end (step 18) at `-O0`
+or `-O1` and only link them with Clang. YARPGen (Apache License 2.0) is
+fetched and built at a pinned commit by `scripts/fetch_yarpgen.sh` (needs
+CMake and a C++17 compiler); it is not vendored. The generator is run with
+`--max-array-dims=4` by default: its own default gives about one program
+in five a data segment of gigabytes that no run can map. A failing seed
+keeps its sources, both outputs and a `repro.sh` in `OUT/fail/<seed>/`.
 
-    git clone https://github.com/intel/yarpgen && cmake -S yarpgen -B yarpgen/build \
-        -DCMAKE_BUILD_TYPE=Release && cmake --build yarpgen/build
-    python3 tools/yarpgen_campaign.py --yarpgen yarpgen/build/yarpgen \
-        --seed-start 1 --count 500 --jobs 4 --out /tmp/yarpgen-campaign
+    scripts/fetch_yarpgen.sh
+    python3 tools/yarpgen_campaign.py --seed-start 1 --count 500 --jobs 4 \
+        --out /tmp/yarpgen-campaign
+    python3 tools/yarpgen_campaign.py --backend own-O1 --count 500 --jobs 4 \
+        --out /tmp/yarpgen-own-O1
+
+How these campaigns fit into the own back end's testing (the per-PR seeds,
+the nightly fresh seeds and the local gates) is described in
+[BACKEND_TESTING.md](BACKEND_TESTING.md).
 
 ### Constant folding (own generator)
 

@@ -9,6 +9,22 @@ for each target.
 
 ## [Unreleased]
 
+### Added
+
+- Testing for the own back end (M40), described in
+  [docs/BACKEND_TESTING.md](docs/BACKEND_TESTING.md):
+  `scripts/backend_gates.py` runs the 18 gates a back-end milestone must
+  pass; a nightly workflow, `own-backend-nightly`, checks Lua, SQLite,
+  DOOM and QuickJS against Clang at own `-O0` and `-O1` and runs fresh
+  Csmith and YARPGen programs every night; YARPGen, a second random-program
+  generator fetched by `scripts/fetch_yarpgen.sh`, also runs fixed seeds on
+  every pull request into `own-backend`. `tools/yarpgen_campaign.py` and
+  `harness/run_quickjs.py` accept `--backend own`.
+- [CODING_STANDARDS.md](CODING_STANDARDS.md), linked from the README and
+  [CONTRIBUTING.md](CONTRIBUTING.md): the rules already enforced in CI
+  and review, and soft guidelines for file and function size (not CI
+  gates).
+
 ### Changed
 
 - The compiler front end is 20% to 26% faster on `sqlite3.c`, SQLite's
@@ -30,12 +46,10 @@ for each target.
   smaller binary that runs about 5% fewer instructions. `make` and
   `cargo build --release` are unchanged.
 
-### Added
+### Fixed
 
-- [CODING_STANDARDS.md](CODING_STANDARDS.md), linked from the README and
-  [CONTRIBUTING.md](CONTRIBUTING.md): the rules already enforced in CI
-  and review, and soft guidelines for file and function size (not CI
-  gates).
+- The Csmith runners reported a test program that ran out of CPU time as
+  a crash; it is now a timeout.
 
 ## [1.0.1] - 2026-11-26
 
