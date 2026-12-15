@@ -130,8 +130,22 @@ def identity_commands(ctx: Context) -> list[list[str]]:
     return [py("tools/own_identity.py", baseline, ctx.compiler, "--jobs", ctx.jobs)]
 
 
+def claim_campaign_dir(ctx: Context, out: Path) -> None:
+    """The campaign tools resume: a seed with a result is not run again. A
+    reused --log-dir must therefore hold results from this same compiler,
+    or the gate would report another compiler's results."""
+    marker = out / "COMPILER.sha256"
+    digest = sha256(ctx.compiler)
+    if out.is_dir() and any(out.iterdir()):
+        if not marker.is_file() or marker.read_text().strip() != digest:
+            raise RuntimeError(f"{out} holds results from another compiler; use a new --log-dir")
+    out.mkdir(parents=True, exist_ok=True)
+    marker.write_text(digest + "\n")
+
+
 def csmith_campaign_commands(ctx: Context) -> list[list[str]]:
     out = ctx.log_dir / "csmith-campaign"
+    claim_campaign_dir(ctx, out)
     return [py("tools/csmith_campaign.py", "--compiler", ctx.compiler, "--backend", "own-O1",
                "--seed-start", str(ctx.args.csmith_seed_start), "--count", str(ctx.args.csmith_count),
                "--discard-binaries", "--out", str(out))]
@@ -159,6 +173,10 @@ def csmith_campaign_check(ctx: Context) -> str | None:
                      f" / {reference} not comparable (reference or generator), {done} seeds")
         if bad:
             problem = f"candidate failures {bad}"
+        elif counts.get("generation-failed"):
+            problem = f"Csmith failed to generate {counts['generation-failed']} programs"
+        elif not counts.get("agreement"):
+            problem = "no program was compared"
         elif done < ctx.args.csmith_count:
             problem = f"only {done} of {ctx.args.csmith_count} seeds have a result"
     ctx.notes["csmith-campaign"] = "; ".join(lines)
@@ -174,16 +192,35 @@ def yarpgen_check(ctx: Context) -> str | None:
     ctx.notes["yarpgen"] = "; ".join(lines)
     if len(lines) != 2:
         return f"expected a YARPGEN summary line for each of the 2 levels, found {len(lines)}"
+    # The campaign exits 0 when no program could be generated or built by
+    # the reference, so check that the programs were really compared.
+    for backend, _ in YARPGEN_LEVELS:
+        path = ctx.log_dir / f"yarpgen-{backend}" / "SUMMARY.json"
+        if not path.is_file():
+            return f"{path} was not written"
+        summary = json.loads(path.read_text())
+        seeds = sum(summary["totals"].values())
+        if summary["totals"].get("generation-failed"):
+            return f"{backend}: YARPGen failed to generate {summary['totals']['generation-failed']} programs"
+        if seeds < ctx.args.yarpgen_count:
+            return f"{backend}: only {seeds} of {ctx.args.yarpgen_count} seeds have a result"
+        if not summary["agreement"]:
+            return f"{backend}: no program was compared"
     return None
 
 
+# Own -O0 code can run about 40 times slower than Clang's -O0 on a hot
+# loop, so its runs get 300 s instead of the default 60 s.
+YARPGEN_LEVELS = (("own", "300"), ("own-O1", "60"))
+
+
 def yarpgen_commands(ctx: Context) -> list[list[str]]:
-    # Own -O0 code can run about 40 times slower than Clang's -O0 on a hot
-    # loop, so its runs get 300 s instead of the default 60 s.
+    for backend, _ in YARPGEN_LEVELS:
+        claim_campaign_dir(ctx, ctx.log_dir / f"yarpgen-{backend}")
     return [py("tools/yarpgen_campaign.py", "--compiler", ctx.compiler, "--backend", backend,
                "--seed-start", str(ctx.args.yarpgen_seed_start), "--count", str(ctx.args.yarpgen_count),
                "--timeout", timeout, "--jobs", ctx.jobs, "--out", str(ctx.log_dir / f"yarpgen-{backend}"))
-            for backend, timeout in (("own", "300"), ("own-O1", "60"))]
+            for backend, timeout in YARPGEN_LEVELS]
 
 
 GATES = (

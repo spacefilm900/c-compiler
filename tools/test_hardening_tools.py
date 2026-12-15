@@ -4,6 +4,8 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -93,6 +95,15 @@ class YarpgenResume(unittest.TestCase):
 
 
 class YarpgenBackends(unittest.TestCase):
+    def test_unmarked_results_are_llvm_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "results.jsonl").write_text('{"seed": 1, "status": "agreement"}\n')
+            sys.argv = ["yarpgen_campaign.py", "--backend", "own", "--yarpgen", "/nonexistent",
+                        "--count", "1", "--out", tmp]
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                yarpgen_campaign.main()
+            self.assertFalse((Path(tmp) / "BACKEND").exists())
+
     def args(self, backend):
         return argparse.Namespace(compiler="/opt/hcc", clang="clang", backend=backend,
                                   yarpgen_options=["--max-array-dims=4"])
@@ -122,6 +133,23 @@ class YarpgenBackends(unittest.TestCase):
         self.assertIn("--max-array-dims=4", text)
         self.assertIn('"$HCC" -std=gnu11 --backend=own -O1 -c driver.c -o driver.c.o', text)
         self.assertIn("cmp reference.out candidate.out", text)
+        self.assertIn('[ "$status" -eq 0 ] ||', text)
+
+    def test_repro_script_fails_a_matching_candidate_that_exits_non_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            args = argparse.Namespace(compiler="true", clang="true", backend="own", yarpgen_options=[])
+            yarpgen_campaign.write_repro(d, 1, args)
+            # Stand-ins: both programs print the same line; the candidate exits 2.
+            (d / "clang-O0").write_text("#!/bin/sh\necho 1\n")
+            (d / "hcc-own").write_text("#!/bin/sh\necho 1\nexit 2\n")
+            for name in ("clang-O0", "hcc-own"):
+                (d / name).chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k not in ("HCC", "CLANG")}
+            proc = subprocess.run(["sh", str(d / "repro.sh")], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("candidate exit status 2", proc.stdout)
+            self.assertNotIn("SAME", proc.stdout)
 
     def test_one_back_end_per_output_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

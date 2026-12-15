@@ -20,8 +20,14 @@ sys.modules["backend_gates"] = gates  # dataclasses look their module up here
 SPEC.loader.exec_module(gates)
 
 
-def context(argv: list[str], log_dir: Path) -> "gates.Context":
-    return gates.Context(gates.parse_args(argv), "/opt/hcc", log_dir)
+def context(argv: list[str], log_dir: Path, compiler: str = "/opt/hcc") -> "gates.Context":
+    return gates.Context(gates.parse_args(argv), compiler, log_dir)
+
+
+def fake_compiler(directory: Path, contents: str = "hcc") -> str:
+    path = directory / f"hcc-{contents}"
+    path.write_text(contents)
+    return str(path)
 
 
 class Selection(unittest.TestCase):
@@ -59,7 +65,7 @@ class Commands(unittest.TestCase):
 
     def test_yarpgen_runs_both_levels(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            ctx = context(["--yarpgen-count", "7"], Path(tmp))
+            ctx = context(["--yarpgen-count", "7"], Path(tmp), fake_compiler(Path(tmp)))
             cmds = gates.yarpgen_commands(ctx)
             self.assertEqual([c[c.index("--backend") + 1] for c in cmds], ["own", "own-O1"])
             self.assertTrue(all(c[c.index("--count") + 1] == "7" for c in cmds))
@@ -71,12 +77,42 @@ class Commands(unittest.TestCase):
             self.assertEqual(cmd[-4:-2], ["/opt/old-hcc", "/opt/hcc"])
 
 
-class YarpgenCheck(unittest.TestCase):
-    def run_check(self, log: str) -> tuple[str | None, str]:
+class CampaignDirectory(unittest.TestCase):
+    def test_a_directory_from_another_compiler_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            ctx = context([], Path(tmp))
+            old = context([], Path(tmp), fake_compiler(Path(tmp), "old"))
+            gates.csmith_campaign_commands(old)
+            (Path(tmp) / "csmith-campaign" / "SUMMARY.json").write_text("{}")
+            gates.csmith_campaign_commands(old)  # the same compiler may resume
+            new = context([], Path(tmp), fake_compiler(Path(tmp), "new"))
+            with self.assertRaisesRegex(RuntimeError, "another compiler"):
+                gates.csmith_campaign_commands(new)
+
+    def test_unmarked_results_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "yarpgen-own").mkdir()
+            (Path(tmp) / "yarpgen-own" / "results.jsonl").write_text("{}\n")
+            with self.assertRaisesRegex(RuntimeError, "another compiler"):
+                gates.yarpgen_commands(context([], Path(tmp), fake_compiler(Path(tmp))))
+
+
+class YarpgenCheck(unittest.TestCase):
+    def run_check(self, log: str, totals: dict | None = None, count: int = 1) -> tuple[str | None, str]:
+        totals = {"agreement": 1} if totals is None else totals
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = context(["--yarpgen-count", str(count)], Path(tmp))
             (Path(tmp) / "yarpgen.log").write_text(log)
+            for backend in ("own", "own-O1"):
+                (Path(tmp) / f"yarpgen-{backend}").mkdir()
+                (Path(tmp) / f"yarpgen-{backend}" / "SUMMARY.json").write_text(json.dumps(
+                    {"totals": totals, "agreement": totals.get("agreement", 0)}))
             return gates.yarpgen_check(ctx), ctx.notes["yarpgen"]
+
+    def test_no_comparison_fails(self) -> None:
+        log = "YARPGEN own: 0 compared\nYARPGEN own-O1: 0 compared\n"
+        self.assertIn("no program was compared", self.run_check(log, {"reference-build-failed": 1})[0] or "")
+        self.assertIn("failed to generate", self.run_check(log, {"generation-failed": 1})[0] or "")
+        self.assertIn("only 1 of 2", self.run_check(log, {"agreement": 1}, count=2)[0] or "")
 
     def test_both_levels_are_noted(self) -> None:
         problem, note = self.run_check("SEED 1 agreement\nYARPGEN own: 1 compared\nYARPGEN own-O1: 1 compared\n")
@@ -104,6 +140,10 @@ class CsmithCampaignCheck(unittest.TestCase):
 
     def test_missing_seeds_fail(self) -> None:
         self.assertIn("only 2 of 3", self.run_check({"agreement": 2}))
+
+    def test_no_comparison_fails(self) -> None:
+        self.assertIn("no program was compared", self.run_check({"reference-timeout": 3}))
+        self.assertIn("failed to generate", self.run_check({"generation-failed": 3}))
 
     def test_note_names_the_back_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

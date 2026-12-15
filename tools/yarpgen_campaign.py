@@ -205,8 +205,12 @@ def write_repro(dest, seed, args):
         lines.append(" ".join(['"$HCC"', *cmd[1:]]))
     for _, cmd in candidate_links(args):
         lines.append(" ".join(['"$CLANG"', *cmd[1:]]))
-        lines.append(f"{cmd[-1]} > candidate.out || echo \"exit status $?\"")
-        lines.append("cmp reference.out candidate.out && echo SAME")
+        # The campaign fails a candidate that exits non-zero even when its
+        # output matches, so the script does too.
+        lines.append(f"status=0; {cmd[-1]} > candidate.out || status=$?")
+        lines.append("cmp reference.out candidate.out")
+        lines.append('[ "$status" -eq 0 ] || { echo "candidate exit status $status"; exit 1; }')
+        lines.append("echo SAME")
     path = dest / "repro.sh"
     path.write_text("\n".join(lines) + "\n")
     path.chmod(0o755)
@@ -260,11 +264,17 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     marker = out / "BACKEND"
-    if marker.is_file() and marker.read_text().strip() != args.backend:
-        parser.error(f"{out} holds results for --backend {marker.read_text().strip()}; "
+    results = out / "results.jsonl"
+    if marker.is_file():
+        previous = marker.read_text().strip()
+    elif results.is_file() and results.read_text().strip():
+        previous = "llvm"  # results from before OUT/BACKEND existed are LLVM-path results
+    else:
+        previous = args.backend
+    if previous != args.backend:
+        parser.error(f"{out} holds results for --backend {previous}; "
                      f"use another --out for --backend {args.backend}")
     marker.write_text(args.backend + "\n")
-    results = out / "results.jsonl"
     done = set()
     if results.is_file():
         for line in results.read_text().splitlines():
@@ -291,6 +301,7 @@ def main():
            if rec["seed"] in wanted and rec["status"].startswith("candidate-")]
     summary = summarize(results, args.backend)
     summary["yarpgen_options"] = args.yarpgen_options
+    summary["timeout"] = args.timeout
     (out / "SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"YARPGEN {args.backend}: {summary['compared']} compared, "
           f"{summary['agreement']} agreement, {summary['failures']} candidate failures")

@@ -4,11 +4,11 @@
 # fetched into tests/external/yarpgen, built with CMake, and used only as a
 # black-box program generator (tools/yarpgen_campaign.py).
 #
-# Needs git, CMake 3.5 or newer and a C++17 compiler. CXX selects the
+# Needs git, CMake 3.13 or newer (for -S and -B) and a C++17 compiler. CXX selects the
 # compiler; when it is unset, c++, g++ and clang++ are tried in that order.
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 PIN=95bbeab657f1dbcbc37d3b55c6f06455aed02b54
 URL=https://github.com/intel/yarpgen.git
 DEST="$ROOT/tests/external/yarpgen"

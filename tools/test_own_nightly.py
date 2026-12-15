@@ -79,6 +79,22 @@ class YarpgenVerdict(unittest.TestCase):
         self.write([{"seed": 5, "status": "agreement"}])
         self.assertEqual(self.verdict(2)[0], 1)
 
+    def test_generator_failures_fail(self) -> None:
+        self.write([{"seed": 5, "status": "generation-failed"}, {"seed": 6, "status": "generation-failed"}])
+        self.assertEqual(self.verdict(2)[0], 1)
+
+    def test_no_comparison_fails(self) -> None:
+        self.write([{"seed": 5, "status": "reference-run-failed"}])
+        self.assertEqual(self.verdict(1)[0], 1)
+
+    def test_reproduction_keeps_the_time_limit(self) -> None:
+        self.write([{"seed": 6, "status": "candidate-wrong-output"}])
+        (self.out / "SUMMARY.json").write_text(json.dumps({"timeout": 300}))
+        code, dest = self.verdict(1)
+        self.assertEqual(code, 1)
+        self.assertIn("--backend own-O1 --timeout 300 --seed-start 6",
+                      (dest / "yarpgen-own-O1" / "6" / "REPRODUCE.md").read_text())
+
 
 class CsmithVerdict(unittest.TestCase):
     def test_reads_the_seed_tree(self) -> None:
@@ -98,6 +114,13 @@ class CsmithVerdict(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("1 agreement, 1 candidate failures, 1 not comparable", buf.getvalue())
             self.assertTrue((dest / "csmith-own" / "9" / "source.c").is_file())
+
+    def test_reproduction_keeps_the_time_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "options.json").write_text(json.dumps({"timeout": 8.0, "candidate_timeout": 60.0}))
+            self.assertEqual(own_nightly.timeout_options("csmith", out), " --timeout 8 --candidate-timeout 60")
+            self.assertEqual(own_nightly.timeout_options("yarpgen", out), "")
 
 
 if __name__ == "__main__":

@@ -170,7 +170,7 @@ scripts/backend_gates.py --compiler /path/to/hcc --no-build
 
 By default the compiler under test is `build/hcc`, built first with
 `make`. `--jobs` sets the parallel jobs inside each gate (default: all
-cores). `--log-dir` defaults to `build/backend-gates/<UTC time>`.
+cores). `--log-dir` defaults to `build/backend-gates/<UTC time>`. The campaign gates resume from what a reused log directory holds, so they refuse one whose results came from a different compiler binary; the Csmith and YARPGen gates also fail if no program was compared or the generator failed.
 
 `o0-identity` needs a baseline compiler: `--identity-base REV` (default
 `origin/own-backend`, the branch a milestone merges into) builds it in a

@@ -59,7 +59,27 @@ def yarpgen_records(out: Path) -> tuple[str, list[dict]]:
     return backend, records
 
 
-def copy_failure(kind: str, backend: str, rec: dict, dest: Path) -> None:
+# A seed the generator itself failed on was never compiled; a night of
+# them must not pass as a night of programs.
+GENERATOR_FAILURES = ("generation-failed",)
+
+
+def timeout_options(kind: str, out: Path) -> str:
+    """The run-time limits the campaign used, so that a reproduction gets
+    the same budget (the nightly raises them for own -O0)."""
+    try:
+        if kind == "csmith":
+            opts = json.loads((out / "options.json").read_text())
+            text = f" --timeout {opts['timeout']:g}"
+            if opts.get("candidate_timeout") is not None:
+                text += f" --candidate-timeout {opts['candidate_timeout']:g}"
+            return text
+        return f" --timeout {json.loads((out / 'SUMMARY.json').read_text())['timeout']}"
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def copy_failure(kind: str, backend: str, rec: dict, dest: Path, limits: str = "") -> None:
     target = dest / f"{kind}-{backend}" / str(rec["seed"])
     target.mkdir(parents=True, exist_ok=True)
     src = rec["dir"]
@@ -74,7 +94,8 @@ def copy_failure(kind: str, backend: str, rec: dict, dest: Path) -> None:
         f"# {kind} seed {rec['seed']}: {rec['status']} (--backend {backend})\n\n"
         "From the repository root at the commit the nightly run tested, after\n"
         f"`make` and `scripts/fetch_{kind}.sh`:\n\n"
-        f"    python3 {script} --backend {backend} --seed-start {rec['seed']} --count 1 --out /tmp/repro-{rec['seed']}\n\n"
+        f"    python3 {script} --backend {backend}{limits} --seed-start {rec['seed']} --count 1"
+        f" --out /tmp/repro-{rec['seed']}\n\n"
         "The generator is pinned, so the seed gives the same program. Then reduce\n"
         "it (docs/FUZZING.md) and add the reduced program as a regression test.\n"
     )
@@ -85,6 +106,7 @@ def verdict(kind: str, out: Path, expect: int, dest: Path | None) -> int:
     seeds = sorted({r["seed"] for r in records if isinstance(r["seed"], int)})
     failures = [r for r in records if str(r["status"]).startswith("candidate-")]
     agreement = sum(r["status"] == "agreement" for r in records)
+    generator = [r for r in records if r["status"] in GENERATOR_FAILURES]
     other = len(records) - agreement - len(failures)
     first, last = (seeds[0], seeds[-1]) if seeds else (0, 0)
     line = (f"- {kind} --backend {backend}: seeds {first}-{last} ({len(seeds)} with a result): "
@@ -92,8 +114,12 @@ def verdict(kind: str, out: Path, expect: int, dest: Path | None) -> int:
     problems = []
     if failures:
         problems.append("failing seeds: " + ", ".join(f"{r['seed']} ({r['status']})" for r in failures))
+    if generator:
+        problems.append(f"the generator failed on {len(generator)} seeds (first: {generator[0]['seed']})")
     if len(seeds) < expect:
         problems.append(f"only {len(seeds)} of {expect} seeds have a result")
+    if expect and not agreement + len(failures):
+        problems.append("no program was compared")
     text = line + "".join(f"\n  - **{p}**" for p in problems)
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -101,8 +127,9 @@ def verdict(kind: str, out: Path, expect: int, dest: Path | None) -> int:
             f.write(text + "\n")
     if dest is not None:
         dest.mkdir(parents=True, exist_ok=True)
+        limits = timeout_options(kind, out)
         for rec in failures:
-            copy_failure(kind, backend, rec, dest)
+            copy_failure(kind, backend, rec, dest, limits)
     return 1 if problems else 0
 
 
