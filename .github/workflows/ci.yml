@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -134,7 +134,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
 
@@ -175,7 +175,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -220,7 +220,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -259,7 +259,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -318,7 +318,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -363,7 +363,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -409,7 +409,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -455,7 +455,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -494,7 +494,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -535,7 +535,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
@@ -577,7 +577,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85.1
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85.1"
           components: rustfmt, clippy
