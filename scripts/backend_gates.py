@@ -482,7 +482,12 @@ def main(argv: list[str] | None = None) -> int:
                     status, detail = "FAIL", f"setup failed: {exc}"
                     log.write(detail + "\n")
         if status == "OK" and gate.check:
-            problem = gate.check(ctx)
+            try:
+                problem = gate.check(ctx)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # A truncated or malformed record (a run killed mid-write)
+                # fails this gate; the other gates still run.
+                problem = f"could not read the results: {exc!r}"
             if problem:
                 status, detail = "FAIL", problem
         seconds = time.monotonic() - start

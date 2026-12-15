@@ -21,4 +21,4 @@ tests/external/quickjs/
 
 tests/external/sqlite
 tests/external/zlib/
-tests/external/yarpgen/
+tests/external/yarpgen

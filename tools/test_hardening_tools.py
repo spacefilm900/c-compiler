@@ -87,6 +87,8 @@ class YarpgenResume(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             results = Path(tmp) / "results.jsonl"
             results.write_text(json.dumps({"seed": 1, "status": "agreement"}) + "\n")
+            (Path(tmp) / "SETTINGS.json").write_text(json.dumps(
+                {"timeout": 60, "yarpgen_options": list(yarpgen_campaign.DEFAULT_YARPGEN_OPTIONS)}))
             sys.argv = ["yarpgen_campaign.py", "--yarpgen", "/nonexistent",
                         "--seed-start", "1", "--count", "1", "--out", tmp]
             with contextlib.redirect_stdout(io.StringIO()):
@@ -104,6 +106,16 @@ class YarpgenBackends(unittest.TestCase):
                         "--timeout", "60", "--count", "1", "--out", tmp]
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 yarpgen_campaign.main()
+
+    def test_results_without_settings_are_not_resumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "BACKEND").write_text("own\n")
+            (Path(tmp) / "results.jsonl").write_text('{"seed": 1, "status": "agreement"}\n')
+            sys.argv = ["yarpgen_campaign.py", "--backend", "own", "--yarpgen", "/nonexistent",
+                        "--count", "1", "--out", tmp]
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                yarpgen_campaign.main()
+            self.assertFalse((Path(tmp) / "SETTINGS.json").exists())
 
     def test_unmarked_results_are_llvm_results(self):
         with tempfile.TemporaryDirectory() as tmp:

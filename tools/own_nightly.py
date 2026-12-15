@@ -76,7 +76,10 @@ def campaign_options(kind: str, out: Path) -> str:
             if opts.get("candidate_timeout") is not None:
                 text += f" --candidate-timeout {opts['candidate_timeout']:g}"
             return text
-        summary = json.loads((out / "SUMMARY.json").read_text())
+        # SETTINGS.json is written before the first seed runs; SUMMARY.json
+        # only when the campaign ends.
+        source = out / "SETTINGS.json" if (out / "SETTINGS.json").is_file() else out / "SUMMARY.json"
+        summary = json.loads(source.read_text())
         text = f" --timeout {summary['timeout']}"
         if "yarpgen_options" in summary:
             text += " --no-default-yarpgen-options" + "".join(

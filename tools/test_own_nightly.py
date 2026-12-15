@@ -122,6 +122,8 @@ class CsmithVerdict(unittest.TestCase):
             (out / "options.json").write_text(json.dumps({"timeout": 8.0, "candidate_timeout": 60.0}))
             self.assertEqual(own_nightly.campaign_options("csmith", out), " --timeout 8 --candidate-timeout 60")
             self.assertEqual(own_nightly.campaign_options("yarpgen", out), "")
+            (out / "SETTINGS.json").write_text(json.dumps({"timeout": 300, "yarpgen_options": []}))
+            self.assertEqual(own_nightly.campaign_options("yarpgen", out), " --timeout 300 --no-default-yarpgen-options")
 
 
 if __name__ == "__main__":

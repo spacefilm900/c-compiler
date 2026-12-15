@@ -122,6 +122,9 @@ def run_seed(seed, args):
         ref_out = ref["O0"]
         for cmd in candidate_compiles(args):
             code, _, err = call(cmd, work, COMPILE_TIMEOUT)
+            if code == "timeout":
+                rec.update(status="candidate-timeout", file=cmd[-3], stage="compile")
+                return rec
             if code != 0:
                 status = "candidate-crash-or-ice" if code != 1 else "candidate-rejects"
                 rec.update(status=status, file=cmd[-3], code=code, detail=tail(err))
@@ -129,6 +132,9 @@ def run_seed(seed, args):
         for opt, link_cmd in candidate_links(args):
             exe = link_cmd[-1]
             code, _, err = call(link_cmd, work, COMPILE_TIMEOUT)
+            if code == "timeout":
+                rec.update(status="candidate-timeout", opt=opt, stage="link")
+                return rec
             if code != 0:
                 status = "candidate-bad-ir" if args.backend == "llvm" else "candidate-link-failed"
                 rec.update(status=status, opt=opt, detail=tail(err))
@@ -284,6 +290,8 @@ def main():
         previous_settings = json.loads(settings_file.read_text())
         if previous_settings != settings:
             parser.error(f"{out} was run with {previous_settings}; use the same settings or another --out")
+    elif results.is_file() and results.read_text().strip():
+        parser.error(f"{out} holds results whose settings were not recorded; use another --out")
     settings_file.write_text(json.dumps(settings) + "\n")
     done = set()
     if results.is_file():

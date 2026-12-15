@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("backend_gates", ROOT / "scripts" / "backend_gates.py")
@@ -75,6 +78,23 @@ class Commands(unittest.TestCase):
             ctx = context(["--identity-baseline-hcc", "/opt/old-hcc"], Path(tmp))
             (cmd,) = gates.identity_commands(ctx)
             self.assertEqual(cmd[-4:-2], ["/opt/old-hcc", "/opt/hcc"])
+
+
+class Runner(unittest.TestCase):
+    def test_a_check_that_cannot_read_its_results_fails_only_its_gate(self) -> None:
+        broken = gates.Gate("broken", "a check that meets a truncated record", lambda ctx: [], r"^x",
+                            check=lambda ctx: json.loads("{"))
+        fine = gates.Gate("fine", "a gate with nothing to do", lambda ctx: [], r"^x")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(gates, "GATES", (broken, fine)), \
+                mock.patch.object(gates, "GATE_NAMES", ["broken", "fine"]), \
+                mock.patch.object(gates.shutil, "which", lambda tool: "/usr/bin/" + tool), \
+                redirect_stdout(io.StringIO()):
+            code = gates.main(["--compiler", fake_compiler(Path(tmp)), "--log-dir", str(Path(tmp) / "logs")])
+            summary = json.loads((Path(tmp) / "logs" / "summary.json").read_text())
+        self.assertEqual(code, 1)
+        self.assertEqual([g["status"] for g in summary["gates"]], ["FAIL", "OK"])
+        self.assertIn("could not read the results", summary["gates"][0]["detail"])
 
 
 class CampaignDirectory(unittest.TestCase):
