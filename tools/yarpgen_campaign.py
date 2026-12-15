@@ -12,14 +12,29 @@ results. For each seed:
    the generator emits `__attribute__((aligned))`), Clang links that IR at
    -O0 and at -O2, and each run must print the reference output.
 
-Results go to OUT/results.jsonl, one line per seed; failing seeds keep
-their sources in OUT/fail/<seed>/. Re-running skips seeds already in
-results.jsonl.
+With `--backend own` or `--backend own-O1`, step 2 builds each file with
+this compiler's own x86-64 back end instead (`--backend=own -c`, at -O0 or
+-O1, PLAN.md step 18), Clang links the two objects, and the single run
+must print the reference output.
+
+Results go to OUT/results.jsonl, one line per seed, and the totals to
+OUT/SUMMARY.json. A failing seed keeps its sources, both outputs and a
+repro.sh with the exact commands in OUT/fail/<seed>/. Re-running skips
+seeds already in results.jsonl. One OUT directory holds one back end's
+results (recorded in OUT/BACKEND).
+
+Exit status: 0 when no seed in the range has a candidate-* status, 1
+otherwise.
 
 Usage (from the repository root, after `make`):
 
-  python3 tools/yarpgen_campaign.py --yarpgen PATH/yarpgen \\
-      --seed-start 1 --count 200 --jobs 4 --out /tmp/yarpgen-campaign
+  scripts/fetch_yarpgen.sh
+  python3 tools/yarpgen_campaign.py --seed-start 1 --count 200 --jobs 4 \\
+      --out /tmp/yarpgen-campaign
+  python3 tools/yarpgen_campaign.py --backend own-O1 --count 200 --jobs 4 \\
+      --out /tmp/yarpgen-own-O1
+
+--yarpgen defaults to the binary scripts/fetch_yarpgen.sh builds.
 """
 
 from __future__ import annotations
@@ -37,6 +52,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPILE_TIMEOUT = 300
+DEFAULT_YARPGEN = ROOT / "tests" / "external" / "yarpgen" / "bin" / "yarpgen"
+BACKENDS = ("llvm", "own", "own-O1")
+SOURCES = ("driver.c", "func.c")
+# YARPGen's default array shapes give about one program in five a data
+# segment of several to hundreds of gigabytes, which no run can map
+# (seeds 1-24 of the pinned generator: 7 programs from 0.5 GB to 443 GB).
+# Up to four dimensions keeps every program well under 1 GB (60 seeds
+# checked), so nearly every seed is a comparison.
+DEFAULT_YARPGEN_OPTIONS = ("--max-array-dims=4",)
 
 
 def set_run_limits():
@@ -69,12 +93,13 @@ def run_seed(seed, args):
     rec = {"seed": seed}
     try:
         code, _, err = call(
-            [args.yarpgen, "--std=c", f"--seed={seed}", "-o", str(work)], work, 120
+            [args.yarpgen, "--std=c", *args.yarpgen_options, f"--seed={seed}", "-o", str(work)],
+            work, 120,
         )
         if code != 0:
             rec.update(status="generation-failed", detail=tail(err))
             return rec
-        sources = ["driver.c", "func.c"]
+        sources = list(SOURCES)
         ref = {}
         for opt in ("O0", "O2"):
             exe = work / f"clang-{opt}"
@@ -93,37 +118,34 @@ def run_seed(seed, args):
         if ref["O0"] != ref["O2"]:
             rec.update(status="reference-disagreement")
             return rec
-        for src in sources:
-            code, _, err = call(
-                [args.compiler, "-std=gnu11", src, "-o", src + ".ll"],
-                work, COMPILE_TIMEOUT,
-            )
+        (work / "reference.out").write_text(ref["O0"])
+        ref_out = ref["O0"]
+        for cmd in candidate_compiles(args):
+            code, _, err = call(cmd, work, COMPILE_TIMEOUT)
             if code != 0:
                 status = "candidate-crash-or-ice" if code != 1 else "candidate-rejects"
-                rec.update(status=status, file=src, code=code, detail=tail(err))
+                rec.update(status=status, file=cmd[-3], code=code, detail=tail(err))
                 return rec
-        for opt in ("O0", "O2"):
-            exe = work / f"hcc-{opt}"
-            code, _, err = call(
-                [args.clang, f"-{opt}", "-w", "-mcmodel=medium", "driver.c.ll", "func.c.ll",
-                 "-o", str(exe)],
-                work, COMPILE_TIMEOUT,
-            )
+        for opt, link_cmd in candidate_links(args):
+            exe = link_cmd[-1]
+            code, _, err = call(link_cmd, work, COMPILE_TIMEOUT)
             if code != 0:
-                rec.update(status="candidate-bad-ir", opt=opt, detail=tail(err))
+                status = "candidate-bad-ir" if args.backend == "llvm" else "candidate-link-failed"
+                rec.update(status=status, opt=opt, detail=tail(err))
                 return rec
-            code, out, err = call([str(exe)], work, args.timeout)
+            code, out, err = call([exe], work, args.timeout)
             if code == -9:
                 # Killed from outside (memory pressure on a loaded machine):
                 # run it once more before calling it a failure.
-                code, out, err = call([str(exe)], work, args.timeout)
+                code, out, err = call([exe], work, args.timeout)
             if code == "timeout":
                 rec.update(status="candidate-timeout", opt=opt)
                 return rec
-            if code != 0 or out != ref["O0"]:
+            if code != 0 or out != ref_out:
+                (work / "candidate.out").write_text(out)
                 rec.update(
                     status="candidate-wrong-output", opt=opt, code=code,
-                    expected=tail(ref["O0"], 200), got=tail(out, 200),
+                    expected=tail(ref_out, 200), got=tail(out, 200),
                 )
                 return rec
         rec.update(status="agreement")
@@ -133,11 +155,74 @@ def run_seed(seed, args):
                                      "reference-run-failed"):
             dest = Path(args.out) / "fail" / str(seed)
             dest.mkdir(parents=True, exist_ok=True)
-            for name in ("driver.c", "func.c", "init.h"):
+            for name in ("driver.c", "func.c", "init.h", "reference.out", "candidate.out"):
                 if (work / name).is_file():
                     shutil.copy(work / name, dest / name)
+            write_repro(dest, seed, args)
         shutil.rmtree(work, ignore_errors=True)
 
+
+def candidate_compiles(args):
+    """This compiler's commands for the two sources (run in the seed's
+    directory). The source file is always the third item from the end."""
+    cmds = []
+    for src in SOURCES:
+        if args.backend == "llvm":
+            cmds.append([args.compiler, "-std=gnu11", src, "-o", src + ".ll"])
+        else:
+            level = ["-O1"] if args.backend == "own-O1" else []
+            cmds.append([args.compiler, "-std=gnu11", "--backend=own", *level, "-c",
+                         src, "-o", src + ".o"])
+    return cmds
+
+
+def candidate_links(args):
+    """(label, command) pairs that build the candidate executables; the
+    executable is always the last item. The LLVM path lets Clang compile
+    the IR at -O0 and at -O2; the own back end's objects are only linked."""
+    if args.backend == "llvm":
+        return [(opt, [args.clang, f"-{opt}", "-w", "-mcmodel=medium", "driver.c.ll",
+                       "func.c.ll", "-o", f"./hcc-{opt}"]) for opt in ("O0", "O2")]
+    return [(args.backend, [args.clang, "-w", "driver.c.o", "func.c.o", "-o", "./hcc-own"])]
+
+
+def write_repro(dest, seed, args):
+    """A shell script that repeats the failing comparison by hand. HCC and
+    CLANG in the environment override the tools the campaign used."""
+    lines = [
+        "#!/bin/sh",
+        f"# YARPGen seed {seed}, --backend {args.backend}; written by tools/yarpgen_campaign.py.",
+        "# The sources beside this script are what the generator wrote; to make",
+        f"# them again: yarpgen --std=c {' '.join(args.yarpgen_options)} --seed={seed} -o .",
+        "set -eu",
+        'cd "$(dirname "$0")"',
+        f'HCC="${{HCC:-{args.compiler}}}"',
+        f'CLANG="${{CLANG:-{args.clang}}}"',
+        '"$CLANG" -O0 -w -mcmodel=medium driver.c func.c -o ./clang-O0',
+        "./clang-O0 > reference.out",
+    ]
+    for cmd in candidate_compiles(args):
+        lines.append(" ".join(['"$HCC"', *cmd[1:]]))
+    for _, cmd in candidate_links(args):
+        lines.append(" ".join(['"$CLANG"', *cmd[1:]]))
+        lines.append(f"{cmd[-1]} > candidate.out || echo \"exit status $?\"")
+        lines.append("cmp reference.out candidate.out && echo SAME")
+    path = dest / "repro.sh"
+    path.write_text("\n".join(lines) + "\n")
+    path.chmod(0o755)
+
+
+def summarize(results, backend):
+    """Totals by status from results.jsonl, as SUMMARY.json holds them."""
+    totals = {}
+    for line in results.read_text().splitlines() if results.is_file() else []:
+        if line.strip():
+            status = json.loads(line)["status"]
+            totals[status] = totals.get(status, 0) + 1
+    failures = sum(v for k, v in totals.items() if k.startswith("candidate-"))
+    return {"backend": backend, "totals": dict(sorted(totals.items())),
+            "compared": totals.get("agreement", 0) + failures,
+            "agreement": totals.get("agreement", 0), "failures": failures}
 
 
 def resolve_tool(path):
@@ -148,7 +233,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--compiler", default=str(ROOT / "build" / "hcc"))
     parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
-    parser.add_argument("--yarpgen", required=True)
+    parser.add_argument("--yarpgen", default=str(DEFAULT_YARPGEN),
+                        help="generator binary (default: the one scripts/fetch_yarpgen.sh builds)")
+    parser.add_argument("--yarpgen-option", action="append", default=[],
+                        help="extra generator option (repeatable), after the defaults")
+    parser.add_argument("--no-default-yarpgen-options", action="store_true",
+                        help=f"do not pass {' '.join(DEFAULT_YARPGEN_OPTIONS)}")
+    parser.add_argument("--backend", choices=BACKENDS, default="llvm",
+                        help="this compiler's IR linked by Clang at -O0 and -O2 (llvm), or its own "
+                        "back end at -O0 (own) or -O1 (own-O1)")
     parser.add_argument("--seed-start", type=int, default=1)
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--jobs", type=int, default=2)
@@ -156,6 +249,8 @@ def main():
                         help="run timeout in seconds")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
+    args.yarpgen_options = ([] if args.no_default_yarpgen_options
+                            else list(DEFAULT_YARPGEN_OPTIONS)) + args.yarpgen_option
     # Each seed runs in its own temporary directory, so a relative tool
     # path must be made absolute first; a bare name is left to PATH.
     args.compiler = resolve_tool(args.compiler)
@@ -164,6 +259,11 @@ def main():
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    marker = out / "BACKEND"
+    if marker.is_file() and marker.read_text().strip() != args.backend:
+        parser.error(f"{out} holds results for --backend {marker.read_text().strip()}; "
+                     f"use another --out for --backend {args.backend}")
+    marker.write_text(args.backend + "\n")
     results = out / "results.jsonl"
     done = set()
     if results.is_file():
@@ -183,7 +283,19 @@ def main():
             totals[rec["status"]] = totals.get(rec["status"], 0) + 1
             print(f"SEED {rec['seed']} {rec['status']}", flush=True)
     print(json.dumps(totals, indent=2))
-    bad = {k: v for k, v in totals.items() if k.startswith("candidate-")}
+    # The verdict covers every seed in the range, including those an
+    # earlier run had already recorded.
+    wanted = set(range(args.seed_start, args.seed_start + args.count))
+    records = [json.loads(line) for line in results.read_text().splitlines() if line.strip()]
+    bad = [rec for rec in records
+           if rec["seed"] in wanted and rec["status"].startswith("candidate-")]
+    summary = summarize(results, args.backend)
+    summary["yarpgen_options"] = args.yarpgen_options
+    (out / "SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"YARPGEN {args.backend}: {summary['compared']} compared, "
+          f"{summary['agreement']} agreement, {summary['failures']} candidate failures")
+    for rec in bad:
+        print(f"FAILED seed {rec['seed']}: {rec['status']}", file=sys.stderr)
     return 1 if bad else 0
 
 

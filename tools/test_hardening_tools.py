@@ -1,5 +1,8 @@
 """Unit tests for the hardening generators (no compiler or Clang needed)."""
 
+import argparse
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -84,8 +87,49 @@ class YarpgenResume(unittest.TestCase):
             results.write_text(json.dumps({"seed": 1, "status": "agreement"}) + "\n")
             sys.argv = ["yarpgen_campaign.py", "--yarpgen", "/nonexistent",
                         "--seed-start", "1", "--count", "1", "--out", tmp]
-            self.assertEqual(yarpgen_campaign.main(), 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(yarpgen_campaign.main(), 0)
             self.assertEqual(len(results.read_text().splitlines()), 1)
+
+
+class YarpgenBackends(unittest.TestCase):
+    def args(self, backend):
+        return argparse.Namespace(compiler="/opt/hcc", clang="clang", backend=backend,
+                                  yarpgen_options=["--max-array-dims=4"])
+
+    def test_llvm_path_links_ir_at_two_levels(self):
+        args = self.args("llvm")
+        self.assertEqual(yarpgen_campaign.candidate_compiles(args)[0],
+                         ["/opt/hcc", "-std=gnu11", "driver.c", "-o", "driver.c.ll"])
+        self.assertEqual([label for label, _ in yarpgen_campaign.candidate_links(args)], ["O0", "O2"])
+
+    def test_own_back_end_writes_objects_at_its_level(self):
+        for backend, level in (("own", []), ("own-O1", ["-O1"])):
+            args = self.args(backend)
+            cmd = yarpgen_campaign.candidate_compiles(args)[1]
+            self.assertEqual(cmd, ["/opt/hcc", "-std=gnu11", "--backend=own", *level, "-c",
+                                   "func.c", "-o", "func.c.o"])
+            self.assertEqual(cmd[-3], "func.c")
+            (link,) = yarpgen_campaign.candidate_links(args)
+            self.assertEqual(link[0], backend)
+            self.assertEqual(link[1][-1], "./hcc-own")
+
+    def test_repro_script_repeats_the_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            yarpgen_campaign.write_repro(Path(tmp), 42, self.args("own-O1"))
+            text = (Path(tmp) / "repro.sh").read_text()
+        self.assertIn("--seed=42", text)
+        self.assertIn("--max-array-dims=4", text)
+        self.assertIn('"$HCC" -std=gnu11 --backend=own -O1 -c driver.c -o driver.c.o', text)
+        self.assertIn("cmp reference.out candidate.out", text)
+
+    def test_one_back_end_per_output_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "BACKEND").write_text("own\n")
+            sys.argv = ["yarpgen_campaign.py", "--backend", "own-O1", "--yarpgen", "/nonexistent",
+                        "--count", "1", "--out", tmp]
+            with self.assertRaises(SystemExit):
+                yarpgen_campaign.main()
 
 
 if __name__ == "__main__":

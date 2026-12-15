@@ -53,6 +53,10 @@ for pkg in "$@"; do
     g++)
       command -v g++ >/dev/null 2>&1 || need="$need g++"
       ;;
+    cmake)
+      # scripts/fetch_yarpgen.sh builds YARPGen with CMake.
+      command -v cmake >/dev/null 2>&1 || need="$need cmake"
+      ;;
     unzip)
       command -v unzip >/dev/null 2>&1 || need="$need unzip"
       ;;
