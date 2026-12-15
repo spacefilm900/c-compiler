@@ -663,6 +663,11 @@ fn op_pairs(func: &Function) -> Vec<(VReg, VReg)> {
             }
             match &inst.op {
                 Op::Bin { op, ty, a, b } if fits_register(ty) => {
+                    // M39: a product by an immediate is three-operand
+                    // (`imul r, r/m, imm` or `lea`) and needs no pair.
+                    if *op == BinOp::Mul && imm32(b) {
+                        continue;
+                    }
                     if let Val::Reg(v) = a {
                         add(def, *v);
                     }
@@ -688,6 +693,17 @@ fn op_pairs(func: &Function) -> Vec<(VReg, VReg)> {
         }
     }
     out
+}
+
+/// A constant that fits a sign-extended 32-bit immediate at any width.
+fn imm32(v: &Val) -> bool {
+    match v {
+        Val::Int(bits) => {
+            let x = *bits as u64 as i64;
+            *bits <= u128::from(u64::MAX) && i32::try_from(x).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// Every virtual register some instruction, phi or terminator reads.

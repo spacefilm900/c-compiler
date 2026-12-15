@@ -24,9 +24,8 @@
 //! locals changed between the two, and keeping memory there keeps the
 //! spill-everything behaviour programs may rely on.
 
-use std::collections::HashMap;
-
 use super::super::bir::*;
+use super::super::fasthash::{FastMap, FastSet};
 use super::super::verify::{dominators, op_uses, predecessors, term_uses};
 use super::constfold::{rewrite_op, rewrite_term};
 
@@ -98,7 +97,7 @@ pub fn run(func: &mut Function) -> bool {
     // Per variable: blocks that store, and blocks where it is live on
     // entry (a load comes before any store in the block, or the block
     // does not store and a successor has it live on entry).
-    let mut index: HashMap<VReg, usize> = HashMap::new();
+    let mut index: FastMap<VReg, usize> = FastMap::default();
     for (i, (reg, _)) in vars.iter().enumerate() {
         index.insert(*reg, i);
     }
@@ -222,9 +221,9 @@ pub fn run(func: &mut Function) -> bool {
             children[d.0 as usize].push(b);
         }
     }
-    let mut subst: HashMap<VReg, Val> = HashMap::new();
+    let mut subst: FastMap<VReg, Val> = FastMap::default();
     // The incoming value of each new phi for each predecessor.
-    let mut incoming: HashMap<VReg, Vec<(Val, BlockId)>> = HashMap::new();
+    let mut incoming: FastMap<VReg, Vec<(Val, BlockId)>> = FastMap::default();
     // Walk the dominator tree. After renaming a block, one snapshot of
     // its state is kept for the remaining children, and restored before
     // each of them, so peak memory follows the tree depth rather than a
@@ -351,7 +350,7 @@ pub fn run(func: &mut Function) -> bool {
 
 /// The promotable `alloca`s of `func`, in order, with their types.
 fn candidates(func: &Function) -> Vec<(VReg, Var)> {
-    let mut size: HashMap<VReg, u64> = HashMap::new();
+    let mut size: FastMap<VReg, u64> = FastMap::default();
     for inst in &func.blocks[0].insts {
         if let (
             Op::Alloca {
@@ -369,9 +368,9 @@ fn candidates(func: &Function) -> Vec<(VReg, Var)> {
         return Vec::new();
     }
     // `None` once a use disqualifies the alloca.
-    let mut ty: HashMap<VReg, Option<Ty>> = size.keys().map(|r| (*r, None)).collect();
-    let mut bad: std::collections::HashSet<VReg> = std::collections::HashSet::new();
-    let mut access = |reg: VReg, t: &Ty, bad: &mut std::collections::HashSet<VReg>| {
+    let mut ty: FastMap<VReg, Option<Ty>> = size.keys().map(|r| (*r, None)).collect();
+    let mut bad: FastSet<VReg> = FastSet::default();
+    let mut access = |reg: VReg, t: &Ty, bad: &mut FastSet<VReg>| {
         let fits = scalar_bytes(t).is_some_and(|b| b <= size[&reg]);
         match ty.get_mut(&reg) {
             Some(slot @ None) if fits => *slot = Some(t.clone()),
@@ -442,10 +441,10 @@ fn candidates(func: &Function) -> Vec<(VReg, Var)> {
 /// with at least [`DISPATCH_MIN_DESTS`] destinations.
 struct Dispatch {
     /// For each dispatch block, its destinations (block indices).
-    dests: HashMap<usize, Vec<usize>>,
+    dests: FastMap<usize, Vec<usize>>,
     /// Memo of the region (nearest dominating destination) of each block,
     /// per dispatch block.
-    region: HashMap<usize, Vec<Option<Option<usize>>>>,
+    region: FastMap<usize, Vec<Option<Option<usize>>>>,
 }
 
 /// Fewest destinations for which [`Dispatch`] applies its use test.
@@ -453,7 +452,7 @@ const DISPATCH_MIN_DESTS: usize = 8;
 
 impl Dispatch {
     fn new(func: &Function) -> Dispatch {
-        let mut dests = HashMap::new();
+        let mut dests = FastMap::default();
         for (b, block) in func.blocks.iter().enumerate() {
             if let Term::IndirectBr { dests: d, .. } = &block.term {
                 let mut u: Vec<usize> = d.iter().map(|t| t.0 as usize).collect();
@@ -466,7 +465,7 @@ impl Dispatch {
         }
         Dispatch {
             dests,
-            region: HashMap::new(),
+            region: FastMap::default(),
         }
     }
 

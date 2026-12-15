@@ -348,6 +348,11 @@ impl Gen<'_> {
                     self.emit_bin_op(name, bytes, lb, d);
                 }
             }
+        } else if let (BinOp::Mul, Loc::I(x), Some(src @ (Loc::R(_) | Loc::M(_)))) = (op, lb, la) {
+            // M39: a product by a constant is written straight into the
+            // result register, so the source register (still live when it
+            // is not the result) needs no copy first.
+            self.mul_imm(bytes, src, x, d);
         } else {
             if !self.loadable(a) {
                 return Ok(false);
@@ -410,6 +415,33 @@ impl Gen<'_> {
         self.ins(&format!("{name}{} %cl, {}", suffix(bytes), d.name(bytes)));
         self.finish(dest, bytes);
         Ok(true)
+    }
+
+    /// `d = src * x` at `bytes` bytes, without writing `src` (M39).
+    /// A factor of 3, 5 or 9 of a register is one `lea` with the source
+    /// as both base and index (Intel SDM vol. 2, "LEA": the address is
+    /// computed modulo the operand size, so the low 32 bits of a 64-bit
+    /// address are the 32-bit product). Any other factor takes the
+    /// three-operand `imul r, r/m, imm` (Intel SDM vol. 2, "IMUL"); there
+    /// is no 8-bit form, and the low byte of a 16-bit product is the same.
+    fn mul_imm(&mut self, bytes: u32, src: Loc, x: i64, d: Reg) {
+        if let (Loc::R(ra), 4 | 8, 3 | 5 | 9) = (src, bytes, x) {
+            let ra = ra.name(8);
+            self.ins(&format!(
+                "lea{} ({ra},{ra},{}), {}",
+                suffix(bytes),
+                x - 1,
+                d.name(bytes)
+            ));
+            return;
+        }
+        let w = bytes.max(2);
+        self.ins(&format!(
+            "imul{} ${x}, {}, {}",
+            suffix(w),
+            src.text(w),
+            d.name(w)
+        ));
     }
 
     /// `d op= src` at `bytes` bytes.

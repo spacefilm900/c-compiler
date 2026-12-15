@@ -98,8 +98,9 @@ Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
                   fold constants and remove dead code
   --own-passes=LIST
                   run exactly these optimisations whatever the -O level:
-                  mem2reg, constfold, simplify, branch, dce, gvn, licm,
-                  inline, regalloc, align, layout, all or none,
+                  sra, mem2reg, constfold, simplify, branch, dce, gvn,
+                  loadelim, licm, inline, regalloc, align, layout, all
+                  or none,
                   comma-separated (layout orders blocks only with
                   regalloc: use regalloc,layout)
   --roundtrip-ir  pass the IR through the own back end's reader and

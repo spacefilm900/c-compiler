@@ -923,5 +923,108 @@ fn m38_phi_moves() {
             .count()
     };
     assert_eq!(moves("pick"), 4, "{listing}");
-    assert_eq!(moves("rows"), 3, "{listing}");
+    // M39: 2, not 3. The product y1 * 320 is now written straight into
+    // its register (three-operand imul), so the copy of y1 before it went;
+    // the copies this test is about are unchanged.
+    assert_eq!(moves("rows"), 2, "{listing}");
+}
+
+/// M39: three-operand products, scalar replacement and load reuse, run as
+/// the oracle does at -O0 and -O1.
+#[test]
+fn m39_loads() {
+    check_units_with(&["m39_loads.c"], "gnu11", &[]);
+}
+
+/// M39: what own -O1 leaves in the functions of tests/backend/m39_loads.c.
+/// M38 read hash's character three times per iteration path (the loop
+/// test, the body and the rotated test; now twice), kept shade's struct
+/// in a stack slot (seven 1- and 4-byte stack moves; now none) and loaded
+/// the config field once per test (twice; now once), copied a before
+/// multiplying it in through, and kept copy_then_change's two structs in
+/// memory (seven stack references; now none). The loads that must stay
+/// do: the global after a store through a pointer, the static after a
+/// call, and both volatile reads. press reloads its 4-byte spills with 4-byte
+/// loads (the first M39 build used 8-byte loads, which a narrower store
+/// cannot forward to).
+#[test]
+fn m39_load_counts() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m39_loads.c");
+    let dir = Scratch::new("m39_load_counts");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O1", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o1.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o1.s")).unwrap();
+    let body = |name: &str| -> Vec<String> {
+        let start = format!("{name}:");
+        let end = format!(".size\t{name},");
+        listing
+            .lines()
+            .skip_while(|l| *l != start)
+            .take_while(|l| !l.trim_start().starts_with(&end[..]))
+            .map(|l| l.trim().to_string())
+            .collect()
+    };
+    let count = |name: &str, f: &dyn Fn(&str) -> bool| body(name).iter().filter(|l| f(l)).count();
+    assert_eq!(
+        count("hash", &|l| l.starts_with("movsbl (")),
+        2,
+        "{listing}"
+    );
+    let small_stack = |l: &str| {
+        ["movl ", "movzbl ", "movb ", "movzwl "]
+            .iter()
+            .any(|m| l.starts_with(m))
+            && l.contains("(%rsp)")
+    };
+    assert_eq!(count("shade", &small_stack), 0, "{listing}");
+    assert_eq!(count("shade", &|l| l.contains("cfg(%rip)")), 1, "{listing}");
+    let through = body("through");
+    let imul = through
+        .iter()
+        .position(|l| l.starts_with("imull $10,"))
+        .unwrap_or_else(|| panic!("{listing}"));
+    assert!(!through[imul - 1].starts_with("movq "), "{listing}");
+    assert_eq!(count("through", &|l| l.contains("shared")), 2, "{listing}");
+    assert_eq!(
+        count("across_call", &|l| l.contains("counter")),
+        2,
+        "{listing}"
+    );
+    assert_eq!(count("vol", &|l| l.contains("(%rdi)")), 2, "{listing}");
+    assert_eq!(
+        count("copy_then_change", &|l| l.contains("(%rsp)")),
+        0,
+        "{listing}"
+    );
+    // press spills 32-bit values with 4-byte stores: no slot so written
+    // is read back with an 8-byte load (which could not be forwarded from
+    // the store).
+    let press = body("press");
+    let narrow: Vec<String> = press
+        .iter()
+        .filter(|l| l.starts_with("movl %") && l.ends_with("(%rsp)"))
+        .map(|l| l.rsplit(", ").next().unwrap_or("").to_string())
+        .collect();
+    assert!(!narrow.is_empty(), "press spills nothing: {listing}");
+    for slot in &narrow {
+        assert!(
+            !press
+                .iter()
+                .any(|l| l.starts_with(&format!("movq {slot}, %"))),
+            "{slot} stored as 4 bytes and loaded as 8: {listing}"
+        );
+    }
 }

@@ -1165,7 +1165,8 @@ fn register_aware_selection_at_o1() {
     let sub = "define i32 @s(i32 %a, i32 %b) {\nentry:\n  %m = mul i32 %a, 3\n  %r = sub i32 %b, %m\n  ret i32 %r\n}\n";
     let text = o1(sub);
     let body = body_of(&text);
-    assert!(body.contains("imull $3, %e"), "{text}");
+    // M39: a product by 3 is one lea from the source register.
+    assert!(body.contains("leal (%rdi,%rdi,2), %"), "{text}");
     assert!(!body.contains("%ecx"), "{text}");
     assert!(o0(sub).contains("imull %ecx, %eax"), "-O0 changed");
 
@@ -2351,5 +2352,63 @@ join:
         let s = join("ne", "hot", "join", (1, 1));
         let ret = s.find("\tret").unwrap();
         assert!(!s[ret..].contains("_x1:"), "{s}");
+    }
+}
+
+/// M39: a product by a constant is written straight into the result
+/// register: three-operand imul, or one lea for 3, 5 and 9, so a source
+/// that stays live needs no copy first.
+mod m39_mul {
+    use super::HEAD;
+    use crate::backend::{compile, compile_with, opt::Passes};
+
+    fn o1(body: &str) -> String {
+        compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_live_source_is_not_copied_before_its_product() {
+        let body = "define i32 @f(i32 %a, i32 %b) {
+entry:
+  %m = mul i32 %a, 100
+  %s = add i32 %m, %a
+  %t = add i32 %s, %b
+  ret i32 %t
+}
+";
+        let s = o1(body);
+        assert!(s.contains(".LBB0_0:\n\timull $100, %edi, %r"), "{s}");
+        let o0 = compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(o0.contains("imull %ecx, %eax"), "-O0 changed: {o0}");
+    }
+
+    #[test]
+    fn products_by_3_5_and_9_are_one_lea() {
+        let s = o1("define i64 @f(i64 %a, i64 %b) {
+entry:
+  %x = mul i64 %a, 3
+  %y = mul i64 %b, 5
+  %z = mul i64 %a, 9
+  %s = add i64 %x, %y
+  %t = add i64 %s, %z
+  ret i64 %t
+}
+");
+        assert!(s.contains("leaq (%rdi,%rdi,2), %r"), "{s}");
+        assert!(s.contains("leaq (%rsi,%rsi,4), %r"), "{s}");
+        assert!(s.contains("leaq (%rdi,%rdi,8), %r"), "{s}");
+        assert!(!s.contains("imul"), "{s}");
+    }
+
+    #[test]
+    fn a_16_bit_product_uses_the_16_bit_form() {
+        let s = o1("define i16 @f(i16 %a, i16 %b) {
+entry:
+  %m = mul i16 %a, 7
+  %s = add i16 %m, %a
+  ret i16 %s
+}
+");
+        assert!(s.contains("imulw $7, %di, %"), "{s}");
     }
 }
