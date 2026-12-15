@@ -16,7 +16,7 @@
 use super::super::blockorder::{Estimate, Knobs};
 use std::collections::HashSet;
 
-use super::super::fasthash::FastMap;
+use super::super::fasthash::{FastMap, FastSet};
 
 use super::super::bir::*;
 use super::super::isel::{Reg, ARG_REGS};
@@ -97,13 +97,12 @@ pub fn coalesce(
     if n == 0 {
         return;
     }
-    let mut copies = copy_pairs(func);
+    let copies = copy_pairs(func);
     let ops = op_pairs(func);
-    // M37: the pairs whose copies run most often first (a stable sort, so
-    // ties keep their order), so a phi shares its register with the value
-    // of its most frequent incoming edge when not every pair can be joined.
-    // (One pair has no order to choose; the estimate is the layout's, built
-    // once for both, or built here when the caller has none.)
+    // M37: the estimated frequency of each copy pair's copies, from the
+    // layout's branch estimate (built once for both, or built here when
+    // the caller has none). One pair has no order or register to choose.
+    let mut w: std::collections::HashMap<(VReg, VReg), f64> = std::collections::HashMap::new();
     if copies.len() > 1 {
         let own;
         let est = match est {
@@ -113,119 +112,34 @@ pub fn coalesce(
                 &own
             }
         };
-        let w = pair_weights(func, est, &copies);
-        let key = |p: &(VReg, VReg)| w.get(p).copied().unwrap_or(0.0);
-        copies.sort_by(|x, y| key(y).total_cmp(&key(x)));
+        w = pair_weights(func, est, &copies);
     }
-    let mut pairs: Vec<((VReg, VReg), bool)> = copies.into_iter().map(|p| (p, false)).collect();
-    pairs.extend(ops.into_iter().map(|p| (p, true)));
+    let weight = |x: VReg, y: VReg| {
+        let key = if x < y { (x, y) } else { (y, x) };
+        w.get(&key).copied().unwrap_or(0.0)
+    };
+    let units = copy_units(func, n, &weight);
     let exclude = copy_positions(func);
-    let mut members = Members::new(&a.home, live);
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-    // The members of each group, by the group's root (M37: a group moves
-    // as a whole, and finding its members must not scan every value).
-    let mut groups: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
-    fn union(parent: &mut [usize], groups: &mut [Vec<usize>], x: usize, y: usize) {
-        let px = find(parent, x);
-        let py = find(parent, y);
-        if px != py {
-            parent[py] = px;
-            let moved = std::mem::take(&mut groups[py]);
-            groups[px].extend(moved);
+    let members = Members::new(&a.home, live);
+    let mut j = Join {
+        home: &mut a.home,
+        allow,
+        live,
+        exclude: &exclude,
+        members,
+        parent: (0..n).collect(),
+        groups: (0..n).map(|v| vec![v]).collect(),
+        copied: vec![false; n],
+        extra_left: EXTRA_MAX,
+    };
+    for unit in &units {
+        match unit {
+            Unit::Pair((x, y)) => j.join_pair(x.0 as usize, y.0 as usize, false),
+            Unit::Phi(p, ins) => j.place_phi(*p, ins),
         }
     }
-    // M27: values a copy pair (phi or identity cast) has joined, and
-    // values an operation pair has joined to one of those. An operation
-    // pair, tried later, recolours only a value outside such a group, so
-    // it cannot undo a phi's coalescing.
-    let mut copied = vec![false; n];
-    for &((x, y), strict) in &pairs {
-        let (x, y) = (x.0 as usize, y.0 as usize);
-        if x >= n || y >= n {
-            continue;
-        }
-        let (hx, hy) = (a.home[x], a.home[y]);
-        let Some(rx) = hx else { continue };
-        let Some(ry) = hy else { continue };
-        if rx == ry {
-            union(&mut parent, &mut groups, x, y);
-            if !strict {
-                copied[x] = true;
-                copied[y] = true;
-            }
-            continue;
-        }
-        let try_recolor = |a: &mut Alloc, members: &mut Members, to: usize, r: Reg| {
-            if to >= allow.len() || !allow[to].contains(&r) {
-                return false;
-            }
-            // A value that a copy pair has already joined to its group
-            // does not move alone (M37: pairs come hottest first, so that
-            // would undo a more frequent pair); its group may move as a
-            // whole (below). Operation pairs (M27) never move it.
-            if copied[to] {
-                return false;
-            }
-            // An operation pair must not trade a callee-saved home (kept
-            // for a value live across a call) for a caller-saved one.
-            let pool = |reg: Reg| super::POOL.contains(&reg);
-            if strict && a.home[to].is_some_and(pool) && !pool(r) {
-                return false;
-            }
-            // Including `from` and its group: a copy pair may still be
-            // live at the same time, and must not share a register.
-            let clash = members.any_overlapping(r, &live[to], |w| {
-                w != to && interfere(to, w, live, &exclude)
-            });
-            if clash {
-                return false;
-            }
-            members.recolor(to, a.home[to], r, &live[to]);
-            a.home[to] = Some(r);
-            true
-        };
-        let mut joined = try_recolor(a, &mut members, y, rx) || try_recolor(a, &mut members, x, ry);
-        // M37: a value already in a group moves only with its whole group,
-        // into the partner's register, when no member clashes there.
-        if !joined && !strict {
-            for (from, r) in [(y, rx), (x, ry)] {
-                let root = find(&mut parent, from);
-                let mut group = groups[root].clone();
-                group.sort_unstable();
-                let ok = group.iter().all(|&m| {
-                    m < allow.len()
-                        && allow[m].contains(&r)
-                        && a.home[m].is_some()
-                        && !members.any_overlapping(r, &live[m], |w| {
-                            group.binary_search(&w).is_err() && interfere(m, w, live, &exclude)
-                        })
-                });
-                if ok {
-                    for &m in &group {
-                        members.recolor(m, a.home[m], r, &live[m]);
-                        a.home[m] = Some(r);
-                    }
-                    joined = true;
-                    break;
-                }
-            }
-        }
-        if joined {
-            union(&mut parent, &mut groups, x, y);
-            // An operation pair that joined a value of such a group
-            // keeps its partner in the group's register too.
-            if !strict || copied[x] || copied[y] {
-                copied[x] = true;
-                copied[y] = true;
-            }
-        }
+    for (x, y) in ops {
+        j.join_pair(x.0 as usize, y.0 as usize, true);
     }
     let live_regs: Vec<Reg> = a.home.iter().flatten().copied().collect();
     a.used = super::POOL
@@ -233,6 +147,340 @@ pub fn coalesce(
         .copied()
         .filter(|r| live_regs.contains(r))
         .collect();
+}
+
+/// Registers outside a phi's own and incoming homes that [`coalesce`] may
+/// try for it, per function (a compile-time bound; M38).
+const EXTRA_MAX: usize = 4096;
+
+/// What [`coalesce`] joins, in order: a phi with all of its incoming
+/// values (M38), or one copy pair (an identity cast and its source).
+enum Unit {
+    /// The phi's value and its distinct incoming values, each with the
+    /// estimated frequency of its copies, hottest first.
+    Phi(usize, Vec<(usize, f64)>),
+    Pair((VReg, VReg)),
+}
+
+/// M38: one unit per phi, holding every incoming value and its weight,
+/// and one per identity cast, hottest first: a phi by the summed
+/// frequency of its copies (the copies at stake when choosing its
+/// register), a cast by its own. The sort is stable, so ties keep IR
+/// order.
+fn copy_units(func: &Function, n: usize, weight: &dyn Fn(VReg, VReg) -> f64) -> Vec<Unit> {
+    let mut keyed: Vec<(f64, Unit)> = Vec::new();
+    let mut seen = HashSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match (&inst.op, inst.def) {
+                (Op::Phi { incoming, .. }, Some(def)) if (def.0 as usize) < n => {
+                    let mut ins: Vec<(usize, f64)> = Vec::new();
+                    let mut have: HashSet<usize> = HashSet::new();
+                    for (val, _) in incoming {
+                        if let Val::Reg(v) = val {
+                            let vi = v.0 as usize;
+                            if *v != def && vi < n && have.insert(vi) {
+                                ins.push((vi, weight(def, *v)));
+                            }
+                        }
+                    }
+                    if ins.is_empty() {
+                        continue;
+                    }
+                    ins.sort_by(|x, y| y.1.total_cmp(&x.1));
+                    let key = ins.iter().map(|e| e.1).sum();
+                    keyed.push((key, Unit::Phi(def.0 as usize, ins)));
+                }
+                (
+                    Op::Cast {
+                        op,
+                        from,
+                        a: Val::Reg(v),
+                        to,
+                        ..
+                    },
+                    Some(def),
+                ) if is_identity_cast(op, from, to) && *v != def => {
+                    let key = if *v < def { (*v, def) } else { (def, *v) };
+                    if seen.insert(key) {
+                        keyed.push((weight(def, *v), Unit::Pair(key)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    keyed.sort_by(|x, y| y.0.total_cmp(&x.0));
+    keyed.into_iter().map(|(_, u)| u).collect()
+}
+
+/// The state of [`coalesce`]: homes, the values in each register, and the
+/// groups of values joined so far (a union-find forest, with each root's
+/// members, so a group moves as a whole without scanning every value).
+struct Join<'a> {
+    home: &'a mut Vec<Option<Reg>>,
+    allow: &'a [Vec<Reg>],
+    live: &'a [PosSet],
+    exclude: &'a FastMap<(u32, u32), Vec<u32>>,
+    members: Members,
+    parent: Vec<usize>,
+    groups: Vec<Vec<usize>>,
+    /// M27: values a copy (a phi or an identity cast) has joined, and
+    /// values an operation pair has joined to one of those. An operation
+    /// pair recolours only a value outside such a group, so it cannot
+    /// undo a copy's coalescing; a copy moves such a value only with its
+    /// whole group (M37).
+    copied: Vec<bool>,
+    /// Third-register candidates left in this function ([`EXTRA_MAX`]).
+    extra_left: usize,
+}
+
+impl Join<'_> {
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, x: usize, y: usize) {
+        let px = self.find(x);
+        let py = self.find(y);
+        if px != py {
+            self.parent[py] = px;
+            let moved = std::mem::take(&mut self.groups[py]);
+            self.groups[px].extend(moved);
+        }
+    }
+
+    /// Whether the whole group rooted at `root` may live in `r`: every
+    /// member has a home and may use `r`, and none is live there at the
+    /// same time as a value outside the group, or as a value of `with`
+    /// (a group about to move into `r` as well).
+    fn group_fits(&self, root: usize, r: Reg, with: &[usize]) -> bool {
+        let mut group = self.groups[root].clone();
+        group.sort_unstable();
+        group.iter().all(|&m| {
+            m < self.allow.len()
+                && self.allow[m].contains(&r)
+                && self.home[m].is_some()
+                && !self.members.any_overlapping(r, &self.live[m], |w| {
+                    group.binary_search(&w).is_err() && interfere(m, w, self.live, self.exclude)
+                })
+                && !with
+                    .iter()
+                    .any(|&o| interfere(m, o, self.live, self.exclude))
+        })
+    }
+
+    fn move_group(&mut self, root: usize, r: Reg) {
+        for i in 0..self.groups[root].len() {
+            let m = self.groups[root][i];
+            if self.home[m] != Some(r) {
+                self.members.recolor(m, self.home[m], r, &self.live[m]);
+                self.home[m] = Some(r);
+            }
+        }
+    }
+
+    /// Join one pair: one value moves alone into the other's register,
+    /// or (M37) one value's whole group does. `strict` marks an operation
+    /// pair (M14), which never moves a copy-joined value and never trades
+    /// a callee-saved home for a caller-saved one.
+    fn join_pair(&mut self, x: usize, y: usize, strict: bool) {
+        let n = self.home.len();
+        if x >= n || y >= n {
+            return;
+        }
+        let Some(rx) = self.home[x] else { return };
+        let Some(ry) = self.home[y] else { return };
+        if rx == ry {
+            self.union(x, y);
+            if !strict {
+                self.copied[x] = true;
+                self.copied[y] = true;
+            }
+            return;
+        }
+        let mut joined = self.recolor_alone(y, rx, strict) || self.recolor_alone(x, ry, strict);
+        // M37: a value already in a group moves only with its whole group,
+        // into the partner's register, when no member clashes there.
+        if !joined && !strict {
+            for (from, r) in [(y, rx), (x, ry)] {
+                let root = self.find(from);
+                if self.group_fits(root, r, &[]) {
+                    self.move_group(root, r);
+                    joined = true;
+                    break;
+                }
+            }
+        }
+        if joined {
+            self.union(x, y);
+            // An operation pair that joined a value of such a group
+            // keeps its partner in the group's register too.
+            if !strict || self.copied[x] || self.copied[y] {
+                self.copied[x] = true;
+                self.copied[y] = true;
+            }
+        }
+    }
+
+    fn recolor_alone(&mut self, to: usize, r: Reg, strict: bool) -> bool {
+        if to >= self.allow.len() || !self.allow[to].contains(&r) {
+            return false;
+        }
+        // A value that a copy has already joined to its group does not
+        // move alone (that would undo a more frequent copy).
+        if self.copied[to] {
+            return false;
+        }
+        // An operation pair must not trade a callee-saved home (kept
+        // for a value live across a call) for a caller-saved one.
+        let pool = |reg: Reg| super::POOL.contains(&reg);
+        if strict && self.home[to].is_some_and(pool) && !pool(r) {
+            return false;
+        }
+        // Including `from` and its group: a copy pair may still be live
+        // at the same time, and must not share a register.
+        let (live, exclude) = (self.live, self.exclude);
+        let clash = self
+            .members
+            .any_overlapping(r, &live[to], |w| w != to && interfere(to, w, live, exclude));
+        if clash {
+            return false;
+        }
+        self.members.recolor(to, self.home[to], r, &live[to]);
+        self.home[to] = Some(r);
+        true
+    }
+
+    /// M38: give the phi `p` the register that saves the most copies over
+    /// all of its incoming edges together, rather than joining it with one
+    /// incoming value at a time. For each candidate register, the score
+    /// is the summed weight of the incoming values whose group can be in
+    /// that register with the phi's group (then how many there are); the
+    /// candidates are the phi's own home, the homes of its incoming values,
+    /// and, when those leave an edge with a copy, the phi's other allowed
+    /// registers, into which the phi's group and incoming groups (an inner
+    /// loop's group with an outer loop's phi) may move together. The best
+    /// wins; ties keep the earlier candidate, so the phi stays where it is
+    /// unless moving saves something. Then the phi's group moves, and each
+    /// incoming group joins it, hottest first, where it still fits.
+    fn place_phi(&mut self, p: usize, ins: &[(usize, f64)]) {
+        let Some(hp) = self.home[p] else { return };
+        let gp = self.find(p);
+        let mut cands: Vec<Reg> = vec![hp];
+        for &(v, _) in ins {
+            if let Some(r) = self.home[v] {
+                if !cands.contains(&r) {
+                    cands.push(r);
+                }
+            }
+        }
+        let own = cands.len();
+        let mut best: Option<(Reg, f64, usize)> = None;
+        let mut i = 0;
+        while i < cands.len() {
+            let r = cands[i];
+            if i >= own {
+                // An extra candidate is paid for before it is scored,
+                // whether or not it turns out to join every edge.
+                if self.extra_left == 0 {
+                    break;
+                }
+                self.extra_left -= 1;
+            }
+            i += 1;
+            if let Some(s) = self.score(p, gp, r, ins) {
+                if best.is_none_or(|(_, bw, bc)| s.0 > bw || (s.0 == bw && s.1 > bc)) {
+                    best = Some((r, s.0, s.1));
+                }
+            }
+            // Every edge joins: no other register can do better.
+            if best.is_some_and(|(_, _, bc)| bc == ins.len()) {
+                break;
+            }
+            if i == own && self.extra_left > 0 {
+                // Every other register the phi may use. A callee-saved
+                // one that the group does not need is emptied again later
+                // ([`free_callee_saved`]), which moves joined values only
+                // together.
+                if let Some(al) = self.allow.get(p) {
+                    for &r in al {
+                        if !cands.contains(&r) {
+                            cands.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        let Some((r, _, _)) = best else { return };
+        if hp != r {
+            self.move_group(gp, r);
+        }
+        for &(v, _) in ins {
+            if self.home[v].is_none() || self.find(v) == self.find(p) {
+                continue;
+            }
+            let gv = self.find(v);
+            if self.home[v] == Some(r) || self.group_fits(gv, r, &[]) {
+                self.move_group(gv, r);
+                self.union(p, v);
+                self.copied[p] = true;
+                self.copied[v] = true;
+            }
+        }
+    }
+
+    /// The weight and number of `ins` that could share `r` with the phi
+    /// `p` (group root `gp`), or `None` when the phi's group cannot move
+    /// into `r`. The incoming groups are taken hottest first, as
+    /// [`Join::place_phi`] joins them, each tested against the groups
+    /// taken before it, so the score is what the move achieves.
+    fn score(&mut self, p: usize, gp: usize, r: Reg, ins: &[(usize, f64)]) -> Option<(f64, usize)> {
+        let moving = self.home[p] != Some(r);
+        if moving && !self.group_fits(gp, r, &[]) {
+            return None;
+        }
+        // Values that would move into `r` before the one being tested.
+        let mut with: Vec<usize> = if moving {
+            self.groups[gp].clone()
+        } else {
+            Vec::new()
+        };
+        let (mut sum, mut count) = (0.0, 0);
+        // Roots of the incoming groups already taken: a later input of the
+        // same group joins with it (the group moves whole), and must not
+        // be tested against its own group.
+        let mut taken: FastSet<usize> = FastSet::default();
+        for &(v, wv) in ins {
+            let gv = self.find(v);
+            let ok = if gv == gp || taken.contains(&gv) {
+                true
+            } else if self.home[v].is_none() {
+                false
+            } else if self.home[v] == Some(r) && with.is_empty() {
+                true
+            } else if self.group_fits(gv, r, &with) {
+                if self.home[v] != Some(r) {
+                    with.extend_from_slice(&self.groups[gv]);
+                }
+                true
+            } else {
+                false
+            };
+            if ok {
+                if gv != gp {
+                    taken.insert(gv);
+                }
+                sum += wv;
+                count += 1;
+            }
+        }
+        Some((sum, count))
+    }
 }
 
 /// M37: estimated execution count of each copy pair's copies, from the
@@ -1111,8 +1359,9 @@ pub const SECOND_CHANCE_MAX: usize = 4096;
 /// ([`super::LEAF`]). For each register in [`Alloc::used`], fewest
 /// values first, every value it holds is moved to the first leaf
 /// register of its allowed set whose current members are never live at
-/// the same position (the interference test of [`second_chance`]); if
-/// one value cannot move, the register keeps all of them. Registers that
+/// the same position (the interference test of [`second_chance`]); values
+/// joined by a copy move together into one register (M38); if one value
+/// cannot move, the register keeps all of them. Registers that
 /// hold a loop split ([`Alloc::regions`]) are left alone. Returns how
 /// many registers were freed.
 pub fn free_callee_saved(
@@ -1149,29 +1398,97 @@ pub fn free_callee_saved(
     by_reg.sort_by_key(|(r, vs)| (vs.len(), super::POOL.iter().position(|p| p == r)));
     let exclude = copy_positions(func);
     let mut members = Members::new(&a.home, live);
+    // M38: values that coalescing joined (copy partners, a phi and an
+    // incoming value or an identity cast and its source, sharing the
+    // register being emptied) move only together, into one leaf register
+    // that fits them all; if none does, the register keeps its values, so
+    // emptying it never splits what coalescing joined (a split puts a
+    // copy back, possibly inside a loop, to save one save and restore).
+    let mut partners: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (x, y) in copy_pairs(func) {
+        let (x, y) = (x.0 as usize, y.0 as usize);
+        if x < n && y < n {
+            partners[x].push(y);
+            partners[y].push(x);
+        }
+    }
     let mut freed = 0;
     for (r, vs) in by_reg {
         let mut moved: Vec<(usize, Reg)> = Vec::new();
         let mut ok = true;
-        for &v in &vs {
-            let to = allow[v]
-                .iter()
-                .copied()
-                .filter(|x| super::LEAF.contains(x))
-                .find(|&x| {
-                    !members
-                        .any_overlapping(x, &live[v], |w| w != v && interfere(v, w, live, &exclude))
-                });
-            match to {
-                Some(x) => {
-                    members.recolor(v, Some(r), x, &live[v]);
-                    a.home[v] = Some(x);
-                    moved.push((v, x));
+        // The values of `vs` in components joined by copy partners, each
+        // component in `vs` order.
+        let mut seen = vec![false; vs.len()];
+        let mut comps: Vec<Vec<usize>> = Vec::new();
+        for i in 0..vs.len() {
+            if seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            let mut comp = vec![vs[i]];
+            let mut k = 0;
+            while k < comp.len() {
+                let v = comp[k];
+                k += 1;
+                for (j, &u) in vs.iter().enumerate() {
+                    if !seen[j] && partners[v].contains(&u) {
+                        seen[j] = true;
+                        comp.push(u);
+                    }
                 }
-                None => {
-                    ok = false;
-                    break;
+            }
+            comps.push(comp);
+        }
+        for comp in &comps {
+            if comp.len() > 1 {
+                let fits = |x: Reg, members: &Members| {
+                    comp.iter().all(|&v| {
+                        allow[v].contains(&x)
+                            && !members.any_overlapping(x, &live[v], |w| {
+                                w != v && interfere(v, w, live, &exclude)
+                            })
+                    })
+                };
+                let to = allow[comp[0]]
+                    .iter()
+                    .copied()
+                    .filter(|x| super::LEAF.contains(x))
+                    .find(|&x| fits(x, &members));
+                if let Some(x) = to {
+                    for &v in comp {
+                        members.recolor(v, Some(r), x, &live[v]);
+                        a.home[v] = Some(x);
+                        moved.push((v, x));
+                    }
+                    continue;
                 }
+                ok = false;
+                break;
+            }
+            for &v in comp {
+                let to = allow[v]
+                    .iter()
+                    .copied()
+                    .filter(|x| super::LEAF.contains(x))
+                    .find(|&x| {
+                        !members.any_overlapping(x, &live[v], |w| {
+                            w != v && interfere(v, w, live, &exclude)
+                        })
+                    });
+                match to {
+                    Some(x) => {
+                        members.recolor(v, Some(r), x, &live[v]);
+                        a.home[v] = Some(x);
+                        moved.push((v, x));
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
             }
         }
         if ok {
