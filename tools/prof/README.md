@@ -57,7 +57,11 @@ BEFORE_CG is the profile directory of the "before" measurement (for M42,
 M41's W/cg), kept outside W/cg so that the new profiles do not replace
 it: it holds BEFORE_CG/P/WORKLOAD.own-O0.patterns.json and
 BEFORE_CG/P/WORKLOAD.clang-O0.patterns.json for each big program, written
-by "o0_profile.py report" or by o0_patterns.py as above. Then:
+by "o0_profile.py report" or by o0_patterns.py as above. Its own-O0
+profiles must come from the build copied to own-O0-base, and its clang-O0
+profiles from the Clang build and workloads being timed; if either
+differs, profile it again (run_cg.py and o0_patterns.py as above) into
+BEFORE_CG. Then:
 
     python3 tools/prof/o0_compare.py --times W/times-m42.json --base-cg BEFORE_CG --new-cg W/cg --clang-cg BEFORE_CG --random W/random
 
