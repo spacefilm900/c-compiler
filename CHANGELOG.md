@@ -11,6 +11,16 @@ for each target.
 
 ### Added
 
+- Profile of the own back end at `-O0` (M41), measurement only, in
+  [docs/BACKEND_PROFILE_M41.md](docs/BACKEND_PROFILE_M41.md): timing of Lua,
+  SQLite, DOOM, QuickJS and 20 random programs at own `-O0`, hcc via LLVM
+  `-O0` and Clang `-O0`; an estimate of the split between extra instructions
+  and store-forwarding stalls; the cost of each code pattern and whether it
+  starts in the front end's IR or in the own back end; and a ranked list of
+  problems. New measurement tools in `tools/prof/`: `o0_patterns.py`,
+  `ir_dyn.py`, `o0_profile.py`, `sfwd_bench.c` and `o0_fe_bench.c`;
+  `build_prog.py` can also build `own-O0` and `clang-O0`. No compiler
+  source changed.
 - Testing for the own back end (M40), described in
   [docs/BACKEND_TESTING.md](docs/BACKEND_TESTING.md):
   `scripts/backend_gates.py` runs the 18 gates a back-end milestone must

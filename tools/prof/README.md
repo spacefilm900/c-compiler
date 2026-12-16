@@ -4,7 +4,7 @@ Helper scripts for the callgrind profiles of the own back end (M14, M17); no com
 
 Run from a checkout that has `tests/external` (Lua, SQLite, DOOM, QuickJS, zlib, one-true-awk sources and the freedoom WAD) and `build/hcc`; `CC_UNDER_TEST` names the compiler to profile. `PROF_DIR` (default `/workspace/backend-notes/profile`) is where run_cg.py and the report scripts read and write `build/`, `cg/`, `awk_input.txt` and the timing files.
 
-    python3 tools/prof/build_prog.py lua|sqlite|doom|qjs|zlib|awk OUTDIR   # own-O1, llvm-O0, llvm-O2, -no-pie, keeps .s (PROF_VARIANTS limits the variants)
+    python3 tools/prof/build_prog.py lua|sqlite|doom|qjs|zlib|awk OUTDIR   # own-O1, llvm-O0, llvm-O2, -no-pie, keeps .s (PROF_VARIANTS chooses; own-O0 and clang-O0 also available)
     python3 tools/prof/run_cg.py PROGRAM BUILD_DIR OUT_DIR                 # callgrind per workload and variant
     python3 tools/prof/remix.py PROGRAM                                    # recompute the JSON from existing callgrind files
     python3 tools/prof/cgmix.py annot CG EXE FUNC...                       # instructions executed per line (absolute paths)
@@ -15,7 +15,24 @@ Run from a checkout that has `tests/external` (Lua, SQLite, DOOM, QuickJS, zlib,
     python3 tools/prof/time_small.py [repeat]                              # wall time of zlib / qjs / awk
     python3 tools/prof/compile_phases.py lua|sqlite [--runs N]             # pass-by-pass compile time of own -O1 (M17)
     python3 tools/prof/gen_awk_input.py OUT                                # the awk workload's input, if awk_input.txt is missing
-    python3 tools/prof/test_prof_tools.py                                  # tests for the scripts above
+    python3 -m unittest tools/prof/test_prof_tools.py                      # tests for the scripts above (also run in CI)
+
+## The -O0 profile (M41)
+
+Measurement only, for docs/BACKEND_PROFILE_M41.md: own -O0 against hcc's LLVM path at -O0 and Clang -O0. With P one of lua, sqlite, doom, qjs and W=/path/to/work:
+
+    PROF_VARIANTS="own-O0 llvm-O0 clang-O0" python3 tools/prof/build_prog.py P W/build/P
+    python3 tools/prof/ir_dyn.py build W/build/P EXE --libs="-lm -ldl"        # llvm-O0-dbg, clang-O0-dbg (IR lines via opt -passes=debugify)
+    python3 tools/prof/run_cg.py P W/build/P W/cg/P --variants own-O0 llvm-O0 clang-O0 llvm-O0-dbg clang-O0-dbg
+    python3 tools/prof/o0_profile.py random W/random --csmith-start 20802000 --csmith-count 1 --yarpgen-count 19 --min-cpu 0.05 --max-cpu 5
+    python3 tools/prof/o0_profile.py cg-random W/random                        # callgrind + categories for the random programs
+    python3 tools/prof/o0_profile.py time W/times.json --build W/build --random W/random --repeat 5 --cpu 7
+    clang -O1 -o W/sfwd_bench tools/prof/sfwd_bench.c && taskset -c 7 W/sfwd_bench 5 > W/sfwd.json
+    python3 tools/prof/o0_profile.py report --build W/build --cg W/cg --random W/random --times W/times.json --sfwd W/sfwd.json --json W/report.json
+    python3 tools/prof/o0_patterns.py CG EXE                                   # categories of one profile (JSON)
+    python3 tools/prof/ir_dyn.py count CG EXE DBG_LL_DIR                       # executed IR instructions by class (JSON)
+
+o0_fe_bench.c times two front-end habits (unfolded constant arithmetic, zero-index GEPs) in whatever compiler builds it; its header has the commands. DOOM exits with status 255 after a timedemo, so run_cg.py reports it as failed; its callgrind files are complete and the tools above read them directly.
 
 Workloads: zbench.c (zlib), qjs_work.js (QuickJS), awk_work.awk (one-true-awk over `awk_input.txt`); Lua, SQLite and DOOM reuse the repo's harness inputs.
 

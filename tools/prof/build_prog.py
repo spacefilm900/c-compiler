@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Build one big program three ways for profiling (profile-m14 helper).
+"""Build one big program several ways for profiling (profile-m14 helper).
 
   own-O1   hcc --backend=own -O1 (-c for the object, -S for the listing)
   llvm-O0  hcc IR, then clang -O0
   llvm-O2  hcc IR, then clang -O2
+  own-O0   hcc --backend=own -O0 (-c and -S), added for the M41 -O0 profile
+  clang-O0 Clang compiles the C sources at -O0 (-c and -S, plus Clang's own
+           -O0 IR in clang-ll/ for comparison with hcc's IR in ll/)
 
-All three start from the same hcc front end, so any difference is the back
-end. Executables are linked with -no-pie so addresses in objdump and in
+The default is the first three (PROF_VARIANTS chooses others). The own and
+llvm builds start from the same hcc front end, so any difference between
+them is the back end; clang-O0 also has Clang's front end. Executables are linked with -no-pie so addresses in objdump and in
 callgrind output are the same. Listings (.s) are kept beside the objects.
 
 Usage: build_prog.py PROGRAM OUTDIR [--jobs N]
@@ -92,17 +96,31 @@ def main() -> int:
         sh([str(out / "qjsc"), "-s", "-c", "-o", str(out / "repl.c"), "-m", "repl.js"], cwd=src)
         files[files.index("REPL")] = out / "repl.c"
     variants = os.environ.get("PROF_VARIANTS", "own-O1 llvm-O0 llvm-O2").split()
+    known = {"own-O0", "own-O1", "llvm-O0", "llvm-O2", "clang-O0"}
+    unknown = [v for v in variants if v not in known]
+    if unknown:
+        raise SystemExit(f"unknown variant(s) {' '.join(unknown)}; choose from {' '.join(sorted(known))}")
     for v in variants:
         (out / v).mkdir()
+    if "clang-O0" in variants:
+        (out / "clang-ll").mkdir()
 
     def one(src: Path):
         stem = src.stem
         ll = out / "ll" / f"{stem}.ll"
         std = sp["std"]
         sh([HCC, f"-std={std}", *sp["flags"], str(src), "-o", str(ll)])
-        if "own-O1" in variants:
-            sh([HCC, f"-std={std}", "--backend=own", "-O1", *sp["flags"], "-S", str(src), "-o", str(out / "own-O1" / f"{stem}.s")])
-            sh([HCC, f"-std={std}", "--backend=own", "-O1", *sp["flags"], "-c", str(src), "-o", str(out / "own-O1" / f"{stem}.o")])
+        for lvl in ("O0", "O1"):
+            if f"own-{lvl}" in variants:
+                d = out / f"own-{lvl}"
+                sh([HCC, f"-std={std}", "--backend=own", f"-{lvl}", *sp["flags"], "-S", str(src), "-o", str(d / f"{stem}.s")])
+                sh([HCC, f"-std={std}", "--backend=own", f"-{lvl}", *sp["flags"], "-c", str(src), "-o", str(d / f"{stem}.o")])
+        if "clang-O0" in variants:
+            d = out / "clang-O0"
+            base = [CLANG, "-O0", "-w", f"-std={std}", *sp["flags"]]
+            sh([*base, "-c", str(src), "-o", str(d / f"{stem}.o")])
+            sh([*base, "-S", str(src), "-o", str(d / f"{stem}.s")])
+            sh([*base, "-S", "-emit-llvm", str(src), "-o", str(out / "clang-ll" / f"{stem}.ll")])
         for o in [x[5:] for x in variants if x.startswith("llvm-")]:
             sh([CLANG, f"-{o}", "-w", "-c", str(ll), "-o", str(out / f"llvm-{o}" / f"{stem}.o")])
             sh([CLANG, f"-{o}", "-w", "-S", str(ll), "-o", str(out / f"llvm-{o}" / f"{stem}.s")])
