@@ -32,12 +32,16 @@ Measurement only, for docs/BACKEND_PROFILE_M41.md: own -O0 against hcc's LLVM pa
     python3 tools/prof/o0_patterns.py CG EXE                                   # categories of one profile (JSON)
     python3 tools/prof/ir_dyn.py count CG EXE DBG_LL_DIR                       # executed IR instructions by class (JSON)
 
-M42 compares own -O0 before and after a change to the -O0 translation:
-copy the "before" builds (and their .patterns.json) to own-O0-base beside
-the new own-O0 builds, then run "o0_profile.py time" and "cg-random" with
+M42 compares own -O0 before and after a change to the -O0 translation. In
+a fresh working directory W, copy the "before" builds (and their
+.patterns.json) to own-O0-base beside the new own-O0 builds. Both commands
+skip results that already exist, so in a reused directory first move the
+old own-O0 random profiles (own-O0.cg, own-O0.patterns.json) and the old
+W/times.json aside, keeping the own-O0-base copies. Then run
+"o0_profile.py time" and "cg-random" with
 --variants own-O0-base,own-O0,llvm-O0,clang-O0, and
 
-    python3 tools/prof/o0_compare.py --times W/times.json --base-cg BEFORE_CG --new-cg W/cg --clang-cg BEFORE_CG --random W/random
+    python3 tools/prof/o0_compare.py --times W/times-m42.json --base-cg BEFORE_CG --new-cg W/cg --clang-cg BEFORE_CG --random W/random
 
 which prints the before/after timing and instruction tables of
 docs/BACKEND_PROFILE_M42.md.

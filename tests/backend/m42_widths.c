@@ -50,8 +50,8 @@ static void extensions(void) {
         printf("ext %d: %ld %ld %ld %ld %ld %ld %lu %lu %lu %d %u %d %u\n", i, l1, l2, l3, l4, l5, l6,
                u1, u3, u5, s1, s2, i1, i2);
         /* truncation back down, and wrap-around arithmetic at each width */
-        signed char t1 = (signed char)(si + 1); short t2 = (short)(ui * 3u); unsigned char t3 = (unsigned char)(us + 200);
-        printf("trunc %d: %d %d %d %d %u\n", i, t1, t2, t3, (signed char)(sc * sc), (unsigned short)(us * us));
+        signed char t1 = (signed char)((unsigned)si + 1u); short t2 = (short)(ui * 3u); unsigned char t3 = (unsigned char)(us + 200);
+        printf("trunc %d: %d %d %d %d %u\n", i, t1, t2, t3, (signed char)(sc * sc), (unsigned short)((unsigned)us * us));
     }
 }
 
@@ -102,7 +102,7 @@ static void arithmetic(void) {
         int sh = vuc[(i + 3) & 3] & 15;
         int x1 = a >> 1, x2 = b >> (sh & 7), x3 = c >> 3, x4 = d >> (sh & 15);
         int x5 = e >> (sh & 31); unsigned x6 = f >> (sh & 31);
-        long x7 = (long)e << (sh & 31), x8 = (long)a * (long)c, x9 = (long)f * (long)d;
+        long x7 = (long)e * (1L << (sh & 31)), x8 = (long)a * (long)c, x9 = (long)f * (long)d;
         int q1 = c / (a | 1), r1 = c % (a | 1), q2 = (int)(d / (unsigned)(b | 1));
         int q3 = e / 7, r3 = e % -7; unsigned q4 = f / 10u, r4 = f % 10u;
         int cmp = (a < c) + 2 * (b < d) + 4 * (e < (int)f) + 8 * (a == -1) + 16 * (d > 40000);

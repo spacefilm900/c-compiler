@@ -50,20 +50,39 @@ def pattern_totals(files) -> dict | None:
     return tot if found else None
 
 
+def big_ids(d: Path, variant: str) -> dict:
+    """{workload: profile} of the <workload>.<variant>.patterns.json files in d."""
+    suffix = f".{variant}.patterns.json"
+    return {f.name[:-len(suffix)]: f for f in d.glob("*" + suffix)}
+
+
 def counts(a) -> dict:
-    """{set: {variant: {"_ir": instructions, "sfwd": failed forwards}}}."""
+    """{set: {variant: {"_ir": instructions, "sfwd": failed forwards}}}.
+
+    A program set whose three builds do not have profiles for exactly the
+    same workloads (a run stopped early, say) gets None for every variant,
+    printed as "coverage differs", so that sums over different workloads are
+    never compared.
+    """
     out = {}
+
+    def same(sets: dict) -> dict:
+        ids = [set(s) for s in sets.values()]
+        if any(i != ids[0] for i in ids) or not ids[0]:
+            return {v: None for v in sets}
+        return {v: pattern_totals(sorted(s.values())) for v, s in sets.items()}
+
     for p in PROGRAMS:
-        out[p] = {
-            BASE: pattern_totals(sorted((Path(a.base_cg) / p).glob("*.own-O0.patterns.json"))),
-            NEW: pattern_totals(sorted((Path(a.new_cg) / p).glob("*.own-O0.patterns.json"))),
-            CLANG: pattern_totals(sorted((Path(a.clang_cg) / p).glob("*.clang-O0.patterns.json"))),
-        }
+        out[p] = same({
+            BASE: big_ids(Path(a.base_cg) / p, "own-O0"),
+            NEW: big_ids(Path(a.new_cg) / p, "own-O0"),
+            CLANG: big_ids(Path(a.clang_cg) / p, "clang-O0"),
+        })
     rand = Path(a.random)
     kept = json.loads((rand / "kept.json").read_text())
-    out["random"] = {v: pattern_totals([rand / k["dir"] / f"{v}.patterns.json" for k in kept
-                                        if (rand / k["dir"] / f"{v}.patterns.json").exists()])
-                     for v in (BASE, NEW, CLANG)}
+    out["random"] = same({v: {k["dir"]: rand / k["dir"] / f"{v}.patterns.json" for k in kept
+                              if (rand / k["dir"] / f"{v}.patterns.json").exists()}
+                          for v in (BASE, NEW, CLANG)})
     return out
 
 
@@ -111,7 +130,7 @@ def main() -> int:
     for s in SETS:
         b, n, k = c[s][BASE], c[s][NEW], c[s][CLANG]
         if not (b and n and k):
-            lines.append(f"| {NAMES[s]} | profiles missing | | | | | | |")
+            lines.append(f"| {NAMES[s]} | profiles missing or coverage differs | | | | | | |")
             continue
         lines.append(f"| {NAMES[s]} | {b['_ir'] / 1e9:.2f} | {n['_ir'] / 1e9:.2f} | {k['_ir'] / 1e9:.2f} | "
                      f"{b['_ir'] / k['_ir']:.2f}x | {n['_ir'] / k['_ir']:.2f}x | {b['sfwd'] / 1e9:.3f} | {n['sfwd'] / 1e9:.3f} |")
