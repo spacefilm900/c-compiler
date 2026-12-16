@@ -39,6 +39,14 @@ For each optimisation level:
 Exit status is 0 only when every level built with this compiler alone and
 every comparison matched.
 
+`--backend own` builds every object of ours with hcc's own back end
+(`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's IR,
+at -O0 (the default) or -O1, which runs its optimisations. The two native
+test modules are shared libraries and the own back end does not write
+position-independent code, so with `--backend own` both builds use Clang's
+module objects; the summary lists them as Clang-built. qjsc, qjs and
+run-test262 are this compiler's alone.
+
 Env: CC_UNDER_TEST, CLANG, QUICKJS_ROOT (default tests/external/quickjs).
 """
 
@@ -57,6 +65,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
+# `--backend own`: hcc's own back end writes each object (`--backend=own
+# -c`, PLAN.md step 18) instead of Clang compiling hcc's IR.
+OWN_BACKEND = False
 CLANG = os.environ.get("CLANG", "clang")
 VERSION = "2026-06-04"
 QJS_ROOT = Path(os.environ.get("QUICKJS_ROOT", ROOT / "tests" / "external" / "quickjs"))
@@ -118,7 +129,12 @@ def clang_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
 
 def ours_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
     ll = obj.with_suffix(".ll")
-    res = run([str(COMPILER), f"-std={STD}", *unit_flags(pic), str(src), "-o", str(ll)], 600)
+    if OWN_BACKEND:
+        cmd = [str(COMPILER), f"-std={STD}", "--backend=own", f"-{opt}", "-c", *unit_flags(pic), str(src),
+               "-o", str(obj)]
+    else:
+        cmd = [str(COMPILER), f"-std={STD}", *unit_flags(pic), str(src), "-o", str(ll)]
+    res = run(cmd, 600)
     out = {"file": src.name, "frontend_seconds": res["seconds"], "backend_seconds": 0.0}
     err = text(res)
     if res["rc"] != 0:
@@ -129,6 +145,10 @@ def ours_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
         else:
             status = "reject"
         out.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
+        return out
+    if OWN_BACKEND:
+        # The whole compile is hcc's; frontend_seconds covers it.
+        out.update(status="ok", stderr="")
         return out
     back = run([CLANG, f"-{opt}", "-w", *(["-fPIC"] if pic else []), "-c", str(ll), "-o", str(obj)], 600)
     out["backend_seconds"] = back["seconds"]
@@ -149,18 +169,25 @@ def build(opt: str, out: Path, jobs: int) -> dict:
         d.mkdir(parents=True)
     units = sorted({u for stems in PROGRAMS.values() for u in stems if u != "repl"})
     sources = [(SRC / f"{u}.c", u, False) for u in units]
-    sources += [(SRC / path, name, True) for name, path in MODULES.items()]
+    modules = [(SRC / path, name, True) for name, path in MODULES.items()]
+    # The own back end writes no position-independent code: both builds
+    # then load Clang's native modules (see the module docstring).
+    clang_modules = modules if OWN_BACKEND else []
+    if not OWN_BACKEND:
+        sources += modules
 
     def compile_all(kind: str, items: list[tuple[Path, str, bool]]) -> list[dict]:
         fn = clang_obj if kind == "ref" else ours_obj
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             return list(pool.map(lambda s: fn(s[0], dirs[kind] / f"{s[1]}.o", opt, s[2]), items))
 
-    ref = compile_all("ref", sources)
+    ref = compile_all("ref", sources + clang_modules)
     bad = [r for r in ref if r["status"] != "ok"]
     if bad:
         raise SystemExit(f"clang failed to compile {bad[0]['file']}:\n{bad[0]['stderr']}")
     ours = compile_all("ours", sources)
+    for _, name, _ in clang_modules:
+        shutil.copy(dirs["ref"] / f"{name}.o", dirs["ours"] / f"{name}.o")
     ref_qjsc = dirs["ref"] / "qjsc"
     res = link([dirs["ref"] / f"{s}.o" for s in PROGRAMS["qjsc"]], ref_qjsc)
     if res["rc"] != 0:
@@ -174,6 +201,8 @@ def build(opt: str, out: Path, jobs: int) -> dict:
     failed = [r["file"] for r in ours if r["status"] != "ok"]
     result: dict = {
         "opt": opt, "files": ours, "failed_files": failed, "build": "mixed" if failed else "full",
+        "backend": "own" if OWN_BACKEND else "llvm",
+        "clang_modules": [f"{name}.so" for _, name, _ in clang_modules],
         "dirs": {k: str(v) for k, v in dirs.items()},
         "clang_compile_seconds": sum(r["seconds"] for r in ref),
         "ours_frontend_seconds": sum(r["frontend_seconds"] for r in ours),
@@ -343,6 +372,8 @@ def summary(res: dict) -> str:
         f" link={'ok' if b['link_ok'] else 'FAIL'}; compile ours {b['ours_compile_seconds']:.1f}s"
         f" (frontend {b['ours_frontend_seconds']:.1f}s) clang {b['clang_compile_seconds']:.1f}s",
     ]
+    if b.get("clang_modules"):
+        lines.append(f"    back end: own; native test modules built by Clang: {', '.join(b['clang_modules'])}")
     for f in b["files"]:
         if f["status"] != "ok":
             first = (f.get("stderr") or "").strip().splitlines()
@@ -379,6 +410,9 @@ def verdict(levels: list[dict]) -> tuple[bool, str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--opt", action="append", choices=["O0", "O1", "O2", "O3"], help="levels (default O0 and O2)")
+    ap.add_argument("--backend", choices=["llvm", "own"], default="llvm",
+                    help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; levels O0 and O1, "
+                    "default O0 only)")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="parallel compiles")
     ap.add_argument("--test262", action="append", choices=["O0", "O1", "O2", "O3"], default=[],
                     help="also run test262 with both builds at this level (repeatable)")
@@ -388,7 +422,11 @@ def main() -> int:
     args = ap.parse_args()
     # Child processes run with cwd=SRC, so every path under --out must be absolute.
     args.out = args.out.resolve()
-    opts = args.opt or ["O0", "O2"]
+    global OWN_BACKEND
+    OWN_BACKEND = args.backend == "own"
+    if OWN_BACKEND and any(opt not in ("O0", "O1") for opt in args.opt or []):
+        ap.error("--backend own has levels O0 and O1 only; use --opt O0, --opt O1 or no --opt")
+    opts = args.opt or (["O0"] if OWN_BACKEND else ["O0", "O2"])
     missing = sorted(set(args.test262) - set(opts))
     if missing:
         ap.error(f"--test262 {' '.join(missing)} is not among the built levels {' '.join(opts)}; add --opt")

@@ -145,6 +145,26 @@ class VerdictAndSummary(unittest.TestCase):
         self.assertNotIn("-DJS_SHARED_LIBRARY", run_quickjs.unit_flags(False))
         self.assertIn('-DCONFIG_VERSION="2026-06-04"', run_quickjs.unit_flags(False))
 
+    def test_own_back_end_has_levels_o0_and_o1_only(self) -> None:
+        saved = sys.argv
+        sys.argv = ["run_quickjs.py", "--backend", "own", "--opt", "O2"]
+        try:
+            with self.assertRaises(SystemExit) as cm, open(os.devnull, "w") as null:
+                stderr, sys.stderr = sys.stderr, null
+                try:
+                    run_quickjs.main()
+                finally:
+                    sys.stderr = stderr
+            self.assertEqual(cm.exception.code, 2)
+        finally:
+            sys.argv = saved
+            run_quickjs.OWN_BACKEND = False
+
+    def test_summary_names_clang_built_modules(self) -> None:
+        res = level()
+        res["build"]["clang_modules"] = ["bjson.so", "point.so"]
+        self.assertIn("native test modules built by Clang: bjson.so, point.so", run_quickjs.summary(res))
+
 
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")

@@ -152,6 +152,19 @@ neither `ci.yml` nor the documentation-claims job, so check the claims
 locally. Do not take a skipped compiler suite as evidence that the
 compiler was tested.
 
+### Own back end (`src/backend/`, or any milestone of step 18)
+
+Run every gate on the final head and quote the `GATES: k/n OK` line:
+
+```sh
+scripts/backend_gates.py --fetch
+```
+
+The gates, their expected results and their run times are listed in
+[BACKEND_TESTING.md](BACKEND_TESTING.md). A `src/` change reruns all of
+them, including `o0-identity` (own `-O0` output must stay byte-identical
+unless the owner approved a change to it).
+
 ### All pull requests
 
 CI must be green (or skipped only for the docs-only case above) and

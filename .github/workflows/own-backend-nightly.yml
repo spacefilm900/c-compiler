@@ -1,0 +1,381 @@
+# Nightly checks of the own x86-64 back end (PLAN.md step 18). What each
+# job covers, and why, is in docs/BACKEND_TESTING.md.
+#
+# Every job compares the own back end, at -O0 and at -O1, with Clang:
+# - programs: Lua 5.4.7 with its test suite, SQLite shell workloads, DOOM
+#   demo frame hashes, and QuickJS (qjsc bytecode, its tests, and
+#   test262), one job each;
+# - csmith and yarpgen: a fresh batch of random programs every night, one
+#   job per level. The first seed is the night's date as days since
+#   1970-01-01, times 1000 (tools/own_nightly.py seeds), so a night's seeds
+#   are new, recorded in the job summary, and can be worked out from the
+#   date alone. A failing seed is uploaded as an artifact with its sources
+#   and the command that reproduces it.
+#
+# Triggers. GitHub runs scheduled workflows only from the default branch
+# (main), and this workflow lives on own-backend, so:
+# - workflow_dispatch: run it by hand on any branch (Actions > Run
+#   workflow, or gh workflow run own-backend-nightly.yml --ref BRANCH).
+#   With only_if_changed=true it skips the checks when the branch has had
+#   no commit in the last 25 hours, as the linux-arm64 nightly does.
+# - pull_request into own-backend that changes this workflow or its helper:
+#   the whole run, so a change to the nightly is proven before it merges.
+# - The nightly schedule needs a small dispatcher workflow on main that
+#   runs this one on own-backend with only_if_changed=true; it is described
+#   in docs/BACKEND_TESTING.md and is not part of this branch.
+# Runs on the public ubuntu-24.04 runner (4 cores). The jobs run in
+# parallel and take 1 to 41 minutes (QuickJS with test262 and own -O0
+# Csmith are the longest), so those two kinds get 90 minutes.
+
+name: own-backend-nightly
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Seed date, YYYY-MM-DD (default: today, UTC)"
+        required: false
+        default: ""
+      csmith_count:
+        description: "Csmith programs per level (at most 1000)"
+        required: false
+        default: "1000"
+      yarpgen_count:
+        description: "YARPGen programs per level (at most 1000)"
+        required: false
+        default: "1000"
+      only_if_changed:
+        description: "Skip when the branch has had no commit in the last 25 hours"
+        type: boolean
+        required: false
+        default: false
+  pull_request:
+    branches: [own-backend]
+    paths:
+      - '.github/workflows/own-backend-nightly.yml'
+      - 'tools/own_nightly.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: own-backend-nightly-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: own nightly plan (seeds, branch changed in the last 25 hours)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      date: ${{ steps.plan.outputs.date }}
+      seed_start: ${{ steps.plan.outputs.seed_start }}
+      csmith_count: ${{ steps.plan.outputs.csmith_count }}
+      yarpgen_count: ${{ steps.plan.outputs.yarpgen_count }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Choose the seeds and decide whether to run
+        id: plan
+        env:
+          ONLY_IF_CHANGED: ${{ inputs.only_if_changed || false }}
+          SEED_DATE: ${{ inputs.date || '' }}
+          CSMITH_COUNT: ${{ inputs.csmith_count || '1000' }}
+          YARPGEN_COUNT: ${{ inputs.yarpgen_count || '1000' }}
+        run: |
+          set -euo pipefail
+          for n in "${CSMITH_COUNT}" "${YARPGEN_COUNT}"; do
+            case "${n}" in
+              ''|*[!0-9]*) echo "counts must be whole numbers, got '${n}'" >&2; exit 1 ;;
+            esac
+            if [ "${n}" -lt 1 ] || [ "${n}" -gt 1000 ]; then
+              echo "counts must be from 1 to 1000, got ${n}" >&2
+              exit 1
+            fi
+          done
+          if [ -n "${SEED_DATE}" ]; then
+            python3 tools/own_nightly.py seeds --date "${SEED_DATE}" >> "$GITHUB_OUTPUT"
+          else
+            python3 tools/own_nightly.py seeds >> "$GITHUB_OUTPUT"
+          fi
+          echo "csmith_count=${CSMITH_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "yarpgen_count=${YARPGEN_COUNT}" >> "$GITHUB_OUTPUT"
+          last="$(git log -1 --format=%ct)"
+          now="$(date +%s)"
+          if [ "${ONLY_IF_CHANGED}" = "true" ] && [ $((now - last)) -gt 90000 ]; then
+            echo "No commit on $(git rev-parse --short HEAD)'s branch in the last 25 hours; skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+          {
+            echo "### Own back-end nightly at $(git rev-parse --short HEAD)"
+            grep -E '^(date|seed_start|csmith_count|yarpgen_count|run)=' "$GITHUB_OUTPUT" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  programs:
+    name: own nightly ${{ matrix.program }}
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - program: lua
+            apt: clang llvm make python3
+            cache: tests/external/lua
+            fetch: scripts/fetch_lua.sh
+            run: python3 harness/run_lua.py --run-jobs "$(nproc)"
+          - program: sqlite
+            apt: clang llvm make python3 unzip
+            cache: tests/external/sqlite
+            fetch: scripts/fetch_sqlite.sh
+            run: python3 harness/run_sqlite.py
+          - program: doom
+            apt: clang llvm make python3
+            cache: |
+              tests/external/doomgeneric
+              tests/external/freedoom
+            fetch: scripts/fetch_doomgeneric.sh && scripts/fetch_freedoom.sh
+            run: python3 harness/run_doom.py --play-jobs "$(nproc)"
+          - program: quickjs
+            apt: clang llvm make python3
+            cache: tests/external/quickjs
+            fetch: scripts/fetch_quickjs.sh
+            run: python3 harness/run_quickjs.py --test262 O0 --test262 O1 --threads "$(nproc)"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Install clang llvm make python3 unzip
+        run: |
+          set -euo pipefail
+          scripts/ci-apt-install.sh clang llvm make python3 unzip
+          major="$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          if [ -z "${major}" ] || [ "${major}" -lt 18 ]; then
+            echo "Clang/LLVM >= 18 is required. Got: $(clang --version | head -n 1)" >&2
+            exit 1
+          fi
+
+      - name: Cache the pinned sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.cache }}
+          key: own-nightly-${{ matrix.program }}-${{ hashFiles('scripts/fetch_*.sh') }}-${{ runner.os }}
+
+      - name: Release build and ${{ matrix.program }} sources
+        env:
+          FETCH: ${{ matrix.fetch }}
+        run: |
+          set -euo pipefail
+          make
+          sh -c "${FETCH}"
+
+      - name: ${{ matrix.program }} at own -O0 and -O1 against Clang
+        env:
+          RUN: ${{ matrix.run }}
+          OUT: ${{ runner.temp }}/${{ matrix.program }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${OUT}"
+          sh -c "${RUN} --backend own --opt O0 --opt O1 --jobs \"\$(nproc)\" --out '${OUT}/work' --json '${OUT}/result.json'"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: own-nightly-${{ matrix.program }}
+          path: ${{ runner.temp }}/${{ matrix.program }}/result.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  csmith:
+    name: own nightly csmith ${{ matrix.backend }}
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [own, own-O1]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Install clang llvm make python3 g++
+        run: |
+          set -euo pipefail
+          scripts/ci-apt-install.sh clang llvm make python3 g++
+          major="$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          if [ -z "${major}" ] || [ "${major}" -lt 18 ]; then
+            echo "Clang/LLVM >= 18 is required. Got: $(clang --version | head -n 1)" >&2
+            exit 1
+          fi
+
+      - name: Cache the pinned Csmith build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/external/csmith
+          key: csmith-30dccd73b78652c4719f36572994778a5b233a4e-${{ runner.os }}
+
+      - name: Release build and Csmith
+        run: |
+          set -euo pipefail
+          make
+          scripts/fetch_csmith.sh
+
+      # tools/csmith_campaign.py runs one seed at a time; one shard per core
+      # share the seed range and the output directory.
+      - name: Fresh Csmith seeds, candidate against GCC and Clang
+        # The verdict step below decides; a failing shard must not stop it.
+        continue-on-error: true
+        env:
+          BACKEND: ${{ matrix.backend }}
+          START: ${{ needs.plan.outputs.seed_start }}
+          COUNT: ${{ needs.plan.outputs.csmith_count }}
+          OUT: ${{ runner.temp }}/csmith-${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          # The own back end's -O0 code can run tens of times slower than
+          # Clang's -O0 on a hot loop (seed 20802273: 27 s against 0.7 s),
+          # so its programs get 60 s of CPU time; the references keep 8 s.
+          candidate_timeout=8
+          [ "${BACKEND}" = own ] && candidate_timeout=60
+          shards="$(nproc)"
+          per=$(( (COUNT + shards - 1) / shards ))
+          pids=""
+          for i in $(seq 0 $((shards - 1))); do
+            first=$(( START + i * per ))
+            n=$(( COUNT - i * per ))
+            [ "${n}" -gt "${per}" ] && n="${per}"
+            [ "${n}" -le 0 ] && break
+            python3 tools/csmith_campaign.py --backend "${BACKEND}" --seed-start "${first}" --count "${n}" \
+              --candidate-timeout "${candidate_timeout}" --discard-binaries --out "${OUT}" > "${RUNNER_TEMP}/csmith-shard-${i}.log" 2>&1 &
+            pids="${pids} $!"
+          done
+          status=0
+          for pid in ${pids}; do wait "${pid}" || status=1; done
+          # Each shard rewrites SUMMARY.json for the whole tree as it ends;
+          # rebuild it once all are done.
+          tail -n 3 "${RUNNER_TEMP}"/csmith-shard-*.log
+          python3 tools/csmith_campaign.py --summarize "${OUT}"
+          exit "${status}"
+
+      - name: Verdict and failing seeds
+        env:
+          OUT: ${{ runner.temp }}/csmith-${{ matrix.backend }}
+          COUNT: ${{ needs.plan.outputs.csmith_count }}
+        run: python3 tools/own_nightly.py verdict csmith "${OUT}" --expect "${COUNT}" --dest "${RUNNER_TEMP}/failures"
+
+      - name: Upload failing seeds
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: own-nightly-csmith-${{ matrix.backend }}-failures
+          path: |
+            ${{ runner.temp }}/failures
+            ${{ runner.temp }}/csmith-shard-*.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  yarpgen:
+    name: own nightly yarpgen ${{ matrix.backend }}
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [own, own-O1]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Install clang llvm make python3 g++ cmake
+        run: |
+          set -euo pipefail
+          scripts/ci-apt-install.sh clang llvm make python3 g++ cmake
+          major="$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          if [ -z "${major}" ] || [ "${major}" -lt 18 ]; then
+            echo "Clang/LLVM >= 18 is required. Got: $(clang --version | head -n 1)" >&2
+            exit 1
+          fi
+
+      - name: Cache the pinned YARPGen build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/external/yarpgen
+          key: yarpgen-${{ hashFiles('scripts/fetch_yarpgen.sh') }}-${{ runner.os }}
+
+      - name: Release build and YARPGen
+        run: |
+          set -euo pipefail
+          make
+          scripts/fetch_yarpgen.sh
+
+      - name: Fresh YARPGen seeds, candidate against Clang
+        # The verdict step below decides; a failing seed must not stop it.
+        continue-on-error: true
+        env:
+          BACKEND: ${{ matrix.backend }}
+          START: ${{ needs.plan.outputs.seed_start }}
+          COUNT: ${{ needs.plan.outputs.yarpgen_count }}
+          OUT: ${{ runner.temp }}/yarpgen-${{ matrix.backend }}
+        run: |
+          status=0
+          # Own -O0 code can run 40 times slower than Clang's -O0 on a hot
+          # loop (seeds 4123 and 4488: 60 s and 80 s, against 1.3 s and
+          # 2.2 s), so those runs get 300 s; -O1 keeps the default 60 s.
+          timeout=60
+          [ "${BACKEND}" = own ] && timeout=300
+          python3 tools/yarpgen_campaign.py --backend "${BACKEND}" --seed-start "${START}" --count "${COUNT}" \
+            --timeout "${timeout}" --jobs "$(nproc)" --out "${OUT}" > "${RUNNER_TEMP}/yarpgen.log" 2>&1 || status=$?
+          tail -n 15 "${RUNNER_TEMP}/yarpgen.log"
+          exit "${status}"
+
+      - name: Verdict and failing seeds
+        env:
+          OUT: ${{ runner.temp }}/yarpgen-${{ matrix.backend }}
+          COUNT: ${{ needs.plan.outputs.yarpgen_count }}
+        run: python3 tools/own_nightly.py verdict yarpgen "${OUT}" --expect "${COUNT}" --dest "${RUNNER_TEMP}/failures"
+
+      - name: Upload failing seeds
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: own-nightly-yarpgen-${{ matrix.backend }}-failures
+          path: |
+            ${{ runner.temp }}/failures
+            ${{ runner.temp }}/yarpgen.log
+          if-no-files-found: warn
+          retention-days: 30

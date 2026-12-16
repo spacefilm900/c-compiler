@@ -38,6 +38,7 @@ import argparse
 import os
 import resource
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -144,9 +145,11 @@ def category(detail: str) -> str:
 
 def limit_program() -> None:
     # Csmith's compiler_test.pl uses an 8s program timeout. These limits
-    # stop a generated program that forks or allocates without bound.
+    # stop a generated program that forks or allocates without bound. The
+    # hard CPU limit is a second above the soft one so the program gets
+    # SIGXCPU (reported as a timeout); equal limits mean SIGKILL.
     cpu = max(1, int(RUN_TIMEOUT))
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
     resource.setrlimit(resource.RLIMIT_AS, (1 << 31, 1 << 31))
 
 
@@ -161,6 +164,8 @@ def run(
             timeout=timeout,
             preexec_fn=limit_program if limit else None,
         )
+        if limit and proc.returncode == -signal.SIGXCPU:
+            return "timeout", proc.stdout, proc.stderr
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
         return "timeout", b"", b""

@@ -50,6 +50,7 @@ import os
 import resource
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -289,10 +290,15 @@ class CampaignConfig:
     reduce: bool = False
     reduce_tool: str = "auto"
     reduce_time_limit: float = 900.0
+    candidate_timeout: float | None = None
 
 
 def _limit_program(cpu: int) -> None:
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+    # The hard limit is one second above the soft one, so a program that
+    # runs out of CPU time gets SIGXCPU, which call() reports as a timeout.
+    # With equal limits the kernel sends SIGKILL instead, and a CPU-bound
+    # program looked like a crash (reference-crash, candidate-crash-or-ice).
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
     resource.setrlimit(resource.RLIMIT_AS, (1 << 31, 1 << 31))
 
 
@@ -315,6 +321,9 @@ def call(
             preexec_fn=(lambda: _limit_program(cpu)) if limit else None,
         )
         rec["code"] = proc.returncode
+        if limit and proc.returncode == -signal.SIGXCPU:
+            rec["code"] = "timeout"
+            rec["cpu_limit"] = cpu
         rec["stdout_sha256"] = hashlib.sha256(proc.stdout or b"").hexdigest()
         rec["stderr_sha256"] = hashlib.sha256(proc.stderr or b"").hexdigest()
         stdout = proc.stdout.decode(errors="replace")
@@ -476,6 +485,9 @@ def run_one_opt(
     cand_exe = work / "candidate.exe"
     wall = cfg.timeout * 2
     cpu = max(1, int(cfg.timeout))
+    cand_timeout = cfg.candidate_timeout or cfg.timeout
+    cand_wall = cand_timeout * 2
+    cand_cpu = max(1, int(cand_timeout))
 
     gcc_build = call(
         reference_compile_cmd(
@@ -518,7 +530,7 @@ def run_one_opt(
         else None
     )
     cand_run = (
-        call([str(cand_exe)], work, wall, limit=True, cpu=cpu)
+        call([str(cand_exe)], work, cand_wall, limit=True, cpu=cand_cpu)
         if cand_link and cand_link.get("code") == 0 and cand_exe.exists()
         else None
     )
@@ -724,6 +736,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
         "count": cfg.count,
         "opts": cfg.opts,
         "timeout": cfg.timeout,
+        "candidate_timeout": cfg.candidate_timeout or cfg.timeout,
         "mode": cfg.mode,
         "backend": cfg.backend,
         "csmith_options": cfg.csmith_options,
@@ -818,6 +831,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optimisation level. Repeat to run more than one. Default: O0 and O2 (O0 with --backend own).",
     )
     p.add_argument("--timeout", type=float, default=8.0, help="CPU run timeout in seconds (wall timeout is twice this).")
+    p.add_argument(
+        "--candidate-timeout",
+        type=float,
+        help="CPU run timeout for the candidate only (default: --timeout). The own back end's -O0 code "
+        "can run tens of times slower than Clang's -O0 on a hot loop.",
+    )
     p.add_argument("--out", default="csmith-campaign-results")
     p.add_argument("--mode", choices=["gnu11", "strict"], default="gnu11")
     p.add_argument(
@@ -881,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
         count=args.count,
         opts=opts,
         timeout=args.timeout,
+        candidate_timeout=args.candidate_timeout,
         out=Path(args.out).resolve(),
         mode=args.mode,
         csmith_options=csmith_options,

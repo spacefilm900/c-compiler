@@ -127,7 +127,7 @@ jobs:
           python3 tools/check_docs.py
 
       - name: Csmith campaign script tests
-        run: python3 -m unittest tools/test_csmith_campaign.py tools/test_run_doom.py tools/test_run_lua.py tools/test_run_quickjs.py tools/test_run_sqlite.py tools/test_perf_tools.py tools/test_abi_fuzz.py tools/test_hardening_tools.py
+        run: python3 -m unittest tools/test_csmith_campaign.py tools/test_run_doom.py tools/test_run_lua.py tools/test_run_quickjs.py tools/test_run_sqlite.py tools/test_perf_tools.py tools/test_abi_fuzz.py tools/test_hardening_tools.py tools/test_own_nightly.py tools/test_backend_gates.py
 
       - name: Stage dump golden tests and reducer unit tests
         run: |
@@ -468,6 +468,13 @@ jobs:
           path: tests/external/csmith
           key: csmith-30dccd73b78652c4719f36572994778a5b233a4e-${{ runner.os }}
 
+      - name: Cache the pinned YARPGen build
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/external/yarpgen
+          key: yarpgen-${{ hashFiles('scripts/fetch_yarpgen.sh') }}-${{ runner.os }}
+
       - name: Back-end unit tests
         if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
         run: cargo test --release --lib backend
@@ -507,6 +514,29 @@ jobs:
           scripts/fetch_csmith.sh
           python3 harness/run_csmith.py --backend own
           python3 harness/run_csmith.py --backend own --own-opt O1
+
+      # A second generator beside Csmith (M40): YARPGen seeds 1 to 50 at
+      # -O0 and -O1, Clang as the oracle. The nightly workflow
+      # (own-backend-nightly.yml) runs fresh seeds every night.
+      - name: Fixed YARPGen seeds with the own back end
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/ci-apt-install.sh cmake
+          scripts/fetch_yarpgen.sh
+          for backend in own own-O1; do
+            python3 tools/yarpgen_campaign.py --backend "${backend}" --seed-start 1 --count 50 \
+              --jobs "$(nproc)" --out "$RUNNER_TEMP/yarpgen-${backend}"
+          done
+
+      - name: Upload failing YARPGen seeds
+        if: failure() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: own-backend-yarpgen-failures
+          path: ${{ runner.temp }}/yarpgen-*/fail
+          if-no-files-found: ignore
+          retention-days: 30
 
   perf:
     name: performance numbers
