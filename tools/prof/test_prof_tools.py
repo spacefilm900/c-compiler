@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for compile_phases.py (table arithmetic, no compiler run) and gen_awk_input.py."""
+"""Tests for the tools/prof scripts that need no compiler run or profile:
+compile_phases.py (table arithmetic), gen_awk_input.py, loss_table.py, and the
+M41 -O0 tools o0_patterns.py (instruction categories) and ir_dyn.py (IR classes
+and debugify line mapping)."""
 import sys, unittest
 from pathlib import Path
 
@@ -84,6 +87,104 @@ class LossTable(unittest.TestCase):
             self.assertAlmostEqual(c["M20"], 1.0)             # (10 + 10) * (1 - 5/10) over 1000
             self.assertAlmostEqual(c["M21"], 17.0)            # (200 - 30) over 1000
             self.assertAlmostEqual(c["M22"], 4.4)             # (100 - 60) + 4 over 1000
+
+
+class O0Patterns(unittest.TestCase):
+    """The -O0 categories on hand-written objdump-style listings."""
+
+    def classify(self, lst):
+        import o0_patterns as op
+        return op.classify_function(lst, [1] * len(lst))
+
+    def test_own_o0_shapes(self):
+        lst = [
+            (0x10, "lea", "-0x20(%rbp),%rax"),
+            (0x14, "mov", "%rax,-0x18(%rbp)"),
+            (0x18, "mov", "-0x18(%rbp),%rcx"),
+            (0x1c, "mov", "(%rcx),%eax"),
+            (0x20, "mov", "%eax,-0x90(%rbp)"),
+            (0x24, "mov", "-0x90(%rbp),%rax"),
+            (0x28, "mov", "%rax,-0x98(%rbp)"),
+            (0x2c, "mov", "-0x98(%rbp),%rax"),
+            (0x30, "mov", "$0x0,%rcx"),
+            (0x34, "cmp", "%ecx,%eax"),
+            (0x38, "sete", "%al"),
+            (0x3c, "jne", "40 <f+0x30>"),
+            (0x40, "mov", "-0x90(%rbp),%eax"),
+            (0x44, "ret", ""),
+        ]
+        self.assertEqual(self.classify(lst), [
+            "addr_setup", "addr_setup", "addr_load", "mem_load", "slot_store", "reload_sfwd_fail",
+            "temp_store_local", "reload_fwd", "imm_via_reg", "alu", "setcc_bool", "jcc", "slot_load",
+            "frame_call"])
+
+    def test_clang_o0_shapes(self):
+        lst = [
+            (0x0, "push", "%rbp"),
+            (0x1, "mov", "%rsp,%rbp"),
+            (0x4, "mov", "%edi,-0x14(%rbp)"),
+            (0x8, "cmpl", "$0x0,-0x14(%rbp)"),
+            (0xc, "movslq", "-0x14(%rbp),%rcx"),
+            (0x10, "shl", "$0x4,%rcx"),
+            (0x14, "add", "%rcx,%rax"),
+            (0x18, "mov", "%rax,(%rdx)"),
+            (0x1c, "jmp", "30 <g+0x30>"),
+        ]
+        self.assertEqual(self.classify(lst), [
+            "frame_call", "frame_call", "temp_store_local", "reload_fwd", "reload_fwd", "alu", "alu",
+            "mem_store", "jmp"])
+
+    def test_window_and_widths(self):
+        import o0_patterns as op
+        self.assertEqual(op.access_width("movzbl", ["-0x1(%rbp)", "%eax"], 0), 1)
+        self.assertEqual(op.access_width("movslq", ["-0x4(%rbp)", "%rax"], 0), 4)
+        self.assertEqual(op.access_width("movsd", ["%xmm0", "-0x8(%rbp)"], 1), 8)
+        self.assertEqual(op.access_width("movq", ["$0x0", "-0x8(%rbp)"], 1), 8)
+        # A reload more than WINDOW instructions after its store is an older value.
+        lst = [(0, "mov", "%eax,-0x8(%rbp)")] + [(4 + 4 * i, "add", "$0x1,%rcx") for i in range(op.WINDOW)] + \
+              [(100, "mov", "-0x8(%rbp),%rax")]
+        self.assertEqual(self.classify(lst)[-1], "slot_load")
+
+
+class IrDyn(unittest.TestCase):
+    def test_classes(self):
+        import ir_dyn
+        self.assertEqual(ir_dyn.self_test(), 0)
+
+    def test_parse_module(self):
+        import tempfile
+        import ir_dyn
+        text = "\n".join([
+            "define i32 @f(i32 %a) !dbg !5 {",
+            "entry:",
+            "  %x = add i32 %a, 1, !dbg !13",
+            "    #dbg_value(i32 %x, !9, !DIExpression(), !13)",
+            "  br i1 true, label %t, label %e, !dbg !14",
+            "t:",
+            "  ret i32 %x, !dbg !15",
+            "e:",
+            "  %k = add i32 0, 7, !dbg !16",
+            "  %k2 = shl i32 %k, 2, !dbg !18",
+            "  %k3 = sext i32 %k2 to i64, !dbg !19",
+            "  %k4 = add i32 %k2, %a, !dbg !20",
+            "  ret i32 %k, !dbg !17",
+            "}",
+            "!13 = !DILocation(line: 1, column: 1, scope: !5)",
+            "!14 = !DILocation(line: 2, column: 1, scope: !5)",
+            "!15 = !DILocation(line: 3, column: 1, scope: !5)",
+            "!16 = !DILocation(line: 4, column: 1, scope: !5)",
+            "!17 = !DILocation(line: 5, column: 1, scope: !5)",
+            "!18 = !DILocation(line: 6, column: 1, scope: !5)",
+            "!19 = !DILocation(line: 7, column: 1, scope: !5)",
+            "!20 = !DILocation(line: 8, column: 1, scope: !5)",
+        ])
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.ll"
+            p.write_text(text)
+            got = ir_dyn.parse_module(p)
+        self.assertEqual(got, {1: ("f", "entry", "arith"), 2: ("f", "entry", "br_cond"), 3: ("f", "t", "ret"),
+                               4: ("f", "e", "const_arith_narrow"), 5: ("f", "e", "ret"),
+                               6: ("f", "e", "const_arith_narrow"), 7: ("f", "e", "const_arith"), 8: ("f", "e", "arith")})
 
 
 if __name__ == "__main__":
