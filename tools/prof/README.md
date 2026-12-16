@@ -39,7 +39,14 @@ skip results that already exist, so in a reused directory first move the
 old own-O0 random profiles (own-O0.cg, own-O0.patterns.json) and the old
 W/times.json aside, keeping the own-O0-base copies. Then run
 "o0_profile.py time" and "cg-random" with
---variants own-O0-base,own-O0,llvm-O0,clang-O0, and
+--variants own-O0-base,own-O0,llvm-O0,clang-O0. For each big program P
+(lua, sqlite, doom, qjs) profile the new own-O0 builds and classify each
+profile:
+
+    python3 tools/prof/run_cg.py P W/build/P W/cg/P --variants own-O0
+    python3 tools/prof/o0_patterns.py W/cg/P/WORKLOAD.own-O0.cg W/build/P/own-O0/EXE > W/cg/P/WORKLOAD.own-O0.patterns.json
+
+(EXE is lua, sqlite3, doom or qjs; one call per workload profile). Then:
 
     python3 tools/prof/o0_compare.py --times W/times-m42.json --base-cg BEFORE_CG --new-cg W/cg --clang-cg BEFORE_CG --random W/random
 
