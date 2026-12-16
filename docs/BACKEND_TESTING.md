@@ -176,7 +176,13 @@ cores). `--log-dir` defaults to `build/backend-gates/<UTC time>`. The campaign g
 `origin/own-backend`, the branch a milestone merges into) builds it in a
 temporary git worktree and caches the binary under
 `build/backend-gates/baselines/<sha>/`; `--identity-baseline-hcc PATH`
-uses a binary you already have. Other options set the campaign sizes
+uses a binary you already have. A milestone the owner has approved to
+change the `-O0` translation (M42 to M45 in PLAN.md) runs the gate with
+`--identity-expect-o0-change` (`tools/own_identity.py --expect-o0-change`):
+then `-O0` differences are counted but do not fail, and every file must
+give identical `-O1` assembly. When such a milestone merges, its `-O0`
+output is the new frozen baseline, because the gate's default baseline is
+built from `origin/own-backend`. Other options set the campaign sizes
 (`--csmith-count`, `--yarpgen-count`, `--abi-count`,
 `--constfold-count`, and the first seeds) and the levels of the program
 gates (`--program-opt O0` and/or `O1`; default `O1`, because `-O0` is

@@ -32,6 +32,16 @@ Measurement only, for docs/BACKEND_PROFILE_M41.md: own -O0 against hcc's LLVM pa
     python3 tools/prof/o0_patterns.py CG EXE                                   # categories of one profile (JSON)
     python3 tools/prof/ir_dyn.py count CG EXE DBG_LL_DIR                       # executed IR instructions by class (JSON)
 
+M42 compares own -O0 before and after a change to the -O0 translation:
+copy the "before" builds (and their .patterns.json) to own-O0-base beside
+the new own-O0 builds, then run "o0_profile.py time" and "cg-random" with
+--variants own-O0-base,own-O0,llvm-O0,clang-O0, and
+
+    python3 tools/prof/o0_compare.py --times W/times.json --base-cg BEFORE_CG --new-cg W/cg --clang-cg BEFORE_CG --random W/random
+
+which prints the before/after timing and instruction tables of
+docs/BACKEND_PROFILE_M42.md.
+
 o0_fe_bench.c times two front-end habits (unfolded constant arithmetic, zero-index GEPs) in whatever compiler builds it; its header has the commands. DOOM exits with status 255 after a timedemo, so run_cg.py reports it as failed; its callgrind files are complete and the tools above read them directly.
 
 Workloads: zbench.c (zlib), qjs_work.js (QuickJS), awk_work.awk (one-true-awk over `awk_input.txt`); Lua, SQLite and DOOM reuse the repo's harness inputs.
