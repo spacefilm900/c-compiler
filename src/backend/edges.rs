@@ -81,6 +81,12 @@ impl Gen<'_> {
             if self.copy_to_slot_direct(&ty, &val, slot) {
                 continue;
             }
+            if let Some(from) = self.f80_slot(&ty, &val) {
+                // M43: one 10-byte store (see [`Gen::load_f80`]).
+                self.ins(&format!("fldt {from}(%rbp)"));
+                self.ins(&format!("fstpt {slot}(%rbp)"));
+                continue;
+            }
             self.load_any(&ty, &val)?;
             self.store_any(&ty, slot)?;
         }

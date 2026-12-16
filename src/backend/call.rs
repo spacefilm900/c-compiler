@@ -375,6 +375,11 @@ impl Gen<'_> {
                     }
                     self.ins(&format!("movq %rax, {slot}(%rbp)"));
                 }
+                Place::Stack16(at) if !self.info.regalloc && param.ty == Ty::F80 => {
+                    // M43: one 10-byte store (see [`Gen::load_f80`]).
+                    self.ins(&format!("fldt {}(%rbp)", INCOMING + at as i64));
+                    self.ins(&format!("fstpt {slot}(%rbp)"));
+                }
                 Place::Stack16(at) => {
                     for k in [0, 8] {
                         self.ins(&format!("movq {}(%rbp), %rax", INCOMING + at as i64 + k));
@@ -888,6 +893,12 @@ impl Gen<'_> {
                         self.extend32(Reg::Ax, bytes, is_bool, attrs.signext);
                     }
                     self.ins(&format!("movq %rax, {at}(%rsp)"));
+                }
+                Place::Stack16(at) if self.f80_slot(ty, val).is_some() => {
+                    // M43: one 10-byte store (see [`Gen::load_f80`]).
+                    let from = self.f80_slot(ty, val).expect("checked");
+                    self.ins(&format!("fldt {from}(%rbp)"));
+                    self.ins(&format!("fstpt {at}(%rsp)"));
                 }
                 Place::Stack16(at) => {
                     self.load2(val, Reg::Ax, Reg::Dx)?;
