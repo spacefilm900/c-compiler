@@ -68,6 +68,37 @@ CASTS = {"sext", "zext", "trunc", "bitcast", "ptrtoint", "inttoptr", "fpext", "f
          "uitofp", "fptosi", "fptoui", "addrspacecast"}
 
 
+def _split_top(s: str) -> list[str]:
+    """Split s on the commas that are outside (), [], {} and <>."""
+    parts, depth, cur = [], 0, ""
+    for ch in s:
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return [p.strip() for p in parts + [cur]]
+
+
+def gep_indices(text: str) -> list[str]:
+    """The index operands of a getelementptr instruction: the operands after
+    the source element type and the base pointer. Splitting at top-level
+    commas keeps the fields of a literal struct type ({ i64, i64 }) or of an
+    array type out of the indices."""
+    body = text.split(", !dbg")[0].strip()
+    rest = body[body.find("getelementptr") + len("getelementptr"):]
+    parts = _split_top(rest)
+    idx = []
+    for p in parts[2:]:
+        toks = p.split()
+        idx.append(toks[-1] if toks else "")
+    return idx
+
+
 def classify(text: str) -> str:
     m = INSN.match(text)
     op = m.group(1) if m else ""
@@ -78,7 +109,7 @@ def classify(text: str) -> str:
     if op == "getelementptr":
         # Every index operand, including %values and constant expressions, so
         # that a variable index after a constant 0 is not taken for zero.
-        idx = re.findall(r", i\d+ ([^,\s]+)", text.split(", !dbg")[0])
+        idx = gep_indices(text)
         return "gep_zero" if idx and all(x == "0" for x in idx) else "gep"
     if op in ("icmp", "fcmp"):
         return "cmp"
@@ -231,6 +262,9 @@ def self_test() -> int:
         "  %t3 = getelementptr inbounds [4 x i32], ptr %p, i64 0, i64 %i, !dbg !5": "gep",
         "  %t4 = getelementptr inbounds [4 x i32], ptr %p, i64 0, i64 0, !dbg !5": "gep_zero",
         "  %t5 = getelementptr i32, ptr %p, i64 0, !dbg !5": "gep_zero",
+        "  %t6 = getelementptr inbounds { i64, i64 }, ptr %p, i32 0, i32 0, !dbg !5": "gep_zero",
+        "  %t7 = getelementptr inbounds { i64, i64 }, ptr %p, i32 0, i32 1, !dbg !5": "gep",
+        "  %t8 = getelementptr inbounds [4 x [2 x i32]], ptr %p, i64 0, i64 0, i64 %i, !dbg !5": "gep",
         "  br i1 %c, label %a, label %b, !dbg !5": "br_cond",
         "  br label %a, !dbg !5": "br_uncond",
         "  %x = load i32, ptr %p, align 4, !dbg !5": "load",

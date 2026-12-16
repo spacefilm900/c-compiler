@@ -270,6 +270,9 @@ def consistency_problems(samples: dict) -> list[str]:
         for v, x in rcs.items():
             if len(x) > 1:
                 out.append(f"{key} {v}: exit status differs between runs: {x}")
+        for v, x in digs.items():
+            if len(x) > 1:
+                out.append(f"{key} {v}: standard output differs between runs")
         if len({tuple(x) for x in digs.values()}) > 1:
             out.append(f"{key}: standard output differs between variants")
     return out
