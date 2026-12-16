@@ -121,6 +121,10 @@ narrow argument or result is extended by the caller or callee as the IR's
 - **Csmith at own `-O0`**, seeds 1 to 1,000 (`tools/csmith_campaign.py
   --backend own`, four shards): 909 agreement, 91 reference timeouts, 0
   candidate failures. The same 91 seeds time out in the reference at M40.
+- **Gates re-run** on `0137404` (2026-12-16 12:44 to 13:55
+  Europe/London, same options): **18/18 OK** again. `0137404` has the same
+  `src/` and `tests/` as the final head `ea91467`; only
+  `tools/prof/README.md` changed after it.
 
 ## The new `-O0` baseline
 
