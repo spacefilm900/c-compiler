@@ -874,13 +874,16 @@ impl Gen<'_> {
                     self.ins(&format!("leaq {at}(%rbp), {r}"));
                 } else {
                     let slot = self.slot(*v)?;
-                    // M39: at -O1 a spilled value of 4 bytes or fewer was
-                    // stored with its own width, so read back only those
-                    // bytes. An 8-byte load of a slot that a narrower store
-                    // has just written cannot take its data from that store
-                    // and waits for it to reach the cache (SQLite's
-                    // `btreeHeapPull` loop paid this on every iteration).
-                    // The bits above a narrow value are never used.
+                    // A value of 4 bytes or fewer was stored with its own
+                    // width, so read back only those bytes. An 8-byte load
+                    // of a slot that a narrower store has just written
+                    // cannot take its data from that store and waits for it
+                    // to reach the cache (SQLite's `btreeHeapPull` loop paid
+                    // this on every iteration at -O1; at -O0 it was most of
+                    // the time, docs/BACKEND_PROFILE_M41.md). The bits above
+                    // a narrow value are unspecified (module comment), so no
+                    // pattern uses them. -O1 reads narrow slots this way
+                    // since M39, -O0 since M42.
                     let narrow = match bytes {
                         1 => Some("movzbl"),
                         2 => Some("movzwl"),
@@ -888,10 +891,8 @@ impl Gen<'_> {
                         _ => None,
                     };
                     match narrow {
-                        Some(op) if self.info.regalloc => {
-                            self.ins(&format!("{op} {slot}(%rbp), {}", reg.name(4)))
-                        }
-                        _ => self.ins(&format!("movq {slot}(%rbp), {r}")),
+                        Some(op) => self.ins(&format!("{op} {slot}(%rbp), {}", reg.name(4))),
+                        None => self.ins(&format!("movq {slot}(%rbp), {r}")),
                     }
                 }
             }

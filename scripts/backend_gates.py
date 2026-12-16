@@ -127,7 +127,8 @@ def program(script: str, name: str) -> Commands:
 
 def identity_commands(ctx: Context) -> list[list[str]]:
     baseline = ensure_baseline(ctx)
-    return [py("tools/own_identity.py", baseline, ctx.compiler, "--jobs", ctx.jobs)]
+    extra = ["--expect-o0-change"] if ctx.args.identity_expect_o0_change else []
+    return [py("tools/own_identity.py", baseline, ctx.compiler, "--jobs", ctx.jobs, *extra)]
 
 
 def claim_campaign_dir(ctx: Context, out: Path) -> None:
@@ -393,6 +394,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--identity-base", default="origin/own-backend",
                     help="git revision whose compiler is the o0-identity baseline (default origin/own-backend)")
     ap.add_argument("--identity-baseline-hcc", help="use this binary as the o0-identity baseline instead")
+    ap.add_argument("--identity-expect-o0-change", action="store_true",
+                    help="o0-identity for a milestone that changes -O0 by design: "
+                         "-O0 may differ, -O1 must be identical")
     ap.add_argument("--program-opt", action="append", choices=["O0", "O1"],
                     help="own back-end level for lua, sqlite, doom and quickjs (repeatable; default O1)")
     ap.add_argument("--csmith-count", type=int, default=1000, help="csmith-campaign seeds (default 1000)")
