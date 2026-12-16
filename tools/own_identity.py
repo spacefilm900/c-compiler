@@ -15,6 +15,12 @@ Verdict (exit status 0 or 1):
 - -O0: every file must give identical assembly, or be rejected by both.
 - -O1: differences are expected when the optimiser changes; only a file
   that one compiler accepts and the other rejects fails the run.
+
+With --expect-o0-change (a milestone the owner approved to change the -O0
+translation, such as M42) the roles swap: -O0 differences are counted and
+do not fail, and -O1 must give identical assembly for every file. Once
+such a milestone merges, its -O0 output is the new frozen baseline: the
+o0-identity gate builds its baseline from origin/own-backend.
 A missing program source fails the run unless --allow-missing is given,
 so a passing result always covers the whole corpus.
 
@@ -95,6 +101,9 @@ def main() -> int:
     ap.add_argument("--keep", type=Path, help="keep the assembly here (old/ and new/ per level)")
     ap.add_argument("--allow-missing", action="store_true",
                     help="pass even if Lua, SQLite or DOOM sources are missing")
+    ap.add_argument("--expect-o0-change", action="store_true",
+                    help="the -O0 translation changes by design: -O0 differences do not fail, "
+                         "and -O1 must be identical")
     args = ap.parse_args()
     old, new = (str(Path(p).resolve()) for p in (args.old, args.new))
     for path in (old, new):
@@ -130,8 +139,8 @@ def main() -> int:
                 counts[opt]["identical"] += 1
             else:
                 counts[opt]["differ"] += 1
-                if opt == "O0":
-                    problems.append(f"DIFF O0 {label}")
+                if opt == ("O1" if args.expect_o0_change else "O0"):
+                    problems.append(f"DIFF {opt} {label}")
     if scratch is not None:
         scratch.cleanup()
     for opt in LEVELS:
@@ -143,7 +152,12 @@ def main() -> int:
     if args.keep:
         print(f"assembly kept in {keep}")
     ok = (not problems and (args.allow_missing or not missing))
-    print(f"OWN IDENTITY: {'PASS' if ok else 'FAIL'} ({counts['O0']['identical']} files identical at -O0)")
+    if args.expect_o0_change:
+        print(f"OWN IDENTITY: {'PASS' if ok else 'FAIL'} (-O0 change expected: "
+              f"{counts['O0']['differ']} files differ at -O0; "
+              f"{counts['O1']['identical']} files identical at -O1)")
+    else:
+        print(f"OWN IDENTITY: {'PASS' if ok else 'FAIL'} ({counts['O0']['identical']} files identical at -O0)")
     return 0 if ok else 1
 
 

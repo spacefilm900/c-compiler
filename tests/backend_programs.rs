@@ -1028,3 +1028,76 @@ fn m39_load_counts() {
         );
     }
 }
+
+/// M42: narrow values meet wider ones (extensions, indexing, narrow
+/// arguments and results, booleans, shifts, division, phis, switch,
+/// bit-fields, unions, floating point, pointers); own -O0 now reloads
+/// narrow temporaries with loads of their own width.
+#[test]
+fn m42_widths() {
+    check_units(&["m42_widths.c"]);
+}
+
+/// M42: in own -O0 assembly for tests/backend/m42_widths.c, no frame slot
+/// written by a 1-, 2- or 4-byte store is read back by a wider load before
+/// it is written again (text order within each function). Before M42,
+/// 8-byte movq reloads of such slots were most of own -O0's time
+/// (docs/BACKEND_PROFILE_M41.md).
+#[test]
+fn m42_reload_widths() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m42_widths.c");
+    let dir = Scratch::new("m42_reload_widths");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=c11", "--backend=own", "-O0", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o0.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o0.s")).unwrap();
+    let width = |m: &str| -> Option<u32> {
+        Some(match m {
+            "movb" | "movzbl" | "movsbl" | "movzbq" | "movsbq" => 1,
+            "movw" | "movzwl" | "movswl" | "movzwq" | "movswq" => 2,
+            "movl" | "movss" | "movd" | "movslq" => 4,
+            "movq" | "movsd" => 8,
+            _ => return None,
+        })
+    };
+    let mut last = std::collections::HashMap::new();
+    let mut bad = Vec::new();
+    let mut narrow_reloads = 0;
+    for line in listing.lines() {
+        if !line.starts_with('\t') && line.ends_with(':') && !line.starts_with('.') {
+            last.clear();
+            continue;
+        }
+        let Some((m, ops)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let Some(w) = width(m) else { continue };
+        let Some((src, dst)) = ops.split_once(", ") else {
+            continue;
+        };
+        let at = |s: &str| s.strip_suffix("(%rbp)").and_then(|n| n.parse::<i64>().ok());
+        if let Some(a) = at(dst) {
+            last.insert(a, w);
+        } else if let Some(a) = at(src) {
+            match last.get(&a) {
+                Some(&s) if w > s => bad.push(line.trim().to_string()),
+                Some(&s) if s < 8 => narrow_reloads += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(bad.is_empty(), "wider reloads {bad:?}");
+    assert!(narrow_reloads > 100, "only {narrow_reloads} narrow reloads");
+}

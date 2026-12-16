@@ -2412,3 +2412,130 @@ entry:
         assert!(s.contains("imulw $7, %di, %"), "{s}");
     }
 }
+
+/// M42: a narrow store to a frame slot followed, in text order within the
+/// function, by a wider load of the same slot. At -O0 every IR temporary
+/// lives in its own slot range while it is live, so in this straight-line
+/// code text order is execution order.
+fn wider_reloads(text: &str) -> Vec<String> {
+    let mut last: std::collections::HashMap<i64, u32> = std::collections::HashMap::new();
+    let mut bad = Vec::new();
+    let width = |m: &str| -> Option<u32> {
+        Some(match m {
+            "movb" | "movzbl" | "movsbl" | "movzbq" | "movsbq" => 1,
+            "movw" | "movzwl" | "movswl" | "movzwq" | "movswq" => 2,
+            "movl" | "movss" | "movd" | "movslq" => 4,
+            "movq" | "movsd" => 8,
+            _ => return None,
+        })
+    };
+    for line in text.lines() {
+        if !line.starts_with('\t') && line.ends_with(':') && !line.starts_with('.') {
+            last.clear();
+            continue;
+        }
+        let Some((mnemonic, ops)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let Some(w) = width(mnemonic) else { continue };
+        let Some((src, dst)) = ops.split_once(", ") else {
+            continue;
+        };
+        let offset = |s: &str| s.strip_suffix("(%rbp)").and_then(|n| n.parse::<i64>().ok());
+        if let Some(at) = offset(dst) {
+            last.insert(at, w);
+        } else if let Some(at) = offset(src) {
+            if let Some(&stored) = last.get(&at) {
+                if w > stored {
+                    bad.push(line.trim().to_string());
+                }
+            }
+        }
+    }
+    bad
+}
+
+#[test]
+fn m42_narrow_temporaries_are_reloaded_at_their_width() {
+    // i1, i8, i16 and i32 temporaries at -O0: each is stored with its own
+    // width and read back with movzbl, movzwl or movl, never with movq.
+    // The extensions stay explicit (movsbq, movzwl/movl, movslq).
+    let text = asm(
+        "define i64 @w(i8 %a, i16 %b, i32 %c, i1 %d) {\nentry:\n  %a1 = add i8 %a, 1\n  \
+         %b1 = mul i16 %b, 3\n  %c1 = sub i32 %c, 7\n  %d1 = xor i1 %d, true\n  \
+         %a2 = sext i8 %a1 to i64\n  %b2 = zext i16 %b1 to i64\n  %c2 = sext i32 %c1 to i64\n  \
+         %d2 = zext i1 %d1 to i64\n  %s1 = add i64 %a2, %b2\n  %s2 = add i64 %s1, %c2\n  \
+         %s3 = add i64 %s2, %d2\n  ret i64 %s3\n}\n",
+    );
+    assert_eq!(wider_reloads(&text), Vec::<String>::new(), "{text}");
+    for (store, reload) in [
+        ("movb %al, ", "movzbl "),
+        ("movw %ax, ", "movzwl "),
+        ("movl %eax, ", "movl "),
+    ] {
+        assert!(text.contains(store), "no {store:?} in\n{text}");
+        assert!(
+            text.lines()
+                .any(|l| l.trim().starts_with(reload) && l.contains("(%rbp), %e")),
+            "no {reload:?} reload in\n{text}"
+        );
+    }
+    assert!(
+        text.contains("movsbl %al, %eax\n\tmovslq %eax, %rax"),
+        "{text}"
+    );
+    assert!(text.contains("movzwl %ax, %eax"), "{text}");
+    // The i64 values are still moved with movq.
+    assert!(
+        text.lines()
+            .any(|l| l.trim().starts_with("movq -") && l.contains("(%rbp), %r")),
+        "{text}"
+    );
+}
+
+#[test]
+fn m42_booleans_from_comparisons_are_reloaded_as_bytes() {
+    // A comparison result is stored with setcc and movb; the branch and the
+    // select read it with movzbl and test the low bit.
+    let text = asm(
+        "define i32 @b(i32 %x, i32 %y) {\nentry:\n  %c = icmp slt i32 %x, %y\n  \
+         %s = select i1 %c, i32 %x, i32 %y\n  br i1 %c, label %t, label %e\nt:\n  ret i32 %s\ne:\n  \
+         %n = sub i32 0, %s\n  ret i32 %n\n}\n",
+    );
+    assert_eq!(wider_reloads(&text), Vec::<String>::new(), "{text}");
+    assert!(text.contains("movb %al, "), "{text}");
+    assert!(
+        text.lines()
+            .filter(|l| l.trim().starts_with("movzbl -"))
+            .count()
+            >= 2,
+        "{text}"
+    );
+}
+
+#[test]
+fn m42_floats_doubles_and_pointers_keep_matching_widths() {
+    // A float lives in 4 bytes and a double or pointer in 8: each is read
+    // back with the width it was written with.
+    let text = asm(
+        "define double @fp(float %x, double %y, ptr %p) {\nentry:\n  %x1 = fadd float %x, 1.0\n  \
+         %y1 = fmul double %y, 2.0\n  %x2 = fpext float %x1 to double\n  %z = fadd double %x2, %y1\n  \
+         %q = getelementptr i8, ptr %p, i64 8\n  store double %z, ptr %q\n  \
+         %c = fcmp olt double %z, 0.0\n  %r = select i1 %c, double %y1, double %z\n  ret double %r\n}\n",
+    );
+    assert_eq!(wider_reloads(&text), Vec::<String>::new(), "{text}");
+}
+
+#[test]
+fn m42_narrow_parameters_and_call_results_are_reloaded_at_their_width() {
+    // Narrow parameters (spilled from their registers) and narrow call
+    // results are reloaded at their width; the signext and zeroext
+    // arguments are extended explicitly before the call.
+    let text = asm(
+        "declare signext i8 @g(i16 signext, i8 zeroext, i32)\n\
+         define i32 @h(i16 %a, i8 %b, i32 %c) {\nentry:\n  %r = call signext i8 @g(i16 signext %a, i8 zeroext %b, i32 %c)\n  \
+         %e = sext i8 %r to i32\n  %s = add i32 %e, %c\n  ret i32 %s\n}\n",
+    );
+    assert_eq!(wider_reloads(&text), Vec::<String>::new(), "{text}");
+    assert!(text.contains("movswl"), "{text}");
+}

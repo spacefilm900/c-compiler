@@ -37,6 +37,21 @@ for each target.
 
 ### Changed
 
+- At own `-O0`, a temporary of 4 bytes or fewer is reloaded from its frame
+  slot with a load of its own width (`movzbl`, `movzwl` or `movl`) instead
+  of `movq` (M42, [docs/BACKEND_PROFILE_M42.md](docs/BACKEND_PROFILE_M42.md)).
+  Own `-O0` is 3.8 to 7.8 times as fast as before: against Clang `-O0` it
+  now takes 5.6 times as long on Lua (nine workloads together; before 36.3),
+  6.9 on SQLite (26.4), 3.7 on DOOM (29.2), 6.0 on QuickJS (23.7) and 3.3 on
+  20 random programs (16.8); the geometric mean over all 32 workloads falls
+  from 15.4 to 3.6 times Clang `-O0`. Own `-O0` output changes by design
+  and is the new frozen
+  baseline; own `-O1` output is byte-identical to M41's.
+  `tools/own_identity.py --expect-o0-change` and
+  `scripts/backend_gates.py --identity-expect-o0-change` let a milestone
+  that changes `-O0` by design pass the identity gate while requiring `-O1`
+  to be identical.
+
 - The compiler front end is 20% to 26% faster on `sqlite3.c`, SQLite's
   shell, Lua and DOOM (a whole `-O0` compile is 10% to 19% faster), with
   identical output: the `_Atomic` type check is skipped in files that

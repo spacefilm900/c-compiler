@@ -446,7 +446,7 @@ change to the `-O0` translation, it removes most of the stalls, and it also
 removes the host sensitivity described above. Ranks 2 and 3 would then remove
 much of the extra work. Each changes `-O0` output, so each needs the owner's
 approval and a new frozen baseline. The speed work planned before this
-milestone is now M42.
+milestone is now M46 (renumbered when M42, this list's rank 1, was approved).
 
 ## Limitations
 

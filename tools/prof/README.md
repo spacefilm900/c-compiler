@@ -32,6 +32,42 @@ Measurement only, for docs/BACKEND_PROFILE_M41.md: own -O0 against hcc's LLVM pa
     python3 tools/prof/o0_patterns.py CG EXE                                   # categories of one profile (JSON)
     python3 tools/prof/ir_dyn.py count CG EXE DBG_LL_DIR                       # executed IR instructions by class (JSON)
 
+M42 compares own -O0 before and after a change to the -O0 translation. In
+a fresh working directory W, copy the "before" builds (and their
+.patterns.json) to own-O0-base beside the new own-O0 builds. The profiling
+commands skip results that already exist, so in a reused directory first
+move the old own-O0 results aside, keeping the own-O0-base copies: the
+random profiles (own-O0.cg, own-O0.patterns.json), the old timing JSON
+(W/times-m42.json, or W/times.json from an M41 run), and the big-program
+profiles in W/cg/P unless BEFORE_CG is a separate directory. Then time
+into the new file, and profile the random programs:
+
+    python3 tools/prof/o0_profile.py time W/times-m42.json --build W/build --random W/random --variants own-O0-base,own-O0,llvm-O0,clang-O0 --cpu 7
+    python3 tools/prof/o0_profile.py cg-random W/random --variants own-O0-base,own-O0,llvm-O0,clang-O0
+
+For each big program P
+(lua, sqlite, doom, qjs) profile the new own-O0 builds and classify each
+profile:
+
+    python3 tools/prof/run_cg.py P W/build/P W/cg/P --variants own-O0
+    python3 tools/prof/o0_patterns.py W/cg/P/WORKLOAD.own-O0.cg W/build/P/own-O0/EXE > W/cg/P/WORKLOAD.own-O0.patterns.json
+
+(EXE is lua, sqlite3, doom or qjs; one call per workload profile).
+BEFORE_CG is the profile directory of the "before" measurement (for M42,
+M41's W/cg), kept outside W/cg so that the new profiles do not replace
+it: it holds BEFORE_CG/P/WORKLOAD.own-O0.patterns.json and
+BEFORE_CG/P/WORKLOAD.clang-O0.patterns.json for each big program, written
+by "o0_profile.py report" or by o0_patterns.py as above. Its own-O0
+profiles must come from the build copied to own-O0-base, and its clang-O0
+profiles from the Clang build and workloads being timed; if either
+differs, profile it again (run_cg.py and o0_patterns.py as above) into
+BEFORE_CG. Then:
+
+    python3 tools/prof/o0_compare.py --times W/times-m42.json --base-cg BEFORE_CG --new-cg W/cg --clang-cg BEFORE_CG --random W/random
+
+which prints the before/after timing and instruction tables of
+docs/BACKEND_PROFILE_M42.md.
+
 o0_fe_bench.c times two front-end habits (unfolded constant arithmetic, zero-index GEPs) in whatever compiler builds it; its header has the commands. DOOM exits with status 255 after a timedemo, so run_cg.py reports it as failed; its callgrind files are complete and the tools above read them directly.
 
 Workloads: zbench.c (zlib), qjs_work.js (QuickJS), awk_work.awk (one-true-awk over `awk_input.txt`); Lua, SQLite and DOOM reuse the repo's harness inputs.

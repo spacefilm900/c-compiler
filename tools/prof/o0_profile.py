@@ -215,7 +215,7 @@ def cmd_cg_random(a) -> int:
             cg.unlink()
         return k["dir"], v
 
-    jobs = [(k, v) for k in kept for v in VARIANTS]
+    jobs = [(k, v) for k in kept for v in a.variants.split(",")]
     with cf.ThreadPoolExecutor(a.jobs) as pool:
         for res in pool.map(one, jobs):
             print("done", *res, flush=True)
@@ -224,20 +224,20 @@ def cmd_cg_random(a) -> int:
 
 # ---------------------------------------------------------------- timing
 
-def big_items(build: Path):
+def big_items(build: Path, variants=VARIANTS):
     import run_cg
     items = []
     for prog in PROGRAMS:
         for name, args, cwd, stdin in run_cg.workloads(prog):
             items.append({"key": f"{prog}/{name}", "prog": prog, "args": args, "cwd": cwd, "stdin": stdin,
-                          "exe": {v: build / prog / v / EXE[prog] for v in VARIANTS}})
+                          "exe": {v: build / prog / v / EXE[prog] for v in variants}})
     return items
 
 
-def random_items(rand: Path):
+def random_items(rand: Path, variants=VARIANTS):
     kept = json.loads((rand / "kept.json").read_text())
     return [{"key": f"random/{k['dir']}", "prog": "random", "args": [], "cwd": rand / k["dir"], "stdin": None,
-             "exe": {v: rand / k["dir"] / v / "prog" for v in VARIANTS}} for k in kept]
+             "exe": {v: rand / k["dir"] / v / "prog" for v in variants}} for k in kept]
 
 
 def run_item(item: dict, v: str, pin) -> dict:
@@ -281,7 +281,8 @@ def consistency_problems(samples: dict) -> list[str]:
 def cmd_time(a) -> int:
     path = Path(a.json)
     res = json.loads(path.read_text()) if path.exists() else {}
-    items = big_items(Path(a.build).resolve()) + random_items(Path(a.random).resolve())
+    variants = a.variants.split(",")
+    items = big_items(Path(a.build).resolve(), variants) + random_items(Path(a.random).resolve(), variants)
     if a.only:
         items = [i for i in items if any(i["key"].startswith(o) for o in a.only)]
     res.setdefault("meta", {}).update({
@@ -292,7 +293,8 @@ def cmd_time(a) -> int:
     samples = res.setdefault("samples", {})
     for r in range(a.repeat):
         for n, item in enumerate(items):
-            order = VARIANTS[(r + n) % 3:] + VARIANTS[:(r + n) % 3]
+            k = (r + n) % len(variants)
+            order = variants[k:] + variants[:k]
             for v in order:
                 lst = samples.setdefault(item["key"], {}).setdefault(v, [])
                 if len(lst) > r:
@@ -508,6 +510,8 @@ def main() -> int:
     c = sub.add_parser("cg-random")
     c.add_argument("out")
     c.add_argument("--jobs", type=int, default=4)
+    c.add_argument("--variants", default=",".join(VARIANTS),
+                   help="comma-separated builds to profile (default %(default)s)")
     t = sub.add_parser("time")
     t.add_argument("json")
     t.add_argument("--build", required=True)
@@ -515,6 +519,9 @@ def main() -> int:
     t.add_argument("--repeat", type=int, default=5)
     t.add_argument("--cpu", type=int, default=7, help="CPU to pin to with taskset (-1: no pinning)")
     t.add_argument("--only", nargs="*", help="key prefixes, e.g. lua/ random/")
+    t.add_argument("--variants", default=",".join(VARIANTS),
+                   help="comma-separated build directories to time, in rotating order "
+                        "(default %(default)s; M42 adds own-O0-base, the -O0 build before the change)")
     p = sub.add_parser("report")
     for opt in ("--build", "--cg", "--random", "--times", "--sfwd"):
         p.add_argument(opt, required=True)
