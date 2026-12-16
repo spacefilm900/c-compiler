@@ -43,7 +43,6 @@ import datetime
 import hashlib
 import json
 import os
-import resource
 import shutil
 import statistics
 import subprocess
@@ -74,22 +73,19 @@ def sh(cmd, cwd=None, timeout=600):
     return r
 
 
-def _limits(cpu: float):
-    def f():
-        resource.setrlimit(resource.RLIMIT_CPU, (int(cpu) + 1, int(cpu) + 2))
-        resource.setrlimit(resource.RLIMIT_STACK, (1 << 30, 1 << 30))
-    return f
-
-
 def run_timed(cmd, cwd=None, stdin=None, cpu_limit=900.0, pin=None, env=None):
     """(returncode, cpu seconds, wall seconds, stdout sha256)."""
+    # Limits through prlimit (util-linux, like taskset) rather than
+    # preexec_fn, which is not safe in the threaded screening.
+    cmd = ["prlimit", f"--cpu={int(cpu_limit) + 1}:{int(cpu_limit) + 2}",
+           f"--stack={1 << 30}:{1 << 30}", *cmd]
     if pin is not None:
         cmd = ["taskset", "-c", str(pin), *cmd]
     t0 = time.perf_counter()
     with open(stdin, "rb") if stdin else open(os.devnull, "rb") as fin, \
             tempfile.TemporaryFile() as fout:
         p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, stdin=fin, stdout=fout,
-                             stderr=subprocess.DEVNULL, preexec_fn=_limits(cpu_limit), env=env)
+                             stderr=subprocess.DEVNULL, env=env)
         _, status, ru = os.wait4(p.pid, 0)
         p.returncode = os.waitstatus_to_exitcode(status)
         wall = time.perf_counter() - t0
@@ -256,6 +252,29 @@ def run_item(item: dict, v: str, pin) -> dict:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def consistency_problems(samples: dict) -> list[str]:
+    """Workloads whose variants did not all end the same way.
+
+    A variant that crashes or stops early would otherwise enter the medians
+    as a fast run. The exit status and the digest of standard output are
+    compared across the variants of each workload and across its runs, so
+    DOOM's normal exit status 255 is accepted when every variant has it.
+    """
+    out = []
+    for key, per in sorted(samples.items()):
+        rcs = {v: sorted({s["rc"] for s in lst}) for v, lst in per.items() if lst}
+        digs = {v: sorted({s["stdout"] for s in lst}) for v, lst in per.items() if lst}
+        if len({tuple(x) for x in rcs.values()}) > 1:
+            out.append(f"{key}: exit status differs between variants: "
+                       + ", ".join(f"{v} {x}" for v, x in rcs.items()))
+        for v, x in rcs.items():
+            if len(x) > 1:
+                out.append(f"{key} {v}: exit status differs between runs: {x}")
+        if len({tuple(x) for x in digs.values()}) > 1:
+            out.append(f"{key}: standard output differs between variants")
+    return out
+
+
 def cmd_time(a) -> int:
     path = Path(a.json)
     res = json.loads(path.read_text()) if path.exists() else {}
@@ -286,7 +305,10 @@ def cmd_time(a) -> int:
         medians[key] = {v: statistics.median(s["cpu"] for s in lst) for v, lst in per.items() if lst}
     res["medians"] = medians
     path.write_text(json.dumps(res, indent=1))
-    return 0
+    problems = consistency_problems(samples)
+    for p in problems:
+        print("WARNING:", p, file=sys.stderr)
+    return 1 if problems else 0
 
 
 # ---------------------------------------------------------------- report
@@ -353,6 +375,8 @@ def cmd_report(a) -> int:
     build, cgd, rand = Path(a.build).resolve(), Path(a.cg).resolve(), Path(a.random).resolve()
     times = json.loads(Path(a.times).read_text())
     sf = json.loads(Path(a.sfwd).read_text())
+    for p in consistency_problems(times.get("samples", {})):
+        print("WARNING:", p, file=sys.stderr)
     pen_lo, pen_hi = sorted([sf["indep_penalty_ns"], sf["chain_penalty_ns"]])
     med = times["medians"]
     out = {"programs": {}}

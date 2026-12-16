@@ -76,7 +76,9 @@ def classify(text: str) -> str:
     if op == "br":
         return "br_cond" if text.strip().startswith("br i1") else "br_uncond"
     if op == "getelementptr":
-        idx = re.findall(r", i(?:32|64) (-?\w+)", text.split(", !dbg")[0])
+        # Every index operand, including %values and constant expressions, so
+        # that a variable index after a constant 0 is not taken for zero.
+        idx = re.findall(r", i\d+ ([^,\s]+)", text.split(", !dbg")[0])
         return "gep_zero" if idx and all(x == "0" for x in idx) else "gep"
     if op in ("icmp", "fcmp"):
         return "cmp"
@@ -128,7 +130,11 @@ def parse_module(path: Path):
             block = m.group(1)
             continue
         d = DBG.search(ln)
-        if d and d.group(1) in locs and not ln.lstrip().startswith("#dbg"):
+        # Skip debug records (#dbg_*, LLVM 19) and debug intrinsic calls
+        # (call void @llvm.dbg.*, LLVM 18 and older): they can carry the
+        # location of the instruction they describe.
+        if (d and d.group(1) in locs and not ln.lstrip().startswith("#dbg")
+                and "@llvm.dbg." not in ln):
             cls = classify(ln)
             res = RESULT.match(ln)
             if cls in ("arith", "cast", "cmp", "const_arith") and res:
@@ -222,6 +228,9 @@ def self_test() -> int:
         "  %t82 = add i32 %t81, 8, !dbg !5": "arith",
         "  %t2 = getelementptr inbounds i8, ptr %t1, i64 0, !dbg !5": "gep_zero",
         "  %t2 = getelementptr inbounds %struct.S, ptr %t1, i32 0, i32 8, !dbg !5": "gep",
+        "  %t3 = getelementptr inbounds [4 x i32], ptr %p, i64 0, i64 %i, !dbg !5": "gep",
+        "  %t4 = getelementptr inbounds [4 x i32], ptr %p, i64 0, i64 0, !dbg !5": "gep_zero",
+        "  %t5 = getelementptr i32, ptr %p, i64 0, !dbg !5": "gep_zero",
         "  br i1 %c, label %a, label %b, !dbg !5": "br_cond",
         "  br label %a, !dbg !5": "br_uncond",
         "  %x = load i32, ptr %p, align 4, !dbg !5": "load",

@@ -159,6 +159,7 @@ class IrDyn(unittest.TestCase):
             "entry:",
             "  %x = add i32 %a, 1, !dbg !13",
             "    #dbg_value(i32 %x, !9, !DIExpression(), !13)",
+            "  call void @llvm.dbg.value(metadata i32 %x, metadata !9, metadata !DIExpression()), !dbg !13",
             "  br i1 true, label %t, label %e, !dbg !14",
             "t:",
             "  ret i32 %x, !dbg !15",

@@ -43,8 +43,9 @@ with the same status, 255, after its timedemo).
   machine), so stalls are estimated: the executed narrow-store/wide-reload
   loads, counted with callgrind, times the cost of one failed store forward,
   measured with a small benchmark (4.7 to 5.9 ns). On this estimate the
-  failed forwards account for about 74% to 99% of the time gap on each
-  program set, and the extra instructions for about 11% to 21%. The estimate
+  failed forwards account for 66% to 109% of the time gap on each
+  program set (75% to 94% over all programs together), and the extra
+  instructions for about 11% to 21%. The estimate
   agrees with the measured times: the penalty implied by each program's
   measured gap, after subtracting the extra instructions, is 4.8 to 5.9 ns
   for the big programs, inside the benchmark's range.
@@ -56,7 +57,7 @@ with the same status, 255, after its timedemo).
   calls, but it keeps arithmetic on constants that Clang folds (Lua: 27.2
   billion executed, 22.4 billion of them with a result narrower than 64 bits)
   and adds `getelementptr` instructions with all-zero indices (Lua 10.6
-  billion, DOOM 1.6 billion). It marks `always_inline` functions, which the
+  billion, DOOM 2.1 billion). It marks `always_inline` functions, which the
   LLVM path and Clang inline even at `-O0` and the own back end does not, and
   it copies small structs and unions with `llvm.memmove`, which the own back
   end turns into a call to the C library's `memmove`. These cost little
@@ -253,7 +254,8 @@ use the own `-O0` translation slowed much less: hcc via LLVM `-O0` on
 
 If the extra instructions cost about the same, the change is in the cost of
 each failed forward. For `benchmarks`, 16.31 billion failed forwards and
-about 8.7 s of extra work now leave about 5.3 ns per failed forward. Scaling
+about 8.7 s of extra work now leave about 95.9 s, about 5.9 ns per
+failed forward. Scaling
 the non-stall part by the LLVM path's 1.16 gives about 33.09 - 8.7 / 1.16,
 about 25.6 s, for 16.31 billion failed forwards at M9, about 1.6 ns each.
 This is a back-calculation, not a measurement, and the M9 host was not
@@ -330,8 +332,8 @@ Executed LLVM IR instructions (millions), hcc's IR against Clang's `-O0` IR:
 | alloca | 13,359 | 14,221 | 407 | 442 | 1,588 | 1,593 | 2,307 | 2,529 |
 | load | 48,022 | 48,852 | 2,287 | 2,316 | 20,377 | 20,378 | 2,638 | 2,703 |
 | store | 17,456 | 18,339 | 796 | 833 | 8,849 | 8,853 | 1,340 | 1,405 |
-| getelementptr, all indices zero | 16,349 | 5,744 | 116 | 167 | 2,099 | 518 | 362 | 442 |
-| getelementptr, other | 17,664 | 16,906 | 919 | 815 | 4,626 | 2,397 | 1,072 | 961 |
+| getelementptr, all indices zero | 16,349 | 5,002 | 116 | 139 | 2,099 | 24 | 362 | 219 |
+| getelementptr, other | 17,664 | 17,648 | 919 | 842 | 4,626 | 2,891 | 1,072 | 1,184 |
 | call | 2,639 | 2,639 | 102 | 95 | 1,094 | 1,091 | 354 | 303 |
 | unconditional branch | 5,827 | 5,254 | 354 | 326 | 4,930 | 4,862 | 458 | 399 |
 | phi | 2,194 | 1,527 | 38 | 10 | 83 | 40 | 28 | 28 |
@@ -387,8 +389,9 @@ it assumes one failed reload per operation, which was not checked one by one.
 member and for the decay of an array. The own back end translates it into
 instructions and a temporary slot: the microbenchmark's union loop executes 2
 more instructions per iteration, but takes only 0.07 ns more, because the
-extra reload forwards normally. So zero GEPs add instructions (about 21
-billion in Lua if each costs 2) but little time.
+extra reload forwards normally. So zero GEPs add instructions (about 23
+billion in Lua and 4 billion in DOOM if each extra one costs 2) but
+little time.
 
 **`always_inline` not honoured at own `-O0`.** hcc marks functions declared
 `inline __attribute__((always_inline))` with `alwaysinline`. LLVM's `-O0`
@@ -422,13 +425,13 @@ owner's approval and a new frozen `-O0` baseline.
 
 | Rank | Problem | Share of the time gap | Origin | Fix idea | Kind |
 |---|---|---:|---|---|---|
-| 1 | Narrow stores (`movl`, `movb`, `movw`) to 8-byte temporary slots, reloaded with `movq`: failed store forwards | about 84% overall (74-99% by program, estimated) | Back end: it stores each temporary at its own width and reloads every slot with `movq`. Part is fed by the front end: unfolded narrow constant arithmetic, up to about a third of Lua's gap | Reload each temporary slot with the width it was stored with (`movl`/`movslq`, `movzbl`, `movzwl`), or keep the value in a register until its next use | Cheap better translation, suitable for `-O0` |
+| 1 | Narrow stores (`movl`, `movb`, `movw`) to 8-byte temporary slots, reloaded with `movq`: failed store forwards | about 84% overall (66-109% by program set, estimated) | Back end: it stores each temporary at its own width and reloads every slot with `movq`. Part is fed by the front end: unfolded narrow constant arithmetic, up to about a third of Lua's gap | Reload each temporary slot with the width it was stored with (`movl`/`movslq`, `movzbl`, `movzwl`), or keep the value in a register until its next use | Cheap better translation, suitable for `-O0` |
 | 2 | Every IR temporary stored to a frame slot and reloaded soon after; other frame-slot traffic | most of the 12% extra-work share; 38% of extra instructions | Back end: literal translation with no register for temporaries | Keep a temporary in a register from its definition to its next use when nothing intervenes (a small cache of just-computed values), which also removes the stores behind rank 1 | Cheap better translation, suitable for `-O0`; full promotion of locals to registers is real optimisation, keep at `-O1` |
 | 3 | Locals reached through the address of their `alloca`, kept in a frame slot and reloaded before each use | part of the extra-work share; 16.5% of extra instructions | Back end: every `alloca` gets a pointer slot, even for ordinary locals whose address is a fixed frame offset | Use `offset(%rbp)` directly for fixed allocas; keep the pointer slot only for variable-length arrays | Cheap better translation, suitable for `-O0` |
 | 4 | Unfolded constant arithmetic in hcc's IR | up to about a third of Lua's gap (about 22% overall) through rank 1; little elsewhere | Front end: it emits operations on constants; the own back end does not fold them, LLVM's `-O0` does | Fold constant operands when the front end writes IR (N1570 6.6p2 allows it), or fold them in the own back end at `-O0` | Cheap better translation; in the front end it changes the IR that the LLVM path compiles too |
 | 5 | `always_inline` functions called, not inlined, at own `-O0` | QuickJS about 4% and SQLite about 4% of own `-O0` instructions are in such bodies, plus call overhead; under 1% overall | Both: the front end marks them; the back end ignores the mark at `-O0` | Inline `alwaysinline` callees at `-O0` in the own back end | Cheap better translation, suitable for `-O0` |
 | 6 | Small struct and union copies turned into `memmove` calls | 1.9-4.0% of extra instructions in Lua, DOOM and QuickJS; a few percent of their time at most | Both: the front end emits `llvm.memmove` for small copies; the back end calls the C library | Expand constant-size copies up to 16 or 32 bytes inline | Cheap better translation, suitable for `-O0` |
-| 7 | Zero-index `getelementptr` in hcc's IR | instructions only (about 21 billion in Lua, 3 billion in DOOM, if each costs 2); about 0.07 ns per occurrence measured | Front end: union member access and array decay; the back end translates it literally | Leave it out when all indices are zero, in the front end or the back end | Cheap better translation; little speed to gain |
+| 7 | Zero-index `getelementptr` in hcc's IR | instructions only (about 23 billion in Lua, 4 billion in DOOM, if each extra one costs 2); about 0.07 ns per occurrence measured | Front end: union member access and array decay; the back end translates it literally | Leave it out when all indices are zero, in the front end or the back end | Cheap better translation; little speed to gain |
 | 8 | Constants moved into a register before use, `setcc` booleans stored and tested, extra jumps | about 9% of extra instructions; a few percent of time | Back end | Use immediate operands; branch on the comparison directly | Mostly cheap better translation; not a priority while rank 1 dominates |
 
 Ranks 4 to 7 together explain part of ranks 1 and 2: the front end's extra IR
