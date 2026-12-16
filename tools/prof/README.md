@@ -34,11 +34,13 @@ Measurement only, for docs/BACKEND_PROFILE_M41.md: own -O0 against hcc's LLVM pa
 
 M42 compares own -O0 before and after a change to the -O0 translation. In
 a fresh working directory W, copy the "before" builds (and their
-.patterns.json) to own-O0-base beside the new own-O0 builds. Both commands
-skip results that already exist, so in a reused directory first move the
-old own-O0 random profiles (own-O0.cg, own-O0.patterns.json) and the old
-W/times.json aside, keeping the own-O0-base copies. Then time into a new file,
-and profile the random programs:
+.patterns.json) to own-O0-base beside the new own-O0 builds. The profiling
+commands skip results that already exist, so in a reused directory first
+move the old own-O0 results aside, keeping the own-O0-base copies: the
+random profiles (own-O0.cg, own-O0.patterns.json), the old timing JSON
+(W/times-m42.json, or W/times.json from an M41 run), and the big-program
+profiles in W/cg/P unless BEFORE_CG is a separate directory. Then time
+into the new file, and profile the random programs:
 
     python3 tools/prof/o0_profile.py time W/times-m42.json --build W/build --random W/random --variants own-O0-base,own-O0,llvm-O0,clang-O0 --cpu 7
     python3 tools/prof/o0_profile.py cg-random W/random --variants own-O0-base,own-O0,llvm-O0,clang-O0
@@ -52,7 +54,8 @@ profile:
 
 (EXE is lua, sqlite3, doom or qjs; one call per workload profile).
 BEFORE_CG is the profile directory of the "before" measurement (for M42,
-M41's W/cg): it holds BEFORE_CG/P/WORKLOAD.own-O0.patterns.json and
+M41's W/cg), kept outside W/cg so that the new profiles do not replace
+it: it holds BEFORE_CG/P/WORKLOAD.own-O0.patterns.json and
 BEFORE_CG/P/WORKLOAD.clang-O0.patterns.json for each big program, written
 by "o0_profile.py report" or by o0_patterns.py as above. Then:
 
