@@ -25,7 +25,7 @@ static volatile long vl[4] = {3, -7, 1000000007, -1};
 static volatile int vi[4] = {5, -9, 2147483647, 0};
 static volatile unsigned char vc[4] = {1, 200, 255, 0};
 static volatile long double vld[4] = {1.5L, -2.25L, 1e-4000L, 3.0L};
-static int sink;
+static long sink;
 
 __attribute__((noinline)) static long id(long v) { sink++; return v; }
 __attribute__((noinline)) static long clobber_all(long a) {
@@ -115,7 +115,7 @@ __attribute__((noinline)) static long rejoin(int n) {
   total = total + after * base;
   if (round < 3) {
     for (int i = 0; i < n + 3; i++)
-      sink += i * (int)vl[i & 3];
+      sink += (long)i * vl[i & 3];
     thrower2(round);
   }
   return total;
@@ -124,7 +124,7 @@ __attribute__((noinline)) static long rejoin(int n) {
 /* The same with a variable-length array: its address is a value, not a
    fixed slot, defined before the setjmp and read after it. */
 __attribute__((noinline)) static long rejoin_vla(int n) {
-  long vla[n + 1];
+  volatile long vla[n + 1];
   volatile int round = 0;
   for (int i = 0; i <= n; i++)
     vla[i] = i * 7 + vl[i & 3];
@@ -133,7 +133,7 @@ __attribute__((noinline)) static long rejoin_vla(int n) {
   vla[n] += round;
   if (round < 3) {
     for (int i = 0; i < n + 3; i++)
-      sink += i * (int)vl[i & 3];
+      sink += (long)i * vl[i & 3];
     thrower2(round);
   }
   long s = 0;
@@ -257,6 +257,6 @@ int main(void) {
   printf("ld_loop %.20Lg %.20Lg\n", ld_loop(7), ld_loop(10));
   printf("ld_tiny %.6Lg\n", vld[2] * 1e10L);
   ld_bits();
-  printf("acc %lx sink %d\n", acc, sink);
+  printf("acc %lx sink %ld\n", acc, sink);
   return 0;
 }
