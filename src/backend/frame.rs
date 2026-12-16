@@ -22,12 +22,15 @@
 //! time it runs, so a loop gets fresh memory every iteration (LLVM
 //! Language Reference, `alloca`), and `leave` gives it all back.
 //!
+//! A fixed `alloca` aligned to at most 16 bytes has no slot for its address:
+//! the address is `leaq N(%rbp)` wherever it is used, and a load or store
+//! through it uses `N(%rbp)` directly (at `-O1` since M12 and M18, at `-O0`
+//! since M43).
+//!
 //! With register allocation (`-O1`, [`super::regalloc`]), a value with a
-//! home register has no slot, a fixed `alloca` aligned to at most 16
-//! bytes has none either (its address is `leaq N(%rbp)` wherever it is
-//! used), each callee-saved register in use gets a slot the prologue
-//! saves it to, and each caller-saved home live across a call gets a
-//! slot used around those calls.
+//! home register has no slot, each callee-saved register in use gets a
+//! slot the prologue saves it to, and each caller-saved home live across
+//! a call gets a slot used around those calls.
 //!
 //! M26 (`-O1` only): spilled values whose live intervals are disjoint
 //! share a slot, and the areas are then laid out again by estimated
@@ -145,7 +148,17 @@ pub fn plan(
         Ok(-(end as i64))
     };
     let mut slot = vec![None; func.vreg_types.len()];
-    let local = block_local(func);
+    // At `-O0` a function that calls `setjmp` (or a function like it)
+    // shares no slots between blocks (M43): the code after the call runs
+    // again after a `longjmp`, when another block may have reused the
+    // shared region for its own values. (Before M43 the addresses of
+    // locals kept in that region could be read clobbered; fixed `alloca`s
+    // no longer have such slots, and this keeps any other value safe.)
+    let local = if alloc.is_none() && super::opt::mem2reg::calls_setjmp(func) {
+        vec![false; func.vreg_types.len()]
+    } else {
+        block_local(func)
+    };
     // Block-local values: (block, value, size, alignment), placed last.
     let mut shared: Vec<(usize, VReg, u64, u64)> = Vec::new();
     // A 16-byte value (`i128`, `x86_fp80`) has a 16-byte slot, an `i256`
@@ -268,7 +281,7 @@ pub fn plan(
                 value_size(ty)
             };
             let align = if is_aggregate(ty) { 8 } else { size.min(16) };
-            let no_slot = homed(def) || (alloc.is_some() && is_fixed_alloca(&inst.op, index));
+            let no_slot = homed(def) || is_fixed_alloca(&inst.op, index);
             if no_slot {
                 // In a register, or addressed directly.
             } else if let Some(c) = class_of(def) {
@@ -324,7 +337,7 @@ pub fn plan(
                         take((*size).max(1), (*align).max(1), w)?
                     };
                     alloca.insert(def, at);
-                    if alloc.is_some() && is_fixed_alloca(&inst.op, index) {
+                    if is_fixed_alloca(&inst.op, index) {
                         fixed.insert(def, at);
                     }
                 }

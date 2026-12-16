@@ -37,6 +37,20 @@ for each target.
 
 ### Changed
 
+- At own `-O0`, a temporary whose use is the next instruction is read from
+  the register that stored it (and its store is dropped when that is its
+  only use), fixed-size locals are addressed as `N(%rbp)` instead of
+  through a pointer kept in a frame slot, and `long double` temporaries are
+  written with one 10-byte `fstpt` (M43,
+  [docs/BACKEND_PROFILE_M43.md](docs/BACKEND_PROFILE_M43.md)). Own `-O0`
+  is 1.5 to 2.5 times as fast as after M42 and runs 28% to 39% fewer
+  instructions: against Clang `-O0` it now takes 2.6 times as long on Lua
+  (nine workloads together; M42 5.6), 2.8 on SQLite (6.9), 2.2 on DOOM
+  (3.7), 2.9 on QuickJS (6.0) and 2.1 on 20 random programs (3.3); the
+  geometric mean over all 32 workloads falls from 3.6 to 2.1 times Clang
+  `-O0`. Own `-O0` output changes by design and is the new frozen baseline;
+  own `-O1` output is byte-identical to M42's.
+
 - At own `-O0`, a temporary of 4 bytes or fewer is reloaded from its frame
   slot with a load of its own width (`movzbl`, `movzwl` or `movl`) instead
   of `movq` (M42, [docs/BACKEND_PROFILE_M42.md](docs/BACKEND_PROFILE_M42.md)).
@@ -73,6 +87,10 @@ for each target.
 
 ### Fixed
 
+- At own `-O0`, a function that calls `setjmp` no longer keeps block-local
+  values in a frame region shared between blocks, where another block could
+  overwrite a local's address before the code after `setjmp` ran again after
+  `longjmp` (M43; the crash is shown by `tests/backend/m43_carry.c`).
 - The Csmith runners reported a test program that ran out of CPU time as
   a crash; it is now a timeout.
 

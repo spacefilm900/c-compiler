@@ -37,13 +37,11 @@ fn frames_are_16_byte_multiples_and_allocas_aligned() {
          %r = alloca [2 x i64], align 16\n  ret i32 %a\n}\n",
     );
     // The parameter's slot (8), then 3 bytes (at 11), 8 aligned to 8 (at
-    // 24), 16 aligned to 16 (at 48); then the region shared by values
-    // read only in their own block (p, q, r: 24 bytes from 48), 80 in all.
-    assert!(text.contains("subq $80, %rsp"), "{text}");
-    assert!(
-        text.contains("leaq -48(%rbp), %rax\n\tmovq %rax, -72(%rbp)"),
-        "{text}"
-    );
+    // 24), 16 aligned to 16 (at 48), 48 in all. Since M43 a fixed-size
+    // entry alloca has no slot for its address at -O0 either: its address
+    // is formed with leaq where it is used, and here it is not used.
+    assert!(text.contains("subq $48, %rsp"), "{text}");
+    assert!(!text.contains("leaq"), "{text}");
     assert!(text.contains("movl %edi, -8(%rbp)"), "{text}");
 }
 
@@ -150,7 +148,7 @@ fn review_fixes_for_i1_intrinsics_and_symbols() {
             "the intrinsic llvm.memcpy.inline.p0.p0.i64 is not supported",
         ),
         (
-            "define void @f() {\nentry:\n  %p = alloca [2147483632 x i8], align 1\n  ret void\n}\n",
+            "define void @f() {\nentry:\n  %p = alloca [2147483633 x i8], align 1\n  ret void\n}\n",
             "a stack frame of 2 GiB or more",
         ),
         (
@@ -248,7 +246,7 @@ fn va_start_fills_the_va_list() {
          call void @llvm.va_start(ptr %ap)\n  call void @llvm.va_copy(ptr %cp, ptr %ap)\n  call void @llvm.va_end(ptr %ap)\n  ret i32 %n\n}\n",
     );
     for want in [
-        "\tsubq $272, %rsp\n\tmovq %rdi, -256(%rbp)\n",
+        "\tsubq $256, %rsp\n\tmovq %rdi, -256(%rbp)\n",
         "\tmovq %r9, -216(%rbp)\n\ttestb %al, %al\n\tje .LBB3_va\n\tmovaps %xmm0, -208(%rbp)\n",
         // Two named registers used, no stack arguments.
         "movl $16, (%rcx)\n\tmovl $48, 4(%rcx)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 8(%rcx)\n\tleaq -256(%rbp), %rax\n\tmovq %rax, 16(%rcx)",
@@ -722,7 +720,13 @@ fn block_local_values_share_one_region() {
         text.contains("addq %rcx, %rax\n\tmovq %rax, -16(%rbp)"),
         "{text}"
     );
-    assert_eq!(text.matches("movq %rax, -24(%rbp)").count(), 2, "{text}");
+    // Since M43 the store of %x is dropped: its only use is the next
+    // instruction, which takes it from %rax. %y is still stored.
+    assert_eq!(text.matches("movq %rax, -24(%rbp)").count(), 1, "{text}");
+    assert!(
+        text.contains("movq $2, %rcx\n\taddq %rcx, %rax\n\tmovq $0, %rcx\n\tcmpq %rcx, %rax"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -2538,4 +2542,120 @@ fn m42_narrow_parameters_and_call_results_are_reloaded_at_their_width() {
     );
     assert_eq!(wider_reloads(&text), Vec::<String>::new(), "{text}");
     assert!(text.contains("movswl"), "{text}");
+}
+
+/// The body of function f in an assembly listing, from its label to its
+/// .size line.
+fn body_of_f(text: &str) -> String {
+    text.lines()
+        .skip_while(|l| !l.starts_with("f:"))
+        .take_while(|l| !l.contains(".size"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn m43_a_temporary_feeds_its_next_use_from_its_register() {
+    // %x is used once, by the next instruction: no store, no reload.
+    let text = body_of_f(&asm(
+        "define i64 @f(i64 %a) {\nentry:\n  %x = add i64 %a, 1\n  %y = mul i64 %x, 3\n  ret i64 %y\n}\n",
+    ));
+    assert!(
+        text.contains(
+            "addq %rcx, %rax\n\tmovq $3, %rcx\n\timulq %rcx, %rax\n\tmovq %rax, -32(%rbp)\n\tleave"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("(%rbp)").count(), 3, "{text}");
+    // Used twice: the store stays; both reads come from %rax.
+    let text = body_of_f(&asm(
+        "define i64 @f(i64 %a) {\nentry:\n  %x = add i64 %a, 1\n  %y = mul i64 %x, %x\n  ret i64 %y\n}\n",
+    ));
+    assert!(
+        text.contains(
+            "addq %rcx, %rax\n\tmovq %rax, -24(%rbp)\n\tmovq %rax, %rcx\n\timulq %rcx, %rax"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn m43_a_carried_register_never_crosses_a_call_or_a_block() {
+    // After a call (or any other instruction) the value comes from its slot.
+    let text = body_of_f(&asm(
+        "declare void @g()\ndefine i64 @f(i64 %a) {\nentry:\n  %x = add i64 %a, 1\n  call void @g()\n  \
+         %y = add i64 %x, 2\n  ret i64 %y\n}\n",
+    ));
+    assert!(
+        text.contains("movq %rax, -24(%rbp)\n\tcall g@PLT\n\tmovq -24(%rbp), %rax\n"),
+        "{text}"
+    );
+    // A use in another block: the store stays and the block reloads it.
+    let text = body_of_f(&asm(
+        "define i64 @f(i64 %a) {\nentry:\n  %x = add i64 %a, 1\n  br label %b\nb:\n  %y = add i64 %x, 2\n  ret i64 %y\n}\n",
+    ));
+    assert!(
+        text.contains("movq %rax, -16(%rbp)\n\tjmp .LBB0_1\n.LBB0_1:\n\tmovq -16(%rbp), %rax\n"),
+        "{text}"
+    );
+    // A branch reads its condition from %al, and the store stays.
+    let text = body_of_f(&asm(
+        "define i32 @f(i32 %a) {\nentry:\n  %c = icmp eq i32 %a, 0\n  br i1 %c, label %x, label %y\n\
+         x:\n  ret i32 1\ny:\n  ret i32 2\n}\n",
+    ));
+    assert!(text.contains("sete %al\n\tmovb %al, -"), "{text}");
+    assert!(text.contains("(%rbp)\n\ttestb $1, %al\n"), "{text}");
+}
+
+#[test]
+fn m43_fixed_allocas_are_addressed_directly_at_o0() {
+    let text = body_of_f(&asm(
+        "define i32 @f(i32 %a) {\nentry:\n  %p = alloca i32, align 4\n  store i32 %a, ptr %p, align 4\n  \
+         %v = load i32, ptr %p, align 4\n  ret i32 %v\n}\n",
+    ));
+    assert!(
+        text.contains("movl %eax, -12(%rbp)\n\tmovl -12(%rbp), %eax\n"),
+        "{text}"
+    );
+    assert!(!text.contains("leaq"), "{text}");
+}
+
+#[test]
+fn m43_long_double_temporaries_are_written_with_one_fstpt() {
+    use super::{compile_with, opt::Passes};
+    let body = "define void @f(ptr %p, ptr %q) {\nentry:\n  %v = load x86_fp80, ptr %p, align 16\n  \
+                %w = fadd x86_fp80 %v, %v\n  %n = fneg x86_fp80 %w\n  store x86_fp80 %n, ptr %q, align 16\n  ret void\n}\n";
+    let text = body_of_f(&asm(body));
+    for want in [
+        "movq -8(%rbp), %rcx\n\tfldt (%rcx)\n\tfstpt -64(%rbp)\n\tfldt -64(%rbp)\n",
+        "fldt -80(%rbp)\n\tfchs\n\tfstpt -96(%rbp)\n",
+        "fldt -96(%rbp)\n\tmovq -16(%rbp), %rcx\n\tfstpt (%rcx)\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert!(!text.contains("%rdx"), "{text}");
+    // -O1 is unchanged.
+    let o1 = compile_with(&format!("{HEAD}{body}"), Passes::ALL).unwrap();
+    assert!(!o1.contains("fchs"), "{o1}");
+}
+
+#[test]
+fn m43_a_function_calling_setjmp_shares_no_slots_at_o0() {
+    // After a longjmp the code after setjmp runs again; a block-local value
+    // of another block must not have reused its slots in between.
+    let ir = |callee: &str| {
+        format!(
+            "declare i32 @{callee}(ptr)\ndefine i64 @f(ptr %b, i64 %a) {{\nentry:\n  %r = call i32 @{callee}(ptr %b)\n  \
+             %c = icmp eq i32 %r, 0\n  br i1 %c, label %x, label %y\nx:\n  %s = add i64 %a, 1\n  %t = mul i64 %s, 3\n  \
+             ret i64 %t\ny:\n  %u = add i64 %a, 2\n  %v = mul i64 %u, 5\n  ret i64 %v\n}}\n"
+        )
+    };
+    let with = asm(&ir("setjmp"));
+    let without = asm(&ir("other"));
+    assert!(with.contains("subq $64, %rsp"), "{with}");
+    assert!(
+        with.contains("movq %rax, -48(%rbp)") && with.contains("movq %rax, -64(%rbp)"),
+        "{with}"
+    );
+    assert!(without.contains("subq $32, %rsp"), "{without}");
 }

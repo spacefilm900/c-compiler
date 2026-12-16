@@ -9,7 +9,8 @@
 //! An `icmp` whose only use is the block's `condbr`, and which is the last
 //! instruction of that block, leaves flags for the branch to read, so the
 //! `setcc` / `test` / `jcc` sequence collapses to `cmp` / `jcc`.
-//! `-O0` does not take either path.
+//! `-O0` does not take either path, except that since M43 a fixed `alloca`
+//! is addressed as `N(%rbp)` there too ([`Gen::folded_addr`]).
 
 use super::bir::*;
 use super::isel::{is_sse, move_width, suffix, width, Gen, Reg};
@@ -237,11 +238,15 @@ impl Mem {
 }
 
 impl Gen<'_> {
-    /// A memory operand for `ptr` that needs no scratch address register,
-    /// at `-O1` only.
+    /// A memory operand for `ptr` that needs no scratch address register.
+    /// At `-O0` only a fixed `alloca` is addressed this way, as
+    /// `N(%rbp)` (M43); at `-O1` every case below.
     pub(super) fn folded_addr(&self, ptr: &Val) -> Option<Mem> {
         if !self.info.regalloc {
-            return None;
+            return match ptr {
+                Val::Reg(v) => self.frame.fixed.get(v).and_then(|&at| Mem::sib(at, "%rbp")),
+                _ => None,
+            };
         }
         match ptr {
             // A skipped lea is recorded here; the vreg may still have an
@@ -662,6 +667,46 @@ impl Gen<'_> {
         }
         self.load(&Ty::Ptr, ptr, Reg::Cx)?;
         self.load_mem_any(ty)
+    }
+
+    /// The memory operand for `ptr` at `-O0`: `N(%rbp)` for a fixed
+    /// `alloca`, otherwise `(%rcx)` after loading the pointer there.
+    fn o0_operand(&mut self, ptr: &Val) -> Result<String, String> {
+        if let Some(addr) = self.folded_addr(ptr) {
+            return Ok(addr.operand());
+        }
+        self.load(&Ty::Ptr, ptr, Reg::Cx)?;
+        Ok("(%rcx)".into())
+    }
+
+    /// M43, at `-O0`: load an `x86_fp80` from `ptr` into the slot of `def`
+    /// with `fldt` and one 10-byte `fstpt`, so the `fldt` of a later use
+    /// can take its data from that store (two `movq` stores could not
+    /// forward to it, docs/BACKEND_PROFILE_M43.md). `FLD` of an 80-bit
+    /// operand and `FSTP` to an 80-bit operand copy the value without
+    /// conversion or exceptions (Intel SDM vol. 2A, FLD and FST/FSTP), so
+    /// every bit pattern is kept. False (nothing emitted) without a slot.
+    pub(super) fn load_f80(&mut self, def: Option<VReg>, ptr: &Val) -> Result<bool, String> {
+        let Some(slot) = def.and_then(|d| self.slot(d).ok()) else {
+            return Ok(false);
+        };
+        let mem = self.o0_operand(ptr)?;
+        self.ins(&format!("fldt {mem}"));
+        self.ins(&format!("fstpt {slot}(%rbp)"));
+        Ok(true)
+    }
+
+    /// M43, at `-O0`: store an `x86_fp80` value from its slot with `fldt`
+    /// and `fstpt`, reading the slot as the 10-byte store that wrote it
+    /// (see [`Gen::load_f80`]). False (nothing emitted) for a constant.
+    pub(super) fn store_f80(&mut self, val: &Val, ptr: &Val) -> Result<bool, String> {
+        let Some(slot) = self.f80_slot(&Ty::F80, val) else {
+            return Ok(false);
+        };
+        self.ins(&format!("fldt {slot}(%rbp)"));
+        let mem = self.o0_operand(ptr)?;
+        self.ins(&format!("fstpt {mem}"));
+        Ok(true)
     }
 
     /// Store the value already in `%rax` (and `%rdx`) to `ptr`.

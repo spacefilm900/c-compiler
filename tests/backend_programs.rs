@@ -1101,3 +1101,67 @@ fn m42_reload_widths() {
     assert!(bad.is_empty(), "wider reloads {bad:?}");
     assert!(narrow_reloads > 100, "only {narrow_reloads} narrow reloads");
 }
+
+/// M43: own -O0 keeps a temporary in its register up to a use that comes
+/// next, addresses fixed-size locals as N(%rbp) and writes long double
+/// temporaries with one fstpt; checked across calls, blocks, phis, inline
+/// asm, setjmp/longjmp, varargs, volatile accesses and long double
+/// encodings.
+#[test]
+fn m43_carry() {
+    check_units(&["m43_carry.c"]);
+}
+
+/// M43: in own -O0 assembly for tests/backend/m43_carry.c, every fldt of a
+/// frame slot reads a slot written by one fstpt or by a constant, never one
+/// written by the two movq stores of a 16-byte copy (which the 10-byte
+/// load cannot take its data from, docs/BACKEND_PROFILE_M43.md).
+#[test]
+fn m43_long_double_reloads() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m43_carry.c");
+    let dir = Scratch::new("m43_long_double_reloads");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=c11", "--backend=own", "-O0", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o0.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o0.s")).unwrap();
+    let at = |s: &str| s.strip_suffix("(%rbp)").and_then(|n| n.parse::<i64>().ok());
+    let mut last: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    let (mut forwarded, mut bad) = (0, Vec::new());
+    for line in listing.lines() {
+        if !line.starts_with('\t') && line.ends_with(':') && !line.starts_with('.') {
+            last.clear();
+            continue;
+        }
+        let Some((m, ops)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let dst = ops.rsplit(", ").next().unwrap_or(ops);
+        let Some(slot) = at(dst) else { continue };
+        if m == "fldt" {
+            match (
+                last.get(&slot).map(String::as_str),
+                last.get(&(slot + 8)).map(String::as_str),
+            ) {
+                (Some("fstpt"), _) => forwarded += 1,
+                (_, Some("movq")) => bad.push(line.trim().to_string()),
+                _ => {}
+            }
+        } else if ops.contains(", ") || m.starts_with("fst") {
+            last.insert(slot, m.to_string());
+        }
+    }
+    assert!(bad.is_empty(), "fldt after two movq stores: {bad:?}");
+    assert!(forwarded > 40, "only {forwarded} fstpt/fldt pairs");
+}

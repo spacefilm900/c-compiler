@@ -339,6 +339,17 @@ impl Gen<'_> {
                 self.ins("btcq $63, %rax");
             }
             Ty::F80 => {
+                if let (Some(from), Some(to)) =
+                    (self.f80_slot(ty, a), def.and_then(|d| self.slot(d).ok()))
+                {
+                    // M43, at `-O0`: one 10-byte store (see
+                    // [`Gen::load_f80`]). FCHS only complements the sign bit
+                    // (Intel SDM vol. 2A, FCHS).
+                    self.ins(&format!("fldt {from}(%rbp)"));
+                    self.ins("fchs");
+                    self.ins(&format!("fstpt {to}(%rbp)"));
+                    return Ok(());
+                }
                 self.load2(a, Reg::Ax, Reg::Dx)?;
                 self.ins("xorl $32768, %edx");
             }
