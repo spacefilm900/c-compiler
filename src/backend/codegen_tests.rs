@@ -2659,3 +2659,24 @@ fn m43_a_function_calling_setjmp_shares_no_slots_at_o0() {
     );
     assert!(without.contains("subq $32, %rsp"), "{without}");
 }
+
+#[test]
+fn o1_setjmp_fix_a_function_calling_setjmp_shares_no_slots_at_o1() {
+    // `-O1` leaves register allocation out in a function that calls
+    // `setjmp`, so its block-local values live in frame slots as at `-O0`,
+    // and they must not share a region between blocks either. Before the
+    // fix both branches stored their block-local values at -8(%rbp) and
+    // -16(%rbp) in a 32-byte frame.
+    use super::{compile_with, opt::Passes};
+    let ir = "declare i32 @setjmp(ptr)\ndefine i64 @f(ptr %b, i64 %a) {\nentry:\n  %r = call i32 @setjmp(ptr %b)\n  \
+              %c = icmp eq i32 %r, 0\n  br i1 %c, label %x, label %y\nx:\n  %s = add i64 %a, 1\n  %t = mul i64 %s, 3\n  \
+              ret i64 %t\ny:\n  %u = add i64 %a, 2\n  %v = mul i64 %u, 5\n  ret i64 %v\n}\n";
+    let o1 = compile_with(&format!("{HEAD}{ir}"), Passes::ALL).unwrap_or_else(|e| panic!("{e}"));
+    assert!(o1.contains("subq $64, %rsp"), "{o1}");
+    assert!(
+        o1.contains(", -48(%rbp)") && o1.contains(", -64(%rbp)"),
+        "{o1}"
+    );
+    // `-O0` gives the same frame.
+    assert!(asm(ir).contains("subq $64, %rsp"));
+}

@@ -1112,6 +1112,14 @@ fn m43_carry() {
     check_units(&["m43_carry.c"]);
 }
 
+/// Own -O1 setjmp fix: a function with a variable-length array that calls
+/// setjmp must not share frame slots between blocks at own -O1 (or -O2),
+/// as at own -O0 since M43; before the fix own -O1 and -O2 crashed.
+#[test]
+fn setjmp_o1_vla() {
+    check_units(&["setjmp_o1_vla.c"]);
+}
+
 /// M43: in own -O0 assembly for tests/backend/m43_carry.c, every fldt of a
 /// frame slot reads a slot written by one fstpt or by a constant, never one
 /// written by the two movq stores of a 16-byte copy (which the 10-byte
