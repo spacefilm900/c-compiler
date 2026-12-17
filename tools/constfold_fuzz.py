@@ -11,10 +11,11 @@ The candidate must print what Clang prints, at -O0 and -O2.
 
 With --backend own (PLAN.md step 18, milestone M7) the program also
 evaluates the expression a third time, written with its literals inside
-`main`, which the front end turns into IR operations on constants for the
-own back end's constant folding to compute. The candidate is then built
-with `hcc --backend=own --link` at -O0 (no folding: the instructions
-compute it) and at -O1 (folded at compile time). A program this
+`main`. Since M44 the front end folds integer operations on literals as
+it writes the IR (leaving undefined cases such as division by zero to run
+time), so that copy checks the front end's emission-time folding; before
+M44 the own back end's constant folding computed it. The candidate is then
+built with `hcc --backend=own --link` at -O0 and at -O1. A program this
 compiler's front end rejects is counted as `frontend-rejects` and not
 compared (the LLVM-path run reports those).
 
