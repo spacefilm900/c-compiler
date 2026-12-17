@@ -2955,7 +2955,8 @@ fn atomic_types_and_lock_free_sizes() {
         "t.c",
     )
     .unwrap();
-    assert!(align.contains("i64 8"), "{align}");
+    // The size_t value 8, converted to int at compile time.
+    assert!(align.contains("ret i32 8"), "{align}");
     let err = sema_dialect(
         "struct __attribute__((packed)) W { char c; _Atomic int x; };\n",
         crate::Dialect::Gnu11,

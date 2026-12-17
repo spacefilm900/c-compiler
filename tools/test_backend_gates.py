@@ -79,6 +79,17 @@ class Commands(unittest.TestCase):
             (cmd,) = gates.identity_commands(ctx)
             self.assertEqual(cmd[-4:-2], ["/opt/old-hcc", "/opt/hcc"])
 
+    def test_identity_expected_change_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = ["--identity-baseline-hcc", "/opt/old-hcc"]
+            (plain,) = gates.identity_commands(context(base, Path(tmp)))
+            (o0,) = gates.identity_commands(context([*base, "--identity-expect-o0-change"], Path(tmp)))
+            (front,) = gates.identity_commands(
+                context([*base, "--identity-expect-front-end-change"], Path(tmp)))
+            self.assertFalse(any(a.startswith("--expect") for a in plain))
+            self.assertEqual(o0[-1], "--expect-o0-change")
+            self.assertEqual(front[-1], "--expect-front-end-change")
+
 
 class Runner(unittest.TestCase):
     def test_a_check_that_cannot_read_its_results_fails_only_its_gate(self) -> None:

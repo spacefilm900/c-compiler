@@ -318,17 +318,18 @@ impl Gen {
 
     /// `value != 0` as an `i1`, for a scalar of type `ty`.
     pub(super) fn test_nonzero(&mut self, value: &str, ty: &CType) -> String {
+        if !ty.is_pointer() && !ty.is_float() {
+            return self.int_icmp("ne", &ty.ir_type(), value, "0");
+        }
         let tmp = self.fresh();
         if ty.is_pointer() {
             self.emit(&format!("  {tmp} = icmp ne ptr {value}, null"));
-        } else if ty.is_float() {
+        } else {
             let zero = crate::float::llvm_const(ty.float_kind().expect("float"), 0);
             self.emit(&format!(
                 "  {tmp} = fcmp une {} {value}, {zero}",
                 ty.ir_type()
             ));
-        } else {
-            self.emit(&format!("  {tmp} = icmp ne {} {value}, 0", ty.ir_type()));
         }
         tmp
     }
@@ -366,7 +367,6 @@ impl Gen {
                 } else {
                     self.spill(base)
                 };
-                let tmp = self.fresh();
                 let record_ty = if *arrow {
                     base.ty().as_ref().and_then(CType::pointee).cloned()
                 } else {
@@ -375,10 +375,24 @@ impl Gen {
                 let field_align = expr.ty().map_or(1, |ty| ty.member_align());
                 let record_align = record_ty.as_ref().map_or(1, CType::align);
                 let field_offset = offset.unwrap_or(0);
-                if self.unaligned.contains(&base_ptr)
-                    || record_align < field_align
-                    || field_offset % u64::from(field_align.max(1)) != 0
-                {
+                let less_aligned =
+                    record_align < field_align || field_offset % u64::from(field_align.max(1)) != 0;
+                // A member at byte offset 0 (any union member, the first
+                // member of a struct) has the record's own address, so the
+                // all-zero `getelementptr` is left out. When the member is
+                // less aligned than its type, the separate pointer is kept so
+                // that only its accesses use alignment 1. A base that is
+                // itself unaligned stays in `self.unaligned`.
+                let first = if *bytewise {
+                    true
+                } else {
+                    *index == Some(0) && record_ty.is_some()
+                };
+                if *offset == Some(0) && first && !less_aligned {
+                    return base_ptr;
+                }
+                let tmp = self.fresh();
+                if self.unaligned.contains(&base_ptr) || less_aligned {
                     self.unaligned.insert(tmp.clone());
                 }
                 if *bytewise {
@@ -452,9 +466,7 @@ impl Gen {
         let idx = self.gen_val(int_expr);
         let mut idx = self.extend_i64(&idx, &int_expr.ty().expect("integer index"));
         if negate {
-            let tmp = self.fresh();
-            self.emit(&format!("  {tmp} = sub i64 0, {idx}"));
-            idx = tmp;
+            idx = self.int_binary("sub", "i64", "0", &idx);
         }
         let Some(pointee) = ptr_expr.ty().and_then(|ty| ty.pointee().cloned()) else {
             return self.ice_in(
@@ -528,13 +540,11 @@ impl Gen {
         let dest = CType::from_name(int.promote());
         let value = self.gen_val(expr);
         let value = self.convert(&value, &src, &dest);
-        let tmp = self.fresh();
         if kind == "sub" {
-            self.emit(&format!("  {tmp} = sub {} 0, {value}", dest.ir_type()));
+            self.int_binary("sub", &dest.ir_type(), "0", &value)
         } else {
-            self.emit(&format!("  {tmp} = xor {} {value}, -1", dest.ir_type()));
+            self.int_binary("xor", &dest.ir_type(), &value, "-1")
         }
-        tmp
     }
 
     pub(super) fn gen_arith(&mut self, op: BinOp, left: &Expr, right: &Expr) -> String {
@@ -555,13 +565,12 @@ impl Gen {
         let left_val = self.convert(&left_val, &left_ty, &common_ty);
         let right_val = self.gen_val(right);
         let right_val = self.convert(&right_val, &right_ty, &common_ty);
-        let tmp = self.fresh();
-        self.emit(&format!(
-            "  {tmp} = {} {} {left_val}, {right_val}",
+        self.int_binary(
             value_inst(op, common.is_signed()),
-            common.ir_type()
-        ));
-        tmp
+            common.ir_type(),
+            &left_val,
+            &right_val,
+        )
     }
 
     pub(super) fn gen_float_arith(&mut self, op: BinOp, left: &Expr, right: &Expr) -> String {
@@ -599,9 +608,7 @@ impl Gen {
         if let Some(pointee) = dest.pointee() {
             let mut idx = self.extend_i64(&rhs, &rhs_ty);
             if op == BinOp::Sub {
-                let tmp = self.fresh();
-                self.emit(&format!("  {tmp} = sub i64 0, {idx}"));
-                idx = tmp;
+                idx = self.int_binary("sub", "i64", "0", &idx);
             }
             let updated = if pointee.size().is_none() {
                 self.gen_vla_gep(&old, &idx, pointee, self.unaligned.contains(&old), true)
@@ -775,13 +782,12 @@ impl Gen {
                 let left_val = self.convert(&left_val, &left_ty, &common_ty);
                 let right_val = self.gen_val(right);
                 let right_val = self.convert(&right_val, &right_ty, &common_ty);
-                let tmp = self.fresh();
-                self.emit(&format!(
-                    "  {tmp} = icmp {} {} {left_val}, {right_val}",
+                self.int_icmp(
                     cmp_pred(*op, common.is_signed()),
-                    common.ir_type()
-                ));
-                tmp
+                    common.ir_type(),
+                    &left_val,
+                    &right_val,
+                )
             }
             Expr::Bin {
                 op: BinOp::And,
@@ -801,26 +807,12 @@ impl Gen {
                 ..
             } => {
                 let inner = self.gen_cond(expr);
-                let tmp = self.fresh();
-                self.emit(&format!("  {tmp} = xor i1 {inner}, true"));
-                tmp
+                self.int_binary("xor", "i1", &inner, "true")
             }
             _ => {
                 let value = self.gen_val(expr);
                 let ty = expr.ty().expect("typed");
-                let tmp = self.fresh();
-                if ty.is_pointer() {
-                    self.emit(&format!("  {tmp} = icmp ne ptr {value}, null"));
-                } else if ty.is_float() {
-                    let zero = crate::float::llvm_const(ty.float_kind().expect("float"), 0);
-                    self.emit(&format!(
-                        "  {tmp} = fcmp une {} {value}, {zero}",
-                        ty.ir_type()
-                    ));
-                } else {
-                    self.emit(&format!("  {tmp} = icmp ne {} {value}, 0", ty.ir_type()));
-                }
-                tmp
+                self.test_nonzero(&value, &ty)
             }
         }
     }

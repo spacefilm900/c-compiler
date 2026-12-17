@@ -28,6 +28,13 @@
 //! `sext`, `zext`, or `trunc`. A same-width signed/unsigned conversion is a
 //! no-op in the IR. `sizeof` is an `unsigned long` constant and its operand
 //! is not emitted.
+//!
+//! An integer instruction whose operands are all literals is folded to a
+//! literal as it is emitted (`fold`); a case whose result is undefined (the
+//! shift counts above, division by zero, signed division of the minimum by
+//! -1) stays an instruction. A member at byte offset 0 uses the record's
+//! address without a `getelementptr`, unless the member is less aligned
+//! than its type.
 
 use crate::abi::{
     arg_names, assign_regs, format_part, function_sig, memory_part, AggAbi, FnSig, Part, PartKind,
@@ -41,6 +48,7 @@ mod atomic;
 mod call;
 mod consts;
 mod expr;
+mod fold;
 mod inline_builtins;
 mod module;
 mod stmt;

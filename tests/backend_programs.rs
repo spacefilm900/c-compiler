@@ -1120,6 +1120,17 @@ fn setjmp_o1_vla() {
     check_units(&["setjmp_o1_vla.c"]);
 }
 
+/// M44: the front end folds integer constants and leaves out the
+/// all-zero getelementptr of a member at offset 0; checked at every
+/// integer width, with operations that must stay at run time, side
+/// effects beside constant operands, constant conditions, constant
+/// bit-field stores and members of unions, packed, volatile and atomic
+/// records.
+#[test]
+fn m44_fold() {
+    check_units(&["m44_fold.c"]);
+}
+
 /// M43: in own -O0 assembly for tests/backend/m43_carry.c, every fldt of a
 /// frame slot reads a slot written by one fstpt or by a constant, never one
 /// written by the two movq stores of a 16-byte copy (which the 10-byte

@@ -61,31 +61,29 @@ entry:
   %v2 = alloca i32, align 4
   %v3 = alloca i32, align 4
   %se1.1 = alloca i32, align 4
-  %t1 = sext i32 3 to i64
-  store i64 %t1, ptr %v1, align 8
-  %t2 = load i64, ptr %v1, align 8
-  %t3 = trunc i64 %t2 to i32
-  store i32 %t3, ptr %se1.1, align 4
-  %t4 = load i32, ptr %se1.1, align 4
-  %t5 = mul i32 %t4, 2
-  store i32 %t5, ptr %v2, align 4
-  %t6 = icmp ne i32 0, 0
-  br i1 %t6, label %L1, label %L2
+  store i64 3, ptr %v1, align 8
+  %t1 = load i64, ptr %v1, align 8
+  %t2 = trunc i64 %t1 to i32
+  store i32 %t2, ptr %se1.1, align 4
+  %t3 = load i32, ptr %se1.1, align 4
+  %t4 = mul i32 %t3, 2
+  store i32 %t4, ptr %v2, align 4
+  br i1 false, label %L1, label %L2
 L1:
   br label %L3
 L2:
-  %t7 = load i32, ptr %v2, align 4
+  %t5 = load i32, ptr %v2, align 4
   br label %L3
 L3:
-  %t8 = phi i32 [ 0, %L1 ], [ %t7, %L2 ]
-  store i32 %t8, ptr %v3, align 4
-  %t9 = call i32 @classify(i32 113)
-  %t10 = call i32 @classify(i32 53)
-  %t11 = add i32 %t9, %t10
-  %t12 = sub i32 %t11, 3
-  %t13 = load i32, ptr %v3, align 4
-  %t14 = sub i32 %t13, 6
-  %t15 = add i32 %t12, %t14
-  ret i32 %t15
+  %t6 = phi i32 [ 0, %L1 ], [ %t5, %L2 ]
+  store i32 %t6, ptr %v3, align 4
+  %t7 = call i32 @classify(i32 113)
+  %t8 = call i32 @classify(i32 53)
+  %t9 = add i32 %t7, %t8
+  %t10 = sub i32 %t9, 3
+  %t11 = load i32, ptr %v3, align 4
+  %t12 = sub i32 %t11, 6
+  %t13 = add i32 %t10, %t12
+  ret i32 %t13
 }
 
