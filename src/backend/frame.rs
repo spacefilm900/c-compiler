@@ -148,13 +148,17 @@ pub fn plan(
         Ok(-(end as i64))
     };
     let mut slot = vec![None; func.vreg_types.len()];
-    // At `-O0` a function that calls `setjmp` (or a function like it)
-    // shares no slots between blocks (M43): the code after the call runs
-    // again after a `longjmp`, when another block may have reused the
-    // shared region for its own values. (Before M43 the addresses of
-    // locals kept in that region could be read clobbered; fixed `alloca`s
-    // no longer have such slots, and this keeps any other value safe.)
-    let local = if alloc.is_none() && super::opt::mem2reg::calls_setjmp(func) {
+    // A function that calls `setjmp` (or a function like it) shares no
+    // slots between blocks, at any optimisation level (M43 at `-O0`): the
+    // code after the call runs again after a `longjmp`, when another block
+    // may have reused the shared region for its own values. `-O1` (and
+    // higher) also leaves register allocation out in such functions, so
+    // they keep block-local temporaries in frame slots as `-O0` does, and
+    // the shared region is just as unsafe there. (Before M43 the addresses
+    // of locals kept in that region could be read clobbered; fixed
+    // `alloca`s no longer have such slots, and this keeps any other value
+    // safe.)
+    let local = if super::opt::mem2reg::calls_setjmp(func) {
         vec![false; func.vreg_types.len()]
     } else {
         block_local(func)

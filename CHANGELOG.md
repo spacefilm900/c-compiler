@@ -87,6 +87,12 @@ for each target.
 
 ### Fixed
 
+- At own `-O1` and `-O2`, a function that calls `setjmp` no longer keeps
+  block-local values in a frame region shared between blocks, where another
+  block could overwrite a local's address (such as a variable-length
+  array's) before the code after `setjmp` ran again after `longjmp`. M43
+  fixed this at own `-O0`; the crash is shown by
+  `tests/backend/setjmp_o1_vla.c`. Own `-O0` output is unchanged.
 - At own `-O0`, a function that calls `setjmp` no longer keeps block-local
   values in a frame region shared between blocks, where another block could
   overwrite a local's address before the code after `setjmp` ran again after
