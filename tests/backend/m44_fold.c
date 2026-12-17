@@ -21,9 +21,6 @@ static volatile int never; /* always 0 */
 static int calls;
 static int side(int v) { calls++; return v; }
 
-#define INT_MIN_ (-2147483647 - 1)
-#define LONG_MIN_ (-9223372036854775807L - 1)
-
 static void widths(void) {
   unsigned char uc = (unsigned char)(200 + 100);   /* 44 */
   signed char sc = (signed char)(127 + 1);         /* -128, impl-defined */
@@ -33,13 +30,13 @@ static void widths(void) {
   unsigned ui2 = 0u - 1u;                          /* UINT_MAX */
   unsigned ui3 = 1u << 31;
   int i1 = 1 << 30;
-  long l1 = LONG_MIN_;
+  long l1 = (-9223372036854775807L - 1);
   ul ul1 = 0ul - 1ul;
   ul ul2 = (ul)-1 >> 63;
   long l2 = -16L >> 2;                             /* -4, impl-defined */
   int i2 = -7 / 2, i3 = -7 % 2, i4 = 7 % -2;
-  unsigned ui4 = (unsigned)INT_MIN_ / 4294967295u;
-  long l3 = (long)INT_MIN_ * 2;
+  unsigned ui4 = (unsigned)(-2147483647 - 1) / 4294967295u;
+  long l3 = (long)(-2147483647 - 1) * 2;
   int i5 = ~0, i6 = -(-2147483647), i7 = ~5 ^ 3;
   unsigned ui5 = -0x80000000u;
   printf("%d %d %d %d %u %u %u %d %ld %lu %lu %ld\n", uc, sc, us, ss, ui, ui2,
@@ -88,9 +85,9 @@ static void undefined_if_reached(void) {
     mix((ul)(7 / 0));
     mix((ul)(7 % 0));
     mix((ul)(7u / 0u));
-    mix((ul)(INT_MIN_ / -1));
-    mix((ul)(INT_MIN_ % -1));
-    mix((ul)(LONG_MIN_ / -1L));
+    mix((ul)((-2147483647 - 1) / -1));
+    mix((ul)((-2147483647 - 1) % -1));
+    mix((ul)((-9223372036854775807L - 1) / -1L));
     mix((ul)(1 << 32));
     mix((ul)(1 << -1));
     mix((ul)(1L >> 64));
