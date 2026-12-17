@@ -674,8 +674,6 @@ impl Gen {
 
     pub(super) fn zext_cond(&mut self, expr: &Expr) -> String {
         let cond = self.gen_cond(expr);
-        let tmp = self.fresh();
-        self.emit(&format!("  {tmp} = zext i1 {cond} to i32"));
-        tmp
+        self.int_cast("zext", "i1", &cond, "i32")
     }
 }

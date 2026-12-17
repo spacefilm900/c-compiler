@@ -127,7 +127,11 @@ def program(script: str, name: str) -> Commands:
 
 def identity_commands(ctx: Context) -> list[list[str]]:
     baseline = ensure_baseline(ctx)
-    extra = ["--expect-o0-change"] if ctx.args.identity_expect_o0_change else []
+    extra = []
+    if ctx.args.identity_expect_o0_change:
+        extra.append("--expect-o0-change")
+    if ctx.args.identity_expect_front_end_change:
+        extra.append("--expect-front-end-change")
     return [py("tools/own_identity.py", baseline, ctx.compiler, "--jobs", ctx.jobs, *extra)]
 
 
@@ -397,6 +401,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--identity-expect-o0-change", action="store_true",
                     help="o0-identity for a milestone that changes -O0 by design: "
                          "-O0 may differ, -O1 must be identical")
+    ap.add_argument("--identity-expect-front-end-change", action="store_true",
+                    help="o0-identity for a milestone that changes the front end's IR by design: "
+                         "-O0 and -O1 may differ (counted); an accept mismatch still fails")
     ap.add_argument("--program-opt", action="append", choices=["O0", "O1"],
                     help="own back-end level for lua, sqlite, doom and quickjs (repeatable; default O1)")
     ap.add_argument("--csmith-count", type=int, default=1000, help="csmith-campaign seeds (default 1000)")

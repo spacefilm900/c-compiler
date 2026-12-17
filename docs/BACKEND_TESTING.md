@@ -182,7 +182,12 @@ change the `-O0` translation (M42 to M45 in PLAN.md) runs the gate with
 then `-O0` differences are counted but do not fail, and every file must
 give identical `-O1` assembly. When such a milestone merges, its `-O0`
 output is the new frozen baseline, because the gate's default baseline is
-built from `origin/own-backend`. Other options set the campaign sizes
+built from `origin/own-backend`. A milestone approved to change the IR
+the front end writes (M44) runs it with
+`--identity-expect-front-end-change` (`tools/own_identity.py
+--expect-front-end-change`) instead: differences at both `-O0` and
+`-O1` are counted for the milestone report and do not fail, and a file
+that one compiler accepts and the other rejects still fails. Other options set the campaign sizes
 (`--csmith-count`, `--yarpgen-count`, `--abi-count`,
 `--constfold-count`, and the first seeds) and the levels of the program
 gates (`--program-opt O0` and/or `O1`; default `O1`, because `-O0` is

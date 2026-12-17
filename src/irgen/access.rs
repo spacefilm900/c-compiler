@@ -193,14 +193,9 @@ impl Gen {
     ) -> String {
         let field = if info.signed_field && info.width < info.container_bits {
             let up = info.container_bits - info.width;
-            let hi = self.fresh();
-            let lo = self.fresh();
-            self.emit(&format!(
-                "  {hi} = shl {} {masked}, {up}",
-                container.ir_type()
-            ));
-            self.emit(&format!("  {lo} = ashr {} {hi}, {up}", container.ir_type()));
-            lo
+            let ir = container.ir_type();
+            let hi = self.int_binary("shl", &ir, masked, &up.to_string());
+            self.int_binary("ashr", &ir, &hi, &up.to_string())
         } else {
             masked.to_string()
         };
@@ -219,20 +214,11 @@ impl Gen {
         let narrow = self.convert(value, value_ty, &container);
         let shift = (info.abs_bit % u64::from(info.container_bits)) as u32;
         let mask = width_mask(info.width);
-        let masked = self.fresh();
-        self.emit(&format!(
-            "  {masked} = and {} {narrow}, {mask}",
-            container.ir_type()
-        ));
+        let masked = self.int_binary("and", &container.ir_type(), &narrow, &mask.to_string());
         let placed = if shift == 0 {
             masked
         } else {
-            let tmp = self.fresh();
-            self.emit(&format!(
-                "  {tmp} = shl {} {masked}, {shift}",
-                container.ir_type()
-            ));
-            tmp
+            self.int_binary("shl", &container.ir_type(), &masked, &shift.to_string())
         };
         let clear_mask = (!((mask as u128) << shift)) & width_mask_u128(info.container_bits);
         let cleared = self.fresh();
@@ -276,20 +262,11 @@ impl Gen {
         let narrow = self.convert(&as_declared, &from_ty, &container);
         let shift = info.abs_bit - (info.container_off as u32) * 8;
         let mask = width_mask(info.width);
-        let masked = self.fresh();
-        self.emit(&format!(
-            "  {masked} = and {} {narrow}, {mask}",
-            container.ir_type()
-        ));
+        let masked = self.int_binary("and", &container.ir_type(), &narrow, &mask.to_string());
         let placed = if shift == 0 {
             masked.clone()
         } else {
-            let tmp = self.fresh();
-            self.emit(&format!(
-                "  {tmp} = shl {} {masked}, {shift}",
-                container.ir_type()
-            ));
-            tmp
+            self.int_binary("shl", &container.ir_type(), &masked, &shift.to_string())
         };
         let clear_mask = (!((mask as u128) << shift)) & width_mask_u128(info.container_bits);
         let cleared = self.fresh();
@@ -365,14 +342,8 @@ impl Gen {
             // `_Bool` is 0 or 1. A same-width truncation would keep the low
             // byte, so `( _Bool )2` would stay 2.
             if to_i == TypeName::Bool && from_i != TypeName::Bool {
-                let cmp = self.fresh();
-                let tmp = self.fresh();
-                self.emit(&format!(
-                    "  {cmp} = icmp ne {} {value}, 0",
-                    from_i.ir_type()
-                ));
-                self.emit(&format!("  {tmp} = zext i1 {cmp} to i8"));
-                return tmp;
+                let cmp = self.int_icmp("ne", from_i.ir_type(), value, "0");
+                return self.int_cast("zext", "i1", &cmp, "i8");
             }
             if from_i.width() == to_i.width() {
                 return value.to_string();
@@ -384,13 +355,7 @@ impl Gen {
             } else {
                 "zext"
             };
-            let tmp = self.fresh();
-            self.emit(&format!(
-                "  {tmp} = {op} {} {value} to {}",
-                from_i.ir_type(),
-                to_i.ir_type()
-            ));
-            return tmp;
+            return self.int_cast(op, from_i.ir_type(), value, to_i.ir_type());
         }
         if let (Some(from_f), Some(to_f)) = (from.as_float(), to.as_float()) {
             if from_f == to_f || from.ir_type() == to.ir_type() {

@@ -38,34 +38,29 @@ entry:
   %v2 = alloca x86_fp80, align 16
   %v3 = alloca i64, align 8
   %v4 = alloca i32, align 4
-  %t1 = add i64 16, 8
-  store i64 %t1, ptr %v1, align 8
+  store i64 24, ptr %v1, align 8
   store x86_fp80 0xK3FFFA000000000000000, ptr %v2, align 16
   store i64 18446744073709551615, ptr %v3, align 8
-  %t2 = add i32 1, 120
-  %t3 = sub i32 %t2, 120
-  store i32 %t3, ptr %v4, align 4
-  %t4 = call i32 @pick(i32 6)
-  %t5 = sub i32 %t4, 36
-  %t6 = load i64, ptr %v1, align 8
-  %t7 = sext i32 24 to i64
-  %t8 = sub i64 %t6, %t7
-  %t9 = trunc i64 %t8 to i32
-  %t10 = add i32 %t5, %t9
-  %t11 = load x86_fp80, ptr %v2, align 16
-  %t12 = sitofp i32 1 to x86_fp80
-  %t13 = fcmp olt x86_fp80 %t11, %t12
-  %t14 = zext i1 %t13 to i32
-  %t15 = add i32 %t10, %t14
-  %t16 = load i64, ptr %v3, align 8
-  %t17 = sext i32 63 to i64
-  %t18 = lshr i64 %t16, %t17
-  %t19 = trunc i64 %t18 to i32
-  %t20 = add i32 %t15, %t19
-  %t21 = load i32, ptr %v4, align 4
-  %t22 = sub i32 %t20, %t21
-  %t23 = add i32 %t22, 16
-  %t24 = sub i32 %t23, 16
-  ret i32 %t24
+  store i32 1, ptr %v4, align 4
+  %t1 = call i32 @pick(i32 6)
+  %t2 = sub i32 %t1, 36
+  %t3 = load i64, ptr %v1, align 8
+  %t4 = sub i64 %t3, 24
+  %t5 = trunc i64 %t4 to i32
+  %t6 = add i32 %t2, %t5
+  %t7 = load x86_fp80, ptr %v2, align 16
+  %t8 = sitofp i32 1 to x86_fp80
+  %t9 = fcmp olt x86_fp80 %t7, %t8
+  %t10 = zext i1 %t9 to i32
+  %t11 = add i32 %t6, %t10
+  %t12 = load i64, ptr %v3, align 8
+  %t13 = lshr i64 %t12, 63
+  %t14 = trunc i64 %t13 to i32
+  %t15 = add i32 %t11, %t14
+  %t16 = load i32, ptr %v4, align 4
+  %t17 = sub i32 %t15, %t16
+  %t18 = add i32 %t17, 16
+  %t19 = sub i32 %t18, 16
+  ret i32 %t19
 }
 

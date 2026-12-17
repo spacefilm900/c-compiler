@@ -37,6 +37,23 @@ for each target.
 
 ### Changed
 
+- Front-end tidy (M44,
+  [docs/BACKEND_PROFILE_M44.md](docs/BACKEND_PROFILE_M44.md)): the front end
+  folds integer operations on literals as it writes the IR, and a member at
+  byte offset 0 uses the record's address without a `getelementptr`. Both
+  back ends see the tidier IR. At `-O0`, hcc's own native back-end is 1.10
+  to 1.37 times as fast as after M43 and runs 5% to 27% fewer instructions:
+  against Clang `-O0` it now takes 1.9 times as long on Lua (nine workloads
+  together; M43 2.6), 2.6 on SQLite (2.9), 2.1 on DOOM (2.3), 2.6 on QuickJS
+  (2.9) and 1.8 on 20 random programs (2.1); the geometric mean over all 32
+  workloads falls from 2.1 to 1.7 times Clang `-O0`. The LLVM path at `-O0`
+  runs 3% to 24% fewer instructions. Output changes at both levels of hcc's
+  own native back-end (`-O0` in 634 of 769 files, `-O1` in 122, as the owner
+  approved); `tools/own_identity.py --expect-front-end-change` and
+  `scripts/backend_gates.py --identity-expect-front-end-change` count those
+  differences without failing while still failing on a file accepted by one
+  compiler and rejected by the other.
+
 - At own `-O0`, a temporary whose use is the next instruction is read from
   the register that stored it (and its store is dropped when that is its
   only use), fixed-size locals are addressed as `N(%rbp)` instead of

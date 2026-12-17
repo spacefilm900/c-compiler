@@ -140,7 +140,7 @@ int main(void) {
     int z = x++;
     int w = 0 ? y : z;
     g += 1;
-    return y + w + (x << 1) + (-8 >> 1) + (~x & 7) + g;
+    return y + w + (x << 1) + (-8 * x >> 2) + (~x & 7) + g;
 }
 ",
         "ops.c",
@@ -155,7 +155,7 @@ int main(void) {
     assert!(ir.contains("xor i32"), "{ir}");
     assert!(ir.contains("phi i32"), "{ir}");
     assert!(!ir.contains("store i32 5"), "{ir}");
-    // y = 4, w = z = 1, x becomes 2, 2 << 1 = 4, -8 >> 1 = -4,
+    // y = 4, w = z = 1, x becomes 2, 2 << 1 = 4, -16 >> 2 = -4,
     // ~2 & 7 = 5, g becomes 17. 4 + 1 + 4 - 4 + 5 + 17 = 27.
     assert_eq!(run_binary(&ir).0, 27);
 }
@@ -726,7 +726,10 @@ int main(void) {
 ";
     let ir = crate::compile_to_ir(source, "union.c").unwrap();
     assert!(ir.contains("%union.U = type"), "{ir}");
-    assert!(ir.contains("getelementptr inbounds i8"), "{ir}");
+    // A union member is at offset 0: it is read through the union's own
+    // address, with no getelementptr (M44).
+    assert!(ir.contains("load i8, ptr %v1, align 1"), "{ir}");
+    assert!(!ir.contains("getelementptr"), "{ir}");
     assert!(ir.contains("call i32 %"), "{ir}");
     assert_eq!(run_binary(&ir), run_reference(source));
 }

@@ -21,6 +21,12 @@ translation, such as M42) the roles swap: -O0 differences are counted and
 do not fail, and -O1 must give identical assembly for every file. Once
 such a milestone merges, its -O0 output is the new frozen baseline: the
 o0-identity gate builds its baseline from origin/own-backend.
+
+With --expect-front-end-change (a milestone the owner approved to change
+the IR the front end writes, such as M44, so both back-end levels see new
+input) differences at both -O0 and -O1 are counted and do not fail; only a
+file that one compiler accepts and the other rejects fails the run. The
+counts are printed for the milestone report.
 A missing program source fails the run unless --allow-missing is given,
 so a passing result always covers the whole corpus.
 
@@ -104,7 +110,13 @@ def main() -> int:
     ap.add_argument("--expect-o0-change", action="store_true",
                     help="the -O0 translation changes by design: -O0 differences do not fail, "
                          "and -O1 must be identical")
+    ap.add_argument("--expect-front-end-change", action="store_true",
+                    help="the front end's IR changes by design: -O0 and -O1 differences are "
+                         "counted and do not fail; an accept mismatch still fails")
     args = ap.parse_args()
+    if args.expect_o0_change and args.expect_front_end_change:
+        print("--expect-o0-change and --expect-front-end-change are exclusive", file=sys.stderr)
+        return 2
     old, new = (str(Path(p).resolve()) for p in (args.old, args.new))
     for path in (old, new):
         if not Path(path).is_file():
@@ -139,6 +151,8 @@ def main() -> int:
                 counts[opt]["identical"] += 1
             else:
                 counts[opt]["differ"] += 1
+                if args.expect_front_end_change:
+                    continue
                 if opt == ("O1" if args.expect_o0_change else "O0"):
                     problems.append(f"DIFF {opt} {label}")
     if scratch is not None:
@@ -152,7 +166,11 @@ def main() -> int:
     if args.keep:
         print(f"assembly kept in {keep}")
     ok = (not problems and (args.allow_missing or not missing))
-    if args.expect_o0_change:
+    if args.expect_front_end_change:
+        print(f"OWN IDENTITY: {'PASS' if ok else 'FAIL'} (front-end change expected: "
+              f"{counts['O0']['differ']} files differ at -O0, "
+              f"{counts['O1']['differ']} files differ at -O1)")
+    elif args.expect_o0_change:
         print(f"OWN IDENTITY: {'PASS' if ok else 'FAIL'} (-O0 change expected: "
               f"{counts['O0']['differ']} files differ at -O0; "
               f"{counts['O1']['identical']} files identical at -O1)")

@@ -19,11 +19,10 @@ entry:
   %t6 = sext i32 %t5 to i64
   store i64 %t6, ptr %v3, align 8
   %t7 = load i64, ptr %v3, align 8
-  %t8 = sext i32 1 to i64
-  %t9 = add i64 %t7, %t8
-  store i64 %t9, ptr %v3, align 8
-  %t10 = load i64, ptr %v3, align 8
-  ret i64 %t10
+  %t8 = add i64 %t7, 1
+  store i64 %t8, ptr %v3, align 8
+  %t9 = load i64, ptr %v3, align 8
+  ret i64 %t9
 }
 
 define double @mix(i32 %p0, float %p1) {
@@ -68,45 +67,44 @@ L1:
 L2:
   %t3 = load i32, ptr %v2, align 4
   %t4 = trunc i32 %t3 to i16
-  %t5 = trunc i32 3 to i8
-  %t6 = call i64 @scale(i16 signext %t4, i8 zeroext %t5)
-  %t7 = trunc i64 %t6 to i32
-  %t8 = load i32, ptr %v1, align 4
-  %t9 = add i32 %t8, %t7
-  store i32 %t9, ptr %v1, align 4
+  %t5 = call i64 @scale(i16 signext %t4, i8 zeroext 3)
+  %t6 = trunc i64 %t5 to i32
+  %t7 = load i32, ptr %v1, align 4
+  %t8 = add i32 %t7, %t6
+  store i32 %t8, ptr %v1, align 4
   br label %L3
 L3:
-  %t10 = load i32, ptr %v2, align 4
-  %t11 = add i32 %t10, 1
-  store i32 %t11, ptr %v2, align 4
+  %t9 = load i32, ptr %v2, align 4
+  %t10 = add i32 %t9, 1
+  store i32 %t10, ptr %v2, align 4
   br label %L1
 L4:
   br label %L5
 L5:
-  %t12 = load i32, ptr %v1, align 4
-  %t13 = icmp sgt i32 %t12, 20
-  br i1 %t13, label %L6, label %L7
+  %t11 = load i32, ptr %v1, align 4
+  %t12 = icmp sgt i32 %t11, 20
+  br i1 %t12, label %L6, label %L7
 L6:
-  %t14 = load i32, ptr %v1, align 4
-  %t15 = sub i32 %t14, 1
-  store i32 %t15, ptr %v1, align 4
+  %t13 = load i32, ptr %v1, align 4
+  %t14 = sub i32 %t13, 1
+  store i32 %t14, ptr %v1, align 4
   br label %L5
 L7:
-  %t16 = load i32, ptr %v1, align 4
-  %t17 = srem i32 %t16, 10
-  %t18 = add i32 48, %t17
-  %t19 = call i32 @putchar(i32 %t18)
-  %t20 = call i32 @putchar(i32 10)
-  %t21 = load i32, ptr %v1, align 4
-  %t22 = call double @mix(i32 %t21, float 0x3FF8000000000000)
-  %t23 = fcmp ogt double %t22, 0x4014000000000000
-  br i1 %t23, label %L8, label %L9
+  %t15 = load i32, ptr %v1, align 4
+  %t16 = srem i32 %t15, 10
+  %t17 = add i32 48, %t16
+  %t18 = call i32 @putchar(i32 %t17)
+  %t19 = call i32 @putchar(i32 10)
+  %t20 = load i32, ptr %v1, align 4
+  %t21 = call double @mix(i32 %t20, float 0x3FF8000000000000)
+  %t22 = fcmp ogt double %t21, 0x4014000000000000
+  br i1 %t22, label %L8, label %L9
 L8:
   br label %L10
 L9:
   br label %L10
 L10:
-  %t24 = phi i32 [ 0, %L8 ], [ 1, %L9 ]
-  ret i32 %t24
+  %t23 = phi i32 [ 0, %L8 ], [ 1, %L9 ]
+  ret i32 %t23
 }
 
