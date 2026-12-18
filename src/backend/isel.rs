@@ -264,8 +264,9 @@ pub struct ModuleInfo {
     /// The assembler label of each block whose address is taken
     /// (`blockaddress(@func, %label)`), by function and block name.
     pub block_labels: HashMap<(String, String), String>,
-    /// Leave out a `jmp` to the block that follows (with dead-code
-    /// removal, `-O1`); at `-O0` every block ends in its own jump.
+    /// Leave out a `jmp` to the block that follows. Enabled at every
+    /// level since M45 (before that, only with dead-code removal at
+    /// `-O1`, and at `-O0` every block ended in its own jump).
     pub fall_through: bool,
     /// Keep values in registers chosen by linear scan
     /// ([`super::regalloc`], `-O1`); at `-O0` every value has a slot.

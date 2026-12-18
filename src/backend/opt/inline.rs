@@ -36,8 +36,9 @@
 //! address, and functions that call `setjmp` (or anything like it) or
 //! read the frame (`llvm.stacksave`, `llvm.returnaddress`, ...). A caller
 //! that calls `setjmp` only gets small leaf functions, as under M13.
-//! Internal functions left without any reference are deleted. `-O0` does
-//! not run the pass.
+//! Internal functions left without any reference are deleted. At `-O0`
+//! only [`run_always_inline`] runs (M45): it inlines `alwaysinline`
+//! callees and leaves every other call alone.
 
 use std::collections::{HashMap, HashSet};
 

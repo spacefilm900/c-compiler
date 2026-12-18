@@ -142,7 +142,9 @@ its local copy in `emit.rs`. `opt::run` invokes `run_always_inline` for
   `available_externally` cleanup vs retention). Updated 10 existing `-O0`
   assembly assertions that checked pre-M45 output.
 - **Program test** (`tests/backend/m45_o0.c`): end-to-end test covering
-  overlapping forward/backward `memmove` (4 to 57 B), 32-bit and >32-bit
+  overlapping forward/backward inline `memmove` (4 to 56 B, through
+  `__builtin_memmove` with a constant length) and library `memmove`
+  (57 B and run-time lengths), 32-bit and >32-bit
   immediates, `sub` order, shifts, fused compare with phi edge, and
   `always_inline` in loops, recursion, and `setjmp` callers; gives the
   same output as Clang at both `-O0` and `-O1`.
