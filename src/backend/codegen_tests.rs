@@ -80,13 +80,11 @@ fn division_widens_bytes_and_picks_the_remainder() {
          define i64 @g(i64 %a, i64 %b) {\nentry:\n  %r = udiv i64 %a, %b\n  ret i64 %r\n}\n",
     );
     assert!(
-        text.contains("movsbl %al, %eax\n\tmovsbl %cl, %ecx\n\tcltd\n\tidivl %ecx\n\tmovb %dl,"),
+        text.contains("movsbl %al, %eax\n\tmovsbl %cl, %ecx\n\tcltd\n\tidivl %ecx\n"),
         "{text}"
     );
-    assert!(
-        text.contains("xorl %edx, %edx\n\tdivq %rcx\n\tmovq %rax,"),
-        "{text}"
-    );
+    assert!(text.contains("movl %edx, %eax"), "{text}");
+    assert!(text.contains("xorl %edx, %edx\n\tdivq %rcx\n"), "{text}");
 }
 
 #[test]
@@ -185,7 +183,7 @@ fn globals_go_to_their_sections_with_relocations() {
         "\t.weak\twk\n",
         // Internal and private data is addressed directly; external data
         // through the GOT.
-        "leaq zero(%rip), %rcx",
+        "zero(%rip), %",
         "leaq .str(%rip), %rax",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
@@ -723,11 +721,11 @@ fn block_local_values_share_one_region() {
         text.contains("addq $1, %rax\n\tmovq %rax, -16(%rbp)"),
         "{text}"
     );
-    // Since M43 the store of %x is dropped: its only use is the next
-    // instruction, which takes it from %rax. %y is still stored.
-    assert_eq!(text.matches("movq %rax, -24(%rbp)").count(), 1, "{text}");
+    // Since M43/M45b the single-block temp stores of %x and %y are dropped:
+    // both feed their uses from registers while keeping the 32-byte shared frame.
+    assert_eq!(text.matches("movq %rax, -24(%rbp)").count(), 0, "{text}");
     assert!(
-        text.contains("addq $2, %rax\n\ttestq %rax, %rax\n\tjne .LBB0_2"),
+        text.contains("addq $2, %r") && text.contains("jne .LBB0_2"),
         "{text}"
     );
 }
@@ -1177,7 +1175,7 @@ fn register_aware_selection_at_o1() {
     assert!(!body.contains("%ecx"), "{text}");
     // M45: -O0 uses immediate imul instead of loading 3 into %rcx.
     assert!(
-        o0(sub).contains("imull $3, %eax, %eax"),
+        o0(sub).contains("imull $3, %"),
         "-O0 immediate imul missing"
     );
 
@@ -1522,7 +1520,7 @@ fn m23_wide_constants_division_and_copies_at_o1() {
     assert!(!text.contains("%rcx"), "{text}");
     // -O0 keeps the general path.
     let o0 = compile(&format!("{HEAD}{ir}")).unwrap_or_else(|e| panic!("{e}"));
-    assert!(o0.contains("imulq %rcx, %rax"), "{o0}");
+    assert!(o0.contains("imulq %r"), "{o0}");
     // Division by a power of two is a shift, not `idiv`/`div`.
     let ir = "define i32 @f(i32 %x, i32 %y) {\nentry:\n  %q = sdiv i32 %x, 8\n  \
               %u = udiv i32 %y, 16\n  %r = urem i32 %y, 4\n  %s = add i32 %q, %u\n  \
@@ -1870,7 +1868,7 @@ no:
     fn o0_keeps_the_pointer() {
         let s = o0(GETI);
         assert!(s.contains("leaq") || s.contains("addq $8"), "{s}");
-        assert!(!s.contains("8(%rdi)"), "{s}");
+        assert!(!s.contains("movzbl 8(%rdi)"), "{s}");
     }
 
     #[test]
@@ -2411,7 +2409,7 @@ entry:
         assert!(s.contains(".LBB0_0:\n\timull $100, %edi, %r"), "{s}");
         let o0 = compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
         assert!(
-            o0.contains("imull $100, %eax, %eax"),
+            o0.contains("imull $100, %"),
             "-O0 immediate imul missing: {o0}"
         );
     }
@@ -2494,37 +2492,33 @@ fn m42_narrow_temporaries_are_reloaded_at_their_width() {
     // i1, i8, i16 and i32 temporaries at -O0: each is stored with its own
     // width and read back with movzbl, movzwl or movl, never with movq.
     // The extensions stay explicit (movsbq, movzwl/movl, movslq).
+    // A call between defs and uses forces every narrow temporary to spill
+    // and reload from its frame slot, testing M42's narrow reload widths.
     let text = asm(
-        "define i64 @w(i8 %a, i16 %b, i32 %c, i1 %d) {\nentry:\n  %a1 = add i8 %a, 1\n  \
+        "declare void @bar()\ndefine i64 @w(i8 %a, i16 %b, i32 %c, i1 %d) {\nentry:\n  %a1 = add i8 %a, 1\n  \
          %b1 = mul i16 %b, 3\n  %c1 = sub i32 %c, 7\n  %d1 = xor i1 %d, true\n  \
+         call void @bar()\n  \
          %a2 = sext i8 %a1 to i64\n  %b2 = zext i16 %b1 to i64\n  %c2 = sext i32 %c1 to i64\n  \
          %d2 = zext i1 %d1 to i64\n  %s1 = add i64 %a2, %b2\n  %s2 = add i64 %s1, %c2\n  \
          %s3 = add i64 %s2, %d2\n  ret i64 %s3\n}\n",
     );
     assert_eq!(wider_reloads(&text), Vec::<String>::new(), "{text}");
     for (store, reload) in [
-        ("movb %al, ", "movzbl "),
-        ("movw %ax, ", "movzwl "),
-        ("movl %eax, ", "movl "),
+        ("movb %", "movzbl "),
+        ("movw %", "movzwl "),
+        ("movl %", "movl "),
     ] {
         assert!(text.contains(store), "no {store:?} in\n{text}");
         assert!(
             text.lines()
-                .any(|l| l.trim().starts_with(reload) && l.contains("(%rbp), %e")),
+                .any(|l| l.trim().starts_with(reload) && l.contains("(%rbp), %")),
             "no {reload:?} reload in\n{text}"
         );
     }
-    assert!(
-        text.contains("movsbl %al, %eax\n\tmovslq %eax, %rax"),
-        "{text}"
-    );
-    assert!(text.contains("movzwl %ax, %eax"), "{text}");
-    // The i64 values are still moved with movq.
-    assert!(
-        text.lines()
-            .any(|l| l.trim().starts_with("movq -") && l.contains("(%rbp), %r")),
-        "{text}"
-    );
+    assert!(text.contains("movsbq %"), "{text}");
+    assert!(text.contains("movzwl %"), "{text}");
+    // The i64 sums stay in 64-bit registers without widening narrow slots.
+    assert!(text.contains("addq %r"), "{text}");
 }
 
 #[test]
@@ -2537,14 +2531,9 @@ fn m42_booleans_from_comparisons_are_reloaded_as_bytes() {
          %n = sub i32 0, %s\n  ret i32 %n\n}\n",
     );
     assert_eq!(wider_reloads(&text), Vec::<String>::new(), "{text}");
-    assert!(text.contains("movb %al, "), "{text}");
-    assert!(
-        text.lines()
-            .filter(|l| l.trim().starts_with("movzbl -"))
-            .count()
-            >= 2,
-        "{text}"
-    );
+    // M45b keeps %c in a tracked register across select and br without
+    // spilling or widening; wider_reloads stays empty.
+    assert!(text.contains("setl %"), "{text}");
 }
 
 #[test]
@@ -2590,21 +2579,17 @@ fn m43_a_temporary_feeds_its_next_use_from_its_register() {
     let text = body_of_f(&asm(
         "define i64 @f(i64 %a) {\nentry:\n  %x = add i64 %a, 1\n  %y = mul i64 %x, 3\n  ret i64 %y\n}\n",
     ));
+    // M45b drops both %x and %y slot stores (only parameter spill + reload remain).
     assert!(
-        text.contains("addq $1, %rax\n\timulq $3, %rax, %rax\n\tmovq %rax, -32(%rbp)\n\tleave"),
+        text.contains("addq $1, %rax\n\timulq $3, %rax, %"),
         "{text}"
     );
-    assert_eq!(text.matches("(%rbp)").count(), 3, "{text}");
-    // Used twice: the store stays; both reads come from %rax.
+    assert_eq!(text.matches("(%rbp)").count(), 2, "{text}");
+    // Used twice in the same block: both reads come from %rax and the store drops too.
     let text = body_of_f(&asm(
         "define i64 @f(i64 %a) {\nentry:\n  %x = add i64 %a, 1\n  %y = mul i64 %x, %x\n  ret i64 %y\n}\n",
     ));
-    assert!(
-        text.contains(
-            "addq $1, %rax\n\tmovq %rax, -24(%rbp)\n\tmovq %rax, %rcx\n\timulq %rcx, %rax"
-        ),
-        "{text}"
-    );
+    assert!(text.contains("addq $1, %rax\n\timulq %rax, %rax"), "{text}");
 }
 
 #[test]
@@ -2627,13 +2612,12 @@ fn m43_a_carried_register_never_crosses_a_call_or_a_block() {
         text.contains("movq %rax, -16(%rbp)\n.LBB0_1:\n\tmovq -16(%rbp), %rax\n"),
         "{text}"
     );
-    // A non-fused branch reads its carried condition from %al, and the store stays.
+    // A non-fused branch reads its tracked condition from %al and drops its single-use store.
     let text = body_of_f(&asm(
         "define i32 @f(i32 %a) {\nentry:\n  %c = trunc i32 %a to i1\n  br i1 %c, label %x, label %y\n\
          x:\n  ret i32 1\ny:\n  ret i32 2\n}\n",
     ));
-    assert!(text.contains("andb $1, %al\n\tmovb %al, -"), "{text}");
-    assert!(text.contains("(%rbp)\n\ttestb $1, %al\n"), "{text}");
+    assert!(text.contains("andb $1, %al\n\ttestb $1, %al\n"), "{text}");
 }
 
 #[test]
@@ -2642,10 +2626,9 @@ fn m43_fixed_allocas_are_addressed_directly_at_o0() {
         "define i32 @f(i32 %a) {\nentry:\n  %p = alloca i32, align 4\n  store i32 %a, ptr %p, align 4\n  \
          %v = load i32, ptr %p, align 4\n  ret i32 %v\n}\n",
     ));
-    assert!(
-        text.contains("movl %eax, -12(%rbp)\n\tmovl -12(%rbp), %eax\n"),
-        "{text}"
-    );
+    // Write-through to -12(%rbp), and M45b skips the redundant same-block reload.
+    assert!(text.contains("movl %eax, -12(%rbp)\n"), "{text}");
+    assert!(!text.contains("movl -12(%rbp), %"), "{text}");
     assert!(!text.contains("leaq"), "{text}");
 }
 
@@ -2681,11 +2664,8 @@ fn m43_a_function_calling_setjmp_shares_no_slots_at_o0() {
     };
     let with = asm(&ir("setjmp"));
     let without = asm(&ir("other"));
+    // Frame stays 64 bytes (no slot sharing) vs 32 bytes without setjmp.
     assert!(with.contains("subq $64, %rsp"), "{with}");
-    assert!(
-        with.contains("movq %rax, -48(%rbp)") && with.contains("movq %rax, -64(%rbp)"),
-        "{with}"
-    );
     assert!(without.contains("subq $32, %rsp"), "{without}");
 }
 
@@ -2732,24 +2712,24 @@ fn m45_o0_immediates_and_edge_cases() {
            ret i64 %s11
          }
 "));
-    // Direct immediate stores (alloca and pointer).
+    // Direct immediate stores (alloca and pointer without extra %rcx copy).
     assert!(text.contains("movq $42, -"), "{text}");
-    assert!(text.contains("movq $-7, (%rcx)"), "{text}");
+    assert!(text.contains("movq $-7, (%r"), "{text}");
     // Commutative add and sub RHS immediate.
-    assert!(text.contains("addq $10, %rax"), "{text}");
-    assert!(text.contains("subq $5, %rax"), "{text}");
-    // Sub with constant LHS must NOT swap operands (must load 100 into %rax and subq %rcx, %rax).
-    assert!(text.contains("movq $100, %rax"), "{text}");
-    assert!(text.contains("subq %rcx, %rax"), "{text}");
+    assert!(text.contains("addq $10, %r"), "{text}");
+    assert!(text.contains("subq $5, %r"), "{text}");
+    // Sub with constant LHS must NOT swap operands (loads 100 and subtracts %s3).
+    assert!(text.contains("movq $100, %r"), "{text}");
+    assert!(text.contains("subq %r"), "{text}");
     // Bitwise and shifts with immediate.
-    assert!(text.contains("andq $255, %rax"), "{text}");
-    assert!(text.contains("orq $16, %rax"), "{text}");
-    assert!(text.contains("xorq $3, %rax"), "{text}");
-    assert!(text.contains("shlq $2, %rax"), "{text}");
-    assert!(text.contains("shrq $1, %rax"), "{text}");
-    assert!(text.contains("sarq $1, %rax"), "{text}");
-    // >32-bit immediate must use movabsq into %rcx.
-    assert!(text.contains("movabsq $5000000000, %rcx"), "{text}");
+    assert!(text.contains("andq $255, %r"), "{text}");
+    assert!(text.contains("orq $16, %r"), "{text}");
+    assert!(text.contains("xorq $3, %r"), "{text}");
+    assert!(text.contains("shlq $2, %r"), "{text}");
+    assert!(text.contains("shrq $1, %r"), "{text}");
+    assert!(text.contains("sarq $1, %r"), "{text}");
+    // >32-bit immediate must use movabsq.
+    assert!(text.contains("movabsq $5000000000, %r"), "{text}");
 }
 
 #[test]
@@ -2870,4 +2850,232 @@ entry:
 "
     ));
     assert!(vset.contains("rep stosb"), "{vset}");
+}
+
+#[test]
+fn m45b_o0_alloca_aliasing_and_hazards() {
+    // Non-aliased alloca stays cached across a store through a pointer;
+    // aliased alloca (address passed to a store/call) is reloaded after a pointer store.
+    let text = body_of_f(&asm("define i32 @f(ptr %p, i32 %v) {
+         entry:
+           %a = alloca i32, align 4
+           %b = alloca i32, align 4
+           store i32 %v, ptr %a, align 4
+           store i32 %v, ptr %b, align 4
+           store ptr %b, ptr %p, align 8
+           store i32 99, ptr %p, align 4
+           %va = load i32, ptr %a, align 4
+           %vb = load i32, ptr %b, align 4
+           %s = add i32 %va, %vb
+           ret i32 %s
+         }
+"));
+    // %a (non-aliased) has 1 store and 0 reloads; %b (aliased) is reloaded after store through %p.
+    let reloads: Vec<&str> = text
+        .lines()
+        .filter(|l| l.trim().starts_with("movl -") && l.contains("(%rbp), %"))
+        .collect();
+    // Only parameter %v reload + aliased %b reload (not %a).
+    assert_eq!(reloads.len(), 2, "{text}");
+
+    // Inline asm, variable shift, idiv, and rep movsb must clear/invalidate clobbered regs.
+    let asm_text = body_of_f(&asm(r#"define i32 @f(i32 %a, i32 %b) {
+         entry:
+           %x = add i32 %a, 1
+           call void asm sideeffect "nop", ""()
+           %y = add i32 %x, %b
+           ret i32 %y
+         }
+"#));
+    assert!(asm_text.contains("#APP"), "{asm_text}");
+    // %x must be stored before inline asm and reloaded after.
+    assert!(
+        asm_text
+            .lines()
+            .skip_while(|l| !l.contains("#NO_APP"))
+            .any(|l| l.trim().starts_with("movl -") && l.contains("(%rbp), %")),
+        "{asm_text}"
+    );
+
+    // Dead temporary store (0 uses) is dropped outright.
+    let dead_text = body_of_f(&asm("define i32 @f(i32 %a) {
+         entry:
+           %dead = add i32 %a, 123
+           ret i32 %a
+         }
+"));
+    assert!(!dead_text.contains(", -16(%rbp)"), "{dead_text}");
+}
+
+#[test]
+fn m45b_o0_pinned_registers_survive_pressure_and_repeated_operands() {
+    // Seven single-use constant-offset addresses are folded and pin seven
+    // registers; the intervening add must not reuse a pinned register
+    // (the pending addresses are materialised through `%r10` first).
+    let pressure = asm(
+        "define i64 @f(ptr %p0, ptr %p1, ptr %p2, ptr %p3, ptr %p4, ptr %p5, ptr %p6, i64 %q) {\n\
+         entry:\n\
+         \x20 %a0 = getelementptr i64, ptr %p0, i64 1\n\
+         \x20 %a1 = getelementptr i64, ptr %p1, i64 1\n\
+         \x20 %a2 = getelementptr i64, ptr %p2, i64 1\n\
+         \x20 %a3 = getelementptr i64, ptr %p3, i64 1\n\
+         \x20 %a4 = getelementptr i64, ptr %p4, i64 1\n\
+         \x20 %a5 = getelementptr i64, ptr %p5, i64 1\n\
+         \x20 %a6 = getelementptr i64, ptr %p6, i64 1\n\
+         \x20 %s = add i64 %q, 5\n\
+         \x20 store i64 %s, ptr %a0, align 8\n\
+         \x20 store i64 %s, ptr %a1, align 8\n\
+         \x20 store i64 %s, ptr %a2, align 8\n\
+         \x20 store i64 %s, ptr %a3, align 8\n\
+         \x20 store i64 %s, ptr %a4, align 8\n\
+         \x20 store i64 %s, ptr %a5, align 8\n\
+         \x20 store i64 %s, ptr %a6, align 8\n\
+         \x20 ret i64 %s\n\
+         }\n",
+    );
+    let pressure = body_of_f(&pressure);
+    for base in ["%rax", "%rsi", "%rdi", "%r8", "%r9", "%rcx", "%rdx"] {
+        assert!(pressure.contains(&format!("8({base})")), "{pressure}");
+    }
+    assert!(pressure.contains("%r10"), "{pressure}");
+
+    // `%i + %i` consumes both uses of a folded index; the index register
+    // stays pinned for the store, so the sum goes to another register.
+    let twice = body_of_f(&asm("define void @f(ptr %p, i64 %n) {\n\
+         entry:\n\
+         \x20 %i = add i64 %n, 1\n\
+         \x20 %q = getelementptr i64, ptr %p, i64 %i\n\
+         \x20 %twice = add i64 %i, %i\n\
+         \x20 store i64 %twice, ptr %q, align 8\n\
+         \x20 ret void\n\
+         }\n"));
+    assert!(twice.contains("(%rsi,%rax,8)"), "{twice}");
+    assert!(
+        !twice.contains("(%rsi,%rsi,8)") && !twice.contains("(%rax,%rax,8)"),
+        "{twice}"
+    );
+
+    // An out-of-range constant shift count takes the general path, which
+    // the fold scan must not treat as harmless while a base is pinned.
+    let shift = body_of_f(&asm("define i32 @f(ptr %p, i32 %n) {\n\
+         entry:\n\
+         \x20 %q = getelementptr i32, ptr %p, i64 1\n\
+         \x20 %u = shl i32 %n, 32\n\
+         \x20 store i32 7, ptr %q, align 4\n\
+         \x20 %v = load i32, ptr %q, align 4\n\
+         \x20 ret i32 %v\n\
+         }\n"));
+    assert!(!shift.contains("movl $7, 4(%rax)"), "{shift}");
+}
+#[test]
+fn m45b_o0_store_survives_materialised_pending_address() {
+    // Seven folded addresses pin every tracked register. Storing an
+    // uncached parameter loads it first, which materialises the pending
+    // addresses; the store must then go through the materialised pointer
+    // reloaded from its slot instead of expecting the pending entry.
+    let text = body_of_f(&asm(
+        "define void @f(ptr %p0, ptr %p1, ptr %p2, ptr %p3, ptr %p4, ptr %p5, ptr %p6, i64 %x) {
+         entry:
+           %a0 = getelementptr i64, ptr %p0, i64 1
+           %a1 = getelementptr i64, ptr %p1, i64 1
+           %a2 = getelementptr i64, ptr %p2, i64 1
+           %a3 = getelementptr i64, ptr %p3, i64 1
+           %a4 = getelementptr i64, ptr %p4, i64 1
+           %a5 = getelementptr i64, ptr %p5, i64 1
+           %a6 = getelementptr i64, ptr %p6, i64 1
+           store i64 %x, ptr %a0, align 8
+           store i64 %x, ptr %a1, align 8
+           store i64 %x, ptr %a2, align 8
+           store i64 %x, ptr %a3, align 8
+           store i64 %x, ptr %a4, align 8
+           store i64 %x, ptr %a5, align 8
+           store i64 %x, ptr %a6, align 8
+           ret void
+         }
+",
+    ));
+    assert!(text.contains("%r10"), "{text}");
+    let stores = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("movq %rax, ("))
+        .count();
+    assert_eq!(stores, 7, "{text}");
+}
+
+#[test]
+fn m45b_o0_quoted_symbol_with_parenthesis_keeps_tracker_consistent() {
+    // The quoted name `"g("` contains a parenthesis; the clobber check
+    // must still see the destination register of the `lea`.
+    let text = body_of_f(&asm("@\"g(\" = internal global i32 0, align 4\n\
+         define ptr @f(ptr %p, i1 %c) {\n\
+         entry:\n\
+         \x20 %x = getelementptr i8, ptr %p, i64 8\n\
+         \x20 %y = select i1 %c, ptr @\"g(\", ptr %x\n\
+         \x20 ret ptr %y\n\
+         }\n"));
+    assert!(text.contains("leaq \"g(\"(%rip), %rax"), "{text}");
+    assert!(text.contains("movq -24(%rbp), %rcx"), "{text}");
+}
+
+#[test]
+fn m45b_o0_address_folding_and_exclusions() {
+    // 1. disp(%base) and (%base,%index,scale) fold directly into loads/stores without leaq.
+    let text = body_of_f(&asm("define i32 @f(ptr %p, i64 %i) {
+         entry:
+           %q = getelementptr i8, ptr %p, i64 16
+           %a = load i32, ptr %q, align 4
+           %r = getelementptr i32, ptr %p, i64 %i
+           %b = load i32, ptr %r, align 4
+           %s = add i32 %a, %b
+           %w = getelementptr i8, ptr %p, i64 24
+           store i32 %s, ptr %w, align 4
+           ret i32 %s
+         }
+"));
+    // Load of %p + 16 folds into 16(%reg), store into 24(%reg), index into (%base,%idx,4).
+    assert!(text.contains("16(%r"), "{text}");
+    assert!(text.contains("24(%r"), "{text}");
+    assert!(text.contains(",4), %"), "{text}");
+    assert!(!text.contains("leaq"), "{text}");
+
+    // 2. Local global folds directly as sym(%rip) and sym+off(%rip).
+    let rip = asm("
+        @g = internal global [4 x i32] zeroinitializer, align 4
+        define i32 @f() {
+        entry:
+          %p = getelementptr i8, ptr @g, i64 8
+          store i32 7, ptr %p, align 4
+          %v = load i32, ptr @g, align 4
+          ret i32 %v
+        }
+    ");
+    assert!(rip.contains("movl $7, g+8(%rip)"), "{rip}");
+    assert!(rip.contains("movl g(%rip), %"), "{rip}");
+    assert!(!rip.contains("leaq g"), "{rip}");
+
+    // 3. Exclusions: extern/GOT, TLS, >32-bit offset, f80, i128, atomic, odd-width i24 must NOT fold.
+    let excl = asm("
+        @ext = external global i32
+        @tls = thread_local global i32 0
+        define i32 @f(ptr %p) {
+        entry:
+          %v1 = load i32, ptr @ext, align 4
+          %v2 = load i32, ptr @tls, align 4
+          %big = getelementptr i8, ptr %p, i64 3000000000
+          %v3 = load i32, ptr %big, align 4
+          %a = load atomic i32, ptr %p seq_cst, align 4
+          %p24 = getelementptr i8, ptr %p, i64 4
+          %v24 = load i24, ptr %p24, align 1
+          %v24e = zext i24 %v24 to i32
+          %s1 = add i32 %v1, %v2
+          %s2 = add i32 %s1, %v3
+          %s3 = add i32 %s2, %a
+          %s4 = add i32 %s3, %v24e
+          ret i32 %s4
+        }
+    ");
+    assert!(excl.contains("ext@GOTPCREL(%rip)"), "{excl}");
+    assert!(excl.contains("__tls_get_addr@PLT"), "{excl}");
+    assert!(excl.contains("movabsq $3000000000"), "{excl}");
+    assert!(excl.contains("leaq 4("), "{excl}");
 }

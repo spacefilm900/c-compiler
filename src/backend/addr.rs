@@ -9,8 +9,9 @@
 //! An `icmp` whose only use is the block's `condbr`, and which is the last
 //! instruction of that block, leaves flags for the branch to read, so the
 //! `setcc` / `test` / `jcc` sequence collapses to `cmp` / `jcc`.
-//! `-O0` does not take either path, except that since M43 a fixed `alloca`
-//! is addressed as `N(%rbp)` there too ([`Gen::folded_addr`]).
+//! At `-O0`, fixed `alloca`s are addressed as `N(%rbp)` (M43), compare-and-branch
+//! fusion runs since M45, and single-use block-local address folding reuses
+//! [`Mem`] via [`super::o0_track`] (M45b).
 
 use super::bir::*;
 use super::isel::{is_sse, move_width, suffix, width, Gen, Reg};
@@ -21,13 +22,13 @@ use super::verify::{for_each_op_use, for_each_term_and_edge_use};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Mem {
     /// Displacement, fitting in a signed 32-bit field once formatted.
-    disp: i64,
+    pub(super) disp: i64,
     /// Base register name (`%rax`, `%rbp`, ...), if any.
-    base: Option<&'static str>,
+    pub(super) base: Option<&'static str>,
     /// Index register and scale (1, 2, 4 or 8).
-    index: Option<(&'static str, i32)>,
+    pub(super) index: Option<(&'static str, i32)>,
     /// A local symbol addressed relatively: `sym+disp(%rip)`.
-    rip: Option<String>,
+    pub(super) rip: Option<String>,
 }
 
 /// Facts about pointer values that [`Gen::fold_away_ptr`] asks about for
@@ -175,7 +176,7 @@ impl Mem {
         })
     }
 
-    fn rip(sym: String, disp: i64) -> Option<Mem> {
+    pub(super) fn rip(sym: String, disp: i64) -> Option<Mem> {
         i32::try_from(disp).ok()?;
         Some(Mem {
             disp,
@@ -826,7 +827,7 @@ impl Gen<'_> {
     }
 }
 
-fn const_index_offset(index: &Val, index_ty: &Ty, scale: i64) -> Option<i64> {
+pub(super) fn const_index_offset(index: &Val, index_ty: &Ty, scale: i64) -> Option<i64> {
     let Val::Int(bits) = *index else {
         return None;
     };

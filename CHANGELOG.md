@@ -37,6 +37,19 @@ for each target.
 
 ### Changed
 
+- Native `-O0` block-local register tracker and address-mode folding (M45b,
+  [docs/BACKEND_PROFILE_M45B.md](docs/BACKEND_PROFILE_M45B.md)): in
+  `src/backend/` at `-O0` only, hcc's own native back-end keeps temporaries
+  and fixed `alloca` variables in caller-saved registers within a basic
+  block, serves later uses from those registers, drops the slot stores of
+  single-block temporaries once all their uses were served from registers,
+  and folds single-use address calculations into `disp(%base)`,
+  `(%base,%index,scale)` and local `sym(%rip)` memory operands. `-O1`
+  output is 100% byte-identical (728/728 files). Executed instructions at
+  `-O0` drop 28.3% to 37.6% across all five program sets (1.20–1.54x Clang
+  `-O0`), and every program set is 1.36–1.72x faster than after M45
+  (against Clang `-O0`: Lua 1.15x, SQLite 1.39x, DOOM 1.04x, QuickJS 1.56x,
+  20 random programs 1.27x; 32-workload geometric mean 1.75x to 1.19x).
 - Native `-O0` direct compare-and-branch, immediate operands, inline small
   copies, `alwaysinline`, and fall-through jump elimination (M45,
   [docs/BACKEND_PROFILE_M45.md](docs/BACKEND_PROFILE_M45.md)): in

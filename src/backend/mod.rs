@@ -34,6 +34,7 @@ pub mod isel;
 pub mod layout;
 mod lex;
 pub mod memops;
+pub mod o0_track;
 pub mod opt;
 pub mod peephole;
 pub mod phase;
