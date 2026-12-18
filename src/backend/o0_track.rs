@@ -1347,8 +1347,16 @@ impl Gen<'_> {
         if let Val::Reg(a) = ptr {
             if self.o0.has_pending_mem(*a) {
                 let vr = self.o0_load_val(ty, val, &[])?;
-                let pm = self.o0.take_pending_mem(*a).expect("checked");
-                self.ins(&format!("mov{s} {}, {}", vr.name(bytes), pm.mem.operand()));
+                // Loading the value may have needed a destination while all
+                // tracked registers were pinned, which materialises every
+                // pending address (including this one) into its slot.
+                if let Some(pm) = self.o0.take_pending_mem(*a) {
+                    self.ins(&format!("mov{s} {}, {}", vr.name(bytes), pm.mem.operand()));
+                    return Ok(true);
+                }
+                let base = self.o0_pick_dst(&[vr]);
+                self.load(&Ty::Ptr, ptr, base)?;
+                self.ins(&format!("mov{s} {}, ({})", vr.name(bytes), base.name(8)));
                 return Ok(true);
             }
             if let Some(&slot) = self.frame.fixed.get(a) {

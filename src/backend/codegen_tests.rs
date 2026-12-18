@@ -2968,6 +2968,41 @@ fn m45b_o0_pinned_registers_survive_pressure_and_repeated_operands() {
     assert!(!shift.contains("movl $7, 4(%rax)"), "{shift}");
 }
 #[test]
+fn m45b_o0_store_survives_materialised_pending_address() {
+    // Seven folded addresses pin every tracked register. Storing an
+    // uncached parameter loads it first, which materialises the pending
+    // addresses; the store must then go through the materialised pointer
+    // reloaded from its slot instead of expecting the pending entry.
+    let text = body_of_f(&asm(
+        "define void @f(ptr %p0, ptr %p1, ptr %p2, ptr %p3, ptr %p4, ptr %p5, ptr %p6, i64 %x) {
+         entry:
+           %a0 = getelementptr i64, ptr %p0, i64 1
+           %a1 = getelementptr i64, ptr %p1, i64 1
+           %a2 = getelementptr i64, ptr %p2, i64 1
+           %a3 = getelementptr i64, ptr %p3, i64 1
+           %a4 = getelementptr i64, ptr %p4, i64 1
+           %a5 = getelementptr i64, ptr %p5, i64 1
+           %a6 = getelementptr i64, ptr %p6, i64 1
+           store i64 %x, ptr %a0, align 8
+           store i64 %x, ptr %a1, align 8
+           store i64 %x, ptr %a2, align 8
+           store i64 %x, ptr %a3, align 8
+           store i64 %x, ptr %a4, align 8
+           store i64 %x, ptr %a5, align 8
+           store i64 %x, ptr %a6, align 8
+           ret void
+         }
+",
+    ));
+    assert!(text.contains("%r10"), "{text}");
+    let stores = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("movq %rax, ("))
+        .count();
+    assert_eq!(stores, 7, "{text}");
+}
+
+#[test]
 fn m45b_o0_quoted_symbol_with_parenthesis_keeps_tracker_consistent() {
     // The quoted name `"g("` contains a parenthesis; the clobber check
     // must still see the destination register of the `lea`.
