@@ -2908,6 +2908,81 @@ fn m45b_o0_alloca_aliasing_and_hazards() {
 }
 
 #[test]
+fn m45b_o0_pinned_registers_survive_pressure_and_repeated_operands() {
+    // Seven single-use constant-offset addresses are folded and pin seven
+    // registers; the intervening add must not reuse a pinned register
+    // (the pending addresses are materialised through `%r10` first).
+    let pressure = asm(
+        "define i64 @f(ptr %p0, ptr %p1, ptr %p2, ptr %p3, ptr %p4, ptr %p5, ptr %p6, i64 %q) {\n\
+         entry:\n\
+         \x20 %a0 = getelementptr i64, ptr %p0, i64 1\n\
+         \x20 %a1 = getelementptr i64, ptr %p1, i64 1\n\
+         \x20 %a2 = getelementptr i64, ptr %p2, i64 1\n\
+         \x20 %a3 = getelementptr i64, ptr %p3, i64 1\n\
+         \x20 %a4 = getelementptr i64, ptr %p4, i64 1\n\
+         \x20 %a5 = getelementptr i64, ptr %p5, i64 1\n\
+         \x20 %a6 = getelementptr i64, ptr %p6, i64 1\n\
+         \x20 %s = add i64 %q, 5\n\
+         \x20 store i64 %s, ptr %a0, align 8\n\
+         \x20 store i64 %s, ptr %a1, align 8\n\
+         \x20 store i64 %s, ptr %a2, align 8\n\
+         \x20 store i64 %s, ptr %a3, align 8\n\
+         \x20 store i64 %s, ptr %a4, align 8\n\
+         \x20 store i64 %s, ptr %a5, align 8\n\
+         \x20 store i64 %s, ptr %a6, align 8\n\
+         \x20 ret i64 %s\n\
+         }\n",
+    );
+    let pressure = body_of_f(&pressure);
+    for base in ["%rax", "%rsi", "%rdi", "%r8", "%r9", "%rcx", "%rdx"] {
+        assert!(pressure.contains(&format!("8({base})")), "{pressure}");
+    }
+    assert!(pressure.contains("%r10"), "{pressure}");
+
+    // `%i + %i` consumes both uses of a folded index; the index register
+    // stays pinned for the store, so the sum goes to another register.
+    let twice = body_of_f(&asm("define void @f(ptr %p, i64 %n) {\n\
+         entry:\n\
+         \x20 %i = add i64 %n, 1\n\
+         \x20 %q = getelementptr i64, ptr %p, i64 %i\n\
+         \x20 %twice = add i64 %i, %i\n\
+         \x20 store i64 %twice, ptr %q, align 8\n\
+         \x20 ret void\n\
+         }\n"));
+    assert!(twice.contains("(%rsi,%rax,8)"), "{twice}");
+    assert!(
+        !twice.contains("(%rsi,%rsi,8)") && !twice.contains("(%rax,%rax,8)"),
+        "{twice}"
+    );
+
+    // An out-of-range constant shift count takes the general path, which
+    // the fold scan must not treat as harmless while a base is pinned.
+    let shift = body_of_f(&asm("define i32 @f(ptr %p, i32 %n) {\n\
+         entry:\n\
+         \x20 %q = getelementptr i32, ptr %p, i64 1\n\
+         \x20 %u = shl i32 %n, 32\n\
+         \x20 store i32 7, ptr %q, align 4\n\
+         \x20 %v = load i32, ptr %q, align 4\n\
+         \x20 ret i32 %v\n\
+         }\n"));
+    assert!(!shift.contains("movl $7, 4(%rax)"), "{shift}");
+}
+#[test]
+fn m45b_o0_quoted_symbol_with_parenthesis_keeps_tracker_consistent() {
+    // The quoted name `"g("` contains a parenthesis; the clobber check
+    // must still see the destination register of the `lea`.
+    let text = body_of_f(&asm("@\"g(\" = internal global i32 0, align 4\n\
+         define ptr @f(ptr %p, i1 %c) {\n\
+         entry:\n\
+         \x20 %x = getelementptr i8, ptr %p, i64 8\n\
+         \x20 %y = select i1 %c, ptr @\"g(\", ptr %x\n\
+         \x20 ret ptr %y\n\
+         }\n"));
+    assert!(text.contains("leaq \"g(\"(%rip), %rax"), "{text}");
+    assert!(text.contains("movq -24(%rbp), %rcx"), "{text}");
+}
+
+#[test]
 fn m45b_o0_address_folding_and_exclusions() {
     // 1. disp(%base) and (%base,%index,scale) fold directly into loads/stores without leaq.
     let text = body_of_f(&asm("define i32 @f(ptr %p, i64 %i) {

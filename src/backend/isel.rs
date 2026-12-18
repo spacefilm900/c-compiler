@@ -1411,6 +1411,7 @@ impl Gen<'_> {
                 if self.o0_bin(def, *op, ty, a, b)? {
                     return Ok(());
                 }
+                self.o0_release_fixed(&[Reg::Ax, Reg::Cx]);
                 let (bytes, is_bool) = width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
                 self.load(ty, b, Reg::Cx)?;
@@ -1442,7 +1443,7 @@ impl Gen<'_> {
                 }
                 let cc = self.emit_icmp_cmp(pred, ty, a, b)?;
                 let dst = if !self.info.regalloc {
-                    self.o0.pick_dst(&[])
+                    self.o0_pick_dst(&[])
                 } else {
                     Reg::Ax
                 };
@@ -1469,6 +1470,7 @@ impl Gen<'_> {
                 if self.o0_cast(def, *op, from, a, to)? {
                     return Ok(());
                 }
+                self.o0_release_fixed(&[Reg::Ax]);
                 self.cast(*op, from, a, to)?;
                 if let Some(def) = def {
                     let (bytes, _) = width(to)?;
@@ -1506,6 +1508,7 @@ impl Gen<'_> {
                 if atomic.is_none() && self.o0_load(def, ty, ptr, *volatile)? {
                     return Ok(());
                 }
+                self.o0_release_fixed(&[Reg::Ax, Reg::Cx]);
                 self.load_ptr(ty, ptr)?;
                 if *ty == Ty::Int(1) {
                     self.ins("andb $1, %al");
@@ -1533,6 +1536,7 @@ impl Gen<'_> {
                 if self.o0_store(ty, val, ptr, *volatile)? {
                     return Ok(());
                 }
+                self.o0_release_fixed(&[Reg::Ax, Reg::Cx]);
                 if let Some(imm) = self.o0_imm(ty, val) {
                     let (bytes, _) = width(ty)?;
                     if mem_bytes(ty)? == bytes {
@@ -1571,6 +1575,7 @@ impl Gen<'_> {
                 if self.o0_ptr_off(def, base, *offset)? {
                     return Ok(());
                 }
+                self.o0_release_fixed(&[Reg::Ax]);
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.add_offset(Reg::Ax, *offset);
                 if let Some(def) = def {
@@ -1591,6 +1596,7 @@ impl Gen<'_> {
                 if self.o0_ptr_index(def, base, index_ty, index, *scale)? {
                     return Ok(());
                 }
+                self.o0_release_fixed(&[Reg::Ax, Reg::Cx, Reg::R11]);
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.load(index_ty, index, Reg::Cx)?;
                 let (bytes, is_bool) = width(index_ty)?;

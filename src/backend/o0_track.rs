@@ -408,10 +408,13 @@ impl O0Tracker {
             .any(|(&other, e)| other != v && e.reg == reg && e.remaining_uses > 0)
     }
 
-    /// Choose a destination register from [`TRACKED`], avoiding `avoid`.
+    /// Choose a destination register from [`TRACKED`], avoiding `avoid` and
+    /// any register pinned by a folded address that is still pending.
     /// Prefers a completely free register, then one holding only cached
     /// allocas or already-written values, then least-recently-used.
-    pub(super) fn pick_dst(&self, avoid: &[Reg]) -> Reg {
+    /// Returns `None` when every candidate is blocked; callers go through
+    /// [`Gen::o0_pick_dst`], which first materialises the pending addresses.
+    pub(super) fn pick_dst(&self, avoid: &[Reg]) -> Option<Reg> {
         let blocked = |r: Reg| avoid.contains(&r) || self.is_pinned(r);
         let is_free = |r: Reg| {
             !self
@@ -421,7 +424,7 @@ impl O0Tracker {
                 && !self.allocas.values().any(|e| e.reg == r)
         };
         if let Some(&r) = TRACKED.iter().find(|&&r| !blocked(r) && is_free(r)) {
-            return r;
+            return Some(r);
         }
         let no_live_vreg = |r: Reg| {
             !self
@@ -440,14 +443,13 @@ impl O0Tracker {
             }
         }
         if let Some((_, r)) = best {
-            return r;
+            return Some(r);
         }
         TRACKED
             .iter()
             .copied()
             .filter(|r| !blocked(*r))
             .min_by_key(|&r| reg_idx(r).map(|i| self.reg_tick[i]).unwrap_or(0))
-            .unwrap_or(Reg::Ax)
     }
 
     /// Commit any queued slot-store drops after an instruction finishes,
@@ -685,8 +687,22 @@ fn split_att_operands(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0u32;
     let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
     for (i, b) in s.bytes().enumerate() {
+        if in_quotes {
+            // Quoted symbol names may contain parentheses and commas.
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
         match b {
+            b'"' => in_quotes = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => {
@@ -874,7 +890,14 @@ impl Gen<'_> {
                         BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor => true,
                         BinOp::Mul => *ty != Ty::Int(1),
                         BinOp::Shl | BinOp::LShr | BinOp::AShr => {
-                            *ty != Ty::Int(1) && self.o0_imm(ty, b).is_some()
+                            // Same bounds as the o0_bin shift emitter; an
+                            // out-of-range count falls back to the generic
+                            // path, which loads into %eax/%ecx.
+                            *ty != Ty::Int(1)
+                                && self.o0_imm(ty, b).is_some_and(|imm| {
+                                    move_width(ty)
+                                        .is_ok_and(|bytes| (0..8 * bytes as i32).contains(&imm))
+                                })
                         }
                         _ => false,
                     }
@@ -1100,6 +1123,62 @@ impl Gen<'_> {
         }
     }
 
+    /// Choose a destination register at `-O0` (M45b), avoiding `avoid` and
+    /// registers pinned by folded addresses that are still pending.
+    ///
+    /// When every tracked register is blocked, the pending addresses are
+    /// materialised first (see [`o0_materialize_pending`]) so that a pinned
+    /// register is never handed out and then overwritten.
+    pub(super) fn o0_pick_dst(&mut self, avoid: &[Reg]) -> Reg {
+        if let Some(r) = self.o0.pick_dst(avoid) {
+            return r;
+        }
+        self.o0_materialize_pending();
+        self.o0.pick_dst(avoid).unwrap_or_else(|| {
+            // Without pinned registers, `avoid` alone cannot block all
+            // seven tracked registers.
+            debug_assert!(false, "M45b internal error: no destination register");
+            TRACKED
+                .iter()
+                .copied()
+                .find(|r| !avoid.contains(r))
+                .unwrap_or(Reg::R10)
+        })
+    }
+
+    /// Before an instruction that writes fixed registers (`o0` fallback
+    /// paths load into `%rax` and `%rcx`), materialise pending folded
+    /// addresses if any register in `regs` is pinned by one of them.
+    pub(super) fn o0_release_fixed(&mut self, regs: &[Reg]) {
+        if !self.info.regalloc && regs.iter().any(|&r| self.o0.is_pinned(r)) {
+            self.o0_materialize_pending();
+        }
+    }
+
+    /// Turn every pending folded address that pins registers into an
+    /// ordinary pointer value: emit `leaq mem, %r10` (`r10` is never
+    /// tracked or pinned) and store it to the pointer's slot. Later uses
+    /// reload the pointer from its slot. Pending operands without registers
+    /// (`rbp`-relative or RIP-relative) pin nothing and stay folded.
+    fn o0_materialize_pending(&mut self) {
+        let keys: Vec<VReg> = self
+            .o0
+            .pending_mem
+            .iter()
+            .filter(|(_, p)| !p.regs.is_empty())
+            .map(|(&v, _)| v)
+            .collect();
+        for v in keys {
+            let Some(p) = self.o0.take_pending_mem(v) else {
+                continue;
+            };
+            self.ins(&format!("leaq {}, %r10", p.mem.operand()));
+            if let Ok(slot) = self.def_slot(v) {
+                self.ins(&format!("movq %r10, {slot}(%rbp)"));
+            }
+        }
+    }
+
     /// Obtain a register holding `val` (width `move_width(ty)`) at `-O0`,
     /// avoiding `avoid`. Reuses a tracked register with zero instructions
     /// whenever possible.
@@ -1107,7 +1186,7 @@ impl Gen<'_> {
         let bytes = move_width(ty)?;
         if let Val::Reg(v) = val {
             if let Some(pm) = self.o0.take_pending_mem(*v) {
-                let dst = self.o0.pick_dst(avoid);
+                let dst = self.o0_pick_dst(avoid);
                 self.ins(&format!("leaq {}, {}", pm.mem.operand(), dst.name(8)));
                 return Ok(dst);
             }
@@ -1115,12 +1194,12 @@ impl Gen<'_> {
                 if !avoid.contains(&r) {
                     return Ok(r);
                 }
-                let dst = self.o0.pick_dst(avoid);
+                let dst = self.o0_pick_dst(avoid);
                 self.o0_emit_reg_move(r, dst, bytes);
                 return Ok(dst);
             }
         }
-        let dst = self.o0.pick_dst(avoid);
+        let dst = self.o0_pick_dst(avoid);
         self.load(ty, val, dst)?;
         Ok(dst)
     }
@@ -1144,7 +1223,7 @@ impl Gen<'_> {
         }
         if let Val::Reg(a) = ptr {
             if let Some(pm) = self.o0.take_pending_mem(*a) {
-                let dst = self.o0.pick_dst(&[]);
+                let dst = self.o0_pick_dst(&[]);
                 self.o0_emit_mem_load(&pm.mem.operand(), dst, bytes);
                 if *ty == Ty::Int(1) {
                     self.ins(&format!("andb $1, {}", dst.name(1)));
@@ -1163,7 +1242,7 @@ impl Gen<'_> {
                         return Ok(true);
                     }
                 }
-                let dst = self.o0.pick_dst(&[]);
+                let dst = self.o0_pick_dst(&[]);
                 self.o0_emit_mem_load(&format!("{slot}(%rbp)"), dst, bytes);
                 if *ty == Ty::Int(1) {
                     self.ins(&format!("andb $1, {}", dst.name(1)));
@@ -1181,7 +1260,7 @@ impl Gen<'_> {
                 let dst = if self.o0.can_overwrite_in_place(*a, base) {
                     base
                 } else {
-                    self.o0.pick_dst(&[base])
+                    self.o0_pick_dst(&[base])
                 };
                 let _ = self.o0.take_vreg(*a, 8);
                 self.o0_emit_mem_load(&format!("({})", base.name(8)), dst, bytes);
@@ -1196,7 +1275,7 @@ impl Gen<'_> {
         }
         if let Val::Sym(name, offset) = ptr {
             if let Some(mem) = self.o0_rip_mem(name, *offset) {
-                let dst = self.o0.pick_dst(&[]);
+                let dst = self.o0_pick_dst(&[]);
                 self.o0_emit_mem_load(&mem.operand(), dst, bytes);
                 if *ty == Ty::Int(1) {
                     self.ins(&format!("andb $1, {}", dst.name(1)));
@@ -1207,9 +1286,9 @@ impl Gen<'_> {
                 return Ok(true);
             }
         }
-        let base = self.o0.pick_dst(&[]);
+        let base = self.o0_pick_dst(&[]);
         self.load(&Ty::Ptr, ptr, base)?;
-        let dst = self.o0.pick_dst(&[base]);
+        let dst = self.o0_pick_dst(&[base]);
         self.o0_emit_mem_load(&format!("({})", base.name(8)), dst, bytes);
         if *ty == Ty::Int(1) {
             self.ins(&format!("andb $1, {}", dst.name(1)));
@@ -1259,7 +1338,7 @@ impl Gen<'_> {
                     return Ok(true);
                 }
             }
-            let base = self.o0.pick_dst(&[]);
+            let base = self.o0_pick_dst(&[]);
             self.load(&Ty::Ptr, ptr, base)?;
             self.ins(&format!("mov{s} ${imm}, ({})", base.name(8)));
             return Ok(true);
@@ -1302,7 +1381,7 @@ impl Gen<'_> {
                     Some(r) => std::slice::from_ref(r),
                     None => &[],
                 };
-                let dst = self.o0.pick_dst(avoid);
+                let dst = self.o0_pick_dst(avoid);
                 self.load(ty, val, dst)?;
                 dst
             }
@@ -1311,7 +1390,7 @@ impl Gen<'_> {
                 Some(r) => std::slice::from_ref(r),
                 None => &[],
             };
-            let dst = self.o0.pick_dst(avoid);
+            let dst = self.o0_pick_dst(avoid);
             self.load(ty, val, dst)?;
             dst
         };
@@ -1320,12 +1399,12 @@ impl Gen<'_> {
             if let Some(r) = self.o0.take_vreg(*vp, 8) {
                 r
             } else {
-                let dst = self.o0.pick_dst(&[val_r]);
+                let dst = self.o0_pick_dst(&[val_r]);
                 self.load(&Ty::Ptr, ptr, dst)?;
                 dst
             }
         } else {
-            let dst = self.o0.pick_dst(&[val_r]);
+            let dst = self.o0_pick_dst(&[val_r]);
             self.load(&Ty::Ptr, ptr, dst)?;
             dst
         };
@@ -1358,12 +1437,12 @@ impl Gen<'_> {
                         return Ok(r);
                     }
                     let _ = this.o0.take_vreg(*v, bytes);
-                    let dst = this.o0.pick_dst(avoid);
+                    let dst = this.o0_pick_dst(avoid);
                     this.o0_emit_reg_move(r, dst, bytes);
                     return Ok(dst);
                 }
             }
-            let dst = this.o0.pick_dst(avoid);
+            let dst = this.o0_pick_dst(avoid);
             this.load(ty, val, dst)?;
             Ok(dst)
         };
@@ -1418,7 +1497,7 @@ impl Gen<'_> {
                     {
                         src
                     } else {
-                        self.o0.pick_dst(&[])
+                        self.o0_pick_dst(&[])
                     };
                     let mb = bytes.max(2);
                     let ms = suffix(mb);
@@ -1472,21 +1551,22 @@ impl Gen<'_> {
                 let _ = self.o0.take_vreg(*v, bytes);
                 r
             } else {
-                let r = self.o0.pick_dst(&[]);
+                let r = self.o0_pick_dst(&[]);
                 self.load(ty, a, r)?;
                 r
             };
-            let dst = if self.o0.lookup_vreg(*v, bytes).is_some_and(|r| {
-                r == src
-                    && !self
-                        .o0
-                        .vregs
-                        .iter()
-                        .any(|(_, e)| e.reg == src && e.remaining_uses > 0)
-            }) {
+            let dst = if !self.o0.is_pinned(src)
+                && self.o0.lookup_vreg(*v, bytes).is_some_and(|r| {
+                    r == src
+                        && !self
+                            .o0
+                            .vregs
+                            .iter()
+                            .any(|(_, e)| e.reg == src && e.remaining_uses > 0)
+                }) {
                 src
             } else {
-                let d = self.o0.pick_dst(&[src]);
+                let d = self.o0_pick_dst(&[src]);
                 self.o0_emit_reg_move(src, d, bytes);
                 d
             };
@@ -1663,7 +1743,7 @@ impl Gen<'_> {
         let dst = if can_reuse {
             src
         } else {
-            self.o0.pick_dst(&[src])
+            self.o0_pick_dst(&[src])
         };
         match op {
             CastOp::Trunc | CastOp::PtrToInt | CastOp::IntToPtr | CastOp::Bitcast if tb <= fb => {
@@ -1753,7 +1833,7 @@ impl Gen<'_> {
             let d = if can_reuse {
                 rb
             } else {
-                self.o0.pick_dst(&[rb])
+                self.o0_pick_dst(&[rb])
             };
             self.ins(&format!("leaq {offset}({}), {}", rb.name(8), d.name(8)));
             d
@@ -1761,7 +1841,7 @@ impl Gen<'_> {
             let d = if can_reuse {
                 rb
             } else {
-                self.o0.pick_dst(&[rb])
+                self.o0_pick_dst(&[rb])
             };
             self.o0_emit_reg_move(rb, d, 8);
             self.add_offset(d, offset);
@@ -1814,7 +1894,7 @@ impl Gen<'_> {
             let ri = self.o0_load_val(index_ty, index, &[rb])?;
             (rb, ri)
         };
-        let dst = self.o0.pick_dst(&[rb, ri]);
+        let dst = self.o0_pick_dst(&[rb, ri]);
         self.ins(&format!(
             "leaq ({},{},{scale}), {}",
             rb.name(8),
