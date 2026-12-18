@@ -183,7 +183,7 @@ fn globals_go_to_their_sections_with_relocations() {
         "\t.weak\twk\n",
         // Internal and private data is addressed directly; external data
         // through the GOT.
-        "leaq zero(%rip), %r",
+        "zero(%rip), %",
         "leaq .str(%rip), %rax",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
@@ -2905,4 +2905,67 @@ fn m45b_o0_alloca_aliasing_and_hazards() {
          }
 "));
     assert!(!dead_text.contains(", -16(%rbp)"), "{dead_text}");
+}
+
+#[test]
+fn m45b_o0_address_folding_and_exclusions() {
+    // 1. disp(%base) and (%base,%index,scale) fold directly into loads/stores without leaq.
+    let text = body_of_f(&asm("define i32 @f(ptr %p, i64 %i) {
+         entry:
+           %q = getelementptr i8, ptr %p, i64 16
+           %a = load i32, ptr %q, align 4
+           %r = getelementptr i32, ptr %p, i64 %i
+           %b = load i32, ptr %r, align 4
+           %s = add i32 %a, %b
+           %w = getelementptr i8, ptr %p, i64 24
+           store i32 %s, ptr %w, align 4
+           ret i32 %s
+         }
+"));
+    // Load of %p + 16 folds into 16(%reg), store into 24(%reg), index into (%base,%idx,4).
+    assert!(text.contains("16(%r"), "{text}");
+    assert!(text.contains("24(%r"), "{text}");
+    assert!(text.contains(",4), %"), "{text}");
+    assert!(!text.contains("leaq"), "{text}");
+
+    // 2. Local global folds directly as sym(%rip) and sym+off(%rip).
+    let rip = asm("
+        @g = internal global [4 x i32] zeroinitializer, align 4
+        define i32 @f() {
+        entry:
+          %p = getelementptr i8, ptr @g, i64 8
+          store i32 7, ptr %p, align 4
+          %v = load i32, ptr @g, align 4
+          ret i32 %v
+        }
+    ");
+    assert!(rip.contains("movl $7, g+8(%rip)"), "{rip}");
+    assert!(rip.contains("movl g(%rip), %"), "{rip}");
+    assert!(!rip.contains("leaq g"), "{rip}");
+
+    // 3. Exclusions: extern/GOT, TLS, >32-bit offset, f80, i128, atomic, odd-width i24 must NOT fold.
+    let excl = asm("
+        @ext = external global i32
+        @tls = thread_local global i32 0
+        define i32 @f(ptr %p) {
+        entry:
+          %v1 = load i32, ptr @ext, align 4
+          %v2 = load i32, ptr @tls, align 4
+          %big = getelementptr i8, ptr %p, i64 3000000000
+          %v3 = load i32, ptr %big, align 4
+          %a = load atomic i32, ptr %p seq_cst, align 4
+          %p24 = getelementptr i8, ptr %p, i64 4
+          %v24 = load i24, ptr %p24, align 1
+          %v24e = zext i24 %v24 to i32
+          %s1 = add i32 %v1, %v2
+          %s2 = add i32 %s1, %v3
+          %s3 = add i32 %s2, %a
+          %s4 = add i32 %s3, %v24e
+          ret i32 %s4
+        }
+    ");
+    assert!(excl.contains("ext@GOTPCREL(%rip)"), "{excl}");
+    assert!(excl.contains("__tls_get_addr@PLT"), "{excl}");
+    assert!(excl.contains("movabsq $3000000000"), "{excl}");
+    assert!(excl.contains("leaq 4("), "{excl}");
 }

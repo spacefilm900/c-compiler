@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::addr::{const_index_offset, Mem};
 use super::bir::*;
 use super::frame::Frame;
 use super::isel::Reg;
@@ -63,6 +64,15 @@ struct AllocaEntry {
     aliased: bool,
 }
 
+/// A folded single-use `PtrOff` / `PtrIndex` address awaiting its `Load` or
+/// `Store` (M45b part 2). `regs` holds any live tracked GPRs referenced by
+/// `mem` so they stay pinned until consumed.
+#[derive(Clone, Debug)]
+pub(super) struct PendingMem {
+    pub(super) mem: Mem,
+    pub(super) regs: Vec<Reg>,
+}
+
 #[derive(Default)]
 pub(super) struct O0Tracker {
     /// Whether every use of `v` is in its defining block (and not in any
@@ -75,6 +85,8 @@ pub(super) struct O0Tracker {
     vregs: HashMap<VReg, VRegEntry>,
     /// Cached fixed `alloca` values, keyed by `%rbp` frame offset.
     allocas: HashMap<i64, AllocaEntry>,
+    /// Folded single-use `PtrOff`/`PtrIndex` operands awaiting their use.
+    pending_mem: HashMap<VReg, PendingMem>,
     /// Slot stores whose `remaining_uses` reached zero during the current
     /// instruction, awaiting commit in [`Self::end_inst`].
     pending_drops: Vec<(usize, usize, VReg)>,
@@ -201,15 +213,45 @@ impl O0Tracker {
         self.aliased_allocas.contains(&v)
     }
 
+    /// True if every use of `v` is in its defining block (not in phis).
+    pub(super) fn is_same_block(&self, v: VReg) -> bool {
+        self.same_block.get(v.0 as usize).copied().unwrap_or(false)
+    }
+
+    /// True if `reg` is pinned by a live folded `PendingMem`.
+    pub(super) fn is_pinned(&self, reg: Reg) -> bool {
+        self.pending_mem.values().any(|p| p.regs.contains(&reg))
+    }
+
+    /// Record a folded address for single-use pointer `v`.
+    pub(super) fn record_pending_mem(&mut self, v: VReg, mem: Mem, regs: Vec<Reg>) {
+        self.pending_mem.insert(v, PendingMem { mem, regs });
+    }
+
+    /// Take a folded address for pointer `v`, if one was recorded.
+    pub(super) fn take_pending_mem(&mut self, v: VReg) -> Option<PendingMem> {
+        self.pending_mem.remove(&v)
+    }
+
+    /// Peek at whether `v` has a folded address.
+    pub(super) fn has_pending_mem(&self, v: VReg) -> bool {
+        self.pending_mem.contains_key(&v)
+    }
+
     /// Clear all tracked registers (block boundary, label, call, inline asm,
     /// unknown instruction, etc.). Any already-emitted slot stores stay intact.
     pub(super) fn clear(&mut self) {
         self.vregs.clear();
         self.allocas.clear();
+        self.pending_mem.retain(|_, p| p.regs.is_empty());
     }
 
     /// Forget whatever `reg` currently holds.
     pub(super) fn forget_reg(&mut self, reg: Reg) {
+        debug_assert!(
+            !self.is_pinned(reg),
+            "M45b internal error: pinned address register {reg:?} was overwritten"
+        );
         self.vregs.retain(|_, e| e.reg != reg);
         self.allocas.retain(|_, e| e.reg != reg);
     }
@@ -351,6 +393,9 @@ impl O0Tracker {
     /// instruction consuming `v` (no other live `VReg` shares `reg`, and `v`
     /// has at most one remaining use).
     pub(super) fn can_overwrite_in_place(&self, v: VReg, reg: Reg) -> bool {
+        if self.is_pinned(reg) {
+            return false;
+        }
         let Some(ve) = self.vregs.get(&v) else {
             return false;
         };
@@ -367,6 +412,7 @@ impl O0Tracker {
     /// Prefers a completely free register, then one holding only cached
     /// allocas or already-written values, then least-recently-used.
     pub(super) fn pick_dst(&self, avoid: &[Reg]) -> Reg {
+        let blocked = |r: Reg| avoid.contains(&r) || self.is_pinned(r);
         let is_free = |r: Reg| {
             !self
                 .vregs
@@ -374,7 +420,7 @@ impl O0Tracker {
                 .any(|e| e.reg == r && e.remaining_uses > 0)
                 && !self.allocas.values().any(|e| e.reg == r)
         };
-        if let Some(&r) = TRACKED.iter().find(|&&r| !avoid.contains(&r) && is_free(r)) {
+        if let Some(&r) = TRACKED.iter().find(|&&r| !blocked(r) && is_free(r)) {
             return r;
         }
         let no_live_vreg = |r: Reg| {
@@ -385,7 +431,7 @@ impl O0Tracker {
         };
         let mut best: Option<(u64, Reg)> = None;
         for &r in &TRACKED {
-            if avoid.contains(&r) || !no_live_vreg(r) {
+            if blocked(r) || !no_live_vreg(r) {
                 continue;
             }
             let t = reg_idx(r).map(|i| self.reg_tick[i]).unwrap_or(0);
@@ -399,7 +445,7 @@ impl O0Tracker {
         TRACKED
             .iter()
             .copied()
-            .filter(|r| !avoid.contains(r))
+            .filter(|r| !blocked(*r))
             .min_by_key(|&r| reg_idx(r).map(|i| self.reg_tick[i]).unwrap_or(0))
             .unwrap_or(Reg::Ax)
     }
@@ -698,9 +744,340 @@ fn parse_rbp_slot(op: &str) -> Option<i64> {
     disp.parse::<i64>().ok()
 }
 
-use super::isel::{condition, is_pair, move_width, odd_bits, suffix, width, Gen};
+use super::isel::{condition, is_pair, move_width, odd_bits, suffix, symbol, width, Gen};
 
 impl Gen<'_> {
+    /// A direct `%rip`-relative memory operand for a local non-TLS symbol
+    /// with a 32-bit displacement (with ±16-byte margin), or `None`.
+    fn o0_rip_mem(&self, name: &str, offset: i64) -> Option<Mem> {
+        if self.info.thread_locals.contains(name) || !self.info.local.contains(name) {
+            return None;
+        }
+        let sym = symbol(name).ok()?;
+        let mem = Mem::rip(sym, offset)?;
+        mem.plus(16)?;
+        mem.plus(-16)?;
+        Some(mem)
+    }
+
+    /// True if `def` has exactly one use, in this block, and that use is a
+    /// plain non-atomic, non-pair, non-odd scalar `Load` or `Store` pointer
+    /// (or a single-use `PtrOff` chain leading to one) with no intervening
+    /// clobbers when `needs_reg` is true.
+    fn o0_can_fold_ptr(&self, def: VReg, needs_reg: bool) -> bool {
+        if self.o0_uses.get(def.0 as usize) != Some(&1) || !self.o0.is_same_block(def) {
+            return false;
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        let mut use_idx = None;
+        for (i, inst) in block.insts.iter().enumerate().skip(self.inst_index + 1) {
+            let mut hits = 0u32;
+            for_each_op_use(&inst.op, &mut |v| {
+                if *v == Val::Reg(def) {
+                    hits += 1;
+                }
+            });
+            if hits > 0 {
+                if hits != 1 {
+                    return false;
+                }
+                use_idx = Some(i);
+                break;
+            }
+        }
+        let Some(ui) = use_idx else {
+            return false;
+        };
+        let target = &block.insts[ui];
+        let uses_tls = |op: &Op| -> bool {
+            let mut found = false;
+            for_each_op_use(op, &mut |v| {
+                if let Val::Sym(name, _) = v {
+                    if self.info.thread_locals.contains(name) {
+                        found = true;
+                    }
+                }
+            });
+            found
+        };
+        if needs_reg && uses_tls(&target.op) {
+            return false;
+        }
+        let plain_scalar = |ty: &Ty| -> bool {
+            !is_pair(ty) && odd_bits(ty).is_none() && move_width(ty).is_ok_and(|b| b <= 8)
+        };
+        let ok_target = match &target.op {
+            Op::Load {
+                ty,
+                ptr: Val::Reg(p),
+                atomic: None,
+                ..
+            } if *p == def && plain_scalar(ty) => true,
+            Op::Store {
+                ty,
+                val,
+                ptr: Val::Reg(p),
+                atomic: None,
+                ..
+            } if *p == def && *val != Val::Reg(def) && plain_scalar(ty) => true,
+            Op::PtrOff {
+                base: Val::Reg(b), ..
+            } if *b == def => target.def.is_some_and(|d| {
+                self.o0_uses.get(d.0 as usize) == Some(&1) && self.o0.is_same_block(d)
+            }),
+            _ => false,
+        };
+        if !ok_target {
+            return false;
+        }
+        if !needs_reg {
+            return true;
+        }
+        if ui == self.inst_index + 1 {
+            return true;
+        }
+        for inst in &block.insts[self.inst_index + 1..ui] {
+            if uses_tls(&inst.op) {
+                return false;
+            }
+            let safe = match &inst.op {
+                Op::Load {
+                    ty, atomic: None, ..
+                }
+                | Op::Store {
+                    ty, atomic: None, ..
+                } => plain_scalar(ty),
+                Op::Cast { from, to, .. } => {
+                    !from.is_float()
+                        && !to.is_float()
+                        && !matches!(from, Ty::Vector(..))
+                        && !matches!(to, Ty::Vector(..))
+                        && *from != Ty::Int(256)
+                        && *to != Ty::Int(256)
+                        && !is_pair(from)
+                        && !is_pair(to)
+                        && odd_bits(from).is_none()
+                        && odd_bits(to).is_none()
+                }
+                Op::PtrOff { .. } => true,
+                Op::PtrIndex {
+                    index_ty, scale, ..
+                } => matches!(index_ty, Ty::Int(64) | Ty::Ptr) && matches!(scale, 1 | 2 | 4 | 8),
+                Op::Bin { op, ty, b, .. }
+                    if !ty.is_float()
+                        && !matches!(ty, Ty::Vector(..))
+                        && *ty != Ty::Int(128)
+                        && *ty != Ty::Int(256)
+                        && odd_bits(ty).is_none() =>
+                {
+                    match op {
+                        BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor => true,
+                        BinOp::Mul => *ty != Ty::Int(1),
+                        BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+                            *ty != Ty::Int(1) && self.o0_imm(ty, b).is_some()
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if !safe {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Try to fold `def = base + offset (+ index * scale)` into a
+    /// `PendingMem` at `-O0` (M45b part 2). Returns `true` if folded (no
+    /// `lea` emitted).
+    fn o0_try_fold_ptr(
+        &mut self,
+        def: VReg,
+        base: &Val,
+        offset: i64,
+        index: Option<(&Val, &Ty, i64)>,
+    ) -> bool {
+        if self.info.regalloc {
+            return false;
+        }
+        enum BaseKind {
+            Fixed(i64),
+            Rip(Mem),
+            Tracked(VReg, Reg),
+            NeedLoad(VReg),
+            Chained(VReg),
+        }
+        let bkind = match base {
+            Val::Reg(v) if self.o0.has_pending_mem(*v) => BaseKind::Chained(*v),
+            Val::Reg(v) => {
+                if let Some(&at) = self.frame.fixed.get(v) {
+                    BaseKind::Fixed(at)
+                } else if let Some(r) = self.o0.lookup_vreg(*v, 8) {
+                    BaseKind::Tracked(*v, r)
+                } else if self
+                    .frame
+                    .slot
+                    .get(v.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some()
+                {
+                    BaseKind::NeedLoad(*v)
+                } else {
+                    return false;
+                }
+            }
+            Val::Sym(name, sym_off) => {
+                let Some(m) = self.o0_rip_mem(name, *sym_off) else {
+                    return false;
+                };
+                BaseKind::Rip(m)
+            }
+            _ => return false,
+        };
+
+        // Pre-validate displacement, index compatibility, and target before
+        // emitting any load.
+        let base_disp = match &bkind {
+            BaseKind::Fixed(at) => *at,
+            BaseKind::Rip(m) => m.disp,
+            BaseKind::Tracked(..) | BaseKind::NeedLoad(_) => 0,
+            BaseKind::Chained(v) => self.o0.pending_mem[v].mem.disp,
+        };
+        let base_is_rip = match &bkind {
+            BaseKind::Rip(_) => true,
+            BaseKind::Chained(v) => self.o0.pending_mem[v].mem.rip.is_some(),
+            _ => false,
+        };
+        let base_has_index = match &bkind {
+            BaseKind::Chained(v) => self.o0.pending_mem[v].mem.index.is_some(),
+            _ => false,
+        };
+        let base_needs_reg = match &bkind {
+            BaseKind::Fixed(_) | BaseKind::Rip(_) => false,
+            BaseKind::Tracked(..) | BaseKind::NeedLoad(_) => true,
+            BaseKind::Chained(v) => !self.o0.pending_mem[v].regs.is_empty(),
+        };
+
+        enum IndexKind {
+            None,
+            Const(i64),
+            Tracked(VReg, Reg, i32),
+            NeedLoad(VReg, i32),
+        }
+        let ikind = if let Some((ix, ix_ty, scale)) = index {
+            if let Some(off) = const_index_offset(ix, ix_ty, scale) {
+                IndexKind::Const(off)
+            } else if !base_is_rip
+                && !base_has_index
+                && matches!(ix_ty, Ty::Int(64) | Ty::Ptr)
+                && matches!(scale, 1 | 2 | 4 | 8)
+            {
+                let Val::Reg(iv) = ix else {
+                    return false;
+                };
+                let sc = scale as i32;
+                if let Some(ir) = self.o0.lookup_vreg(*iv, 8) {
+                    IndexKind::Tracked(*iv, ir, sc)
+                } else if self
+                    .frame
+                    .slot
+                    .get(iv.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some()
+                {
+                    IndexKind::NeedLoad(*iv, sc)
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            IndexKind::None
+        };
+
+        let extra_disp = match ikind {
+            IndexKind::Const(off) => off,
+            _ => 0,
+        };
+        let Some(total_disp) = base_disp
+            .checked_add(extra_disp)
+            .and_then(|d| d.checked_add(offset))
+        else {
+            return false;
+        };
+        if i32::try_from(total_disp).is_err()
+            || total_disp
+                .checked_add(16)
+                .and_then(|d| i32::try_from(d).ok())
+                .is_none()
+            || total_disp
+                .checked_sub(16)
+                .and_then(|d| i32::try_from(d).ok())
+                .is_none()
+        {
+            return false;
+        }
+        let needs_reg =
+            base_needs_reg || matches!(ikind, IndexKind::Tracked(..) | IndexKind::NeedLoad(..));
+        if !self.o0_can_fold_ptr(def, needs_reg) {
+            return false;
+        }
+
+        // Guaranteed to commit from here: materialize any unloaded base/index.
+        let (mut mem, mut regs) = match bkind {
+            BaseKind::Fixed(at) => (Mem::sib(at, "%rbp").expect("checked"), Vec::new()),
+            BaseKind::Rip(m) => (m, Vec::new()),
+            BaseKind::Tracked(v, r) => {
+                let _ = self.o0.take_vreg(v, 8);
+                (Mem::sib(0, r.name(8)).expect("checked"), vec![r])
+            }
+            BaseKind::NeedLoad(v) => {
+                let avoid: Vec<Reg> = match ikind {
+                    IndexKind::Tracked(_, ir, _) => vec![ir],
+                    _ => Vec::new(),
+                };
+                let Ok(r) = self.o0_load_val(&Ty::Ptr, &Val::Reg(v), &avoid) else {
+                    return false;
+                };
+                (Mem::sib(0, r.name(8)).expect("checked"), vec![r])
+            }
+            BaseKind::Chained(v) => {
+                let p = self.o0.take_pending_mem(v).expect("checked");
+                (p.mem, p.regs)
+            }
+        };
+
+        match ikind {
+            IndexKind::None => {}
+            IndexKind::Const(off) => {
+                mem = mem.plus(off).expect("checked");
+            }
+            IndexKind::Tracked(iv, ir, sc) => {
+                let _ = self.o0.take_vreg(iv, 8);
+                mem = mem.with_index(ir.name(8), sc).expect("checked");
+                if !regs.contains(&ir) {
+                    regs.push(ir);
+                }
+            }
+            IndexKind::NeedLoad(iv, sc) => {
+                let Ok(ir) = self.o0_load_val(&Ty::Int(64), &Val::Reg(iv), &regs) else {
+                    return false;
+                };
+                mem = mem.with_index(ir.name(8), sc).expect("checked");
+                if !regs.contains(&ir) {
+                    regs.push(ir);
+                }
+            }
+        }
+        mem = mem.plus(offset).expect("checked");
+        self.o0.record_pending_mem(def, mem, regs);
+        true
+    }
+
     /// Emit a register-to-register move at `-O0` (no-op when `from == to`).
     pub(super) fn o0_emit_reg_move(&mut self, from: Reg, to: Reg, bytes: u32) {
         if from == to {
@@ -729,6 +1106,11 @@ impl Gen<'_> {
     pub(super) fn o0_load_val(&mut self, ty: &Ty, val: &Val, avoid: &[Reg]) -> Result<Reg, String> {
         let bytes = move_width(ty)?;
         if let Val::Reg(v) = val {
+            if let Some(pm) = self.o0.take_pending_mem(*v) {
+                let dst = self.o0.pick_dst(avoid);
+                self.ins(&format!("leaq {}, {}", pm.mem.operand(), dst.name(8)));
+                return Ok(dst);
+            }
             if let Some(r) = self.o0.take_vreg(*v, bytes) {
                 if !avoid.contains(&r) {
                     return Ok(r);
@@ -761,6 +1143,17 @@ impl Gen<'_> {
             return Ok(false);
         }
         if let Val::Reg(a) = ptr {
+            if let Some(pm) = self.o0.take_pending_mem(*a) {
+                let dst = self.o0.pick_dst(&[]);
+                self.o0_emit_mem_load(&pm.mem.operand(), dst, bytes);
+                if *ty == Ty::Int(1) {
+                    self.ins(&format!("andb $1, {}", dst.name(1)));
+                }
+                if let Some(d) = def {
+                    self.store_def(d, dst, bytes);
+                }
+                return Ok(true);
+            }
             if let Some(&slot) = self.frame.fixed.get(a) {
                 if !volatile && *ty != Ty::Int(1) {
                     if let Some(r) = self.o0.lookup_alloca(slot, bytes) {
@@ -792,6 +1185,19 @@ impl Gen<'_> {
                 };
                 let _ = self.o0.take_vreg(*a, 8);
                 self.o0_emit_mem_load(&format!("({})", base.name(8)), dst, bytes);
+                if *ty == Ty::Int(1) {
+                    self.ins(&format!("andb $1, {}", dst.name(1)));
+                }
+                if let Some(d) = def {
+                    self.store_def(d, dst, bytes);
+                }
+                return Ok(true);
+            }
+        }
+        if let Val::Sym(name, offset) = ptr {
+            if let Some(mem) = self.o0_rip_mem(name, *offset) {
+                let dst = self.o0.pick_dst(&[]);
+                self.o0_emit_mem_load(&mem.operand(), dst, bytes);
                 if *ty == Ty::Int(1) {
                     self.ins(&format!("andb $1, {}", dst.name(1)));
                 }
@@ -834,12 +1240,22 @@ impl Gen<'_> {
         let s = suffix(bytes);
         if let Some(imm) = self.o0_imm(ty, val) {
             if let Val::Reg(a) = ptr {
+                if let Some(pm) = self.o0.take_pending_mem(*a) {
+                    self.ins(&format!("mov{s} ${imm}, {}", pm.mem.operand()));
+                    return Ok(true);
+                }
                 if let Some(&slot) = self.frame.fixed.get(a) {
                     self.ins(&format!("mov{s} ${imm}, {slot}(%rbp)"));
                     return Ok(true);
                 }
                 if let Some(base) = self.o0.take_vreg(*a, 8) {
                     self.ins(&format!("mov{s} ${imm}, ({})", base.name(8)));
+                    return Ok(true);
+                }
+            }
+            if let Val::Sym(name, offset) = ptr {
+                if let Some(mem) = self.o0_rip_mem(name, *offset) {
+                    self.ins(&format!("mov{s} ${imm}, {}", mem.operand()));
                     return Ok(true);
                 }
             }
@@ -850,6 +1266,12 @@ impl Gen<'_> {
         }
 
         if let Val::Reg(a) = ptr {
+            if self.o0.has_pending_mem(*a) {
+                let vr = self.o0_load_val(ty, val, &[])?;
+                let pm = self.o0.take_pending_mem(*a).expect("checked");
+                self.ins(&format!("mov{s} {}, {}", vr.name(bytes), pm.mem.operand()));
+                return Ok(true);
+            }
             if let Some(&slot) = self.frame.fixed.get(a) {
                 let vr = self.o0_load_val(ty, val, &[])?;
                 self.ins(&format!("mov{s} {}, {slot}(%rbp)", vr.name(bytes)));
@@ -861,6 +1283,13 @@ impl Gen<'_> {
             }
         }
 
+        if let Val::Sym(name, offset) = ptr {
+            if let Some(mem) = self.o0_rip_mem(name, *offset) {
+                let vr = self.o0_load_val(ty, val, &[])?;
+                self.ins(&format!("mov{s} {}, {}", vr.name(bytes), mem.operand()));
+                return Ok(true);
+            }
+        }
         let ptr_peek = match ptr {
             Val::Reg(v) => self.o0.lookup_vreg(*v, 8),
             _ => None,
@@ -1305,6 +1734,11 @@ impl Gen<'_> {
         if self.info.regalloc {
             return Ok(false);
         }
+        if let Some(d) = def {
+            if self.o0_try_fold_ptr(d, base, offset, None) {
+                return Ok(true);
+            }
+        }
         let can_reuse = match base {
             Val::Reg(v) => match self.o0.lookup_vreg(*v, 8) {
                 Some(r) => self.o0.can_overwrite_in_place(*v, r),
@@ -1349,10 +1783,15 @@ impl Gen<'_> {
         index: &Val,
         scale: i64,
     ) -> Result<bool, String> {
-        if self.info.regalloc
-            || !matches!(index_ty, Ty::Int(64) | Ty::Ptr)
-            || !matches!(scale, 1 | 2 | 4 | 8)
-        {
+        if self.info.regalloc {
+            return Ok(false);
+        }
+        if let Some(d) = def {
+            if self.o0_try_fold_ptr(d, base, 0, Some((index, index_ty, scale))) {
+                return Ok(true);
+            }
+        }
+        if !matches!(index_ty, Ty::Int(64) | Ty::Ptr) || !matches!(scale, 1 | 2 | 4 | 8) {
             return Ok(false);
         }
         let same_vreg = matches!((base, index), (Val::Reg(a), Val::Reg(b)) if a == b);
