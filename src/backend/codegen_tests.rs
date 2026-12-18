@@ -228,7 +228,10 @@ fn stack_arguments_byval_copies_and_the_sret_result() {
         // A 16-aligned byval copy after one 8-byte slot: 64 bytes in all.
         "subq $64, %rsp",
         "movsbl %al, %eax\n\tmovq %rax, 0(%rsp)",
-        "leaq 16(%rsp), %rdi\n\tmovq $40, %rcx\n\trep movsb",
+        // M45: small byval copies are inline at -O0 too.
+        "movdqu (%r10), %xmm0\n\tmovdqu %xmm0, 16(%rsp)",
+        "movdqu 16(%r10), %xmm0\n\tmovdqu %xmm0, 32(%rsp)",
+        "movq 32(%r10), %r11\n\tmovq %r11, 48(%rsp)",
         "movq %rax, 56(%rsp)",
         "addq $64, %rsp",
         // The sret pointer comes back in %rax.
@@ -717,14 +720,14 @@ fn block_local_values_share_one_region() {
     // y at 24 in b1.
     assert!(text.contains("subq $32, %rsp"), "{text}");
     assert!(
-        text.contains("addq %rcx, %rax\n\tmovq %rax, -16(%rbp)"),
+        text.contains("addq $1, %rax\n\tmovq %rax, -16(%rbp)"),
         "{text}"
     );
     // Since M43 the store of %x is dropped: its only use is the next
     // instruction, which takes it from %rax. %y is still stored.
     assert_eq!(text.matches("movq %rax, -24(%rbp)").count(), 1, "{text}");
     assert!(
-        text.contains("movq $2, %rcx\n\taddq %rcx, %rax\n\tmovq $0, %rcx\n\tcmpq %rcx, %rax"),
+        text.contains("addq $2, %rax\n\ttestq %rax, %rax\n\tjne .LBB0_2"),
         "{text}"
     );
 }
@@ -951,10 +954,10 @@ fn instruction_selection_at_o1() {
         !text.contains("setl ") && !text.contains("testb $1,"),
         "unfused setcc/test still present in\n{text}"
     );
-    // -O0 keeps the setcc form, so the two levels are not mixed.
+    // M45: -O0 also fuses an icmp feeding its block's condbr.
     let text0 = o0(cmp_ir);
     assert!(
-        text0.contains("setl ") && text0.contains("testb $1,"),
+        text0.contains("cmpl ") && text0.contains("\tjge ") && !text0.contains("setl "),
         "{text0}"
     );
 
@@ -1172,7 +1175,11 @@ fn register_aware_selection_at_o1() {
     // M39: a product by 3 is one lea from the source register.
     assert!(body.contains("leal (%rdi,%rdi,2), %"), "{text}");
     assert!(!body.contains("%ecx"), "{text}");
-    assert!(o0(sub).contains("imull %ecx, %eax"), "-O0 changed");
+    // M45: -O0 uses immediate imul instead of loading 3 into %rcx.
+    assert!(
+        o0(sub).contains("imull $3, %eax, %eax"),
+        "-O0 immediate imul missing"
+    );
 
     // A variable shift puts only the count in %cl.
     let shl = "define i32 @f(i32 %x, i32 %n) {\nentry:\n  %r = shl i32 %x, %n\n  %s = add i32 %r, 1\n  ret i32 %s\n}\n";
@@ -1256,7 +1263,11 @@ fn inline_memory_copies_and_switch_tables_at_o1() {
     let load2 = text.find("movq 16(%rsi), %rax").expect("8-byte load");
     let store = text.find("movdqu %xmm0, (%rdi)").expect("16-byte store");
     assert!(load < store && load2 < store, "{text}");
-    assert!(o0(&mv).contains("call memmove@PLT"), "-O0 changed");
+    // M45: small memmove is inline at -O0 too; >56B stays a library call.
+    assert!(
+        !o0(&mv).contains("call memmove@PLT"),
+        "-O0 memmove should be inline"
+    );
     // Over the limit, or volatile: unchanged.
     let big = mv.replace("i64 24", "i64 57");
     assert!(o1(&big).contains("call memmove@PLT"));
@@ -1372,7 +1383,15 @@ fn small_byval_copies_and_zero_stores_are_inline_at_o1() {
     ] {
         assert!(body.contains(want), "missing {want:?} in\n{text}");
     }
-    assert!(o0(&byval(40)).contains("rep movsb"), "-O0 changed");
+    // M45: small byval is inline at -O0 too; >128B stays rep movsb.
+    assert!(
+        !o0(&byval(40)).contains("rep movsb"),
+        "-O0 small byval should be inline"
+    );
+    assert!(
+        o0(&byval(129)).contains("rep movsb"),
+        "-O0 >128B byval should use rep movsb"
+    );
     // The limit: 128 inline, 129 not.
     assert!(!o1(&byval(128)).contains("rep movsb"));
     assert!(o1(&byval(129)).contains("rep movsb"));
@@ -1405,7 +1424,15 @@ fn small_byval_copies_and_zero_stores_are_inline_at_o1() {
     assert!(o1(&zero(128, "")).contains("movdqu %xmm0, 112(%rdi)"));
     assert!(o1(&zero(129, "")).contains("rep stosb"));
     assert!(o1(&zero(24, "volatile ")).contains("rep stosb"));
-    assert!(o0(&zero(24, "")).contains("rep stosb"), "-O0 changed");
+    // M45: small aggregate zero stores are inline at -O0 too; volatile stays rep stosb.
+    assert!(
+        !o0(&zero(24, "")).contains("rep stosb"),
+        "-O0 small zero should be inline"
+    );
+    assert!(
+        o0(&zero(24, "volatile ")).contains("rep stosb"),
+        "-O0 volatile zero should stay rep stosb"
+    );
 
     // A far symbol offset is added through the other scratch, never
     // `%rax`, which may hold a live argument.
@@ -2383,7 +2410,10 @@ entry:
         let s = o1(body);
         assert!(s.contains(".LBB0_0:\n\timull $100, %edi, %r"), "{s}");
         let o0 = compile(&format!("{HEAD}{body}")).unwrap_or_else(|e| panic!("{e}"));
-        assert!(o0.contains("imull %ecx, %eax"), "-O0 changed: {o0}");
+        assert!(
+            o0.contains("imull $100, %eax, %eax"),
+            "-O0 immediate imul missing: {o0}"
+        );
     }
 
     #[test]
@@ -2561,9 +2591,7 @@ fn m43_a_temporary_feeds_its_next_use_from_its_register() {
         "define i64 @f(i64 %a) {\nentry:\n  %x = add i64 %a, 1\n  %y = mul i64 %x, 3\n  ret i64 %y\n}\n",
     ));
     assert!(
-        text.contains(
-            "addq %rcx, %rax\n\tmovq $3, %rcx\n\timulq %rcx, %rax\n\tmovq %rax, -32(%rbp)\n\tleave"
-        ),
+        text.contains("addq $1, %rax\n\timulq $3, %rax, %rax\n\tmovq %rax, -32(%rbp)\n\tleave"),
         "{text}"
     );
     assert_eq!(text.matches("(%rbp)").count(), 3, "{text}");
@@ -2573,7 +2601,7 @@ fn m43_a_temporary_feeds_its_next_use_from_its_register() {
     ));
     assert!(
         text.contains(
-            "addq %rcx, %rax\n\tmovq %rax, -24(%rbp)\n\tmovq %rax, %rcx\n\timulq %rcx, %rax"
+            "addq $1, %rax\n\tmovq %rax, -24(%rbp)\n\tmovq %rax, %rcx\n\timulq %rcx, %rax"
         ),
         "{text}"
     );
@@ -2590,20 +2618,21 @@ fn m43_a_carried_register_never_crosses_a_call_or_a_block() {
         text.contains("movq %rax, -24(%rbp)\n\tcall g@PLT\n\tmovq -24(%rbp), %rax\n"),
         "{text}"
     );
-    // A use in another block: the store stays and the block reloads it.
+    // A use in another block: the store stays and the block reloads it
+    // (M45: fall-through omits the jmp to .LBB0_1).
     let text = body_of_f(&asm(
         "define i64 @f(i64 %a) {\nentry:\n  %x = add i64 %a, 1\n  br label %b\nb:\n  %y = add i64 %x, 2\n  ret i64 %y\n}\n",
     ));
     assert!(
-        text.contains("movq %rax, -16(%rbp)\n\tjmp .LBB0_1\n.LBB0_1:\n\tmovq -16(%rbp), %rax\n"),
+        text.contains("movq %rax, -16(%rbp)\n.LBB0_1:\n\tmovq -16(%rbp), %rax\n"),
         "{text}"
     );
-    // A branch reads its condition from %al, and the store stays.
+    // A non-fused branch reads its carried condition from %al, and the store stays.
     let text = body_of_f(&asm(
-        "define i32 @f(i32 %a) {\nentry:\n  %c = icmp eq i32 %a, 0\n  br i1 %c, label %x, label %y\n\
+        "define i32 @f(i32 %a) {\nentry:\n  %c = trunc i32 %a to i1\n  br i1 %c, label %x, label %y\n\
          x:\n  ret i32 1\ny:\n  ret i32 2\n}\n",
     ));
-    assert!(text.contains("sete %al\n\tmovb %al, -"), "{text}");
+    assert!(text.contains("andb $1, %al\n\tmovb %al, -"), "{text}");
     assert!(text.contains("(%rbp)\n\ttestb $1, %al\n"), "{text}");
 }
 
@@ -2679,4 +2708,166 @@ fn o1_setjmp_fix_a_function_calling_setjmp_shares_no_slots_at_o1() {
     );
     // `-O0` gives the same frame.
     assert!(asm(ir).contains("subq $64, %rsp"));
+}
+
+#[test]
+fn m45_o0_immediates_and_edge_cases() {
+    // 32-bit immediates vs >32-bit immediates, sub operand order, shifts, stores.
+    let text = body_of_f(&asm("define i64 @f(i64 %a, ptr %p) {
+         entry:
+           %p1 = alloca i64, align 8
+           store i64 42, ptr %p1, align 8
+           store i64 -7, ptr %p, align 8
+           %s1 = add i64 %a, 10
+           %s2 = add i64 10, %s1
+           %s3 = sub i64 %s2, 5
+           %s4 = sub i64 100, %s3
+           %s5 = and i64 %s4, 255
+           %s6 = or i64 %s5, 16
+           %s7 = xor i64 %s6, 3
+           %s8 = shl i64 %s7, 2
+           %s9 = lshr i64 %s8, 1
+           %s10 = ashr i64 %s9, 1
+           %s11 = add i64 %s10, 5000000000
+           ret i64 %s11
+         }
+"));
+    // Direct immediate stores (alloca and pointer).
+    assert!(text.contains("movq $42, -"), "{text}");
+    assert!(text.contains("movq $-7, (%rcx)"), "{text}");
+    // Commutative add and sub RHS immediate.
+    assert!(text.contains("addq $10, %rax"), "{text}");
+    assert!(text.contains("subq $5, %rax"), "{text}");
+    // Sub with constant LHS must NOT swap operands (must load 100 into %rax and subq %rcx, %rax).
+    assert!(text.contains("movq $100, %rax"), "{text}");
+    assert!(text.contains("subq %rcx, %rax"), "{text}");
+    // Bitwise and shifts with immediate.
+    assert!(text.contains("andq $255, %rax"), "{text}");
+    assert!(text.contains("orq $16, %rax"), "{text}");
+    assert!(text.contains("xorq $3, %rax"), "{text}");
+    assert!(text.contains("shlq $2, %rax"), "{text}");
+    assert!(text.contains("shrq $1, %rax"), "{text}");
+    assert!(text.contains("sarq $1, %rax"), "{text}");
+    // >32-bit immediate must use movabsq into %rcx.
+    assert!(text.contains("movabsq $5000000000, %rcx"), "{text}");
+}
+
+#[test]
+fn m45_o0_fused_icmp_odd_width_signed_i1_and_phi_edges() {
+    // Signed i1 fused compare must still negate %al and %cl (not use immediate).
+    let text = body_of_f(&asm("define i32 @f(i1 %a) {
+         entry:
+           %c = icmp slt i1 %a, true
+           br i1 %c, label %t, label %e
+         t:
+           ret i32 1
+         e:
+           ret i32 2
+         }
+"));
+    assert!(
+        text.contains("negb %al") && text.contains("negb %cl"),
+        "{text}"
+    );
+    assert!(
+        text.contains("cmpb %cl, %al") && text.contains("jge .LBB0_2"),
+        "{text}"
+    );
+    assert!(!text.contains("setl"), "{text}");
+
+    // Odd-width (i24) fused compare must still normalize both operands.
+    let text = body_of_f(&asm("define i32 @f(i24 %a) {
+         entry:
+           %c = icmp slt i24 %a, 5
+           br i1 %c, label %t, label %e
+         t:
+           ret i32 1
+         e:
+           ret i32 2
+         }
+"));
+    assert!(
+        text.contains("shll $8, %eax") && text.contains("sarl $8, %eax"),
+        "{text}"
+    );
+    assert!(
+        text.contains("jge .LBB0_2") && !text.contains("setl"),
+        "{text}"
+    );
+
+    // Fused icmp with phi edge copies using the compared value must keep its slot store.
+    let text = body_of_f(&asm("define i32 @f(i32 %a) {
+         entry:
+           %x = add i32 %a, 1
+           %c = icmp sgt i32 %x, 10
+           br i1 %c, label %join, label %other
+         other:
+           br label %join
+         join:
+           %r = phi i32 [ %x, %entry ], [ 0, %other ]
+           ret i32 %r
+         }
+"));
+    assert!(text.contains("cmpl $10, %eax"), "{text}");
+    assert!(
+        text.contains("movl %eax, -"),
+        "slot store of %x must be kept for phi edge:
+{text}"
+    );
+}
+
+#[test]
+fn m45_o0_inline_memmove_and_volatile_rep() {
+    let decl = "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+                declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+                declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+";
+    // Overlapping memmove up to 56B: all loads before first store.
+    let text = asm(&format!(
+        "{decl}define void @f(ptr %d, ptr %s) {{
+entry:
+           call void @llvm.memmove.p0.p0.i64(ptr %d, ptr %s, i64 56, i1 false)
+  ret void
+}}
+"
+    ));
+    assert!(!text.contains("call memmove@PLT"), "{text}");
+    let last_load = text.rfind("movq 48(%r10), %rdx").expect("last load");
+    let first_store = text.find("movdqu %xmm0, (%r11)").expect("first store");
+    assert!(
+        last_load < first_store,
+        "all loads must precede first store:
+{text}"
+    );
+
+    // >56B memmove stays a library call.
+    let big = asm(&format!(
+        "{decl}define void @f(ptr %d, ptr %s) {{
+entry:
+           call void @llvm.memmove.p0.p0.i64(ptr %d, ptr %s, i64 57, i1 false)
+  ret void
+}}
+"
+    ));
+    assert!(big.contains("call memmove@PLT"), "{big}");
+
+    // Volatile memcpy/memset stay rep movsb / rep stosb.
+    let vcpy = asm(&format!(
+        "{decl}define void @f(ptr %d, ptr %s) {{
+entry:
+           call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 16, i1 true)
+  ret void
+}}
+"
+    ));
+    assert!(vcpy.contains("rep movsb"), "{vcpy}");
+    let vset = asm(&format!(
+        "{decl}define void @f(ptr %d) {{
+entry:
+           call void @llvm.memset.p0.i64(ptr %d, i8 0, i64 16, i1 true)
+  ret void
+}}
+"
+    ));
+    assert!(vset.contains("rep stosb"), "{vset}");
 }

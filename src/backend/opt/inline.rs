@@ -92,6 +92,23 @@ struct CalleeInfo {
 /// Inline legal call sites in every function of `module`.
 /// Returns whether anything changed.
 pub fn run(module: &mut Module) -> bool {
+    run_mode(module, false)
+}
+
+/// Inline only `alwaysinline` callees in `module` (M45, `-O0`).
+/// Returns whether anything changed.
+pub fn run_always_inline(module: &mut Module) -> bool {
+    if !module
+        .funcs
+        .iter()
+        .any(|f| !f.is_declaration() && f.attrs.iter().any(|a| a == "alwaysinline"))
+    {
+        return false;
+    }
+    run_mode(module, true)
+}
+
+fn run_mode(module: &mut Module, always_only: bool) -> bool {
     let taken = taken_labels(module);
     let index: HashMap<String, usize> = module
         .funcs
@@ -104,12 +121,18 @@ pub fn run(module: &mut Module) -> bool {
     let mut callees: HashMap<String, CalleeInfo> = HashMap::new();
     for func in &module.funcs {
         if let Some(c) = can_inline(func, &taken) {
-            callees.insert(func.name.clone(), c);
+            if !always_only || c.always {
+                callees.insert(func.name.clone(), c);
+            }
         }
     }
     let mut changed = false;
     if !callees.is_empty() {
-        let sites = site_counts(module);
+        let sites = if always_only {
+            HashMap::new()
+        } else {
+            site_counts(module)
+        };
         let mut costs: Vec<usize> = module.funcs.iter().map(cost).collect();
         let module_cost: usize = costs.iter().sum();
         let mut module_left = (module_cost / 4).max(MODULE_MIN);
@@ -123,17 +146,29 @@ pub fn run(module: &mut Module) -> bool {
                 &sites,
                 &mut costs,
                 &mut module_left,
+                always_only,
             );
             // The finished body (allocas hoisted, calls added) is what
             // later callers copy: judge it again.
             let name = module.funcs[i].name.clone();
             match can_inline(&module.funcs[i], &taken) {
-                Some(info) => callees.insert(name, info),
-                None => callees.remove(&name),
-            };
+                Some(info) if !always_only || info.always => {
+                    callees.insert(name, info);
+                }
+                _ => {
+                    callees.remove(&name);
+                }
+            }
         }
     }
-    changed | remove_dead(module)
+    if always_only {
+        if changed {
+            remove_dead_always_inline(module);
+        }
+        changed
+    } else {
+        changed | remove_dead(module)
+    }
 }
 
 /// Decide and perform the inlining into function `i`.
@@ -147,6 +182,7 @@ fn inline_into(
     sites: &HashMap<String, usize>,
     costs: &mut [usize],
     module_left: &mut usize,
+    always_only: bool,
 ) -> bool {
     let caller = &module.funcs[i];
     let setjmp = calls_setjmp(caller);
@@ -203,7 +239,9 @@ fn inline_into(
             let warm = freq * COLD_DIV >= ENTRY_FREQ;
             let hot = freq >= ENTRY_FREQ;
             let many = sites.get(name).copied().unwrap_or(0) > MANY_SITES;
-            let ok = if c.always {
+            let ok = if always_only {
+                c.always && cost <= ALWAYS_MAX
+            } else if c.always {
                 cost <= ALWAYS_MAX
             } else if c.alloca_bytes > 0 && !hot {
                 // The callee's locals stay in memory in the caller too;
@@ -753,6 +791,51 @@ fn remove_dead(module: &mut Module) -> bool {
             return removed;
         }
         removed = true;
+    }
+}
+
+/// At `-O0` (M45), drop `alwaysinline` helpers (`internal`, `private`, or
+/// `available_externally`) whose every call site was inlined, while leaving
+/// ordinary unused `static` functions untouched.
+fn remove_dead_always_inline(module: &mut Module) {
+    loop {
+        let mut live = referenced_otherwise(module);
+        let mut asm_text: Vec<String> = Vec::new();
+        for f in &module.funcs {
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let Op::Call { callee, .. } = &inst.op {
+                        match callee {
+                            Callee::Direct(name) => {
+                                if *name != f.name {
+                                    live.insert(name.clone());
+                                }
+                            }
+                            Callee::Asm { template, .. } => {
+                                asm_text.push(String::from_utf8_lossy(template).into_owned())
+                            }
+                            Callee::Indirect(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        let before = module.funcs.len();
+        module.funcs.retain(|f| {
+            f.is_declaration()
+                || !f.attrs.iter().any(|a| a == "alwaysinline")
+                || !matches!(
+                    f.linkage,
+                    Linkage::Internal | Linkage::Private | Linkage::AvailableExternally
+                )
+                || f.section.is_some()
+                || f.attrs.iter().any(|a| a == "used")
+                || live.contains(&f.name)
+                || asm_text.iter().any(|t| t.contains(f.name.as_str()))
+        });
+        if module.funcs.len() == before {
+            return;
+        }
     }
 }
 

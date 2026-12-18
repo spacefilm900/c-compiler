@@ -22,10 +22,10 @@ use super::isel::{self, symbol, ModuleInfo};
 use super::opt::Passes;
 
 /// The assembly for `module`. `passes` decides the code generation
-/// switches: `fall_through` with dead-code removal, homes in registers with
-/// `regalloc`.
+/// switches: `fall_through` is always enabled (M45), homes in registers
+/// with `regalloc`.
 pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
-    let fall_through = passes.dce;
+    let fall_through = true;
     let local = local_symbols(module);
     let thread_locals = thread_local_symbols(module);
     let mut block_labels = HashMap::new();

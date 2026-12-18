@@ -272,7 +272,7 @@ impl Gen<'_> {
 
     /// Whether [`Gen::inline_zero`] stores this aggregate zero.
     pub(super) fn zero_inline(&self, size: u64, volatile: bool) -> bool {
-        self.info.regalloc && !volatile && size <= AGGREGATE_MAX
+        !volatile && size <= AGGREGATE_MAX
     }
 
     /// An aggregate `zeroinitializer` store of `size` bytes at `ptr`,
@@ -288,7 +288,7 @@ impl Gen<'_> {
     /// Whether [`Gen::inline_byval`] copies a `byval` argument of
     /// `size` bytes.
     pub(super) fn byval_inline(&self, size: u64) -> bool {
-        self.info.regalloc && size <= AGGREGATE_MAX
+        size <= AGGREGATE_MAX
     }
 
     /// Copy a `byval` argument of `size` bytes from `src` to `at(%rsp)`,
