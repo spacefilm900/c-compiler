@@ -362,9 +362,10 @@ fn a_jump_to_the_next_block_is_left_out_with_dce() {
          %c = icmp eq i32 %x, 0\n  br i1 %c, label %far, label %near\nnear:\n  \
          ret i32 1\nfar:\n  ret i32 2\n}}\n"
     );
+    // M45: fall-through jump elimination is active at -O0 too.
     let o0 = super::super::compile_with(&ir, Passes::NONE).unwrap();
-    assert!(o0.contains("jmp .LBB0_1\n.LBB0_1:"), "{o0}");
-    assert!(o0.contains("jmp .LBB0_2\n.LBB0_2:"), "{o0}");
+    assert!(!o0.contains("jmp .LBB0_1"), "{o0}");
+    assert!(!o0.contains("jmp .LBB0_2"), "{o0}");
     let o1 = super::super::compile_with(&ir, Passes::ALL).unwrap();
     assert!(!o1.contains("jmp .LBB0_1"), "{o1}");
     assert!(!o1.contains("jmp .LBB0_2"), "{o1}");
@@ -2032,4 +2033,191 @@ fn loadelim_keeps_a_private_local_across_calls_and_stores_through_pointers() {
     let text = loads_removed(body);
     assert!(!text.contains("load i32"), "{text}");
     assert!(text.contains("ret i32 5"), "{text}");
+}
+
+#[test]
+fn m45_alwaysinline_runs_at_o0_with_guards() {
+    // 1. alwaysinline helper is inlined at Passes::NONE; ordinary static helper is NOT.
+    let body = concat!(
+        "define internal i32 @ai(i32 %x) alwaysinline {
+",
+        "entry:
+",
+        "  %p = alloca i32, align 4
+",
+        "  store i32 %x, ptr %p
+",
+        "  %v = load i32, ptr %p
+",
+        "  %r = add i32 %v, 1
+",
+        "  ret i32 %r
+",
+        "}
+",
+        "define internal i32 @plain(i32 %x) {
+",
+        "entry:
+",
+        "  %r = add i32 %x, 2
+",
+        "  ret i32 %r
+",
+        "}
+",
+        "define i32 @caller(i32 %n) {
+",
+        "entry:
+",
+        "  br label %loop
+",
+        "loop:
+",
+        "  %a = call i32 @ai(i32 %n)
+",
+        "  %b = call i32 @plain(i32 %a)
+",
+        "  ret i32 %b
+",
+        "}
+",
+    );
+    let text = after(body, Passes::NONE);
+    assert!(
+        !text.contains("call i32 @ai("),
+        "alwaysinline must be inlined at -O0:
+{text}"
+    );
+    assert!(
+        text.contains("call i32 @plain("),
+        "non-alwaysinline must NOT be inlined at -O0:
+{text}"
+    );
+    // Entry alloca from @ai must be hoisted to @caller's entry block (before loop:).
+    let entry_pos = text.find("entry:").expect("entry");
+    let loop_pos = text.find("loop:").expect("loop");
+    let alloca_pos = text.find("alloca ").expect("hoisted alloca");
+    assert!(
+        alloca_pos > entry_pos && alloca_pos < loop_pos,
+        "alloca not hoisted to entry:
+{text}"
+    );
+    // Dead internal alwaysinline helper is removed; plain helper remains.
+    assert!(!text.contains("define internal i32 @ai("), "{text}");
+    assert!(text.contains("define internal i32 @plain("), "{text}");
+
+    // 2. Recursive alwaysinline is NOT inlined.
+    let rec = concat!(
+        "define internal i32 @rec(i32 %x) alwaysinline {
+",
+        "entry:
+",
+        "  %c = icmp eq i32 %x, 0
+",
+        "  br i1 %c, label %done, label %go
+",
+        "done:
+",
+        "  ret i32 0
+",
+        "go:
+",
+        "  %d = sub i32 %x, 1
+",
+        "  %r = call i32 @rec(i32 %d)
+",
+        "  ret i32 %r
+",
+        "}
+",
+        "define i32 @top(i32 %n) {
+",
+        "entry:
+",
+        "  %r = call i32 @rec(i32 %n)
+",
+        "  ret i32 %r
+",
+        "}
+",
+    );
+    let text = after(rec, Passes::NONE);
+    assert!(
+        text.contains("call i32 @rec("),
+        "recursive call must remain:
+{text}"
+    );
+
+    // 3. setjmp caller does not inline a non-leaf alwaysinline callee.
+    let sj = concat!(
+        "declare i32 @setjmp(ptr)
+",
+        "declare i32 @ext(i32)
+",
+        "define available_externally i32 @big_ai(i32 %x) alwaysinline {
+",
+        "entry:
+",
+        "  %r = call i32 @ext(i32 %x)
+",
+        "  ret i32 %r
+",
+        "}
+",
+        "define i32 @sj_caller(ptr %b, i32 %x) {
+",
+        "entry:
+",
+        "  %s = call i32 @setjmp(ptr %b)
+",
+        "  %r = call i32 @big_ai(i32 %x)
+",
+        "  %t = add i32 %s, %r
+",
+        "  ret i32 %t
+",
+        "}
+",
+    );
+    let text = after(sj, Passes::NONE);
+    assert!(
+        text.contains("call i32 @big_ai("),
+        "non-leaf alwaysinline must not inline into setjmp caller:
+{text}"
+    );
+    assert!(
+        text.contains("define available_externally i32 @big_ai("),
+        "available_externally body must remain when a site was not inlined:
+{text}"
+    );
+
+    // 4. available_externally alwaysinline is inlined into normal caller and its dead body dropped.
+    let ae = concat!(
+        "define available_externally i32 @ae_ai(i32 %x) alwaysinline {
+",
+        "entry:
+",
+        "  %r = add i32 %x, 9
+",
+        "  ret i32 %r
+",
+        "}
+",
+        "define i32 @use_ae(i32 %x) {
+",
+        "entry:
+",
+        "  %r = call i32 @ae_ai(i32 %x)
+",
+        "  ret i32 %r
+",
+        "}
+",
+    );
+    let text = after(ae, Passes::NONE);
+    assert!(!text.contains("call i32 @ae_ai("), "{text}");
+    assert!(
+        !text.contains("define available_externally i32 @ae_ai("),
+        "{text}"
+    );
 }

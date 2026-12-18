@@ -37,6 +37,20 @@ for each target.
 
 ### Changed
 
+- Native `-O0` direct compare-and-branch, immediate operands, inline small
+  copies, `alwaysinline`, and fall-through jump elimination (M45,
+  [docs/BACKEND_PROFILE_M45.md](docs/BACKEND_PROFILE_M45.md)): in
+  `src/backend/` at `-O0` only, hcc's own native back-end branches directly
+  on `icmp` feeding `condbr`, encodes 32-bit-fitting constants as immediate
+  operands in ALU/shifts/`imul`/`cmp`/stores, expands small fixed-size
+  `memcpy`/`memmove`/`memset`/`byval`/zero stores inline (keeping volatile
+  as `rep` and `memmove` <= 56 B overlap-safe), honours `alwaysinline` with
+  entry `alloca` hoisting and recursion/`setjmp` guards, and omits
+  fall-through jumps. `-O1` output is 100% byte-identical (727/727 files).
+  Executed instructions at `-O0` drop 14.5% to 22.3% across all five program
+  sets (1.73–2.29x Clang `-O0`), and real programs speed up 1.14–1.25x over
+  M44 (against Clang `-O0`: Lua 1.69x, SQLite 2.15x, DOOM 1.81x, QuickJS
+  2.18x; 20 random programs 1.82x, 32-workload geometric mean 1.78x).
 - Front-end tidy (M44,
   [docs/BACKEND_PROFILE_M44.md](docs/BACKEND_PROFILE_M44.md)): the front end
   folds integer operations on literals as it writes the IR, and a member at

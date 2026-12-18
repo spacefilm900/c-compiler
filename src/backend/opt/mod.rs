@@ -175,6 +175,13 @@ impl Passes {
 /// Run the selected passes on every function of `module`.
 pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     if passes == Passes::NONE {
+        if phase::time("opt/alwaysinline", || inline::run_always_inline(module)) {
+            for func in &module.funcs {
+                if !func.is_declaration() {
+                    check(func, "always-inlining")?;
+                }
+            }
+        }
         return Ok(());
     }
     // Dead-code removal deletes blocks and branch threading bypasses

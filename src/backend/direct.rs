@@ -67,7 +67,7 @@ impl Dest {
 
 /// The `setcc` / `jcc` suffix that keeps the meaning of `cc` with the
 /// two compared operands swapped.
-fn swap_cc(cc: &'static str) -> &'static str {
+pub(super) fn swap_cc(cc: &'static str) -> &'static str {
     match cc {
         "a" => "b",
         "ae" => "be",

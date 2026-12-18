@@ -778,9 +778,6 @@ impl Gen<'_> {
     /// Whether `def` is an `icmp` that is the last instruction of `here`
     /// and whose only use is this block's `condbr`.
     pub(super) fn icmp_feeds_condbr(&self, def: VReg, here: BlockId) -> bool {
-        if !self.info.regalloc {
-            return false;
-        }
         let block = &self.func.blocks[here.0 as usize];
         let Term::CondBr(Val::Reg(cond), _, _) = &block.term else {
             return false;
@@ -803,7 +800,12 @@ impl Gen<'_> {
             Op::ICmp { ty, .. } if *ty != Ty::Int(128) && *ty != Ty::Int(256) => {}
             _ => return false,
         }
-        self.uses.get(def.0 as usize) == Some(&1)
+        let uses = if self.info.regalloc {
+            &self.uses
+        } else {
+            &self.o0_uses
+        };
+        uses.get(def.0 as usize) == Some(&1)
     }
 
     /// The `jcc` suffix that jumps when `cc` is false.

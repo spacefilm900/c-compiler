@@ -19,8 +19,8 @@
 //! The pointers are read in place when they are a register home, a frame
 //! address or a local symbol, and otherwise loaded into `%r10` (source)
 //! and `%r11` (destination). Volatile operations keep the `rep movsb`
-//! form in [`super::call`]. `-O0` still calls the library, so its
-//! assembly is unchanged.
+//! form in [`super::call`]. Since M45, `-O0` also copies small constant
+//! lengths inline (with no register homes to evict).
 //!
 //! Milestone M19 uses the same pieces for the two other places that
 //! emitted `rep` for small objects: a `byval` argument copy
@@ -142,8 +142,10 @@ fn gpr_suffix(size: u64) -> &'static str {
 
 impl Gen<'_> {
     /// Copy or fill an `llvm.mem*` inline (see the module comment).
-    /// Called only at `-O1`, with `%rax`, `%rcx` and `%rdx` homes already
-    /// evicted around the instruction.
+    /// Called at `-O1`, with `%rax`, `%rcx` and `%rdx` homes already
+    /// evicted around the instruction, and at `-O0` (M45), where there are
+    /// no register homes: every value lives in a frame slot, and the
+    /// `memmove` path may use `%rax`, `%rcx` and `%rdx` freely.
     pub(super) fn inline_mem(
         &mut self,
         base: &str,
@@ -272,7 +274,7 @@ impl Gen<'_> {
 
     /// Whether [`Gen::inline_zero`] stores this aggregate zero.
     pub(super) fn zero_inline(&self, size: u64, volatile: bool) -> bool {
-        self.info.regalloc && !volatile && size <= AGGREGATE_MAX
+        !volatile && size <= AGGREGATE_MAX
     }
 
     /// An aggregate `zeroinitializer` store of `size` bytes at `ptr`,
@@ -288,7 +290,7 @@ impl Gen<'_> {
     /// Whether [`Gen::inline_byval`] copies a `byval` argument of
     /// `size` bytes.
     pub(super) fn byval_inline(&self, size: u64) -> bool {
-        self.info.regalloc && size <= AGGREGATE_MAX
+        size <= AGGREGATE_MAX
     }
 
     /// Copy a `byval` argument of `size` bytes from `src` to `at(%rsp)`,

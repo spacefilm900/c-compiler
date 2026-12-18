@@ -264,8 +264,9 @@ pub struct ModuleInfo {
     /// The assembler label of each block whose address is taken
     /// (`blockaddress(@func, %label)`), by function and block name.
     pub block_labels: HashMap<(String, String), String>,
-    /// Leave out a `jmp` to the block that follows (with dead-code
-    /// removal, `-O1`); at `-O0` every block ends in its own jump.
+    /// Leave out a `jmp` to the block that follows. Enabled at every
+    /// level since M45 (before that, only with dead-code removal at
+    /// `-O1`, and at `-O0` every block ended in its own jump).
     pub fall_through: bool,
     /// Keep values in registers chosen by linear scan
     /// ([`super::regalloc`], `-O1`); at `-O0` every value has a slot.
@@ -1474,6 +1475,9 @@ impl Gen<'_> {
             Op::Bin { op, ty, a, b } if *ty == Ty::Int(128) => self.wbin(def, *op, a, b)?,
             Op::Bin { op, ty, a, b } if *ty == Ty::Int(256) => self.qbin(def, *op, a, b)?,
             Op::Bin { op, ty, a, b } => {
+                if self.o0_bin_imm(def, *op, ty, a, b)? {
+                    return Ok(());
+                }
                 let (bytes, is_bool) = width(ty)?;
                 self.load(ty, a, Reg::Ax)?;
                 self.load(ty, b, Reg::Cx)?;
@@ -1576,6 +1580,19 @@ impl Gen<'_> {
                 }
                 if !self.info.regalloc && *ty == Ty::F80 && self.store_f80(val, ptr)? {
                     return Ok(());
+                }
+                if let Some(imm) = self.o0_imm(ty, val) {
+                    let (bytes, _) = width(ty)?;
+                    if mem_bytes(ty)? == bytes {
+                        let s = suffix(bytes);
+                        if let Some(addr) = self.folded_addr(ptr) {
+                            self.ins(&format!("mov{s} ${imm}, {}", addr.operand()));
+                        } else {
+                            self.load(&Ty::Ptr, ptr, Reg::Cx)?;
+                            self.ins(&format!("mov{s} ${imm}, (%rcx)"));
+                        }
+                        return Ok(());
+                    }
                 }
                 self.load_any(ty, val)?;
                 self.store_ptr(ty, ptr)?;
@@ -1762,6 +1779,129 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// At `-O0` (M45): an integer or pointer constant that fits in a
+    /// signed 32-bit immediate (or narrower for 8/16-bit types), for plain
+    /// non-odd widths up to 8 bytes. `i1` constants are masked to 0 or 1.
+    fn o0_imm(&self, ty: &Ty, val: &Val) -> Option<i32> {
+        if self.info.regalloc || odd_bits(ty).is_some() || is_pair(ty) {
+            return None;
+        }
+        if !matches!(ty, Ty::Int(_) | Ty::Ptr) {
+            return None;
+        }
+        let (bytes, is_bool) = width(ty).ok()?;
+        match val {
+            Val::Int(bits) => {
+                if is_bool {
+                    Some((*bits & 1) as i32)
+                } else {
+                    i32::try_from(signed_imm(*bits, bytes)).ok()
+                }
+            }
+            Val::Null | Val::Undef | Val::Poison | Val::Zero => Some(0),
+            _ => None,
+        }
+    }
+
+    /// At `-O0` (M45): emit a binary integer op with an immediate operand
+    /// directly instead of loading the constant into `%rcx`.
+    fn o0_bin_imm(
+        &mut self,
+        def: Option<VReg>,
+        op: BinOp,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+    ) -> Result<bool, String> {
+        if self.info.regalloc || odd_bits(ty).is_some() {
+            return Ok(false);
+        }
+        let (bytes, is_bool) = width(ty)?;
+        let s = suffix(bytes);
+        let ax = Reg::Ax.name(bytes);
+        match op {
+            BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor => {
+                let (other, imm) = if let Some(imm) = self.o0_imm(ty, b) {
+                    (a, imm)
+                } else if let Some(imm) = self.o0_imm(ty, a) {
+                    (b, imm)
+                } else {
+                    return Ok(false);
+                };
+                let name = match op {
+                    BinOp::Add => "add",
+                    BinOp::And => "and",
+                    BinOp::Or => "or",
+                    BinOp::Xor => "xor",
+                    _ => unreachable!(),
+                };
+                self.load(ty, other, Reg::Ax)?;
+                self.ins(&format!("{name}{s} ${imm}, {ax}"));
+                if is_bool {
+                    self.ins("andb $1, %al");
+                }
+                if let Some(def) = def {
+                    self.store_def(def, Reg::Ax, bytes);
+                }
+                Ok(true)
+            }
+            BinOp::Sub => {
+                let Some(imm) = self.o0_imm(ty, b) else {
+                    return Ok(false);
+                };
+                self.load(ty, a, Reg::Ax)?;
+                self.ins(&format!("sub{s} ${imm}, {ax}"));
+                if is_bool {
+                    self.ins("andb $1, %al");
+                }
+                if let Some(def) = def {
+                    self.store_def(def, Reg::Ax, bytes);
+                }
+                Ok(true)
+            }
+            BinOp::Mul if !is_bool => {
+                let (other, imm) = if let Some(imm) = self.o0_imm(ty, b) {
+                    (a, imm)
+                } else if let Some(imm) = self.o0_imm(ty, a) {
+                    (b, imm)
+                } else {
+                    return Ok(false);
+                };
+                self.load(ty, other, Reg::Ax)?;
+                let b = bytes.max(2);
+                let ms = suffix(b);
+                let mreg = Reg::Ax.name(b);
+                self.ins(&format!("imul{ms} ${imm}, {mreg}, {mreg}"));
+                if let Some(def) = def {
+                    self.store_def(def, Reg::Ax, bytes);
+                }
+                Ok(true)
+            }
+            BinOp::Shl | BinOp::LShr | BinOp::AShr if !is_bool => {
+                let Some(imm) = self.o0_imm(ty, b) else {
+                    return Ok(false);
+                };
+                if !(0..(8 * bytes as i32)).contains(&imm) {
+                    return Ok(false);
+                }
+                self.load(ty, a, Reg::Ax)?;
+                if imm > 0 {
+                    let name = match op {
+                        BinOp::Shl => "shl",
+                        BinOp::LShr => "shr",
+                        _ => "sar",
+                    };
+                    self.ins(&format!("{name}{s} ${imm}, {ax}"));
+                }
+                if let Some(def) = def {
+                    self.store_def(def, Reg::Ax, bytes);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// `%rax op= %rcx` at `bytes` bytes; returns the register holding the
     /// result.
     fn bin(&mut self, op: BinOp, bytes: u32) -> Result<Reg, String> {
@@ -1938,7 +2078,7 @@ impl Gen<'_> {
         // The general compare loads through %rax/%rcx, which could
         // overwrite an operand's TEMP home before reading it, so the
         // shortcut needs a compare that reads the operands in place.
-        let direct = fused && {
+        let direct = self.info.regalloc && fused && {
             let (pred, ty, a, b) = self.fused_icmp(here);
             let saved = self.pos;
             self.pos -= 1;
@@ -1992,7 +2132,19 @@ impl Gen<'_> {
                         let icmp_pos = self.pos - 1;
                         let saved = self.pos;
                         self.pos = icmp_pos;
+                        let icmp_op = (!self.info.regalloc).then(|| Op::ICmp {
+                            pred,
+                            ty: ty.clone(),
+                            a: a.clone(),
+                            b: b.clone(),
+                        });
+                        if let Some(op) = &icmp_op {
+                            self.begin_carry_drop(op);
+                        }
                         let cc = self.emit_icmp_cmp(pred, &ty, &a, &b)?;
+                        if icmp_op.is_some() {
+                            self.end_carry_drop();
+                        }
                         self.pos = saved;
                         Some(cc)
                     } else {
@@ -2157,10 +2309,32 @@ impl Gen<'_> {
             }
         }
         let (bytes, is_bool) = width(ty)?;
-        self.load(ty, a, Reg::Ax)?;
-        self.load(ty, b, Reg::Cx)?;
         let cc = condition(pred)?;
         let signed = matches!(cc, "l" | "le" | "g" | "ge");
+        if !(is_bool && signed) {
+            let s = suffix(bytes);
+            let r = Reg::Ax.name(bytes);
+            if let Some(imm) = self.o0_imm(ty, b) {
+                self.load(ty, a, Reg::Ax)?;
+                if imm == 0 {
+                    self.ins(&format!("test{s} {r}, {r}"));
+                } else {
+                    self.ins(&format!("cmp{s} ${imm}, {r}"));
+                }
+                return Ok(cc);
+            }
+            if let Some(imm) = self.o0_imm(ty, a) {
+                self.load(ty, b, Reg::Ax)?;
+                if imm == 0 {
+                    self.ins(&format!("test{s} {r}, {r}"));
+                } else {
+                    self.ins(&format!("cmp{s} ${imm}, {r}"));
+                }
+                return Ok(super::direct::swap_cc(cc));
+            }
+        }
+        self.load(ty, a, Reg::Ax)?;
+        self.load(ty, b, Reg::Cx)?;
         self.normalize(Reg::Ax, ty, signed);
         self.normalize(Reg::Cx, ty, signed);
         if is_bool && signed {

@@ -1147,13 +1147,11 @@ impl Gen<'_> {
         };
         match base {
             "memcpy" | "memmove" | "memset" if args.len() == 4 && def.is_none() => {
-                // M15: small constant lengths are copied inline at -O1;
-                // the allocator does not treat them as calls either
-                // (`liveness::is_abi_call`).
-                if self.info.regalloc {
-                    if let Some((base, n)) = super::memops::inline_len(name, args) {
-                        return self.inline_mem(base, n, args);
-                    }
+                // M15 / M45: small constant lengths are copied inline at
+                // both -O0 and -O1; at -O1 the allocator does not treat
+                // them as calls either (`liveness::is_abi_call`).
+                if let Some((base, n)) = super::memops::inline_len(name, args) {
+                    return self.inline_mem(base, n, args);
                 }
                 if args[3].2 != Val::Int(0) {
                     // A volatile operation may not call code in this
