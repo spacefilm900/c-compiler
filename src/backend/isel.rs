@@ -45,14 +45,14 @@
 //! `%rax`/`%rcx`/`%rdx` homes is skipped when the emitted text leaves
 //! those registers alone.
 //!
-//! M43, at `-O0`: a value stored to its slot from a register is read
-//! from that register by a use emitted right after the store, with no
-//! text between ([`Carry`]); if that use is the value's only one, in the
-//! same block, and its pattern reads each operand once
-//! ([`carry_drop_op`]), the store is dropped as well. An `x86_fp80` is
-//! loaded, copied and stored with `fldt` and one 10-byte `fstpt`
-//! ([`Gen::load_f80`]) so that the `fldt` of its use can take its data
-//! from the store.
+//! M43/M45b, at `-O0`: a block-local register tracker
+//! ([`super::o0_track::O0Tracker`]) maps SSA stack slots and fixed
+//! `alloca` user variables to caller-saved registers (`%rax`, `%rcx`,
+//! `%rdx`, `%rsi`, `%rdi`, `%r8`, `%r9`), skipping redundant reloads
+//! and dropping slot stores for single-block temporaries once every use
+//! has been satisfied from a register. An `x86_fp80` is loaded, copied
+//! and stored with `fldt` and one 10-byte `fstpt` ([`Gen::load_f80`])
+//! so that the `fldt` of its use can take its data from the store.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -80,32 +80,6 @@ impl Xmm {
             "%xmm9", "%xmm10", "%xmm11", "%xmm12", "%xmm13", "%xmm14", "%xmm15",
         ];
         NAMES[self.0 as usize]
-    }
-}
-
-/// At `-O0` (M43): the last text emitted stores `value` from
-/// `reg` to its slot (`out[start..end]`, in `block`). While nothing
-/// has been emitted after it, `reg` still holds the value, so a use
-/// that comes next reads the register instead of the slot.
-pub(super) struct Carry {
-    value: VReg,
-    reg: Reg,
-    start: usize,
-    end: usize,
-    block: BlockId,
-}
-
-/// Instructions whose `-O0` pattern reads each operand exactly once,
-/// through [`Gen::load`], so a carried operand whose only use this
-/// is needs no slot store (M43).
-fn carry_drop_op(op: &Op) -> bool {
-    let int = |ty: &Ty| matches!(ty, Ty::Int(n) if *n <= 64) || *ty == Ty::Ptr;
-    match op {
-        Op::Bin { ty, .. } | Op::ICmp { ty, .. } => int(ty),
-        Op::Cast { from, to, .. } => int(from) && int(to),
-        Op::Load { atomic: None, .. } | Op::Store { atomic: None, .. } => true,
-        Op::PtrOff { .. } | Op::PtrIndex { .. } => true,
-        _ => false,
     }
 }
 
@@ -348,21 +322,11 @@ pub(super) struct Gen<'a> {
     pub(super) uses: Vec<u32>,
     /// Number of uses of each value at `-O0` (M43; empty at `-O1`).
     pub(super) o0_uses: Vec<u32>,
-    /// The value whose slot store is the last text emitted, at `-O0`
-    /// (M43): see [`Carry`].
-    pub(super) carry: Option<Carry>,
-    /// Whether the instruction being emitted may consume a carried value's
-    /// only use and drop its slot store (M43, `-O0`).
-    pub(super) carry_drop: bool,
-    /// The slot store to drop once the instruction is emitted, if
-    /// [`Gen::take_carry`] was its only reader (M43, `-O0`).
-    pub(super) pending_drop: Option<(usize, usize, VReg)>,
-    /// How many times the instruction took the pending value (M43).
-    pub(super) drop_takes: u32,
-    /// The value whose slot store may be dropped, and whether the
-    /// instruction asked for that slot anyway (M43); either keeps the store.
-    pub(super) watch: std::cell::Cell<Option<VReg>>,
-    pub(super) watch_hit: std::cell::Cell<bool>,
+    /// Block-local register tracker at `-O0` (M45b; unused at `-O1`).
+    pub(super) o0: super::o0_track::O0Tracker,
+    /// `VReg`s whose stack slot was requested via [`Gen::slot`] during the
+    /// current instruction at `-O0` (M45b); drained in [`Gen::end_o0_inst`].
+    pub(super) o0_slot_reads: std::cell::RefCell<Vec<VReg>>,
     /// Per-function answers for address folding (M18, `-O1` only).
     pub(super) addr: super::addr::AddrFacts,
     /// The intervals by home register and by value (M18, `-O1` only).
@@ -487,12 +451,8 @@ fn function_body_with(
         folded_ptrs: HashMap::new(),
         uses: Vec::new(),
         o0_uses: Vec::new(),
-        carry: None,
-        carry_drop: false,
-        pending_drop: None,
-        drop_takes: 0,
-        watch: std::cell::Cell::new(None),
-        watch_hit: std::cell::Cell::new(false),
+        o0: super::o0_track::O0Tracker::default(),
+        o0_slot_reads: std::cell::RefCell::new(Vec::new()),
         addr: Default::default(),
         homes: Default::default(),
         live_buf: Vec::new(),
@@ -515,6 +475,7 @@ fn function_body_with(
         gen.homes = super::regalloc::stab::HomeIndex::new(&gen.alloc);
     } else {
         gen.o0_uses = super::direct::use_counts(func);
+        gen.o0 = super::o0_track::O0Tracker::new(func, &gen.frame, &gen.o0_uses);
     }
     gen.prologue()?;
     // Record folded addresses before any block is emitted. Inlining
@@ -669,9 +630,8 @@ fn function_body_with(
                 if evict {
                     gen.evict_temps(pos, inst.def)?;
                 }
-                gen.begin_carry_drop(&inst.op);
                 gen.inst(inst)?;
-                gen.end_carry_drop();
+                gen.end_o0_inst();
                 if evict {
                     gen.restore_temps(false)?;
                 }
@@ -689,6 +649,7 @@ fn function_body_with(
         gen.pos = bottoms[b];
         gen.region_reloads(b)?;
         gen.term(BlockId(b as u32), &block.term)?;
+        gen.end_o0_inst();
     }
     let deferred = std::mem::take(&mut gen.deferred);
     gen.out.push_str(&deferred);
@@ -733,12 +694,27 @@ impl Gen<'_> {
     }
 
     pub(super) fn line(&mut self, text: &str) {
+        if !self.info.regalloc {
+            self.o0.clear();
+        }
         self.out.push_str(text);
         self.out.push('\n');
     }
 
     pub(super) fn ins(&mut self, text: &str) {
+        if !self.info.regalloc {
+            self.o0.on_ins(text);
+        }
         let _ = writeln!(self.out, "\t{text}");
+    }
+
+    /// The stack slot of `reg` for writing its definition (does not mark
+    /// `reg` as slot-read for M45b store-dropping).
+    pub(super) fn def_slot(&self, reg: VReg) -> Result<i64, String> {
+        if self.home(reg).is_some() || self.xmm_home(reg).is_some() {
+            return Err(format!("internal error: {reg} is in a register"));
+        }
+        self.frame.slot[reg.0 as usize].ok_or_else(|| format!("{reg} has no slot"))
     }
 
     pub(super) fn slot(&self, reg: VReg) -> Result<i64, String> {
@@ -746,10 +722,17 @@ impl Gen<'_> {
             // Every pattern that reaches here must handle homes first.
             return Err(format!("internal error: {reg} is in a register"));
         }
-        if self.watch.get() == Some(reg) {
-            self.watch_hit.set(true);
+        if !self.info.regalloc {
+            self.o0_slot_reads.borrow_mut().push(reg);
         }
         self.frame.slot[reg.0 as usize].ok_or_else(|| format!("{reg} has no slot"))
+    }
+
+    pub(super) fn end_o0_inst(&mut self) {
+        if !self.info.regalloc {
+            let mut reads = self.o0_slot_reads.borrow_mut();
+            self.o0.end_inst(&mut self.out, &mut reads);
+        }
     }
 
     /// The general-purpose register `reg` lives in, if it has one.
@@ -939,9 +922,13 @@ impl Gen<'_> {
                     self.ins(&format!("movq {}, {r}", xmm.name()));
                 } else if let Some(at) = self.frame.fixed.get(v) {
                     self.ins(&format!("leaq {at}(%rbp), {r}"));
-                } else if let Some(from) = self.take_carry(*v) {
-                    if from != reg {
-                        self.ins(&format!("movq {}, {r}", from.name(8)));
+                } else if !self.info.regalloc {
+                    if let Some(from) = self.o0.take_vreg(*v, bytes) {
+                        self.o0_emit_reg_move(from, reg, bytes);
+                    } else {
+                        let slot = self.slot(*v)?;
+                        self.o0_emit_mem_load(&format!("{slot}(%rbp)"), reg, bytes);
+                        self.o0.record_vreg_reload(*v, reg, bytes, slot);
                     }
                 } else {
                     let slot = self.slot(*v)?;
@@ -1088,11 +1075,20 @@ impl Gen<'_> {
             self.ins(&format!("movq %rax, %xmm{n}"));
             return Ok(());
         }
-        if let Some((d, slot)) = def.and_then(|d| self.slot(d).ok().map(|s| (d, s))) {
-            let start = self.out.len();
-            self.store_any(ty, slot)?;
-            if move_width(ty)? <= 8 {
-                self.set_carry(d, Reg::Ax, start);
+        if let Some((d, slot)) = def.and_then(|d| self.def_slot(d).ok().map(|s| (d, s))) {
+            let bytes = move_width(ty)?;
+            if !self.info.regalloc && bytes <= 8 {
+                let uses = self.o0_uses.get(d.0 as usize).copied().unwrap_or(0);
+                if uses == 0 {
+                    return Ok(());
+                }
+                let start = self.out.len();
+                self.store_any(ty, slot)?;
+                let end = self.out.len();
+                self.o0
+                    .record_vreg_store(d, Reg::Ax, bytes, slot, Some((start, end)), uses);
+            } else {
+                self.store_any(ty, slot)?;
             }
         }
         Ok(())
@@ -1166,92 +1162,29 @@ impl Gen<'_> {
             } else {
                 self.ins(&format!("movq {}, {}", reg.name(8), xmm.name()));
             }
-        } else if let Ok(slot) = self.slot(def) {
-            let start = self.out.len();
-            self.ins(&format!(
-                "mov{} {}, {slot}(%rbp)",
-                suffix(bytes),
-                reg.name(bytes)
-            ));
-            if bytes <= 8 {
-                self.set_carry(def, reg, start);
-            }
-        }
-    }
-
-    /// At `-O0` (M43), remember that the text just emitted, from
-    /// `start`, stores `def` from `reg` to its slot.
-    fn set_carry(&mut self, def: VReg, reg: Reg, start: usize) {
-        if !self.info.regalloc {
-            self.carry = Some(Carry {
-                value: def,
-                reg,
-                start,
-                end: self.out.len(),
-                block: self.block,
-            });
-        }
-    }
-
-    /// At `-O0` (M43): if the last text emitted stores `v` from a
-    /// register, in this block, the register still holds `v`; return it
-    /// instead of reloading the slot. When this is the only use of `v` and
-    /// the instruction reads each operand once ([`carry_drop_op`]), the
-    /// store is marked to be dropped; [`Gen::end_carry_drop`] drops it only
-    /// if nothing else in the instruction read `v` or asked for its slot.
-    fn take_carry(&mut self, v: VReg) -> Option<Reg> {
-        let c = self.carry.as_ref()?;
-        if self.info.regalloc || c.value != v || c.end != self.out.len() || c.block != self.block {
-            return None;
-        }
-        let (reg, start, end) = (c.reg, c.start, c.end);
-        if self.carry_drop && self.watch.get() == Some(v) && self.pending_drop.is_none() {
-            self.pending_drop = Some((start, end, v));
-        }
-        if self.pending_drop.is_some_and(|(_, _, p)| p == v) {
-            self.drop_takes += 1;
-        }
-        Some(reg)
-    }
-
-    /// At `-O0` (M43): before emitting `op`, watch the carried value if
-    /// `op` may consume its only use.
-    fn begin_carry_drop(&mut self, op: &Op) {
-        self.carry_drop = !self.info.regalloc && carry_drop_op(op);
-        let watched = self
-            .carry
-            .as_ref()
-            .map(|c| c.value)
-            .filter(|v| self.carry_drop && self.o0_uses.get(v.0 as usize) == Some(&1));
-        self.watch.set(watched);
-        self.watch_hit.set(false);
-        self.pending_drop = None;
-        self.drop_takes = 0;
-    }
-
-    /// At `-O0` (M43): after emitting an instruction, drop the slot store
-    /// of a value it took from a register exactly once, as its only use,
-    /// without asking for the value's slot.
-    fn end_carry_drop(&mut self) {
-        if let Some((start, end, _)) = self.pending_drop.take() {
-            if self.drop_takes == 1 && !self.watch_hit.get() && self.out.len() >= end {
-                self.out.replace_range(start..end, "");
-                if let Some(c) = self.carry.as_mut() {
-                    // A carry set by this instruction moved down with
-                    // the text after the dropped store.
-                    if c.start >= end {
-                        c.start -= end - start;
-                        c.end -= end - start;
-                    } else {
-                        self.carry = None;
-                    }
+        } else if let Ok(slot) = self.def_slot(def) {
+            if !self.info.regalloc && bytes <= 8 {
+                let uses = self.o0_uses.get(def.0 as usize).copied().unwrap_or(0);
+                if uses == 0 {
+                    return;
                 }
+                let start = self.out.len();
+                self.ins(&format!(
+                    "mov{} {}, {slot}(%rbp)",
+                    suffix(bytes),
+                    reg.name(bytes)
+                ));
+                let end = self.out.len();
+                self.o0
+                    .record_vreg_store(def, reg, bytes, slot, Some((start, end)), uses);
+            } else {
+                self.ins(&format!(
+                    "mov{} {}, {slot}(%rbp)",
+                    suffix(bytes),
+                    reg.name(bytes)
+                ));
             }
         }
-        self.carry_drop = false;
-        self.watch.set(None);
-        self.watch_hit.set(false);
-        self.drop_takes = 0;
     }
 
     /// Sign- or zero-extend the low `bytes` of `reg` to 32 bits (an `i1`
@@ -1475,7 +1408,7 @@ impl Gen<'_> {
             Op::Bin { op, ty, a, b } if *ty == Ty::Int(128) => self.wbin(def, *op, a, b)?,
             Op::Bin { op, ty, a, b } if *ty == Ty::Int(256) => self.qbin(def, *op, a, b)?,
             Op::Bin { op, ty, a, b } => {
-                if self.o0_bin_imm(def, *op, ty, a, b)? {
+                if self.o0_bin(def, *op, ty, a, b)? {
                     return Ok(());
                 }
                 let (bytes, is_bool) = width(ty)?;
@@ -1508,9 +1441,14 @@ impl Gen<'_> {
                     return Ok(());
                 }
                 let cc = self.emit_icmp_cmp(pred, ty, a, b)?;
-                self.ins(&format!("set{cc} %al"));
+                let dst = if !self.info.regalloc {
+                    self.o0.pick_dst(&[])
+                } else {
+                    Reg::Ax
+                };
+                self.ins(&format!("set{cc} {}", dst.name(1)));
                 if let Some(def) = def {
-                    self.store_def(def, Reg::Ax, 1);
+                    self.store_def(def, dst, 1);
                 }
             }
             Op::Cast { op, from, a, to }
@@ -1528,6 +1466,9 @@ impl Gen<'_> {
                 self.wcast(def, *op, from, a, to)?
             }
             Op::Cast { op, from, a, to } => {
+                if self.o0_cast(def, *op, from, a, to)? {
+                    return Ok(());
+                }
                 self.cast(*op, from, a, to)?;
                 if let Some(def) = def {
                     let (bytes, _) = width(to)?;
@@ -1535,7 +1476,11 @@ impl Gen<'_> {
                 }
             }
             Op::Load {
-                ty, ptr, atomic, ..
+                ty,
+                ptr,
+                atomic,
+                volatile,
+                ..
             } => {
                 if atomic.is_some() {
                     self.atomic_width(ty)?;
@@ -1558,6 +1503,9 @@ impl Gen<'_> {
                 {
                     return Ok(());
                 }
+                if atomic.is_none() && self.o0_load(def, ty, ptr, *volatile)? {
+                    return Ok(());
+                }
                 self.load_ptr(ty, ptr)?;
                 if *ty == Ty::Int(1) {
                     self.ins("andb $1, %al");
@@ -1569,6 +1517,7 @@ impl Gen<'_> {
                 val,
                 ptr,
                 atomic,
+                volatile,
                 ..
             } => {
                 if let Some(ordering) = atomic {
@@ -1579,6 +1528,9 @@ impl Gen<'_> {
                     return Ok(());
                 }
                 if !self.info.regalloc && *ty == Ty::F80 && self.store_f80(val, ptr)? {
+                    return Ok(());
+                }
+                if self.o0_store(ty, val, ptr, *volatile)? {
                     return Ok(());
                 }
                 if let Some(imm) = self.o0_imm(ty, val) {
@@ -1616,6 +1568,9 @@ impl Gen<'_> {
                 if def.is_some_and(|d| self.fold_away_ptr(d, base, *offset, None)) {
                     return Ok(());
                 }
+                if self.o0_ptr_off(def, base, *offset)? {
+                    return Ok(());
+                }
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
                 self.add_offset(Reg::Ax, *offset);
                 if let Some(def) = def {
@@ -1631,6 +1586,9 @@ impl Gen<'_> {
                 if def.is_some_and(|d| {
                     self.fold_away_ptr(d, base, 0, Some((index, index_ty, *scale)))
                 }) {
+                    return Ok(());
+                }
+                if self.o0_ptr_index(def, base, index_ty, index, *scale)? {
                     return Ok(());
                 }
                 self.load(&Ty::Ptr, base, Reg::Ax)?;
@@ -1782,7 +1740,7 @@ impl Gen<'_> {
     /// At `-O0` (M45): an integer or pointer constant that fits in a
     /// signed 32-bit immediate (or narrower for 8/16-bit types), for plain
     /// non-odd widths up to 8 bytes. `i1` constants are masked to 0 or 1.
-    fn o0_imm(&self, ty: &Ty, val: &Val) -> Option<i32> {
+    pub(super) fn o0_imm(&self, ty: &Ty, val: &Val) -> Option<i32> {
         if self.info.regalloc || odd_bits(ty).is_some() || is_pair(ty) {
             return None;
         }
@@ -1800,105 +1758,6 @@ impl Gen<'_> {
             }
             Val::Null | Val::Undef | Val::Poison | Val::Zero => Some(0),
             _ => None,
-        }
-    }
-
-    /// At `-O0` (M45): emit a binary integer op with an immediate operand
-    /// directly instead of loading the constant into `%rcx`.
-    fn o0_bin_imm(
-        &mut self,
-        def: Option<VReg>,
-        op: BinOp,
-        ty: &Ty,
-        a: &Val,
-        b: &Val,
-    ) -> Result<bool, String> {
-        if self.info.regalloc || odd_bits(ty).is_some() {
-            return Ok(false);
-        }
-        let (bytes, is_bool) = width(ty)?;
-        let s = suffix(bytes);
-        let ax = Reg::Ax.name(bytes);
-        match op {
-            BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor => {
-                let (other, imm) = if let Some(imm) = self.o0_imm(ty, b) {
-                    (a, imm)
-                } else if let Some(imm) = self.o0_imm(ty, a) {
-                    (b, imm)
-                } else {
-                    return Ok(false);
-                };
-                let name = match op {
-                    BinOp::Add => "add",
-                    BinOp::And => "and",
-                    BinOp::Or => "or",
-                    BinOp::Xor => "xor",
-                    _ => unreachable!(),
-                };
-                self.load(ty, other, Reg::Ax)?;
-                self.ins(&format!("{name}{s} ${imm}, {ax}"));
-                if is_bool {
-                    self.ins("andb $1, %al");
-                }
-                if let Some(def) = def {
-                    self.store_def(def, Reg::Ax, bytes);
-                }
-                Ok(true)
-            }
-            BinOp::Sub => {
-                let Some(imm) = self.o0_imm(ty, b) else {
-                    return Ok(false);
-                };
-                self.load(ty, a, Reg::Ax)?;
-                self.ins(&format!("sub{s} ${imm}, {ax}"));
-                if is_bool {
-                    self.ins("andb $1, %al");
-                }
-                if let Some(def) = def {
-                    self.store_def(def, Reg::Ax, bytes);
-                }
-                Ok(true)
-            }
-            BinOp::Mul if !is_bool => {
-                let (other, imm) = if let Some(imm) = self.o0_imm(ty, b) {
-                    (a, imm)
-                } else if let Some(imm) = self.o0_imm(ty, a) {
-                    (b, imm)
-                } else {
-                    return Ok(false);
-                };
-                self.load(ty, other, Reg::Ax)?;
-                let b = bytes.max(2);
-                let ms = suffix(b);
-                let mreg = Reg::Ax.name(b);
-                self.ins(&format!("imul{ms} ${imm}, {mreg}, {mreg}"));
-                if let Some(def) = def {
-                    self.store_def(def, Reg::Ax, bytes);
-                }
-                Ok(true)
-            }
-            BinOp::Shl | BinOp::LShr | BinOp::AShr if !is_bool => {
-                let Some(imm) = self.o0_imm(ty, b) else {
-                    return Ok(false);
-                };
-                if !(0..(8 * bytes as i32)).contains(&imm) {
-                    return Ok(false);
-                }
-                self.load(ty, a, Reg::Ax)?;
-                if imm > 0 {
-                    let name = match op {
-                        BinOp::Shl => "shl",
-                        BinOp::LShr => "shr",
-                        _ => "sar",
-                    };
-                    self.ins(&format!("{name}{s} ${imm}, {ax}"));
-                }
-                if let Some(def) = def {
-                    self.store_def(def, Reg::Ax, bytes);
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
         }
     }
 
@@ -2132,19 +1991,8 @@ impl Gen<'_> {
                         let icmp_pos = self.pos - 1;
                         let saved = self.pos;
                         self.pos = icmp_pos;
-                        let icmp_op = (!self.info.regalloc).then(|| Op::ICmp {
-                            pred,
-                            ty: ty.clone(),
-                            a: a.clone(),
-                            b: b.clone(),
-                        });
-                        if let Some(op) = &icmp_op {
-                            self.begin_carry_drop(op);
-                        }
                         let cc = self.emit_icmp_cmp(pred, &ty, &a, &b)?;
-                        if icmp_op.is_some() {
-                            self.end_carry_drop();
-                        }
+                        self.end_o0_inst();
                         self.pos = saved;
                         Some(cc)
                     } else {
@@ -2307,6 +2155,8 @@ impl Gen<'_> {
             if let Some(cc) = self.direct_cmp(pred, ty, a, b)? {
                 return Ok(cc);
             }
+        } else if let Some(cc) = self.o0_icmp_cmp(pred, ty, a, b)? {
+            return Ok(cc);
         }
         let (bytes, is_bool) = width(ty)?;
         let cc = condition(pred)?;
