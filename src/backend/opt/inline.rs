@@ -93,6 +93,7 @@ struct CalleeInfo {
     always: bool,
     leaf: bool,
     cold: bool,
+    has_loop: bool,
     alloca_bytes: u64,
     /// Return terminators.
     rets: usize,
@@ -277,10 +278,14 @@ fn inline_into(
                 warm
             } else if big || c.cold {
                 false
-            } else if (cost <= MEDIUM_COST && warm) || (cost <= HOT_COST && hot) {
+            } else if (cost <= MEDIUM_COST && warm)
+                || (cost <= HOT_COST && hot && (!c.has_loop || in_loop))
+            {
                 true
             } else {
-                cost <= SINGLE_COST && single_internal
+                cost <= SINGLE_COST
+                    && single_internal
+                    && (!c.has_loop || caller_cost <= 64 || in_loop)
             };
             if ok {
                 cands.push(Cand {
@@ -675,11 +680,13 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<CalleeInfo> {
         .iter()
         .filter(|b| matches!(b.term, Term::Ret(_)))
         .count();
+    let has_loop = loop_depths(func).iter().any(|&d| d > 0);
     Some(CalleeInfo {
         rets,
         always,
         leaf,
         cold,
+        has_loop,
         alloca_bytes,
     })
 }
