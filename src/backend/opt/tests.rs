@@ -1721,7 +1721,8 @@ fn licm_hoists_a_got_address_out_of_a_loop() {
     let before = text.split("header:").next().unwrap();
     assert!(before.contains("@ext"), "{text}");
     // Locally bound and thread-local symbols stay where they were.
-    assert!(body.contains("ptr @mine"), "{text}");
+    assert!(!before.contains("getelementptr i8, ptr @mine"), "{text}");
+    assert!(text.contains("ptr @mine"), "{text}");
     assert!(body.contains("ptr @tl"), "{text}");
 }
 
@@ -2307,5 +2308,77 @@ fn m46_inline_hot_single_and_small_agg() {
     assert!(
         !o1a.contains("call { i64, i64 } @mk_val("),
         "small {{i64, i64}} helper should be inlined:\n{o1a}"
+    );
+}
+
+#[test]
+fn m46_licm_hoists_safe_invariant_loads_and_wide_consts() {
+    // 1. Invariant load of a global + 64-bit FNV prime in a call-free, store-free loop.
+    let ir = concat!(
+        "@g_buf = global ptr null, align 8\n",
+        "define i64 @checksum(i64 %n) {\n",
+        "entry:\n",
+        "  br label %loop\n",
+        "loop:\n",
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]\n",
+        "  %h = phi i64 [ 14695981039346656037, %entry ], [ %nh, %loop ]\n",
+        "  %buf = load ptr, ptr @g_buf, align 8\n",
+        "  %p = getelementptr inbounds i32, ptr %buf, i64 %i\n",
+        "  %v = load i32, ptr %p, align 4\n",
+        "  %vz = zext i32 %v to i64\n",
+        "  %x = xor i64 %h, %vz\n",
+        "  %nh = mul i64 %x, 1099511628211\n",
+        "  %ni = add i64 %i, 1\n",
+        "  %c = icmp slt i64 %ni, %n\n",
+        "  br i1 %c, label %loop, label %done\n",
+        "done:\n",
+        "  ret i64 %nh\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("licm").unwrap());
+    let loop_pos = out.find("loop:").unwrap();
+    let before_loop = &out[..loop_pos];
+    let in_loop = &out[loop_pos..];
+    assert!(
+        before_loop.contains("load ptr, ptr @g_buf"),
+        "invariant global load should be hoisted to preheader:\n{out}"
+    );
+    assert!(
+        !in_loop.contains("load ptr, ptr @g_buf"),
+        "invariant global load should not remain in loop:\n{out}"
+    );
+    assert!(
+        before_loop.contains("bitcast i64 1099511628211 to i64"),
+        "wide 64-bit constant should be hoisted to preheader:\n{out}"
+    );
+    assert!(
+        !in_loop.contains("1099511628211"),
+        "wide 64-bit constant should not remain inline in loop:\n{out}"
+    );
+
+    // 2. Non-private global load in a loop with an arbitrary pointer store must NOT be hoisted.
+    let aliased = concat!(
+        "@g_ext = global i32 0, align 4\n",
+        "define i32 @may_alias_loop(ptr %p, i32 %n) {\n",
+        "entry:\n",
+        "  br label %loop\n",
+        "loop:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]\n",
+        "  %s = phi i32 [ 0, %entry ], [ %ns, %loop ]\n",
+        "  store i32 %i, ptr %p, align 4\n",
+        "  %g = load i32, ptr @g_ext, align 4\n",
+        "  %ns = add i32 %s, %g\n",
+        "  %ni = add i32 %i, 1\n",
+        "  %c = icmp slt i32 %ni, %n\n",
+        "  br i1 %c, label %loop, label %done\n",
+        "done:\n",
+        "  ret i32 %ns\n",
+        "}\n",
+    );
+    let out2 = after(aliased, Passes::parse("licm").unwrap());
+    let loop_pos2 = out2.find("loop:").unwrap();
+    assert!(
+        out2[loop_pos2..].contains("load i32, ptr "),
+        "potentially aliased external global load must remain in loop:\n{out2}"
     );
 }

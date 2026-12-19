@@ -220,7 +220,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     }
     let local = super::emit::local_symbols(module);
     let tls = super::emit::thread_local_symbols(module);
-    let globals = if passes.loadelim {
+    let globals = if passes.loadelim || passes.licm {
         loadelim::globals(module)
     } else {
         loadelim::Globals::default()
@@ -271,7 +271,9 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 changed = true;
             }
             if passes.licm {
-                changed |= phase::time_func("opt/licm", &fname, Column::Opt, || licm::run(func));
+                changed |= phase::time_func("opt/licm", &fname, Column::Opt, || {
+                    licm::run(func, &globals)
+                });
                 check(func, "loop-invariant motion")?;
             }
             if passes.dce {
@@ -308,6 +310,13 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             })
         {
             check(func, "symbol address hoisting")?;
+        }
+        if passes.licm
+            && phase::time_func("opt/licm", &fname, Column::Opt, || {
+                licm::hoist_wide_consts(func)
+            })
+        {
+            check(func, "wide constant hoisting")?;
         }
         // M34: needs the register allocator's folding to pay off.
         if passes.regalloc

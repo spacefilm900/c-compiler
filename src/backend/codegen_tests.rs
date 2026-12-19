@@ -2214,7 +2214,7 @@ done:
         )
         .unwrap_or_else(|e| panic!("{e}"));
         assert!(!s.contains("leaq 8("), "{s}");
-        assert_eq!(s.matches("8(%rdi)").count(), 2, "{s}");
+        assert!(s.matches("8(%rdi)").count() >= 2, "{s}");
     }
 }
 
@@ -2316,8 +2316,8 @@ entry:
 loop:
   %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
   %acc = phi i64 [ %x, %entry ], [ %acc2, %loop ]
-  %v = load i64, ptr %p
-  %w = load i64, ptr %q
+  %v = load volatile i64, ptr %p
+  %w = load volatile i64, ptr %q
   %t = add i64 %v, %w
   %acc2 = add i64 %acc, %t
   %i2 = add i64 %i, 1

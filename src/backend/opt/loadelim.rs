@@ -64,6 +64,22 @@ pub struct Globals {
     /// Internal globals whose address is used only as the address of
     /// loads and stores, anywhere in the module.
     private: FastSet<String>,
+    /// Guaranteed mapped byte size of non-weak, non-TLS globals (M46).
+    sizes: FastMap<String, u64>,
+}
+
+impl Globals {
+    pub(super) fn is_distinct(&self, name: &str) -> bool {
+        self.distinct.contains(name)
+    }
+
+    pub(super) fn is_private(&self, name: &str) -> bool {
+        self.private.contains(name)
+    }
+
+    pub(super) fn safe_size(&self, name: &str) -> Option<u64> {
+        self.sizes.get(name).copied()
+    }
 }
 
 /// Collect [`Globals`] for `module`.
@@ -75,7 +91,11 @@ pub fn globals(module: &Module) -> Globals {
     }
     let mut distinct = FastSet::default();
     let mut private = FastSet::default();
+    let mut sizes = FastMap::default();
     for g in &module.globals {
+        if !g.thread_local && !matches!(g.linkage, Linkage::ExternWeak) && g.size > 0 {
+            sizes.insert(g.name.clone(), g.size);
+        }
         if aliased.contains(g.name.as_str()) {
             continue;
         }
@@ -115,7 +135,11 @@ pub fn globals(module: &Module) -> Globals {
             });
         }
     }
-    Globals { distinct, private }
+    Globals {
+        distinct,
+        private,
+        sizes,
+    }
 }
 
 /// What an address is relative to.

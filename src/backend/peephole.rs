@@ -57,7 +57,7 @@ pub fn run(asm: &str) -> String {
         }
         out.push(line.to_string());
     }
-    let out = jumps(rotate(fold_leas(copies(out))));
+    let out = jumps(rotate(drop_redundant_zext32(fold_leas(copies(out)))));
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
         text.push('\n');
@@ -73,6 +73,243 @@ const IMPLICIT: [&str; 34] = [
     "xchg", "xadd", "syscall", "cpuid", "rdtsc", "lods", "stos", "scas", "cmps", "loop", "jrcxz",
     "jecxz", "lahf", "sahf", "xlat", "enter", "leave", "ret", "fnstsw", "fstsw", "jmp", "xgetbv",
 ];
+
+/// M46: drop redundant `movl %eR, %eR` zero-extensions when bits 63..32 of
+/// register `%r` are already known to be zero on every path reaching the
+/// instruction — including across unreferenced fall-through labels (such as
+/// DOOM `DG_DrawFrame`) and merge labels whose predecessors all wrote `%eR`.
+fn drop_redundant_zext32(lines: Vec<String>) -> Vec<String> {
+    // 1. Collect address-taken labels (mentioned outside direct jumps).
+    let mut addr_taken: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut in_asm = false;
+    for line in &lines {
+        let t = line.trim();
+        if t == "#APP" {
+            in_asm = true;
+            continue;
+        }
+        if t == "#NO_APP" {
+            in_asm = false;
+            continue;
+        }
+        if in_asm || is_label(line) {
+            continue;
+        }
+        if jmp(line).is_some() || jcc(line).is_some() {
+            continue;
+        }
+        // Any .L... token in a non-jump line (e.g. leaq .LBB0_1(%rip), .quad .LBB0_1)
+        let mut rest = t;
+        while let Some(pos) = rest.find(".L") {
+            let sub = &rest[pos..];
+            let end = sub
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(sub.len());
+            addr_taken.insert(&sub[..end]);
+            rest = &sub[end..];
+        }
+    }
+
+    // 2. Track per-label incoming z32 masks (bit r set => bits 63..32 of REGS[r] are 0).
+    // Two passes: pass 1 computes z32_out for every edge into every label; pass 2 drops
+    // redundant `movl %eR, %eR`.
+    const CALLER_SAVED_MASK: u16 = (1 << 0)
+        | (1 << 1)
+        | (1 << 2)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 6)
+        | (1 << 7)
+        | (1 << 8)
+        | (1 << 9);
+
+    let step = |line: &str, mask: &mut u16| {
+        let Some((m, ops)) = split(line) else {
+            *mask = 0;
+            return;
+        };
+        if m.starts_with("call") {
+            *mask &= !CALLER_SAVED_MASK;
+            return;
+        }
+        if IMPLICIT.iter().any(|p| m.starts_with(p)) {
+            *mask = 0;
+            return;
+        }
+        if m.starts_with('j')
+            || m.starts_with("cmp")
+            || m.starts_with("test")
+            || m.starts_with("ucomis")
+            || m.starts_with("comis")
+        {
+            return;
+        }
+        if let Some(last) = ops.last() {
+            if let Some((r, w)) = reg(last) {
+                let writes32 = w == 4
+                    && matches!(
+                        m,
+                        "addl"
+                            | "subl"
+                            | "andl"
+                            | "orl"
+                            | "xorl"
+                            | "shll"
+                            | "shrl"
+                            | "sarl"
+                            | "imull"
+                            | "movl"
+                            | "leal"
+                            | "negl"
+                            | "notl"
+                            | "movzbl"
+                            | "movzwl"
+                            | "movsbl"
+                            | "movswl"
+                    );
+                if writes32 {
+                    *mask |= 1 << r;
+                } else {
+                    *mask &= !(1 << r);
+                }
+            }
+        }
+    };
+
+    let mut label_in: HashMap<&str, u16> = HashMap::new();
+    let mut cur: u16;
+    for _ in 0..16 {
+        let mut changed = false;
+        cur = 0;
+        let mut falls_through = false;
+        in_asm = false;
+        for line in &lines {
+            let t = line.trim();
+            if t == "#APP" {
+                in_asm = true;
+                cur = 0;
+                falls_through = false;
+                continue;
+            }
+            if t == "#NO_APP" {
+                in_asm = false;
+                cur = 0;
+                falls_through = false;
+                continue;
+            }
+            if in_asm {
+                continue;
+            }
+            if let Some(lbl) = line.strip_suffix(':').filter(|_| is_label(line)) {
+                if addr_taken.contains(lbl) {
+                    if label_in.insert(lbl, 0) != Some(0) {
+                        changed = true;
+                    }
+                } else if falls_through {
+                    let prev = label_in.get(lbl).copied();
+                    let next = prev.map_or(cur, |m| m & cur);
+                    if prev != Some(next) {
+                        label_in.insert(lbl, next);
+                        changed = true;
+                    }
+                }
+                cur = label_in.get(lbl).copied().unwrap_or(0);
+                falls_through = true;
+                continue;
+            }
+            if !is_instruction(line) {
+                cur = 0;
+                falls_through = false;
+                continue;
+            }
+            if let Some(to) = jmp(line) {
+                let prev = label_in.get(to).copied();
+                let next = prev.map_or(cur, |m| m & cur);
+                if prev != Some(next) {
+                    label_in.insert(to, next);
+                    changed = true;
+                }
+                cur = 0;
+                falls_through = false;
+                continue;
+            }
+            if let Some((_, to)) = jcc(line) {
+                let prev = label_in.get(to).copied();
+                let next = prev.map_or(cur, |m| m & cur);
+                if prev != Some(next) {
+                    label_in.insert(to, next);
+                    changed = true;
+                }
+                falls_through = true;
+                continue;
+            }
+            if t.starts_with("jmp *") || t == "ret" || t == "ud2" {
+                cur = 0;
+                falls_through = false;
+                continue;
+            }
+            step(line, &mut cur);
+            falls_through = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Pass 2: drop movl %eR, %eR whenever bit r is set in cur.
+    let mut out = Vec::with_capacity(lines.len());
+    cur = 0;
+    in_asm = false;
+    for line in &lines {
+        let t = line.trim();
+        if t == "#APP" {
+            in_asm = true;
+            cur = 0;
+            out.push(line.clone());
+            continue;
+        }
+        if t == "#NO_APP" {
+            in_asm = false;
+            cur = 0;
+            out.push(line.clone());
+            continue;
+        }
+        if in_asm {
+            out.push(line.clone());
+            continue;
+        }
+        if let Some(lbl) = line.strip_suffix(':').filter(|_| is_label(line)) {
+            cur = if addr_taken.contains(lbl) {
+                0
+            } else {
+                label_in.get(lbl).copied().unwrap_or(0)
+            };
+            out.push(line.clone());
+            continue;
+        }
+        if !is_instruction(line) {
+            cur = 0;
+            out.push(line.clone());
+            continue;
+        }
+        if let Some((m, ops)) = split(line) {
+            if m == "movl" && ops.len() == 2 && ops[0] == ops[1] {
+                if let Some((r, 4)) = reg(&ops[0]) {
+                    if (cur & (1 << r)) != 0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        if jmp(line).is_some() || t.starts_with("jmp *") || t == "ret" || t == "ud2" {
+            cur = 0;
+        } else {
+            step(line, &mut cur);
+        }
+        out.push(line.clone());
+    }
+    out
+}
 
 /// M46: fold a single-use `leaq ADDR, %r` into an immediately following
 /// memory instruction that reads or writes `disp2(%r)` (or `jmp *disp2(%r)`)
@@ -1081,6 +1318,16 @@ mod tests {
         // A reload into the slot's own register then a store back.
         let src = "\tmovq -8(%rbp), %rax\n\tmovq %rax, -8(%rbp)\n";
         assert_eq!(run(src), "\tmovq -8(%rbp), %rax\n");
+    }
+
+    #[test]
+    fn m46_drop_redundant_zext32_across_labels() {
+        // Fall-through label between 32-bit load and movl %r9d, %r9d (DOOM DG_DrawFrame)
+        let src = "\tmovl (%r9,%r8,4), %r9d\n.LBB254_15:\n\tmovl %r9d, %r9d\n\tret\n";
+        assert_eq!(run(src), "\tmovl (%r9,%r8,4), %r9d\n.LBB254_15:\n\tret\n");
+        // Merge label where one branch wrote 64-bit %r9 must KEEP movl %r9d, %r9d
+        let src = "\tmovq (%rdi), %r9\n\tjmp .L1\n.L0:\n\tmovl (%rsi), %r9d\n.L1:\n\tmovl %r9d, %r9d\n\tret\n";
+        assert!(run(src).contains("\tmovl %r9d, %r9d\n"), "{}", run(src));
     }
 
     #[test]
