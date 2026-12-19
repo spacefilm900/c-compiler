@@ -1368,6 +1368,20 @@ pub fn second_chance(
 /// Most spilled values [`second_chance`] revisits in one function.
 pub const SECOND_CHANCE_MAX: usize = 4096;
 
+/// M47 review: whether register `x` holds a split region
+/// ([`Alloc::regions`]) at any position where `lv` is live. A split value
+/// is spilled, so it has no `home` and the member lists of
+/// [`free_callee_saved`] do not see it; moving another value into `x`
+/// there would let the split's reload overwrite it.
+fn region_overlaps(a: &Alloc, x: Reg, lv: &PosSet) -> bool {
+    a.regions.iter().any(|g| {
+        g.home == x
+            && g.ranges
+                .iter()
+                .any(|&(s, e)| lv.runs().iter().any(|&(ls, le)| s <= le && ls <= e))
+    })
+}
+
 /// M28: empty callee-saved registers whose values could live in a
 /// caller-saved one. A callee-saved register costs a save and a restore
 /// on every call of the function that reaches it; a value live across no
@@ -1460,6 +1474,7 @@ pub fn free_callee_saved(
                 let fits = |x: Reg, members: &Members| {
                     comp.iter().all(|&v| {
                         allow[v].contains(&x)
+                            && !region_overlaps(a, x, &live[v])
                             && !members.any_overlapping(x, &live[v], |w| {
                                 w != v && interfere(v, w, live, &exclude)
                             })
@@ -1487,9 +1502,10 @@ pub fn free_callee_saved(
                     .copied()
                     .filter(|x| super::LEAF.contains(x))
                     .find(|&x| {
-                        !members.any_overlapping(x, &live[v], |w| {
-                            w != v && interfere(v, w, live, &exclude)
-                        })
+                        !region_overlaps(a, x, &live[v])
+                            && !members.any_overlapping(x, &live[v], |w| {
+                                w != v && interfere(v, w, live, &exclude)
+                            })
                     });
                 match to {
                     Some(x) => {

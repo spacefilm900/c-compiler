@@ -711,8 +711,10 @@ impl Gen<'_> {
     ) -> Result<bool, String> {
         if let Some(rb) = self.adjacent_address_base(def, base) {
             if let Some(mem) = Mem::sib(offset, rb.name(8)) {
-                self.folded_ptrs.insert(def.expect("checked"), mem);
-                return Ok(true);
+                if !self.reload_clobbers_folded(&mem, 1) {
+                    self.folded_ptrs.insert(def.expect("checked"), mem);
+                    return Ok(true);
+                }
             }
         }
         let Some(dest) = self.dest(def) else {
@@ -795,8 +797,10 @@ impl Gen<'_> {
                     if let Some(mem) =
                         Mem::sib(0, rb.name(8)).and_then(|m| m.with_index(ri.name(8), sc))
                     {
-                        self.folded_ptrs.insert(def.expect("checked"), mem);
-                        return Ok(true);
+                        if !self.reload_clobbers_folded(&mem, 1) {
+                            self.folded_ptrs.insert(def.expect("checked"), mem);
+                            return Ok(true);
+                        }
                     }
                 }
             }
@@ -1568,6 +1572,9 @@ impl Gen<'_> {
         let Some(mem) = Mem::sib(0, bname).and_then(|m| m.with_index(ix, sc)) else {
             return false;
         };
+        if self.reload_clobbers_folded(&mem, if off.is_some() { 2 } else { 1 }) {
+            return false;
+        }
         self.folded_ptrs.insert(d0, mem);
         let ok = match off {
             None => true,
@@ -1717,6 +1724,22 @@ impl Gen<'_> {
             }
             _ => None,
         }
+    }
+
+    /// M47 review: whether a split reload emitted before the access that
+    /// reads folded address `mem` (at one of `self.pos + 1..=self.pos +
+    /// ahead`) writes the address's base or index register. The fold emits
+    /// nothing for the address, so the register must keep its value until
+    /// the access; a reload into it in between would make the access use
+    /// the reloaded value. `%r10` and `%r11` are never split homes.
+    fn reload_clobbers_folded(&self, mem: &Mem, ahead: u32) -> bool {
+        if self.alloc.regions.is_empty() {
+            return false;
+        }
+        let from = self.pos + 1;
+        let to = self.pos + ahead;
+        let hit = |name: &str| self.alloc.pos_reload_writes(from, to, name);
+        mem.base.is_some_and(hit) || mem.index.is_some_and(|(ix, _)| hit(ix))
     }
 
     fn adjacent_address_base(&self, def: Option<VReg>, base: &Val) -> Option<Reg> {

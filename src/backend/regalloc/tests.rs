@@ -1383,16 +1383,60 @@ exit:
     let m = super::super::reader::read_module(body).expect("parse");
     let f = &m.funcs[1];
     let a = allocate(f);
-    let multi = a.regions.iter().any(|g| {
-        g.reloads
-            .iter()
-            .filter(|r| matches!(r, super::region::SplitReload::BlockEnd(_)))
-            .count()
-            == 2
-    });
+    // Review: check the reload list of the invariant's own region, and
+    // require the two distinct entry blocks `pre1` and `pre2` (block
+    // numbers 3 and 4), so two reloads for one block cannot pass.
+    // `%inv` is the second parameter.
+    let inv = f.params[1].reg.0 as usize;
+    let mut ends: Vec<usize> = a
+        .regions
+        .iter()
+        .filter(|g| g.reg.0 as usize == inv)
+        .flat_map(|g| g.reloads.iter())
+        .filter_map(|r| match r {
+            super::region::SplitReload::BlockEnd(b) => Some(*b),
+            _ => None,
+        })
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let multi = ends == [3, 4];
     assert!(
         multi,
         "expected a multi-preheader BlockEnd split region; homes={:?}, regions={:?}",
         a.home, a.regions
     );
+}
+
+#[test]
+fn m47_review_stretch_clobber_check_reaches_terminator_after_last_instruction() {
+    // Block 0: top 1, last instruction 3, terminator 4.
+    // Block 1: top 5 (phis), last instruction 6, terminator 7.
+    let tops = [1, 5];
+    let bottoms = [4, 7];
+    // Last use is the block's last instruction: include the terminator.
+    assert_eq!(super::region::stretch_clobber_end(3, &tops, &bottoms), 4);
+    assert_eq!(super::region::stretch_clobber_end(6, &tops, &bottoms), 7);
+    // Earlier uses and terminator uses are unchanged.
+    assert_eq!(super::region::stretch_clobber_end(2, &tops, &bottoms), 2);
+    assert_eq!(super::region::stretch_clobber_end(4, &tops, &bottoms), 4);
+    assert_eq!(super::region::stretch_clobber_end(7, &tops, &bottoms), 7);
+}
+
+#[test]
+fn m47_review_pos_reload_writes_reports_reload_register() {
+    use super::region::{Region, SplitReload};
+    let a = Alloc {
+        regions: vec![Region {
+            reg: super::super::bir::VReg(0),
+            home: Reg::Bx,
+            reloads: vec![SplitReload::BeforePos(12)],
+            ranges: vec![(12, 14)],
+        }],
+        ..Alloc::default()
+    };
+    assert!(a.pos_reload_writes(12, 12, "%rbx"));
+    assert!(a.pos_reload_writes(11, 13, "%rbx"));
+    assert!(!a.pos_reload_writes(13, 14, "%rbx"));
+    assert!(!a.pos_reload_writes(12, 12, "%r12"));
 }

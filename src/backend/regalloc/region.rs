@@ -100,6 +100,19 @@ impl Alloc {
             .iter()
             .any(|g| g.reloads.contains(&SplitReload::BeforePos(pos)))
     }
+
+    /// M47 review: whether a split reload emitted immediately before one of
+    /// the positions `from..=to` writes register `name` (for example
+    /// `"%rbx"`). A folded address that names that register between those
+    /// positions would then read the reloaded value.
+    pub fn pos_reload_writes(&self, from: u32, to: u32, name: &str) -> bool {
+        self.regions.iter().any(|g| {
+            g.home.name(8) == name
+                && g.reloads
+                    .iter()
+                    .any(|r| matches!(r, SplitReload::BeforePos(p) if *p >= from && *p <= to))
+        })
+    }
 }
 
 fn merge(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
@@ -405,6 +418,23 @@ pub fn assign(
     a.used = POOL.iter().copied().filter(|r| live.contains(r)).collect();
 }
 
+/// M47 review: the last position whose clobbers can run before the use at
+/// `e` is read. A use in a terminator's operands (outgoing phi values, a
+/// `switch`) sits at the terminator position. Otherwise the block's
+/// terminator setup runs before a fused compare that is the last
+/// instruction reads its operands: a thread-local lookup there (for a
+/// successor phi) clobbers every caller-saved register, and an `i128`
+/// `switch` uses `%r8`. So a stretch ending at the last instruction of its
+/// block is checked through the terminator.
+pub(super) fn stretch_clobber_end(e: u32, tops: &[u32], bottoms: &[u32]) -> u32 {
+    for (b, &bot) in bottoms.iter().enumerate() {
+        if tops[b] <= e && e <= bot {
+            return if e + 1 == bot { bot } else { e };
+        }
+    }
+    e
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assign_call_splits(
     func: &Function,
@@ -593,7 +623,7 @@ fn assign_call_splits(
         {
             continue;
         }
-        let clobbered = clobber_index.in_range(s, e);
+        let clobbered = clobber_index.in_range(s, stretch_clobber_end(e, tops, bottoms));
         let mut chosen: Option<Reg> = None;
         if !pool_only {
             for (k, &r) in LEAF.iter().enumerate() {
