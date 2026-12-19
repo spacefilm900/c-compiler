@@ -2221,3 +2221,91 @@ fn m45_alwaysinline_runs_at_o0_with_guards() {
         "{text}"
     );
 }
+
+#[test]
+fn m46_inline_hot_single_and_small_agg() {
+    // 1. Hot-site callee above MEDIUM_COST (cost ~50 <= HOT_COST 96) is inlined at -O1,
+    //    even with > 32 call sites, while -O0 leaves it untouched.
+    let mut ir = String::from("define internal i32 @hot_helper(i32 %x) {\nentry:\n");
+    let mut prev = "%x".to_string();
+    for k in 0..48 {
+        let next = format!("%a{k}");
+        ir.push_str(&format!("  {next} = add i32 {prev}, 1\n"));
+        prev = next;
+    }
+    ir.push_str(&format!("  ret i32 {prev}\n}}\n"));
+    ir.push_str("define i32 @hot_caller(i32 %n) {\nentry:\n  br label %loop\nloop:\n");
+    ir.push_str("  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]\n");
+    ir.push_str("  %s = phi i32 [ 0, %entry ], [ %ns, %loop ]\n");
+    ir.push_str("  %v = call i32 @hot_helper(i32 %i)\n");
+    ir.push_str("  %ns = add i32 %s, %v\n");
+    ir.push_str("  %ni = add i32 %i, 1\n");
+    ir.push_str("  %c = icmp slt i32 %ni, %n\n");
+    ir.push_str("  br i1 %c, label %loop, label %done\ndone:\n  ret i32 %ns\n}\n");
+    for k in 0..34 {
+        ir.push_str(&format!(
+            "define i32 @cold_{k}(i32 %x, i1 %c) {{\nentry:\n  br i1 %c, label %t, label %f\nt:\n  %r = call i32 @hot_helper(i32 %x)\n  ret i32 %r\nf:\n  ret i32 0\n}}\n"
+        ));
+    }
+    let o1 = after(&ir, Passes::parse("inline").unwrap());
+    let caller_pos = o1.find("define i32 @hot_caller").unwrap();
+    let caller_end = o1[caller_pos..].find("\n}\n").unwrap() + caller_pos;
+    assert!(
+        !o1[caller_pos..caller_end].contains("call i32 @hot_helper("),
+        "hot loop call site should inline hot_helper:\n{}",
+        &o1[caller_pos..caller_end]
+    );
+    let o0 = after(&ir, Passes::NONE);
+    assert!(
+        o0.contains("call i32 @hot_helper("),
+        "-O0 must not inline non-alwaysinline helper"
+    );
+
+    // 2. Single-site internal callee between 120 and 320 cost is inlined and removed.
+    let mut single = String::from("define internal i32 @big_single(i32 %x) {\nentry:\n");
+    let mut prev = "%x".to_string();
+    for k in 0..160 {
+        let next = format!("%s{k}");
+        single.push_str(&format!("  {next} = add i32 {prev}, 1\n"));
+        prev = next;
+    }
+    single.push_str(&format!("  ret i32 {prev}\n}}\n"));
+    single.push_str(
+        "define i32 @main_single(i32 %x) {\nentry:\n  %r = call i32 @big_single(i32 %x)\n  ret i32 %r\n}\n",
+    );
+    let o1s = after(&single, Passes::parse("inline").unwrap());
+    assert!(
+        !o1s.contains("call i32 @big_single("),
+        "single-site internal callee should be inlined:\n{o1s}"
+    );
+    assert!(
+        !o1s.contains("define internal i32 @big_single"),
+        "dead single-site internal callee should be removed:\n{o1s}"
+    );
+
+    // 3. Small internal {i64, i64} helper with a local alloca is inlined at a hot site.
+    let agg = concat!(
+        "define internal { i64, i64 } @mk_val(i64 %a, i64 %b) {\n",
+        "entry:\n",
+        "  %slot = alloca [16 x i8], align 8\n",
+        "  store i64 %a, ptr %slot, align 8\n",
+        "  %v0 = load i64, ptr %slot, align 8\n",
+        "  %p1 = insertvalue { i64, i64 } poison, i64 %v0, 0\n",
+        "  %p2 = insertvalue { i64, i64 } %p1, i64 %b, 1\n",
+        "  ret { i64, i64 } %p2\n",
+        "}\n",
+        "define i64 @use_val(i64 %a, i64 %b) {\n",
+        "entry:\n",
+        "  %r = call { i64, i64 } @mk_val(i64 %a, i64 %b)\n",
+        "  %x = extractvalue { i64, i64 } %r, 0\n",
+        "  %y = extractvalue { i64, i64 } %r, 1\n",
+        "  %s = add i64 %x, %y\n",
+        "  ret i64 %s\n",
+        "}\n",
+    );
+    let o1a = after(agg, Passes::parse("inline").unwrap());
+    assert!(
+        !o1a.contains("call { i64, i64 } @mk_val("),
+        "small {{i64, i64}} helper should be inlined:\n{o1a}"
+    );
+}
