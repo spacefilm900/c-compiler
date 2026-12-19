@@ -56,7 +56,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,inline,regalloc,align,layout"
+            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,ivsr,inline,regalloc,align,layout"
         ),
         Ok(Passes::ALL)
     );
@@ -1721,7 +1721,8 @@ fn licm_hoists_a_got_address_out_of_a_loop() {
     let before = text.split("header:").next().unwrap();
     assert!(before.contains("@ext"), "{text}");
     // Locally bound and thread-local symbols stay where they were.
-    assert!(body.contains("ptr @mine"), "{text}");
+    assert!(!before.contains("getelementptr i8, ptr @mine"), "{text}");
+    assert!(text.contains("ptr @mine"), "{text}");
     assert!(body.contains("ptr @tl"), "{text}");
 }
 
@@ -2219,5 +2220,346 @@ fn m45_alwaysinline_runs_at_o0_with_guards() {
     assert!(
         !text.contains("define available_externally i32 @ae_ai("),
         "{text}"
+    );
+}
+
+#[test]
+fn m46_inline_hot_single_and_small_agg() {
+    // 1. Hot-site callee above MEDIUM_COST (cost ~50 <= HOT_COST 96) is inlined at -O1,
+    //    even with > 32 call sites, while -O0 leaves it untouched.
+    let mut ir = String::from("define internal i32 @hot_helper(i32 %x) {\nentry:\n");
+    let mut prev = "%x".to_string();
+    for k in 0..48 {
+        let next = format!("%a{k}");
+        ir.push_str(&format!("  {next} = add i32 {prev}, 1\n"));
+        prev = next;
+    }
+    ir.push_str(&format!("  ret i32 {prev}\n}}\n"));
+    ir.push_str("define i32 @hot_caller(i32 %n) {\nentry:\n  br label %loop\nloop:\n");
+    ir.push_str("  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]\n");
+    ir.push_str("  %s = phi i32 [ 0, %entry ], [ %ns, %loop ]\n");
+    ir.push_str("  %v = call i32 @hot_helper(i32 %i)\n");
+    ir.push_str("  %ns = add i32 %s, %v\n");
+    ir.push_str("  %ni = add i32 %i, 1\n");
+    ir.push_str("  %c = icmp slt i32 %ni, %n\n");
+    ir.push_str("  br i1 %c, label %loop, label %done\ndone:\n  ret i32 %ns\n}\n");
+    for k in 0..34 {
+        ir.push_str(&format!(
+            "define i32 @cold_{k}(i32 %x, i1 %c) {{\nentry:\n  br i1 %c, label %t, label %f\nt:\n  %r = call i32 @hot_helper(i32 %x)\n  ret i32 %r\nf:\n  ret i32 0\n}}\n"
+        ));
+    }
+    let o1 = after(&ir, Passes::parse("inline").unwrap());
+    let caller_pos = o1.find("define i32 @hot_caller").unwrap();
+    let caller_end = o1[caller_pos..].find("\n}\n").unwrap() + caller_pos;
+    assert!(
+        !o1[caller_pos..caller_end].contains("call i32 @hot_helper("),
+        "hot loop call site should inline hot_helper:\n{}",
+        &o1[caller_pos..caller_end]
+    );
+    let o0 = after(&ir, Passes::NONE);
+    let c0_pos = o0.find("define i32 @hot_caller").unwrap();
+    let c0_end = o0[c0_pos..].find("\n}\n").unwrap() + c0_pos;
+    assert!(
+        o0[c0_pos..c0_end].contains("call i32 @hot_helper("),
+        "-O0 must not inline non-alwaysinline helper into @hot_caller"
+    );
+
+    // 2. Single-site internal callee between 120 and 320 cost is inlined and removed.
+    let mut single = String::from("define internal i32 @big_single(i32 %x) {\nentry:\n");
+    let mut prev = "%x".to_string();
+    for k in 0..160 {
+        let next = format!("%s{k}");
+        single.push_str(&format!("  {next} = add i32 {prev}, 1\n"));
+        prev = next;
+    }
+    single.push_str(&format!("  ret i32 {prev}\n}}\n"));
+    single.push_str(
+        "define i32 @main_single(i32 %x) {\nentry:\n  %r = call i32 @big_single(i32 %x)\n  ret i32 %r\n}\n",
+    );
+    let o1s = after(&single, Passes::parse("inline").unwrap());
+    assert!(
+        !o1s.contains("call i32 @big_single("),
+        "single-site internal callee should be inlined:\n{o1s}"
+    );
+    assert!(
+        !o1s.contains("define internal i32 @big_single"),
+        "dead single-site internal callee should be removed:\n{o1s}"
+    );
+
+    // 3. Small internal {i64, i64} helper (cost 17..32, above SMALL_COST) is inlined
+    // into a loop inside a large caller (> CALLER_MAX) via the small_agg exception.
+    let mut agg = String::from(
+        "define internal { i64, i64 } @mk_val(i64 %a, i64 %b) {\nentry:\n  %slot = alloca [16 x i8], align 8\n  store i64 %a, ptr %slot, align 8\n  %v0 = load i64, ptr %slot, align 8\n",
+    );
+    let mut ap = "%v0".to_string();
+    for k in 0..16 {
+        let an = format!("%m{k}");
+        agg.push_str(&format!("  {an} = add i64 {ap}, 1\n"));
+        ap = an;
+    }
+    agg.push_str(&format!(
+        "  %p1 = insertvalue {{ i64, i64 }} poison, i64 {ap}, 0\n  %p2 = insertvalue {{ i64, i64 }} %p1, i64 %b, 1\n  ret {{ i64, i64 }} %p2\n}}\n"
+    ));
+    agg.push_str("define i64 @use_val(i64 %n, i64 %b) {\nentry:\n");
+    let mut up = "%b".to_string();
+    for k in 0..320 {
+        let un = format!("%u{k}");
+        agg.push_str(&format!("  {un} = add i64 {up}, 1\n"));
+        up = un;
+    }
+    agg.push_str(&format!(
+        "  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]\n  %acc = phi i64 [ {up}, %entry ], [ %ns, %loop ]\n  %r = call {{ i64, i64 }} @mk_val(i64 %i, i64 %acc)\n  %x = extractvalue {{ i64, i64 }} %r, 0\n  %y = extractvalue {{ i64, i64 }} %r, 1\n  %s = add i64 %x, %y\n  %ns = add i64 %acc, %s\n  %ni = add i64 %i, 1\n  %c = icmp slt i64 %ni, %n\n  br i1 %c, label %loop, label %done\ndone:\n  ret i64 %ns\n}}\n"
+    ));
+    let o1a = after(&agg, Passes::parse("inline").unwrap());
+    assert!(
+        !o1a.contains("call { i64, i64 } @mk_val("),
+        "small {{i64, i64}} helper should be inlined via small_agg:\n{o1a}"
+    );
+}
+
+#[test]
+fn m46_licm_hoists_safe_invariant_loads_and_wide_consts() {
+    // 1. Invariant load of a global + 64-bit FNV prime in a call-free, store-free loop.
+    let ir = concat!(
+        "@g_buf = global ptr null, align 8\n",
+        "define i64 @checksum(i64 %n) {\n",
+        "entry:\n",
+        "  br label %loop\n",
+        "loop:\n",
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]\n",
+        "  %h = phi i64 [ 14695981039346656037, %entry ], [ %nh, %loop ]\n",
+        "  %buf = load ptr, ptr @g_buf, align 8\n",
+        "  %p = getelementptr inbounds i32, ptr %buf, i64 %i\n",
+        "  %v = load i32, ptr %p, align 4\n",
+        "  %vz = zext i32 %v to i64\n",
+        "  %x = xor i64 %h, %vz\n",
+        "  %nh = mul i64 %x, 1099511628211\n",
+        "  %ni = add i64 %i, 1\n",
+        "  %c = icmp slt i64 %ni, %n\n",
+        "  br i1 %c, label %loop, label %done\n",
+        "done:\n",
+        "  ret i64 %nh\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("licm").unwrap());
+    let loop_pos = out.find("loop:").unwrap();
+    let before_loop = &out[..loop_pos];
+    let in_loop = &out[loop_pos..];
+    assert!(
+        before_loop.contains("load ptr, ptr @g_buf"),
+        "invariant global load should be hoisted to preheader:\n{out}"
+    );
+    assert!(
+        !in_loop.contains("load ptr, ptr @g_buf"),
+        "invariant global load should not remain in loop:\n{out}"
+    );
+    assert!(
+        before_loop.contains("bitcast i64 1099511628211 to i64"),
+        "wide 64-bit constant should be hoisted to preheader:\n{out}"
+    );
+    assert!(
+        !in_loop.contains("1099511628211"),
+        "wide 64-bit constant should not remain inline in loop:\n{out}"
+    );
+
+    // 2. Non-private global load in a loop with an arbitrary pointer store must NOT be hoisted.
+    let aliased = concat!(
+        "@g_ext = global i32 0, align 4\n",
+        "define i32 @may_alias_loop(ptr %p, i32 %n) {\n",
+        "entry:\n",
+        "  br label %loop\n",
+        "loop:\n",
+        "  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]\n",
+        "  %s = phi i32 [ 0, %entry ], [ %ns, %loop ]\n",
+        "  store i32 %i, ptr %p, align 4\n",
+        "  %g = load i32, ptr @g_ext, align 4\n",
+        "  %ns = add i32 %s, %g\n",
+        "  %ni = add i32 %i, 1\n",
+        "  %c = icmp slt i32 %ni, %n\n",
+        "  br i1 %c, label %loop, label %done\n",
+        "done:\n",
+        "  ret i32 %ns\n",
+        "}\n",
+    );
+    let out2 = after(aliased, Passes::parse("licm").unwrap());
+    let loop_pos2 = out2.find("loop:").unwrap();
+    assert!(
+        out2[loop_pos2..].contains("load i32, ptr "),
+        "potentially aliased external global load must remain in loop:\n{out2}"
+    );
+}
+
+#[test]
+fn m46_ivsr_eliminates_row_stride_ptrindex_in_nested_loops() {
+    let ir = concat!(
+        "@arr = global [25 x [25 x i64]] zeroinitializer, align 8\n",
+        "define void @fill(i64 %n) {\n",
+        "entry:\n",
+        "  br label %outer\n",
+        "outer:\n",
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %outer_latch ]\n",
+        "  %co = icmp slt i64 %i, %n\n",
+        "  br i1 %co, label %inner_pre, label %done\n",
+        "inner_pre:\n",
+        "  br label %inner\n",
+        "inner:\n",
+        "  %j = phi i64 [ 0, %inner_pre ], [ %nj, %inner ]\n",
+        "  %row = getelementptr inbounds [25 x i64], ptr @arr, i64 %i\n",
+        "  %cell = getelementptr inbounds i64, ptr %row, i64 %j\n",
+        "  store i64 42, ptr %cell, align 8\n",
+        "  %nj = add i64 %j, 1\n",
+        "  %ci = icmp slt i64 %nj, 25\n",
+        "  br i1 %ci, label %inner, label %outer_latch\n",
+        "outer_latch:\n",
+        "  %ni = add i64 %i, 1\n",
+        "  br label %outer\n",
+        "done:\n",
+        "  ret void\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("ivsr,dce").unwrap());
+    // The 200-byte stride PtrIndex should be replaced by a pointer phi advancing by +200.
+    assert!(
+        out.contains("getelementptr i8, ptr ") && out.contains(", i64 200"),
+        "expected pointer IV stepping by 200:\n{out}"
+    );
+    assert!(
+        !out.contains("[25 x i64]"),
+        "non-SIB stride PtrIndex should be eliminated:\n{out}"
+    );
+}
+
+#[test]
+fn m46_sra_splits_mixed_type_jsvalue_aggregate() {
+    let ir = concat!(
+        "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "define { i64, i64 } @dup_like(i64 %u, i64 %tag) {\n",
+        "entry:\n",
+        "  %v = alloca [16 x i8], align 8\n",
+        "  %tmp = alloca [16 x i8], align 8\n",
+        "  store i64 %u, ptr %v, align 8\n",
+        "  %v_tag = getelementptr i8, ptr %v, i64 8\n",
+        "  store i64 %tag, ptr %v_tag, align 8\n",
+        "  %p = load ptr, ptr %v, align 8\n",
+        "  %x = load i32, ptr %p, align 4\n",
+        "  %x1 = add i32 %x, 1\n",
+        "  store i32 %x1, ptr %p, align 4\n",
+        "  call void @llvm.memmove.p0.p0.i64(ptr %tmp, ptr %v, i64 16, i1 false)\n",
+        "  %r0 = load i64, ptr %tmp, align 8\n",
+        "  %tmp1 = getelementptr i8, ptr %tmp, i64 8\n",
+        "  %r1 = load i64, ptr %tmp1, align 8\n",
+        "  %s0 = insertvalue { i64, i64 } poison, i64 %r0, 0\n",
+        "  %s1 = insertvalue { i64, i64 } %s0, i64 %r1, 1\n",
+        "  ret { i64, i64 } %s1\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("sra,mem2reg,dce").unwrap());
+    assert!(
+        !out.contains("alloca"),
+        "mixed-type aggregate allocas should be promoted:\n{out}"
+    );
+    assert!(
+        !out.contains("call void @llvm.memmove"),
+        "memmove should be eliminated:\n{out}"
+    );
+}
+
+#[test]
+fn m46_review_licm_keeps_shared_load_after_acquire() {
+    let ir = concat!(
+        "@flag = global i32 0, align 4\n",
+        "@data = global i64 0, align 8\n",
+        "define i64 @spin_read() {\n",
+        "entry:\n",
+        "  br label %loop\n",
+        "loop:\n",
+        "  %f = load atomic i32, ptr @flag acquire, align 4\n",
+        "  %v = load i64, ptr @data, align 8\n",
+        "  %ok = icmp eq i32 %f, 0\n",
+        "  br i1 %ok, label %loop, label %done\n",
+        "done:\n",
+        "  ret i64 %v\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("licm").unwrap());
+    let loop_pos = out.find("loop:").unwrap();
+    let done_pos = out.find("done:").unwrap();
+    assert!(
+        out[loop_pos..done_pos].contains("load i64, ptr"),
+        "shared load must stay inside loop after acquire load:\n{out}"
+    );
+}
+
+#[test]
+fn m46_review_sra_caps_alignment_to_slot_alignment() {
+    let ir = concat!(
+        "define ptr @align16_union(i64 %x, i64 %tag) {\n",
+        "entry:\n",
+        "  %u = alloca [16 x i8], align 16\n",
+        "  %t = getelementptr i8, ptr %u, i64 8\n",
+        "  store i64 %x, ptr %u, align 16\n",
+        "  store i64 %tag, ptr %t, align 8\n",
+        "  %p = load ptr, ptr %u, align 16\n",
+        "  ret ptr %p\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("sra").unwrap());
+    assert!(
+        !out.contains("align 16"),
+        "redirected i64/ptr accesses must cap alignment to 8:\n{out}"
+    );
+}
+
+#[test]
+fn m46_review_loop_call_does_not_inline_external_callee() {
+    // An external callee of cost between SMALL_COST and MEDIUM_COST, called
+    // only from a loop. The loop counts as warm only for internal callees,
+    // so the external definition (which may be preempted) stays a call
+    // unless the site is warm by frequency.
+    let helper = |linkage: &str, name: &str| {
+        let mut s = format!("define {linkage}i32 @{name}(i32 %x) {{\nentry:\n");
+        let mut prev = "%x".to_string();
+        for k in 0..10 {
+            let next = format!("%h{k}");
+            s.push_str(&format!("  {next} = add i32 {prev}, 1\n"));
+            prev = next;
+        }
+        s.push_str(&format!("  ret i32 {prev}\n}}\n"));
+        s
+    };
+    let caller = |name: &str, callee: &str| {
+        // Seven halvings put the path into the loop at frequency 8; the
+        // loop multiplies by 8, so the loop body is at 64, below the warm
+        // threshold (128) but still inside a loop.
+        let mut s = format!("define i32 @{name}(i32 %n, i1 %c0, i1 %c1, i1 %c2, i1 %c3, i1 %c4, i1 %c5, i1 %c6) {{\nentry:\n");
+        for k in 0..7 {
+            let next = if k == 6 {
+                "loop".to_string()
+            } else {
+                format!("d{}", k + 1)
+            };
+            let here = if k == 0 {
+                String::new()
+            } else {
+                format!("d{k}:\n")
+            };
+            s.push_str(&format!("{here}  br i1 %c{k}, label %out, label %{next}\n"));
+        }
+        s.push_str(&format!(
+            "loop:\n  %i = phi i32 [ 0, %d6 ], [ %ni, %loop ]\n  %s = phi i32 [ 0, %d6 ], [ %ns, %loop ]\n  %v = call i32 @{callee}(i32 %i)\n  %ns = add i32 %s, %v\n  %ni = add i32 %i, 1\n  %c = icmp slt i32 %ni, %n\n  br i1 %c, label %loop, label %done\ndone:\n  ret i32 %ns\nout:\n  ret i32 0\n}}\n"
+        ));
+        s
+    };
+    let ext = helper("", "ext_mid") + &caller("use_ext", "ext_mid");
+    let o1 = after(&ext, Passes::parse("inline").unwrap());
+    assert!(
+        o1.contains("call i32 @ext_mid("),
+        "external loop callee must not be inlined:\n{o1}"
+    );
+    let int = helper("internal ", "int_mid") + &caller("use_int", "int_mid");
+    let o1i = after(&int, Passes::parse("inline").unwrap());
+    assert!(
+        !o1i.contains("call i32 @int_mid("),
+        "internal loop callee is still inlined:\n{o1i}"
     );
 }

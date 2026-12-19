@@ -18,9 +18,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::super::bir::*;
-use super::super::fasthash::FastSet;
+use super::super::fasthash::{FastMap, FastSet};
 use super::super::regalloc::cost::{block_freqs, loop_depths};
 use super::super::verify::{dominates, dominators, for_each_op_use, predecessors};
+use super::loadelim::Globals;
 
 /// A natural loop: the header and the blocks that reach a back edge
 /// into it without passing through the header.
@@ -31,7 +32,12 @@ struct Loop {
 
 /// Hoist must-execute loop-invariant instructions to each loop's
 /// preheader, innermost first. Returns whether anything moved.
-pub fn run(func: &mut Function) -> bool {
+/// Maximum number of loop-invariant loads hoisted per loop (M46).
+const MAX_HOISTED_LOADS: usize = 6;
+/// Maximum number of rebuilt 64-bit constants hoisted per loop (M46).
+const WIDE_CONSTS_PER_LOOP: usize = 4;
+
+pub fn run(func: &mut Function, globals: &Globals) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut loops = natural_loops(func, &preds, &idom);
@@ -45,9 +51,10 @@ pub fn run(func: &mut Function) -> bool {
     // (rebuilding it for every loop made the pass quadratic in the size
     // of the function, M18).
     let mut def_of = def_blocks(func);
+    let func_mem = FuncMem::new(func);
     let mut changed = false;
     for i in 0..loops.len() {
-        if hoist_one(func, &idom, &mut loops, i, &mut def_of) {
+        if hoist_one(func, &idom, &mut loops, i, &mut def_of, globals, &func_mem) {
             changed = true;
         }
     }
@@ -69,7 +76,7 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
                     s.insert(dest);
                     s
                 });
-                fill_loop(preds, dest, src, body);
+                fill_loop(preds, idom, dest, src, body);
             }
         }
     }
@@ -79,7 +86,13 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
         .collect()
 }
 
-fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut FastSet<BlockId>) {
+fn fill_loop(
+    preds: &[Vec<BlockId>],
+    idom: &[Option<BlockId>],
+    header: BlockId,
+    tail: BlockId,
+    body: &mut FastSet<BlockId>,
+) {
     if !body.insert(tail) {
         return;
     }
@@ -89,6 +102,9 @@ fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut 
             continue;
         }
         for &p in &preds[b.0 as usize] {
+            if idom[p.0 as usize].is_none() {
+                continue;
+            }
             if body.insert(p) {
                 stack.push(p);
             }
@@ -112,12 +128,265 @@ fn def_blocks(func: &Function) -> Vec<u32> {
     def_of
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MemBase {
+    Local(VReg),
+    Global(String),
+    Reg(VReg),
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+struct MemAddr {
+    base: MemBase,
+    offset: Option<i64>,
+}
+
+struct FuncMem {
+    alloca_size: FastMap<VReg, u64>,
+    escaped_locals: FastSet<VReg>,
+    addrs: FastMap<VReg, MemAddr>,
+}
+
+impl FuncMem {
+    fn new(func: &Function) -> Self {
+        let mut alloca_size = FastMap::default();
+        let mut addrs: FastMap<VReg, MemAddr> = FastMap::default();
+        let order = super::super::verify::reverse_postorder(func);
+        for &b in &order {
+            for inst in &func.blocks[b.0 as usize].insts {
+                let Some(def) = inst.def else { continue };
+                match &inst.op {
+                    Op::Alloca {
+                        size, count: None, ..
+                    } => {
+                        alloca_size.insert(def, *size);
+                        addrs.insert(
+                            def,
+                            MemAddr {
+                                base: MemBase::Local(def),
+                                offset: Some(0),
+                            },
+                        );
+                    }
+                    Op::PtrOff { base, offset } => {
+                        let mut a = resolve_addr(&addrs, base);
+                        a.offset = a.offset.and_then(|o| o.checked_add(*offset));
+                        addrs.insert(def, a);
+                    }
+                    Op::PtrIndex {
+                        base,
+                        index,
+                        scale,
+                        index_ty,
+                    } => {
+                        let mut a = resolve_addr(&addrs, base);
+                        let k = match (index, index_ty) {
+                            (Val::Int(bits), Ty::Int(n)) if *n <= 64 => {
+                                let x = (*bits as u64 as i64) << (64 - n) >> (64 - n);
+                                x.checked_mul(*scale)
+                            }
+                            _ => None,
+                        };
+                        a.offset = match (a.offset, k) {
+                            (Some(o), Some(k)) => o.checked_add(k),
+                            _ => None,
+                        };
+                        addrs.insert(def, a);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let local_of = |v: &Val| match v {
+            Val::Reg(r) => match addrs.get(r) {
+                Some(MemAddr {
+                    base: MemBase::Local(l),
+                    ..
+                }) => Some(*l),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut escaped_locals = FastSet::default();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match &inst.op {
+                    Op::Load { .. } | Op::PtrOff { .. } => {}
+                    Op::Store { val, .. } => {
+                        if let Some(l) = local_of(val) {
+                            escaped_locals.insert(l);
+                        }
+                    }
+                    Op::PtrIndex { index, .. } => {
+                        if let Some(l) = local_of(index) {
+                            escaped_locals.insert(l);
+                        }
+                    }
+                    op => for_each_op_use(op, &mut |v| {
+                        if let Some(l) = local_of(v) {
+                            escaped_locals.insert(l);
+                        }
+                    }),
+                }
+            }
+            super::super::verify::for_each_term_use(&block.term, &mut |v| {
+                if let Some(l) = local_of(v) {
+                    escaped_locals.insert(l);
+                }
+            });
+        }
+        FuncMem {
+            alloca_size,
+            escaped_locals,
+            addrs,
+        }
+    }
+
+    fn addr_of(&self, v: &Val) -> MemAddr {
+        resolve_addr(&self.addrs, v)
+    }
+}
+
+fn resolve_addr(addrs: &FastMap<VReg, MemAddr>, v: &Val) -> MemAddr {
+    match v {
+        Val::Reg(r) => addrs.get(r).cloned().unwrap_or(MemAddr {
+            base: MemBase::Reg(*r),
+            offset: Some(0),
+        }),
+        Val::Sym(name, off) => MemAddr {
+            base: MemBase::Global(name.clone()),
+            offset: Some(*off),
+        },
+        _ => MemAddr {
+            base: MemBase::Unknown,
+            offset: None,
+        },
+    }
+}
+
+fn scalar_load_bytes(ty: &Ty) -> Option<u64> {
+    match ty {
+        Ty::Int(bits) if matches!(bits, 8 | 16 | 32 | 64) => Some(u64::from(*bits / 8)),
+        Ty::Ptr | Ty::F64 => Some(8),
+        Ty::F32 => Some(4),
+        _ => None,
+    }
+}
+
+struct LoopWrites {
+    has_call: bool,
+    has_sync: bool,
+    stores: Vec<(MemAddr, Option<u64>)>,
+}
+
+impl LoopWrites {
+    fn analyze(func: &Function, blocks: &FastSet<BlockId>, fm: &FuncMem) -> Self {
+        let mut has_call = false;
+        let mut has_sync = false;
+        let mut stores = Vec::new();
+        for &b in blocks {
+            for inst in &func.blocks[b.0 as usize].insts {
+                match &inst.op {
+                    Op::Call { .. } => has_call = true,
+                    Op::AtomicRmw { .. } | Op::CmpXchg { .. } | Op::Fence { .. } => {
+                        has_sync = true;
+                    }
+                    Op::Load {
+                        atomic:
+                            Some(
+                                crate::backend::bir::Ordering::Acquire
+                                | crate::backend::bir::Ordering::AcqRel
+                                | crate::backend::bir::Ordering::SeqCst,
+                            ),
+                        ..
+                    } => {
+                        has_sync = true;
+                    }
+                    Op::Store { ty, ptr, .. } => {
+                        stores.push((fm.addr_of(ptr), scalar_load_bytes(ty)));
+                    }
+                    Op::MemZero { ptr, size, .. } => {
+                        stores.push((fm.addr_of(ptr), Some(*size)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        LoopWrites {
+            has_call,
+            has_sync,
+            stores,
+        }
+    }
+
+    fn may_clobber(
+        &self,
+        load_addr: &MemAddr,
+        load_bytes: u64,
+        globals: &Globals,
+        fm: &FuncMem,
+    ) -> bool {
+        let is_unaliased_local = matches!(
+            load_addr.base,
+            MemBase::Local(l) if !fm.escaped_locals.contains(&l)
+        );
+        if (self.has_call || self.has_sync) && !is_unaliased_local {
+            return true;
+        }
+        for (wa, wb) in &self.stores {
+            if addrs_may_alias(load_addr, load_bytes, wa, *wb, globals, fm) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn addrs_may_alias(
+    a: &MemAddr,
+    a_bytes: u64,
+    b: &MemAddr,
+    b_bytes: Option<u64>,
+    globals: &Globals,
+    fm: &FuncMem,
+) -> bool {
+    if a.base == b.base {
+        if let (Some(ao), Some(bo), Some(bb)) = (a.offset, b.offset, b_bytes) {
+            if let (Some(a_end), Some(b_end)) =
+                (ao.checked_add(a_bytes as i64), bo.checked_add(bb as i64))
+            {
+                if a_end <= bo || b_end <= ao {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    match (&a.base, &b.base) {
+        (MemBase::Local(la), _) if !fm.escaped_locals.contains(la) => false,
+        (_, MemBase::Local(lb)) if !fm.escaped_locals.contains(lb) => false,
+        (MemBase::Local(_), MemBase::Local(_)) => false,
+        (MemBase::Local(_), MemBase::Global(_)) | (MemBase::Global(_), MemBase::Local(_)) => false,
+        (MemBase::Global(ga), MemBase::Global(gb))
+            if globals.is_distinct(ga) && globals.is_distinct(gb) =>
+        {
+            false
+        }
+        (MemBase::Global(ga), _) if globals.is_private(ga) => false,
+        (_, MemBase::Global(gb)) if globals.is_private(gb) => false,
+        _ => true,
+    }
+}
+
 fn hoist_one(
     func: &mut Function,
     idom: &[Option<BlockId>],
     loops: &mut [Loop],
     i: usize,
     def_of: &mut Vec<u32>,
+    globals: &Globals,
+    fm: &FuncMem,
 ) -> bool {
     let header = loops[i].header;
     if loops[i].blocks.len() == 1 && !has_self_loop(func, header) {
@@ -125,6 +394,8 @@ fn hoist_one(
     }
     let lp = &loops[i];
     let exiting = exiting_blocks(func, lp);
+    let writes = LoopWrites::analyze(func, &lp.blocks, fm);
+    let mut hoisted_loads = 0usize;
     let mut hoist: Vec<(BlockId, usize)> = Vec::new();
     let mut moving: FastSet<VReg> = FastSet::default();
     let mut order: Vec<BlockId> = lp.blocks.iter().copied().collect();
@@ -132,11 +403,70 @@ fn hoist_one(
     // the body) is visited first, then the other blocks.
     order.sort_by_key(|b| if *b == lp.header { 0 } else { 1 + b.0 });
     for &b in &order {
-        if !must_execute(idom, b, &exiting, lp.header) {
-            continue;
-        }
+        let is_must = must_execute(idom, b, &exiting, lp.header);
+        let mut header_safe_prefix = b == lp.header;
         for (idx, inst) in func.blocks[b.0 as usize].insts.iter().enumerate() {
-            if !movable(&inst.op) {
+            if let Op::Load {
+                ty,
+                ptr,
+                volatile: false,
+                atomic: None,
+                ..
+            } = &inst.op
+            {
+                if hoisted_loads < MAX_HOISTED_LOADS
+                    && operands_invariant(&inst.op, def_of, &lp.blocks, &moving)
+                {
+                    if let Some(bytes) = scalar_load_bytes(ty) {
+                        let addr = fm.addr_of(ptr);
+                        let deref_safe = match &addr.base {
+                            MemBase::Global(g) => addr.offset.is_some_and(|off| {
+                                off >= 0
+                                    && globals
+                                        .safe_size(g)
+                                        .is_some_and(|sz| (off as u64).saturating_add(bytes) <= sz)
+                            }),
+                            MemBase::Local(l) => addr.offset.is_some_and(|off| {
+                                off >= 0
+                                    && fm
+                                        .alloca_size
+                                        .get(l)
+                                        .is_some_and(|&sz| (off as u64).saturating_add(bytes) <= sz)
+                            }),
+                            _ => false,
+                        };
+                        let exec_safe = deref_safe || header_safe_prefix;
+                        if exec_safe && !writes.may_clobber(&addr, bytes, globals, fm) {
+                            if let Some(d) = inst.def {
+                                moving.insert(d);
+                            }
+                            hoist.push((b, idx));
+                            hoisted_loads += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if header_safe_prefix
+                && (matches!(
+                    inst.op,
+                    Op::Call { .. }
+                        | Op::Load { .. }
+                        | Op::Store { .. }
+                        | Op::MemZero { .. }
+                        | Op::AtomicRmw { .. }
+                        | Op::CmpXchg { .. }
+                ) || (matches!(
+                    inst.op,
+                    Op::Bin {
+                        op: BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem,
+                        ..
+                    }
+                ) && !movable(&inst.op)))
+            {
+                header_safe_prefix = false;
+            }
+            if !is_must || !movable(&inst.op) {
                 continue;
             }
             if !operands_invariant(&inst.op, def_of, &lp.blocks, &moving) {
@@ -685,6 +1015,157 @@ fn for_each_sym(
 fn replace_syms(op: &mut Op, inside: &FastSet<BlockId>, map: &HashMap<(String, i64), VReg>) {
     for v in op_vals_mut(op, inside) {
         swap_sym(v, map);
+    }
+}
+
+/// M46: hoist 64-bit integer constants that do not fit in a signed 32-bit
+/// immediate (`movabsq`) out of call-free natural loops into the loop's
+/// preheader, up to [`WIDE_CONSTS_PER_LOOP`] per loop.
+pub fn hoist_wide_consts(func: &mut Function) -> bool {
+    let preds = predecessors(func);
+    let idom = dominators(func, &preds);
+    let mut loops = natural_loops(func, &preds, &idom);
+    if loops.is_empty() {
+        return false;
+    }
+    let freq = block_freqs(func, &loop_depths(func));
+    // Outermost first so an outer loop hoists once for all nested loops.
+    loops.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
+    let mut changed = false;
+    for i in 0..loops.len() {
+        let header = loops[i].header;
+        if loops[i].blocks.len() == 1 && !has_self_loop(func, header) {
+            continue;
+        }
+        // Only hoist in call-free loops so the constant stays in a register
+        // without adding spills across calls.
+        let has_call = loops[i].blocks.iter().any(|&b| {
+            func.blocks[b.0 as usize]
+                .insts
+                .iter()
+                .any(|inst| matches!(inst.op, Op::Call { .. }))
+        });
+        if has_call {
+            continue;
+        }
+        let mut counts: HashMap<u128, u64> = HashMap::new();
+        for &b in &loops[i].blocks {
+            let w = freq.get(b.0 as usize).copied().unwrap_or(1);
+            for inst in &func.blocks[b.0 as usize].insts {
+                for_each_wide_const_i64(&inst.op, |c| {
+                    *counts.entry(c).or_insert(0) += w;
+                });
+            }
+        }
+        if counts.is_empty() {
+            continue;
+        }
+        let mut ranked: Vec<(u128, u64)> = counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.truncate(WIDE_CONSTS_PER_LOOP);
+        let Some((pre, fresh)) = ensure_preheader(func, &loops[i]) else {
+            continue;
+        };
+        if fresh {
+            for loop_j in loops.iter_mut().skip(i + 1) {
+                if loop_j.blocks.contains(&header) {
+                    loop_j.blocks.insert(pre);
+                }
+            }
+        }
+        let mut map: HashMap<u128, VReg> = HashMap::new();
+        for (c, _) in ranked {
+            let v = VReg(func.vreg_types.len() as u32);
+            func.vreg_types.push(Ty::Int(64));
+            func.blocks[pre.0 as usize].insts.push(Inst {
+                def: Some(v),
+                op: Op::Cast {
+                    op: CastOp::Bitcast,
+                    from: Ty::Int(64),
+                    a: Val::Int(c),
+                    to: Ty::Int(64),
+                },
+            });
+            map.insert(c, v);
+        }
+        for &b in &loops[i].blocks {
+            for inst in &mut func.blocks[b.0 as usize].insts {
+                replace_wide_const_i64(&mut inst.op, &map);
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn is_wide_i64(bits: u128) -> bool {
+    i32::try_from(bits as i64).is_err()
+}
+
+fn for_each_wide_const_i64(op: &Op, mut f: impl FnMut(u128)) {
+    match op {
+        Op::Bin {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor,
+            ty: Ty::Int(64),
+            a,
+            b,
+        }
+        | Op::ICmp {
+            ty: Ty::Int(64),
+            a,
+            b,
+            ..
+        } => {
+            if let Val::Int(c) = *a {
+                if is_wide_i64(c) {
+                    f(c);
+                }
+            }
+            if let Val::Int(c) = *b {
+                if is_wide_i64(c) {
+                    f(c);
+                }
+            }
+        }
+        Op::Store {
+            ty: Ty::Int(64),
+            val: Val::Int(c),
+            ..
+        } if is_wide_i64(*c) => f(*c),
+        _ => {}
+    }
+}
+
+fn replace_wide_const_i64(op: &mut Op, map: &HashMap<u128, VReg>) {
+    let swap = |v: &mut Val| {
+        if let Val::Int(c) = *v {
+            if let Some(&r) = map.get(&c) {
+                *v = Val::Reg(r);
+            }
+        }
+    };
+    match op {
+        Op::Bin {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor,
+            ty: Ty::Int(64),
+            a,
+            b,
+        }
+        | Op::ICmp {
+            ty: Ty::Int(64),
+            a,
+            b,
+            ..
+        } => {
+            swap(a);
+            swap(b);
+        }
+        Op::Store {
+            ty: Ty::Int(64),
+            val,
+            ..
+        } => swap(val),
+        _ => {}
     }
 }
 

@@ -17,6 +17,12 @@ pub const VOLATILE_END: &str = "#NO_VOLATILE";
 /// asm (between `#APP` and `#NO_APP`) and volatile accesses are copied
 /// unchanged; neither is ever the instruction a rule drops or rewrites.
 pub fn run(asm: &str) -> String {
+    run_with_data_labels(asm, &std::collections::HashSet::new())
+}
+
+/// As [`run`], also treating every label in `data_labels` (blocks whose
+/// address is stored in initialized data) as address-taken.
+pub fn run_with_data_labels(asm: &str, data_labels: &std::collections::HashSet<String>) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut guard: Option<&str> = None;
     for line in asm.lines() {
@@ -24,9 +30,6 @@ pub fn run(asm: &str) -> String {
         if let Some(end) = guard {
             if t == end {
                 guard = None;
-                if end == VOLATILE_END {
-                    continue;
-                }
             }
             out.push(line.to_string());
             continue;
@@ -38,6 +41,7 @@ pub fn run(asm: &str) -> String {
         }
         if t == VOLATILE_START {
             guard = Some(VOLATILE_END);
+            out.push(line.to_string());
             continue;
         }
         if is_instruction(line) {
@@ -57,7 +61,15 @@ pub fn run(asm: &str) -> String {
         }
         out.push(line.to_string());
     }
-    let out = jumps(rotate(copies(out)));
+    let mut out = forward_slots(out);
+    out.retain(|l| {
+        let t = l.trim();
+        t != VOLATILE_START && t != VOLATILE_END
+    });
+    let out = jumps(rotate(drop_redundant_zext32(
+        fold_leas(copies(out)),
+        data_labels,
+    )));
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
         text.push('\n');
@@ -73,6 +85,710 @@ const IMPLICIT: [&str; 34] = [
     "xchg", "xadd", "syscall", "cpuid", "rdtsc", "lods", "stos", "scas", "cmps", "loop", "jrcxz",
     "jecxz", "lahf", "sahf", "xlat", "enter", "leave", "ret", "fnstsw", "fstsw", "jmp", "xgetbv",
 ];
+
+/// Parse a frame-pointer or stack-pointer slot `N(%rbp)` or `N(%rsp)`.
+fn parse_frame_slot(op: &str) -> Option<(bool, i64)> {
+    if let Some(p) = op.strip_suffix("(%rbp)") {
+        let off = if p.is_empty() {
+            0
+        } else {
+            p.parse::<i64>().ok()?
+        };
+        return Some((false, off));
+    }
+    if let Some(p) = op.strip_suffix("(%rsp)") {
+        let off = if p.is_empty() {
+            0
+        } else {
+            p.parse::<i64>().ok()?
+        };
+        return Some((true, off));
+    }
+    None
+}
+
+/// M46: block-local store-to-load forwarding for frame slots (`N(%rbp)` /
+/// `N(%rsp)`). Tracks the register last stored to each frame slot within a
+/// basic block and forwards it to later reads of the exact same slot (at no
+/// more than the stored width), even when non-overlapping slot stores or
+/// unrelated instructions lie in between (such as 16-byte `{i64,i64}` struct
+/// copies). Conservatively clears on any non-frame memory store, label, call,
+/// jump, `#APP`, or implicit-register instruction, and invalidates entries
+/// whose register is overwritten or whose slot overlaps a new frame store.
+fn forward_slots(lines: Vec<String>) -> Vec<String> {
+    // (is_rsp, offset) -> (reg_idx, stored_width_bytes)
+    let mut map: HashMap<(bool, i64), (usize, u32)> = HashMap::new();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut guard: Option<&str> = None;
+    for line in lines {
+        let t = line.trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+            }
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        if !is_instruction(&line) {
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        let Some((m, ops)) = split(&line) else {
+            map.clear();
+            out.push(line);
+            continue;
+        };
+        if m.starts_with("call") || m.starts_with('j') || IMPLICIT.iter().any(|p| m.starts_with(p))
+        {
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        if moves_rsp(t) {
+            map.retain(|&(is_rsp, _), _| !is_rsp);
+        }
+        // Check if this instruction reads a tracked frame slot as ops[0].
+        let mut emitted = line.clone();
+        if ops.len() == 2 {
+            if let (Some(slot), Some(rw)) = (parse_frame_slot(&ops[0]), read_width(m)) {
+                if let Some(&(r_idx, sw)) = map.get(&slot) {
+                    if rw <= sw {
+                        if let Some(rname) = name(r_idx, rw) {
+                            // Drop identity movq %r, %r after forwarding.
+                            if m == "movq" && ops[1] == rname {
+                                continue;
+                            }
+                            emitted = format!("\t{m} {rname}, {}", ops[1]);
+                        }
+                    }
+                }
+            }
+        }
+        // Re-parse emitted to update map based on writes.
+        let Some((em, eops)) = split(&emitted) else {
+            map.clear();
+            out.push(emitted);
+            continue;
+        };
+        // Track frame-slot stores; clear map on any non-frame memory write.
+        if eops.len() == 2 {
+            if let Some(dst_slot) = parse_frame_slot(&eops[1]) {
+                if let Some(sw) = store_width(em) {
+                    // Invalidate overlapping frame slots with the same base.
+                    map.retain(|&(is_rsp, off), &mut (_, old_w)| {
+                        if is_rsp != dst_slot.0 {
+                            return true;
+                        }
+                        let a0 = dst_slot.1;
+                        let a1 = a0.saturating_add(i64::from(sw));
+                        let b0 = off;
+                        let b1 = b0.saturating_add(i64::from(old_w));
+                        a1 <= b0 || b1 <= a0
+                    });
+                    if let Some((r_idx, rw)) = reg(&eops[0]) {
+                        if rw == sw {
+                            map.insert(dst_slot, (r_idx, sw));
+                        }
+                    }
+                } else {
+                    // Unknown store width (e.g. 16-byte movaps/movups/movdqu):
+                    // conservatively invalidate all tracked slots.
+                    map.clear();
+                }
+            } else if eops[1].contains('(') && !em.starts_with("cmp") && !em.starts_with("test") {
+                // Store to an arbitrary pointer: could alias an escaped alloca.
+                map.clear();
+            } else if let Some((dst_r, _)) = reg(&eops[1]) {
+                if !em.starts_with("cmp") && !em.starts_with("test") {
+                    map.retain(|_, &mut (r, _)| r != dst_r);
+                }
+            }
+        } else if let Some(last) = eops.last() {
+            if last.contains('(') {
+                map.clear();
+            } else if let Some((dst_r, _)) = reg(last) {
+                map.retain(|_, &mut (r, _)| r != dst_r);
+            }
+        }
+        out.push(emitted);
+    }
+    out
+}
+
+/// M46: drop redundant `movl %eR, %eR` zero-extensions when bits 63..32 of
+/// register `%r` are already known to be zero on every path reaching the
+/// instruction — including across unreferenced fall-through labels (such as
+/// DOOM `DG_DrawFrame`) and merge labels whose predecessors all wrote `%eR`.
+fn drop_redundant_zext32(
+    lines: Vec<String>,
+    data_labels: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    // 1. Collect address-taken labels (mentioned outside direct jumps).
+    let mut addr_taken: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Labels stored in global initializers are outside this function's
+    // text, so they are supplied by the caller.
+    for line in &lines {
+        if let Some(lbl) = line.strip_suffix(':').filter(|_| is_label(line)) {
+            if data_labels.contains(lbl) {
+                addr_taken.insert(lbl);
+            }
+        }
+    }
+    let mut in_asm = false;
+    for line in &lines {
+        let t = line.trim();
+        if t == "#APP" {
+            in_asm = true;
+            continue;
+        }
+        if t == "#NO_APP" {
+            in_asm = false;
+            continue;
+        }
+        if in_asm || is_label(line) {
+            continue;
+        }
+        if jmp(line).is_some() || jcc(line).is_some() {
+            continue;
+        }
+        // Any .L... token in a non-jump line (e.g. leaq .LBB0_1(%rip), .quad .LBB0_1)
+        let mut rest = t;
+        while let Some(pos) = rest.find(".L") {
+            let sub = &rest[pos..];
+            let end = sub
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(sub.len());
+            addr_taken.insert(&sub[..end]);
+            rest = &sub[end..];
+        }
+    }
+
+    // 2. Track per-label incoming z32 masks (bit r set => bits 63..32 of REGS[r] are 0).
+    // Two passes: pass 1 computes z32_out for every edge into every label; pass 2 drops
+    // redundant `movl %eR, %eR`.
+    const CALLER_SAVED_MASK: u16 = (1 << 0)
+        | (1 << 1)
+        | (1 << 2)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 6)
+        | (1 << 7)
+        | (1 << 8)
+        | (1 << 9);
+
+    let step = |line: &str, mask: &mut u16| {
+        let Some((m, ops)) = split(line) else {
+            *mask = 0;
+            return;
+        };
+        if m.starts_with("call") {
+            *mask &= !CALLER_SAVED_MASK;
+            return;
+        }
+        if IMPLICIT.iter().any(|p| m.starts_with(p)) {
+            *mask = 0;
+            return;
+        }
+        if m.starts_with('j')
+            || m.starts_with("cmp")
+            || m.starts_with("test")
+            || m.starts_with("ucomis")
+            || m.starts_with("comis")
+        {
+            return;
+        }
+        if let Some(last) = ops.last() {
+            if let Some((r, w)) = reg(last) {
+                let writes32 = w == 4
+                    && matches!(
+                        m,
+                        "addl"
+                            | "subl"
+                            | "andl"
+                            | "orl"
+                            | "xorl"
+                            | "shll"
+                            | "shrl"
+                            | "sarl"
+                            | "imull"
+                            | "movl"
+                            | "leal"
+                            | "negl"
+                            | "notl"
+                            | "movzbl"
+                            | "movzwl"
+                            | "movsbl"
+                            | "movswl"
+                    );
+                if writes32 {
+                    *mask |= 1 << r;
+                } else {
+                    *mask &= !(1 << r);
+                }
+            }
+        }
+    };
+
+    let mut label_in: HashMap<&str, u16> = HashMap::new();
+    let mut cur: u16;
+    let mut converged = false;
+    for _ in 0..16 {
+        let mut changed = false;
+        cur = 0;
+        let mut falls_through = false;
+        in_asm = false;
+        for line in &lines {
+            let t = line.trim();
+            if t == "#APP" {
+                in_asm = true;
+                cur = 0;
+                falls_through = false;
+                continue;
+            }
+            if t == "#NO_APP" {
+                in_asm = false;
+                cur = 0;
+                falls_through = true;
+                continue;
+            }
+            if in_asm {
+                continue;
+            }
+            if let Some(lbl) = line.strip_suffix(':').filter(|_| is_label(line)) {
+                if addr_taken.contains(lbl) {
+                    if label_in.insert(lbl, 0) != Some(0) {
+                        changed = true;
+                    }
+                } else if falls_through {
+                    let prev = label_in.get(lbl).copied();
+                    let next = prev.map_or(cur, |m| m & cur);
+                    if prev != Some(next) {
+                        label_in.insert(lbl, next);
+                        changed = true;
+                    }
+                }
+                cur = label_in.get(lbl).copied().unwrap_or(0);
+                falls_through = true;
+                continue;
+            }
+            if !is_instruction(line) {
+                cur = 0;
+                continue;
+            }
+            if let Some(to) = jmp(line) {
+                let prev = label_in.get(to).copied();
+                let next = prev.map_or(cur, |m| m & cur);
+                if prev != Some(next) {
+                    label_in.insert(to, next);
+                    changed = true;
+                }
+                cur = 0;
+                falls_through = false;
+                continue;
+            }
+            if let Some((_, to)) = jcc(line) {
+                let prev = label_in.get(to).copied();
+                let next = prev.map_or(cur, |m| m & cur);
+                if prev != Some(next) {
+                    label_in.insert(to, next);
+                    changed = true;
+                }
+                falls_through = true;
+                continue;
+            }
+            if t.starts_with("jmp *") || t == "ret" || t == "ud2" {
+                cur = 0;
+                falls_through = false;
+                continue;
+            }
+            step(line, &mut cur);
+            falls_through = true;
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return lines;
+    }
+
+    // Pass 2: drop movl %eR, %eR whenever bit r is set in cur.
+    let mut out = Vec::with_capacity(lines.len());
+    cur = 0;
+    in_asm = false;
+    for line in &lines {
+        let t = line.trim();
+        if t == "#APP" {
+            in_asm = true;
+            cur = 0;
+            out.push(line.clone());
+            continue;
+        }
+        if t == "#NO_APP" {
+            in_asm = false;
+            cur = 0;
+            out.push(line.clone());
+            continue;
+        }
+        if in_asm {
+            out.push(line.clone());
+            continue;
+        }
+        if let Some(lbl) = line.strip_suffix(':').filter(|_| is_label(line)) {
+            cur = if addr_taken.contains(lbl) {
+                0
+            } else {
+                label_in.get(lbl).copied().unwrap_or(0)
+            };
+            out.push(line.clone());
+            continue;
+        }
+        if !is_instruction(line) {
+            cur = 0;
+            out.push(line.clone());
+            continue;
+        }
+        if let Some((m, ops)) = split(line) {
+            if m == "movl" && ops.len() == 2 && ops[0] == ops[1] {
+                if let Some((r, 4)) = reg(&ops[0]) {
+                    if (cur & (1 << r)) != 0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        if jmp(line).is_some() || t.starts_with("jmp *") || t == "ret" || t == "ud2" {
+            cur = 0;
+        } else {
+            step(line, &mut cur);
+        }
+        out.push(line.clone());
+    }
+    out
+}
+
+/// M46: fold a single-use `leaq ADDR, %r` into an immediately following
+/// memory instruction that reads or writes `disp2(%r)` (or `jmp *disp2(%r)`)
+/// when `%r` is provably dead after that instruction (overwritten in full by
+/// the instruction itself, or overwritten before any read in the same basic
+/// block). Handles `sym(%rip)`, SIB addresses, and scale-16 `lea` pairs.
+fn fold_leas(mut lines: Vec<String>) -> Vec<String> {
+    for _ in 0..2 {
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut changed = false;
+        let mut in_asm = false;
+        let mut i = 0;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t == "#APP" {
+                in_asm = true;
+            }
+            if !in_asm
+                && i + 1 < lines.len()
+                && is_instruction(&lines[i])
+                && is_instruction(&lines[i + 1])
+            {
+                if let Some(rewritten) = try_fold_lea_pair(&lines, i) {
+                    out.push(rewritten);
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+            }
+            if t == "#NO_APP" {
+                in_asm = false;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        lines = out;
+        if !changed {
+            break;
+        }
+    }
+    lines
+}
+
+#[derive(Clone)]
+enum LeaAddr {
+    Rip { sym: String, disp: i64 },
+    Sib { disp: i64, inside: String },
+}
+
+fn parse_lea_addr(op: &str) -> Option<LeaAddr> {
+    let open = op.find('(')?;
+    if !op.ends_with(')') {
+        return None;
+    }
+    let prefix = &op[..open];
+    let inside = &op[open + 1..op.len() - 1];
+    if inside == "%rip" {
+        if prefix.is_empty() || prefix.contains('@') {
+            return None;
+        }
+        // Split optional +N or -N displacement from symbol name.
+        if let Some(pos) = prefix.rfind(['+', '-']) {
+            if pos > 0 {
+                if let Ok(d) = prefix[pos..].parse::<i64>() {
+                    return Some(LeaAddr::Rip {
+                        sym: prefix[..pos].to_string(),
+                        disp: d,
+                    });
+                }
+            }
+        }
+        return Some(LeaAddr::Rip {
+            sym: prefix.to_string(),
+            disp: 0,
+        });
+    }
+    let disp = if prefix.is_empty() {
+        0
+    } else {
+        prefix.parse::<i64>().ok()?
+    };
+    Some(LeaAddr::Sib {
+        disp,
+        inside: inside.to_string(),
+    })
+}
+
+fn format_lea_addr(addr: &LeaAddr, extra: i64) -> Option<String> {
+    match addr {
+        LeaAddr::Rip { sym, disp } => {
+            let total = disp.checked_add(extra)?;
+            i32::try_from(total).ok()?;
+            Some(match total.cmp(&0) {
+                std::cmp::Ordering::Equal => format!("{sym}(%rip)"),
+                std::cmp::Ordering::Greater => format!("{sym}+{total}(%rip)"),
+                std::cmp::Ordering::Less => format!("{sym}{total}(%rip)"),
+            })
+        }
+        LeaAddr::Sib { disp, inside } => {
+            let total = disp.checked_add(extra)?;
+            i32::try_from(total).ok()?;
+            if total == 0 {
+                Some(format!("({inside})"))
+            } else {
+                Some(format!("{total}({inside})"))
+            }
+        }
+    }
+}
+
+/// Parse `disp(%r)` (no index register) for register index `r_idx`.
+fn parse_base_mem(op: &str, r_idx: usize) -> Option<i64> {
+    let r64 = REGS[r_idx][3];
+    let suffix = format!("({r64})");
+    let prefix = op.strip_suffix(&suffix)?;
+    if prefix.is_empty() {
+        Some(0)
+    } else {
+        prefix.parse::<i64>().ok()
+    }
+}
+
+fn mentions_reg(text: &str, r_idx: usize) -> bool {
+    REGS[r_idx].iter().any(|n| {
+        text.match_indices(n).any(|(pos, _)| {
+            let end = pos + n.len();
+            !text[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })
+}
+
+fn is_pure_full_write(m: &str, ops: &[String], r_idx: usize) -> bool {
+    if ops.len() != 2 {
+        return false;
+    }
+    let writes_full = matches!(
+        m,
+        "movq"
+            | "movl"
+            | "leaq"
+            | "leal"
+            | "movzbl"
+            | "movzbq"
+            | "movzwl"
+            | "movzwq"
+            | "movsbl"
+            | "movsbq"
+            | "movswl"
+            | "movswq"
+            | "movslq"
+            | "movabsq"
+    );
+    if !writes_full {
+        // xorl %eR, %eR also overwrites all 64 bits without depending on prior value.
+        if m == "xorl" && ops[0] == ops[1] && reg(&ops[0]) == Some((r_idx, 4)) {
+            return true;
+        }
+        return false;
+    }
+    let dest_is_full = matches!(reg(&ops[1]), Some((r, 4 | 8)) if r == r_idx);
+    dest_is_full && !mentions_reg(&ops[0], r_idx)
+}
+
+fn reg_dead_after(lines: &[String], start: usize, r_idx: usize) -> bool {
+    for line in &lines[start..] {
+        let t = line.trim();
+        if t == "#APP" || !is_instruction(line) {
+            return false;
+        }
+        let Some((m, ops)) = split(line) else {
+            return false;
+        };
+        if m.starts_with("call") || m.starts_with('j') || IMPLICIT.iter().any(|p| m.starts_with(p))
+        {
+            return false;
+        }
+        if is_pure_full_write(m, &ops, r_idx) {
+            return true;
+        }
+        if ops.iter().any(|op| mentions_reg(op, r_idx)) {
+            return false;
+        }
+    }
+    false
+}
+
+fn try_fold_lea_pair(lines: &[String], i: usize) -> Option<String> {
+    let (m1, ops1) = split(&lines[i])?;
+    if m1 != "leaq" || ops1.len() != 2 {
+        return None;
+    }
+    let (r_idx, 8) = reg(&ops1[1])? else {
+        return None;
+    };
+    let addr = parse_lea_addr(&ops1[0])?;
+    let (m2, ops2) = split(&lines[i + 1])?;
+
+    // Indirect jump: leaq ADDR, %r ; jmp *disp(%r) -> jmp *ADDR+disp
+    // (only when %r is dead; jmp ends the block so we only fold if %r is not live,
+    //  or wait: for jmp *(%r), we only fold if %r is not read at target — conservative: skip jmp here,
+    //  BIR-level fuse_load_indirectbr handles jmp *MEM soundly!)
+
+    if ops2.len() != 2 {
+        return None;
+    }
+    let allowed = matches!(
+        m2,
+        "movb"
+            | "movw"
+            | "movl"
+            | "movq"
+            | "movzbl"
+            | "movzbq"
+            | "movzbw"
+            | "movzwl"
+            | "movzwq"
+            | "movsbl"
+            | "movsbq"
+            | "movsbw"
+            | "movswl"
+            | "movswq"
+            | "movslq"
+            | "cmpb"
+            | "cmpw"
+            | "cmpl"
+            | "cmpq"
+            | "testb"
+            | "testw"
+            | "testl"
+            | "testq"
+            | "addb"
+            | "addw"
+            | "addl"
+            | "addq"
+            | "subb"
+            | "subw"
+            | "subl"
+            | "subq"
+            | "andb"
+            | "andw"
+            | "andl"
+            | "andq"
+            | "orb"
+            | "orw"
+            | "orl"
+            | "orq"
+            | "xorb"
+            | "xorw"
+            | "xorl"
+            | "xorq"
+            | "movss"
+            | "movsd"
+            | "addss"
+            | "addsd"
+            | "subss"
+            | "subsd"
+            | "mulss"
+            | "mulsd"
+            | "divss"
+            | "divsd"
+            | "ucomiss"
+            | "ucomisd"
+            | "leaq"
+    );
+    if !allowed {
+        return None;
+    }
+    let m0 = parse_base_mem(&ops2[0], r_idx);
+    let m1_base = parse_base_mem(&ops2[1], r_idx);
+    let (mem_idx, disp2) = match (m0, m1_base) {
+        (Some(d), None) => (0usize, d),
+        (None, Some(d)) => (1usize, d),
+        _ => return None,
+    };
+    let other_idx = 1 - mem_idx;
+    let pure_load_overwrites_r = mem_idx == 0
+        && matches!(
+            m2,
+            "movq"
+                | "movl"
+                | "leaq"
+                | "movzbl"
+                | "movzbq"
+                | "movzwl"
+                | "movzwq"
+                | "movsbl"
+                | "movsbq"
+                | "movswl"
+                | "movswq"
+                | "movslq"
+        )
+        && matches!(reg(&ops2[1]), Some((r, 4 | 8)) if r == r_idx);
+
+    if !pure_load_overwrites_r {
+        if mentions_reg(&ops2[other_idx], r_idx) {
+            return None;
+        }
+        if !reg_dead_after(lines, i + 2, r_idx) {
+            return None;
+        }
+    }
+    let new_mem = format_lea_addr(&addr, disp2)?;
+    if mem_idx == 0 {
+        Some(format!("\t{m2} {new_mem}, {}", ops2[1]))
+    } else {
+        Some(format!("\t{m2} {}, {new_mem}", ops2[0]))
+    }
+}
 
 /// M23: block-local copy propagation of 64-bit register-to-register
 /// moves. Within a run of instructions with no label in it, `movq %a,
@@ -776,6 +1492,48 @@ mod tests {
     }
 
     #[test]
+    fn m46_forward_slots_across_intervening_stores() {
+        // 16-byte {i64, i64} store pair followed by reload pair (non-adjacent!)
+        let src = "\tmovq %rax, -16(%rbp)\n\tmovq %rdx, -8(%rbp)\n\tmovq -16(%rbp), %rcx\n\tmovq -8(%rbp), %rsi\n";
+        assert_eq!(
+            run(src),
+            "\tmovq %rax, -16(%rbp)\n\tmovq %rdx, -8(%rbp)\n\tmovq %rax, %rcx\n\tmovq %rdx, %rsi\n"
+        );
+        // Arbitrary pointer store invalidates forwarding
+        let src = "\tmovq %rax, -16(%rbp)\n\tmovq %rcx, (%rdi)\n\tmovq -16(%rbp), %rdx\n";
+        assert_eq!(run(src), src);
+    }
+
+    #[test]
+    fn m46_drop_redundant_zext32_across_labels() {
+        // Fall-through label between 32-bit load and movl %r9d, %r9d (DOOM DG_DrawFrame)
+        let src = "\tmovl (%r9,%r8,4), %r9d\n.LBB254_15:\n\tmovl %r9d, %r9d\n\tret\n";
+        assert_eq!(run(src), "\tmovl (%r9,%r8,4), %r9d\n.LBB254_15:\n\tret\n");
+        // Merge label where one branch wrote 64-bit %r9 must KEEP movl %r9d, %r9d
+        let src = "\tmovq (%rdi), %r9\n\tjmp .L1\n.L0:\n\tmovl (%rsi), %r9d\n.L1:\n\tmovl %r9d, %r9d\n\tret\n";
+        assert!(run(src).contains("\tmovl %r9d, %r9d\n"), "{}", run(src));
+    }
+
+    #[test]
+    fn m46_fold_leas_into_memory_operands() {
+        // rip-relative lea folded into load that overwrites the temp register
+        let src = "\tleaq g_var(%rip), %rax\n\tmovl (%rax), %eax\n";
+        assert_eq!(run(src), "\tmovl g_var(%rip), %eax\n");
+        // scale-16 second lea folded into load with displacement
+        let src = "\tleaq (%rbx,%rcx,8), %rcx\n\tmovq 8(%rcx), %rcx\n";
+        assert_eq!(run(src), "\tmovq 8(%rbx,%rcx,8), %rcx\n");
+        // lea folded into cmp when register is overwritten next
+        let src = "\tleaq 16(%rdi,%rsi,4), %rax\n\tcmpl $0, (%rax)\n\tmovq %rdx, %rax\n";
+        assert_eq!(run(src), "\tcmpl $0, 16(%rdi,%rsi,4)\n\tmovq %rdx, %rax\n");
+        // live register is NOT folded
+        let src = "\tleaq 8(%rdi), %rax\n\tmovl (%rax), %ecx\n\taddq %rax, %rdx\n";
+        assert_eq!(run(src), src);
+        // GOTPCREL is NOT folded
+        let src = "\tleaq ext@GOTPCREL(%rip), %rax\n\tmovq (%rax), %rax\n";
+        assert_eq!(run(src), src);
+    }
+
+    #[test]
     fn jumps_over_jumps_are_inverted() {
         let src = "\tjl .LBB0_2\n\tjmp .LBB0_10\n.LBB0_2:\n\tret\n";
         assert_eq!(run(src), "\tjge .LBB0_10\n.LBB0_2:\n\tret\n");
@@ -898,5 +1656,61 @@ mod tests {
         let src = ".LBB0_0:\n\tmovq %rax, %rax\n\t.p2align 4\n";
         let out = run(src);
         assert_eq!(out, ".LBB0_0:\n\t.p2align 4\n");
+    }
+    #[test]
+    fn forward_slots_invalidates_on_16byte_store() {
+        let lines = vec![
+            "\tmovq %rax, -16(%rbp)".to_string(),
+            "\tmovq %rbx, -8(%rbp)".to_string(),
+            "\tmovups %xmm0, -16(%rbp)".to_string(),
+            "\tmovq -8(%rbp), %rcx".to_string(),
+        ];
+        let out = forward_slots(lines);
+        assert!(
+            out.iter().any(|l| l.trim() == "movq -8(%rbp), %rcx"),
+            "16-byte movups to -16(%rbp) must invalidate -8(%rbp):\n{out:?}"
+        );
+    }
+
+    #[test]
+    fn drop_zext32_keeps_movl_after_inline_asm_fallthrough() {
+        let lines = vec![
+            "\tmovl %edi, %eax".to_string(),
+            "\tje .LBB0_2".to_string(),
+            "#APP".to_string(),
+            "\tmovq $-1, %rax".to_string(),
+            "#NO_APP".to_string(),
+            ".LBB0_2:".to_string(),
+            "\tmovl %eax, %eax".to_string(),
+            "\tret".to_string(),
+        ];
+        let out = drop_redundant_zext32(lines, &std::collections::HashSet::new());
+        assert!(
+            out.iter().any(|l| l.trim() == "movl %eax, %eax"),
+            "movl %eax, %eax must survive fall-through from #NO_APP:\n{out:?}"
+        );
+    }
+    #[test]
+    fn drop_zext32_keeps_movl_at_label_stored_in_data() {
+        let lines = vec![
+            "\tmovl %edi, %eax".to_string(),
+            "\tjmp .LBB0_2".to_string(),
+            ".LBB0_2:".to_string(),
+            "\tmovl %eax, %eax".to_string(),
+            "\tmovq %rax, %rdi".to_string(),
+            "\tret".to_string(),
+        ];
+        let without = drop_redundant_zext32(lines.clone(), &std::collections::HashSet::new());
+        assert!(
+            !without.iter().any(|l| l.trim() == "movl %eax, %eax"),
+            "without a data reference the redundant movl is dropped:\n{without:?}"
+        );
+        let mut data = std::collections::HashSet::new();
+        data.insert(".LBB0_2".to_string());
+        let with = drop_redundant_zext32(lines, &data);
+        assert!(
+            with.iter().any(|l| l.trim() == "movl %eax, %eax"),
+            "a label stored in initialized data can be entered indirectly:\n{with:?}"
+        );
     }
 }

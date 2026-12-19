@@ -37,6 +37,22 @@ for each target.
 
 ### Changed
 
+- Native `-O1` speed work (M46,
+  [docs/BACKEND_PROFILE_M46.md](docs/BACKEND_PROFILE_M46.md)): in
+  `src/backend/` at `-O1` only (`-O0` output stays 100% byte-identical
+  against `a8a464f`, 729/729 files), hcc's own native back-end adds
+  hot-loop/single-site/small-aggregate inliner tuning (`opt/inline.rs`),
+  memory-operand `cmp`/`test`/`indirectbr` and peephole `fold_leas`,
+  LICM safe invariant loads and wide 64-bit constants plus dataflow-exact
+  `drop_redundant_zext32`, a new `opt/ivsr` induction-variable
+  strength-reduction pass, and mixed-type `{i64,i64}` SRA with
+  post-inline SRA/`mem2reg` and block-local `forward_slots`. Executed
+  instructions across all 32 workloads drop 9.0% (140.64 B to 128.02 B,
+  32-workload geometric mean 2.160x to 1.592x Clang `-O1`), and quiet
+  wall-clock time drops 8.8% (10.251 s to 9.350 s, 1.075x Clang `-O1`;
+  Lua 1.068x, SQLite 1.201x, DOOM 0.986x, QuickJS 1.456x, 20 random
+  programs 1.139x; 32-workload geometric mean 1.344x to 1.157x Clang
+  `-O1`).
 - Native `-O0` block-local register tracker and address-mode folding (M45b,
   [docs/BACKEND_PROFILE_M45B.md](docs/BACKEND_PROFILE_M45B.md)): in
   `src/backend/` at `-O0` only, hcc's own native back-end keeps temporaries

@@ -55,9 +55,17 @@ pub const SMALL_COST: usize = 16;
 /// A medium callee: inlined where the site is not cold, unless the
 /// caller is already very large ([`CALLER_MAX`]).
 pub const MEDIUM_COST: usize = 40;
+/// A hot or loop-site callee (even with more than `MANY_SITES` callers):
+/// inlined under the caller and module growth budgets unless the caller
+/// is already very large (M46).
+pub const HOT_COST: usize = 96;
+/// A small internal helper returning a two-field scalar aggregate such
+/// as `{i64, i64}` (M46): inlined at hot sites (and in loops of large
+/// callers) so its temporary return struct stays in registers.
+pub const SMALL_AGG_COST: usize = 32;
 /// An internal callee with a single call site in the module and its
 /// address never taken: its body goes away once inlined.
-pub const SINGLE_COST: usize = 120;
+pub const SINGLE_COST: usize = 320;
 /// Cap for `alwaysinline`, which ignores the growth budgets.
 pub const ALWAYS_MAX: usize = 256;
 /// A site is cold when its block runs less often than the caller's entry
@@ -85,6 +93,7 @@ struct CalleeInfo {
     always: bool,
     leaf: bool,
     cold: bool,
+    has_loop: bool,
     alloca_bytes: u64,
     /// Return terminators.
     rets: usize,
@@ -189,12 +198,13 @@ fn inline_into(
     let setjmp = calls_setjmp(caller);
     let caller_cost = costs[i];
     let big = caller_cost > CALLER_MAX;
-    let mut freqs: Option<Vec<u64>> = None;
+    let mut profile: Option<(Vec<u32>, Vec<u64>)> = None;
     struct Cand {
         block: usize,
         inst: usize,
         callee: usize,
         always: bool,
+        single_internal: bool,
         freq: u64,
         cost: usize,
         growth: usize,
@@ -233,17 +243,32 @@ fn inline_into(
             if setjmp && !small_leaf {
                 continue;
             }
-            let freq = *freqs
-                .get_or_insert_with(|| block_freqs(caller, &loop_depths(caller)))
-                .get(bi)
-                .unwrap_or(&1);
-            let warm = freq * COLD_DIV >= ENTRY_FREQ;
-            let hot = freq >= ENTRY_FREQ;
+            let (depths, freqs) = profile.get_or_insert_with(|| {
+                let d = loop_depths(caller);
+                let f = block_freqs(caller, &d);
+                (d, f)
+            });
+            let in_loop = depths.get(bi).copied().unwrap_or(0) > 0;
+            let freq = *freqs.get(bi).unwrap_or(&1);
+            let hot = freq >= ENTRY_FREQ || in_loop;
             let many = sites.get(name).copied().unwrap_or(0) > MANY_SITES;
+            let internal = matches!(callee_fn.linkage, Linkage::Internal | Linkage::Private);
+            // A call inside a loop counts as warm, but only for a callee
+            // that cannot be preempted: inlining an external definition
+            // would bypass a replacement supplied at link time.
+            let warm = freq * COLD_DIV >= ENTRY_FREQ || (in_loop && internal);
+            let single_internal = internal && sites.get(name) == Some(&1);
+            let small_agg = internal
+                && !c.cold
+                && cost <= SMALL_AGG_COST
+                && c.alloca_bytes <= 64
+                && is_small_agg_ret(&callee_fn.ret);
             let ok = if always_only {
                 c.always && cost <= ALWAYS_MAX
             } else if c.always {
                 cost <= ALWAYS_MAX
+            } else if small_agg && (hot && (!big || in_loop)) {
+                true
             } else if c.alloca_bytes > 0 && !hot {
                 // The callee's locals stay in memory in the caller too;
                 // copying them pays only where the call is hot.
@@ -256,12 +281,14 @@ fn inline_into(
                 warm
             } else if big || c.cold {
                 false
-            } else if cost <= MEDIUM_COST && warm {
+            } else if (cost <= MEDIUM_COST && warm)
+                || (internal && cost <= HOT_COST && hot && (!c.has_loop || in_loop))
+            {
                 true
             } else {
                 cost <= SINGLE_COST
-                    && sites.get(name) == Some(&1)
-                    && matches!(callee_fn.linkage, Linkage::Internal | Linkage::Private)
+                    && single_internal
+                    && (!c.has_loop || caller_cost <= 64 || in_loop)
             };
             if ok {
                 cands.push(Cand {
@@ -269,6 +296,7 @@ fn inline_into(
                     inst: ii,
                     callee: ci,
                     always: c.always,
+                    single_internal,
                     freq,
                     cost,
                     growth: growth(inst, callee_fn, cost, c.rets),
@@ -297,12 +325,20 @@ fn inline_into(
             continue;
         }
         let growth = c.growth;
-        if !c.always && (growth > caller_left || growth > *module_left) {
-            continue;
-        }
         if !c.always {
-            caller_left -= growth;
-            *module_left -= growth;
+            if c.single_internal {
+                // Body is deleted after inlining: net module growth is 0.
+                if growth > caller_left.max(SINGLE_COST) {
+                    continue;
+                }
+                caller_left = caller_left.saturating_sub(growth);
+            } else {
+                if growth > caller_left || growth > *module_left {
+                    continue;
+                }
+                caller_left -= growth;
+                *module_left -= growth;
+            }
         }
         alloca_left -= c.alloca;
         chosen.push(c);
@@ -647,13 +683,27 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<CalleeInfo> {
         .iter()
         .filter(|b| matches!(b.term, Term::Ret(_)))
         .count();
+    let has_loop = loop_depths(func).iter().any(|&d| d > 0);
     Some(CalleeInfo {
         rets,
         always,
         leaf,
         cold,
+        has_loop,
         alloca_bytes,
     })
+}
+
+/// Small two-field scalar aggregate return (such as `{i64, i64}`).
+fn is_small_agg_ret(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Struct(fields, _)
+            if fields.len() == 2
+                && fields
+                    .iter()
+                    .all(|f| matches!(f, Ty::Int(_) | Ty::Ptr | Ty::F32 | Ty::F64))
+    )
 }
 
 /// Types a phi may carry in the back end.

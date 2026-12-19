@@ -45,6 +45,7 @@ pub mod dce;
 pub mod dispatch;
 pub mod gvn;
 pub mod inline;
+pub mod ivsr;
 pub mod licm;
 pub mod loadelim;
 pub mod mem2reg;
@@ -70,6 +71,8 @@ pub struct Passes {
     pub dispatch: bool,
     pub gvn: bool,
     pub inlining: bool,
+    /// Induction-variable strength reduction (M46, [`ivsr`]).
+    pub ivsr: bool,
     /// Block order by estimated branch frequency (M30): not a BIR pass;
     /// instruction selection emits the blocks in the order
     /// [`super::blockorder`] chooses, and only when `regalloc` is on too
@@ -96,6 +99,7 @@ impl Passes {
         dispatch: false,
         gvn: false,
         inlining: false,
+        ivsr: false,
         layout: false,
         licm: false,
         loadelim: false,
@@ -113,6 +117,7 @@ impl Passes {
         dispatch: true,
         gvn: true,
         inlining: true,
+        ivsr: true,
         layout: true,
         licm: true,
         loadelim: true,
@@ -154,6 +159,7 @@ impl Passes {
                 "dispatch" => passes.dispatch = true,
                 "gvn" => passes.gvn = true,
                 "inline" => passes.inlining = true,
+                "ivsr" => passes.ivsr = true,
                 "layout" => passes.layout = true,
                 "licm" => passes.licm = true,
                 "loadelim" => passes.loadelim = true,
@@ -163,7 +169,7 @@ impl Passes {
                 "sra" => passes.sra = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, inline, regalloc, align, layout, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, ivsr, inline, regalloc, align, layout, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -212,15 +218,25 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         }
     }
     if passes.inlining && phase::time("opt/inline", || inline::run(module)) {
-        for func in &module.funcs {
-            if !func.is_declaration() {
-                check(func, "inlining")?;
+        for func in &mut module.funcs {
+            if func.is_declaration() {
+                continue;
+            }
+            check(func, "inlining")?;
+            let fname = func.name.clone();
+            if passes.sra && phase::time_func("opt/sra", &fname, Column::Opt, || sra::run(func)) {
+                check(func, "post-inline scalar replacement")?;
+            }
+            if passes.mem2reg
+                && phase::time_func("opt/mem2reg", &fname, Column::Opt, || mem2reg::run(func))
+            {
+                check(func, "post-inline register promotion")?;
             }
         }
     }
     let local = super::emit::local_symbols(module);
     let tls = super::emit::thread_local_symbols(module);
-    let globals = if passes.loadelim {
+    let globals = if passes.loadelim || passes.licm {
         loadelim::globals(module)
     } else {
         loadelim::Globals::default()
@@ -271,8 +287,15 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 changed = true;
             }
             if passes.licm {
-                changed |= phase::time_func("opt/licm", &fname, Column::Opt, || licm::run(func));
+                changed |= phase::time_func("opt/licm", &fname, Column::Opt, || {
+                    licm::run(func, &globals)
+                });
                 check(func, "loop-invariant motion")?;
+            }
+            if passes.ivsr && phase::time_func("opt/ivsr", &fname, Column::Opt, || ivsr::run(func))
+            {
+                check(func, "induction-variable strength reduction")?;
+                changed = true;
             }
             if passes.dce {
                 changed |=
@@ -308,6 +331,13 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             })
         {
             check(func, "symbol address hoisting")?;
+        }
+        if passes.licm
+            && phase::time_func("opt/licm", &fname, Column::Opt, || {
+                licm::hoist_wide_consts(func)
+            })
+        {
+            check(func, "wide constant hoisting")?;
         }
         // M34: needs the register allocator's folding to pay off.
         if passes.regalloc

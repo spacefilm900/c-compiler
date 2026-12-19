@@ -44,6 +44,16 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         local,
         types: module.types.clone(),
         thread_locals,
+        data_block_labels: module
+            .globals
+            .iter()
+            .filter_map(|g| g.init.as_ref())
+            .flat_map(|d| d.relocs.iter())
+            .filter_map(|r| match &r.target {
+                RelocTarget::Block(f, b) => block_labels.get(&(f.clone(), b.clone())).cloned(),
+                RelocTarget::Sym(_) => None,
+            })
+            .collect(),
         block_labels,
         fall_through,
         regalloc: passes.regalloc,

@@ -92,10 +92,39 @@ impl Aggregate {
     }
 
     /// Fields equal or disjoint, and covering every byte when copied out.
+    /// M46: multiple scalar types at the same offset whose widest access is
+    /// 8 bytes (e.g. `i64` / `ptr` / `f64` / narrow `i8`..`i32` in a union
+    /// such as `JSValue`) canonicalize to one 8-byte `i64` field.
     fn fields_ok(&mut self) -> bool {
         self.fields.sort_by_key(|(o, t)| (*o, field_bytes(t)));
+        let mut canon: Vec<(u64, Ty)> = Vec::new();
+        let mut i = 0;
+        while i < self.fields.len() {
+            let off = self.fields[i].0;
+            let mut j = i + 1;
+            while j < self.fields.len() && self.fields[j].0 == off {
+                j += 1;
+            }
+            if j - i == 1 {
+                canon.push(self.fields[i].clone());
+            } else {
+                // Mixed types at the same offset: allow if widest is 8 bytes
+                // and every type is i64, ptr, f64, or narrow int (8/16/32).
+                let all_ok = self.fields[i..j]
+                    .iter()
+                    .all(|(_, t)| matches!(t, Ty::Int(8 | 16 | 32 | 64) | Ty::Ptr | Ty::F64));
+                let has_8 = self.fields[i..j]
+                    .iter()
+                    .any(|(_, t)| field_bytes(t) == Some(8));
+                if !all_ok || !has_8 {
+                    return false;
+                }
+                canon.push((off, Ty::Int(64)));
+            }
+            i = j;
+        }
         let mut end = 0;
-        for (o, t) in &self.fields {
+        for (o, t) in &canon {
             if *o < end {
                 return false;
             }
@@ -104,7 +133,11 @@ impl Aggregate {
             }
             end = o + field_bytes(t).expect("checked");
         }
-        !self.copied_out || end == self.size
+        if self.copied_out && end != self.size {
+            return false;
+        }
+        self.fields = canon;
+        true
     }
 }
 
@@ -306,8 +339,8 @@ fn rewrite(
     split: &FastMap<VReg, Vec<(u64, Ty)>>,
     root: &FastMap<VReg, (VReg, u64)>,
 ) {
-    // The field allocas, in field order.
-    let mut field_reg: FastMap<(VReg, u64, Ty), VReg> = FastMap::default();
+    // The field allocas, in field order, keyed by (aggregate, offset) -> (alloca_reg, canon_ty).
+    let mut field_reg: FastMap<(VReg, u64), (VReg, Ty)> = FastMap::default();
     let mut entry_new: FastMap<VReg, Vec<Inst>> = FastMap::default();
     let mut keys: Vec<&VReg> = split.keys().collect();
     keys.sort();
@@ -324,7 +357,7 @@ fn rewrite(
                     align: bytes,
                 },
             });
-            field_reg.insert((a, *o, ty.clone()), r);
+            field_reg.insert((a, *o), (r, ty.clone()));
         }
         entry_new.insert(a, insts);
     }
@@ -335,7 +368,7 @@ fn rewrite(
     for b in 0..func.blocks.len() {
         let old = std::mem::take(&mut func.blocks[b].insts);
         let mut out = Vec::with_capacity(old.len());
-        for mut inst in old {
+        for inst in old {
             if let Some(d) = inst.def {
                 if let Some(new) = entry_new.remove(&d) {
                     // The aggregate's own alloca: its fields instead.
@@ -346,22 +379,165 @@ fn rewrite(
                     continue;
                 }
             }
-            match &mut inst.op {
-                Op::Load { ty, ptr, .. } | Op::Store { ty, ptr, .. } if split_at(ptr).is_some() => {
+            match &inst.op {
+                Op::Load { ty, ptr, .. } if split_at(ptr).is_some() => {
                     let (a, o) = split_at(ptr).expect("checked");
-                    *ptr = Val::Reg(field_reg[&(a, o, ty.clone())]);
-                    out.push(inst);
+                    let (freg, fty) = field_reg[&(a, o)].clone();
+                    if *ty == fty {
+                        let slot_align = field_bytes(&fty).expect("checked");
+                        let mut inst = inst;
+                        if let Op::Load { ptr, align, .. } = &mut inst.op {
+                            *ptr = Val::Reg(freg);
+                            if *align > slot_align {
+                                *align = slot_align;
+                            }
+                        }
+                        out.push(inst);
+                    } else {
+                        // Canonical i64 field read as ptr / f64 / narrow int.
+                        let raw = new_reg(func, Ty::Int(64));
+                        out.push(Inst {
+                            def: Some(raw),
+                            op: Op::Load {
+                                ty: Ty::Int(64),
+                                ptr: Val::Reg(freg),
+                                align: 8,
+                                volatile: false,
+                                atomic: None,
+                            },
+                        });
+                        let cast_op = match ty {
+                            Ty::Ptr => CastOp::IntToPtr,
+                            Ty::F64 => CastOp::Bitcast,
+                            Ty::Int(_) => CastOp::Trunc,
+                            _ => unreachable!("checked in fields_ok"),
+                        };
+                        out.push(Inst {
+                            def: inst.def,
+                            op: Op::Cast {
+                                op: cast_op,
+                                from: Ty::Int(64),
+                                a: Val::Reg(raw),
+                                to: ty.clone(),
+                            },
+                        });
+                    }
+                    continue;
+                }
+                Op::Store { ty, val, ptr, .. } if split_at(ptr).is_some() => {
+                    let (a, o) = split_at(ptr).expect("checked");
+                    let (freg, fty) = field_reg[&(a, o)].clone();
+                    if *ty == fty {
+                        let slot_align = field_bytes(&fty).expect("checked");
+                        let mut inst = inst;
+                        if let Op::Store { ptr, align, .. } = &mut inst.op {
+                            *ptr = Val::Reg(freg);
+                            if *align > slot_align {
+                                *align = slot_align;
+                            }
+                        }
+                        out.push(inst);
+                    } else {
+                        let val = val.clone();
+                        match ty {
+                            Ty::Ptr | Ty::F64 => {
+                                let cast_op = if *ty == Ty::Ptr {
+                                    CastOp::PtrToInt
+                                } else {
+                                    CastOp::Bitcast
+                                };
+                                let bits = new_reg(func, Ty::Int(64));
+                                out.push(Inst {
+                                    def: Some(bits),
+                                    op: Op::Cast {
+                                        op: cast_op,
+                                        from: ty.clone(),
+                                        a: val,
+                                        to: Ty::Int(64),
+                                    },
+                                });
+                                out.push(Inst {
+                                    def: None,
+                                    op: Op::Store {
+                                        ty: Ty::Int(64),
+                                        val: Val::Reg(bits),
+                                        ptr: Val::Reg(freg),
+                                        align: 8,
+                                        volatile: false,
+                                        atomic: None,
+                                    },
+                                });
+                            }
+                            Ty::Int(k) => {
+                                let old = new_reg(func, Ty::Int(64));
+                                out.push(Inst {
+                                    def: Some(old),
+                                    op: Op::Load {
+                                        ty: Ty::Int(64),
+                                        ptr: Val::Reg(freg),
+                                        align: 8,
+                                        volatile: false,
+                                        atomic: None,
+                                    },
+                                });
+                                let keep_mask = (!((1u64 << k) - 1)) as u128;
+                                let hi = new_reg(func, Ty::Int(64));
+                                out.push(Inst {
+                                    def: Some(hi),
+                                    op: Op::Bin {
+                                        op: BinOp::And,
+                                        ty: Ty::Int(64),
+                                        a: Val::Reg(old),
+                                        b: Val::Int(keep_mask),
+                                    },
+                                });
+                                let lo = new_reg(func, Ty::Int(64));
+                                out.push(Inst {
+                                    def: Some(lo),
+                                    op: Op::Cast {
+                                        op: CastOp::ZExt,
+                                        from: ty.clone(),
+                                        a: val,
+                                        to: Ty::Int(64),
+                                    },
+                                });
+                                let merged = new_reg(func, Ty::Int(64));
+                                out.push(Inst {
+                                    def: Some(merged),
+                                    op: Op::Bin {
+                                        op: BinOp::Or,
+                                        ty: Ty::Int(64),
+                                        a: Val::Reg(hi),
+                                        b: Val::Reg(lo),
+                                    },
+                                });
+                                out.push(Inst {
+                                    def: None,
+                                    op: Op::Store {
+                                        ty: Ty::Int(64),
+                                        val: Val::Reg(merged),
+                                        ptr: Val::Reg(freg),
+                                        align: 8,
+                                        volatile: false,
+                                        atomic: None,
+                                    },
+                                });
+                            }
+                            _ => unreachable!("checked in fields_ok"),
+                        }
+                    }
                     continue;
                 }
                 Op::MemZero { ptr, .. } if split_at(ptr).is_some() => {
                     let (a, _) = split_at(ptr).expect("checked");
                     for (o, ty) in &split[&a] {
+                        let (freg, _) = &field_reg[&(a, *o)];
                         out.push(Inst {
                             def: None,
                             op: Op::Store {
                                 ty: ty.clone(),
                                 val: zero(ty),
-                                ptr: Val::Reg(field_reg[&(a, *o, ty.clone())]),
+                                ptr: Val::Reg(*freg),
                                 align: field_bytes(ty).expect("checked"),
                                 volatile: false,
                                 atomic: None,
@@ -397,7 +573,7 @@ fn rewrite(
                         op: Op::Store {
                             ty: ty.clone(),
                             val: Val::Reg(t),
-                            ptr: Val::Reg(field_reg[&(a, *o, ty.clone())]),
+                            ptr: Val::Reg(field_reg[&(a, *o)].0),
                             align: field_bytes(ty).expect("checked"),
                             volatile: false,
                             atomic: None,
@@ -412,7 +588,7 @@ fn rewrite(
                         def: Some(t),
                         op: Op::Load {
                             ty: ty.clone(),
-                            ptr: Val::Reg(field_reg[&(a, *o, ty.clone())]),
+                            ptr: Val::Reg(field_reg[&(a, *o)].0),
                             align: field_bytes(ty).expect("checked"),
                             volatile: false,
                             atomic: None,
