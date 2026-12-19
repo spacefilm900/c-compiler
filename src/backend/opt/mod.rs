@@ -45,6 +45,7 @@ pub mod dce;
 pub mod dispatch;
 pub mod gvn;
 pub mod inline;
+pub mod ivsr;
 pub mod licm;
 pub mod loadelim;
 pub mod mem2reg;
@@ -70,6 +71,8 @@ pub struct Passes {
     pub dispatch: bool,
     pub gvn: bool,
     pub inlining: bool,
+    /// Induction-variable strength reduction (M46, [`ivsr`]).
+    pub ivsr: bool,
     /// Block order by estimated branch frequency (M30): not a BIR pass;
     /// instruction selection emits the blocks in the order
     /// [`super::blockorder`] chooses, and only when `regalloc` is on too
@@ -96,6 +99,7 @@ impl Passes {
         dispatch: false,
         gvn: false,
         inlining: false,
+        ivsr: false,
         layout: false,
         licm: false,
         loadelim: false,
@@ -113,6 +117,7 @@ impl Passes {
         dispatch: true,
         gvn: true,
         inlining: true,
+        ivsr: true,
         layout: true,
         licm: true,
         loadelim: true,
@@ -154,6 +159,7 @@ impl Passes {
                 "dispatch" => passes.dispatch = true,
                 "gvn" => passes.gvn = true,
                 "inline" => passes.inlining = true,
+                "ivsr" => passes.ivsr = true,
                 "layout" => passes.layout = true,
                 "licm" => passes.licm = true,
                 "loadelim" => passes.loadelim = true,
@@ -163,7 +169,7 @@ impl Passes {
                 "sra" => passes.sra = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, inline, regalloc, align, layout, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, ivsr, inline, regalloc, align, layout, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -275,6 +281,11 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                     licm::run(func, &globals)
                 });
                 check(func, "loop-invariant motion")?;
+            }
+            if passes.ivsr && phase::time_func("opt/ivsr", &fname, Column::Opt, || ivsr::run(func))
+            {
+                check(func, "induction-variable strength reduction")?;
+                changed = true;
             }
             if passes.dce {
                 changed |=

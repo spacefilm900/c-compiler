@@ -56,7 +56,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,inline,regalloc,align,layout"
+            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,ivsr,inline,regalloc,align,layout"
         ),
         Ok(Passes::ALL)
     );
@@ -2380,5 +2380,45 @@ fn m46_licm_hoists_safe_invariant_loads_and_wide_consts() {
     assert!(
         out2[loop_pos2..].contains("load i32, ptr "),
         "potentially aliased external global load must remain in loop:\n{out2}"
+    );
+}
+
+#[test]
+fn m46_ivsr_eliminates_row_stride_ptrindex_in_nested_loops() {
+    let ir = concat!(
+        "@arr = global [25 x [25 x i64]] zeroinitializer, align 8\n",
+        "define void @fill(i64 %n) {\n",
+        "entry:\n",
+        "  br label %outer\n",
+        "outer:\n",
+        "  %i = phi i64 [ 0, %entry ], [ %ni, %outer_latch ]\n",
+        "  %co = icmp slt i64 %i, %n\n",
+        "  br i1 %co, label %inner_pre, label %done\n",
+        "inner_pre:\n",
+        "  br label %inner\n",
+        "inner:\n",
+        "  %j = phi i64 [ 0, %inner_pre ], [ %nj, %inner ]\n",
+        "  %row = getelementptr inbounds [25 x i64], ptr @arr, i64 %i\n",
+        "  %cell = getelementptr inbounds i64, ptr %row, i64 %j\n",
+        "  store i64 42, ptr %cell, align 8\n",
+        "  %nj = add i64 %j, 1\n",
+        "  %ci = icmp slt i64 %nj, 25\n",
+        "  br i1 %ci, label %inner, label %outer_latch\n",
+        "outer_latch:\n",
+        "  %ni = add i64 %i, 1\n",
+        "  br label %outer\n",
+        "done:\n",
+        "  ret void\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("ivsr,dce").unwrap());
+    // The 200-byte stride PtrIndex should be replaced by a pointer phi advancing by +200.
+    assert!(
+        out.contains("getelementptr i8, ptr ") && out.contains(", i64 200"),
+        "expected pointer IV stepping by 200:\n{out}"
+    );
+    assert!(
+        !out.contains("[25 x i64]"),
+        "non-SIB stride PtrIndex should be eliminated:\n{out}"
     );
 }
