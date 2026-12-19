@@ -203,7 +203,7 @@ pub fn assign(
         let mut cands: Vec<(u64, usize, u32)> = Vec::new();
         let mut weight: Vec<u64> = vec![0; n];
         let mut touched: Vec<u32> = Vec::new();
-        let mut pres: Vec<usize> = vec![usize::MAX; costs.loops.len()];
+        let mut pres: Vec<Vec<usize>> = vec![Vec::new(); costs.loops.len()];
         for (li, l) in costs.loops.iter().enumerate() {
             let h = l.header;
             for &b in &l.body {
@@ -214,11 +214,18 @@ pub fn assign(
                 .map(|p| p.0 as usize)
                 .filter(|&p| p < nb && in_loop[p] != li as u32)
                 .collect();
-            let [pre] = outside[..] else { continue };
-            if !matches!(func.blocks[pre].term, Term::Br(to) if to.0 as usize == h) {
+            // M47: allow loops with up to 8 outside entry blocks when every
+            // entry edge is an unconditional branch to the header (covers
+            // interpreter dispatch loops without a single preheader).
+            if outside.is_empty()
+                || outside.len() > 8
+                || !outside
+                    .iter()
+                    .all(|&p| matches!(func.blocks[p].term, Term::Br(to) if to.0 as usize == h))
+            {
                 continue;
             }
-            pres[li] = pre;
+            pres[li] = outside;
             let add = |val: &Val, w: u64, weight: &mut Vec<u64>, touched: &mut Vec<u32>| {
                 if let Val::Reg(r) = val {
                     let v = r.0 as usize;
@@ -252,7 +259,9 @@ pub fn assign(
                     add(v, w, &mut weight, &mut touched);
                 }
             }
-            let reload = freq(pre);
+            let reload: u64 = pres[li]
+                .iter()
+                .fold(0u64, |acc, &p| acc.saturating_add(freq(p)));
             for v in touched.drain(..) {
                 let w = std::mem::take(&mut weight[v as usize]);
                 if w > reload {
@@ -279,10 +288,19 @@ pub fn assign(
                     .iter()
                     .filter_map(|&b| clip(tops[b], bottoms[b]))
                     .collect();
-                let pre = pres[li];
-                match clip(bottoms[pre], bottoms[pre]) {
-                    Some(p) => ranges.push(p),
-                    None => continue,
+                let entry_preds = &pres[li];
+                let mut all_live = true;
+                for &pre in entry_preds {
+                    match clip(bottoms[pre], bottoms[pre]) {
+                        Some(p) => ranges.push(p),
+                        None => {
+                            all_live = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_live {
+                    continue;
                 }
                 let ranges = merge(ranges);
                 // Overlaps an earlier split of the same value (nested loops).
@@ -337,7 +355,10 @@ pub fn assign(
                 granted.push(Region {
                     reg: VReg(v),
                     home: r,
-                    reloads: vec![SplitReload::BlockEnd(pre)],
+                    reloads: entry_preds
+                        .iter()
+                        .map(|&pre| SplitReload::BlockEnd(pre))
+                        .collect(),
                     ranges,
                 });
             }

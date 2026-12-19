@@ -1311,3 +1311,88 @@ fn m47_call_boundary_split_gives_spilled_value_register_in_hot_stretch() {
         }
     }
 }
+
+#[test]
+fn m47_multi_preheader_loop_splits_invariant_into_register() {
+    // Phase 1 has a hotter loop occupying all 5 callee-saved regs so %inv
+    // (used in phase 2's loop) is spilled by linear scan. Phase 2 is a loop
+    // entered from two outside unconditional-branch blocks (no single
+    // preheader) and must split %inv into a callee-saved register with
+    // BlockEnd reloads in both entry blocks.
+    let body = "declare i64 @ext(i64)
+define i64 @f(i1 %cond, i64 %inv, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %g, i64 %h) {
+entry:
+  br label %l1
+l1:
+  %i1 = phi i64 [ 0, %entry ], [ %ni1, %l1 ]
+  %s0 = phi i64 [ %a, %entry ], [ %ns0, %l1 ]
+  %s1 = phi i64 [ %b, %entry ], [ %ns1, %l1 ]
+  %s2 = phi i64 [ %c, %entry ], [ %ns2, %l1 ]
+  %s3 = phi i64 [ %d, %entry ], [ %ns3, %l1 ]
+  %s4 = phi i64 [ %e, %entry ], [ %ns4, %l1 ]
+  %s5 = phi i64 [ %g, %entry ], [ %ns5, %l1 ]
+  %s6 = phi i64 [ %h, %entry ], [ %ns6, %l1 ]
+  %k0 = call i64 @ext(i64 %i1)
+  %k1 = call i64 @ext(i64 %k0)
+  %k2 = call i64 @ext(i64 %k1)
+  %x0 = add i64 %s0, %k2
+  %x1 = add i64 %s1, %s0
+  %x2 = add i64 %s2, %s1
+  %x3 = add i64 %s3, %s2
+  %x4 = add i64 %s4, %s3
+  %x5 = add i64 %s5, %s4
+  %x6 = add i64 %s6, %s5
+  %ns0 = xor i64 %x0, %s0
+  %ns1 = xor i64 %x1, %s1
+  %ns2 = xor i64 %x2, %s2
+  %ns3 = xor i64 %x3, %s3
+  %ns4 = xor i64 %x4, %s4
+  %ns5 = xor i64 %x5, %s5
+  %ns6 = xor i64 %x6, %s6
+  %ni1 = add i64 %i1, 1
+  %c1 = icmp slt i64 %ni1, 100
+  br i1 %c1, label %l1, label %mid
+mid:
+  %m0 = add i64 %ns0, %ns1
+  %m1 = add i64 %ns2, %ns3
+  %m2 = add i64 %ns4, %ns5
+  %m3 = add i64 %m0, %m1
+  %m4 = add i64 %m2, %ns6
+  %m5 = add i64 %m3, %m4
+  br i1 %cond, label %pre1, label %pre2
+pre1:
+  %p1 = add i64 %m5, 1
+  br label %l2
+pre2:
+  %p2 = sub i64 %m5, 1
+  br label %l2
+l2:
+  %i2 = phi i64 [ 0, %pre1 ], [ 1, %pre2 ], [ %ni2, %l2 ]
+  %acc = phi i64 [ %p1, %pre1 ], [ %p2, %pre2 ], [ %nacc, %l2 ]
+  %t0 = add i64 %acc, %inv
+  %t1 = xor i64 %t0, %inv
+  %t2 = add i64 %t1, %inv
+  %nacc = call i64 @ext(i64 %t2)
+  %ni2 = add i64 %i2, 1
+  %c2 = icmp slt i64 %ni2, 100
+  br i1 %c2, label %l2, label %exit
+exit:
+  ret i64 %nacc
+}
+";
+    let m = super::super::reader::read_module(body).expect("parse");
+    let f = &m.funcs[1];
+    let a = allocate(f);
+    let multi = a.regions.iter().any(|g| {
+        g.reloads
+            .iter()
+            .filter(|r| matches!(r, super::region::SplitReload::BlockEnd(_)))
+            .count()
+            == 2
+    });
+    assert!(
+        multi,
+        "expected a multi-preheader BlockEnd split region; homes={:?}, regions={:?}",
+        a.home, a.regions
+    );
+}

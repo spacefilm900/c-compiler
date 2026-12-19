@@ -152,6 +152,21 @@ fn forward_slots(lines: Vec<String>) -> Vec<String> {
             out.push(line);
             continue;
         };
+        if m == "jmp" && ops.len() == 1 {
+            if let Some(target) = ops[0].strip_prefix('*') {
+                if let Some(slot) = parse_frame_slot(target) {
+                    if let Some(&(r_idx, sw)) = map.get(&slot) {
+                        if sw == 8 {
+                            if let Some(rname) = name(r_idx, 8) {
+                                map.clear();
+                                out.push(format!("\tjmp *{rname}"));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if m.starts_with("call") || m.starts_with('j') || IMPLICIT.iter().any(|p| m.starts_with(p))
         {
             map.clear();
@@ -1743,6 +1758,20 @@ mod tests {
         assert!(
             out.contains("movq %r15, %r9"),
             "expected register move %r15 -> %r9:\n{out}"
+        );
+    }
+
+    #[test]
+    fn m47_forward_slots_forwards_indirect_jmp_through_slot() {
+        let asm = "\tmovq (%r10,%r9,8), %r9\n\tmovq %r9, -3440(%rbp)\n\tjmp *-3440(%rbp)\n";
+        let out = run(asm);
+        assert!(
+            out.contains("jmp *%r9"),
+            "expected indirect jump to forward through %r9:\n{out}"
+        );
+        assert!(
+            !out.contains("jmp *-3440(%rbp)"),
+            "indirect jump should not reload from stack slot:\n{out}"
         );
     }
 }

@@ -3214,3 +3214,25 @@ entry:
         "expected minimal frame loads after direct_insert + forward_slots (got {frame_loads}):\n{s}"
     );
 }
+
+#[test]
+fn m47_indirectbr_folds_rip_table_load_through_r10() {
+    let ir = "\
+@tbl = internal constant [2 x ptr] [ptr blockaddress(@disp, %a), ptr blockaddress(@disp, %b)]
+define i32 @disp(i64 %idx) {
+entry:
+  %p = getelementptr inbounds [2 x ptr], ptr @tbl, i64 0, i64 %idx
+  %t = load ptr, ptr %p, align 8
+  indirectbr ptr %t, [label %a, label %b]
+a:
+  ret i32 10
+b:
+  ret i32 20
+}
+";
+    let s = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::ALL).expect("compile");
+    assert!(
+        s.contains("jmp *(%r10,"),
+        "expected direct table jump through %r10 without stack slot:\n{s}"
+    );
+}

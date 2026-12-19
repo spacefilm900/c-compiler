@@ -943,21 +943,32 @@ impl Gen<'_> {
             return false;
         }
         let Term::IndirectBr {
-            addr: Val::Reg(t), ..
+            addr: Val::Reg(t),
+            dests,
         } = &block.term
         else {
             return false;
         };
-        if *t != d {
+        if *t != d || !self.alloc.holes.is_empty() {
             return false;
         }
         if self.alloc.has_block_end_reload(self.block.0 as usize) {
             return false;
         }
+        let has_phis = dests.iter().any(|to| {
+            self.func
+                .blocks
+                .get(to.0 as usize)
+                .and_then(|b| b.insts.first())
+                .is_some_and(|i| matches!(i.op, Op::Phi { .. }))
+        });
         let Some(mem) = self.folded_addr(ptr) else {
             return false;
         };
-        if mem.uses_temp() {
+        // M47: when no indirectbr destination has phis, nothing executes
+        // between this final load and `jmp *mem`, so a base/index in a temp
+        // register (such as `leaq dispatch_table(%rip), %r10`) stays live.
+        if has_phis && mem.uses_temp() {
             return false;
         }
         self.folded_indirectbr = Some((d, mem));
