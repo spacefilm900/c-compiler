@@ -502,6 +502,11 @@ impl Gen<'_> {
         Ok(Some((bytes, cc, la, lb)))
     }
 
+    pub(super) fn has_folded_load_cmp(&self, a: &Val, b: &Val) -> bool {
+        matches!(a, Val::Reg(r) if self.folded_load_cmp.contains_key(r))
+            || matches!(b, Val::Reg(r) if self.folded_load_cmp.contains_key(r))
+    }
+
     pub(super) fn direct_cmp(
         &mut self,
         pred: &str,
@@ -509,6 +514,9 @@ impl Gen<'_> {
         a: &Val,
         b: &Val,
     ) -> Result<Option<&'static str>, String> {
+        if let Some(cc) = self.emit_folded_load_cmp(pred, ty, a, b)? {
+            return Ok(Some(cc));
+        }
         let Some((bytes, cc, mut la, lb)) = self.direct_cmp_plan(pred, ty, a, b)? else {
             return Ok(None);
         };
@@ -853,12 +861,216 @@ impl Gen<'_> {
         Ok(true)
     }
 
+    fn emit_folded_load_cmp(
+        &mut self,
+        pred: &str,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+    ) -> Result<Option<&'static str>, String> {
+        let (a_folded, other, mem, mask) = match (a, b) {
+            (Val::Reg(r), o) if self.folded_load_cmp.contains_key(r) => {
+                let (m, k) = self.folded_load_cmp[r].clone();
+                (true, o, m, k)
+            }
+            (o, Val::Reg(r)) if self.folded_load_cmp.contains_key(r) => {
+                let (m, k) = self.folded_load_cmp[r].clone();
+                (false, o, m, k)
+            }
+            _ => return Ok(None),
+        };
+        let Some((bytes, _)) = plain_int(ty) else {
+            return Ok(None);
+        };
+        let cc = condition(pred)?;
+        let s = suffix(bytes);
+        let mem_op = mem.operand();
+        if let Some(imm) = mask {
+            self.ins(&format!("test{s} ${imm}, {mem_op}"));
+            return Ok(Some(cc));
+        }
+        let Some(other_loc) = self.loc(ty, other) else {
+            return Ok(None);
+        };
+        match other_loc {
+            Loc::I(imm) => {
+                self.ins(&format!("cmp{s} ${imm}, {mem_op}"));
+                Ok(Some(if a_folded { cc } else { swap_cc(cc) }))
+            }
+            Loc::R(reg) => {
+                if a_folded {
+                    self.ins(&format!("cmp{s} {}, {mem_op}", reg.name(bytes)));
+                } else {
+                    self.ins(&format!("cmp{s} {mem_op}, {}", reg.name(bytes)));
+                }
+                Ok(Some(cc))
+            }
+            Loc::M(_) => Ok(None),
+        }
+    }
+
+    fn fuse_load_indirectbr(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val) -> bool {
+        if *ty != Ty::Ptr {
+            return false;
+        }
+        let Some(d) = def else {
+            return false;
+        };
+        if self.uses.get(d.0 as usize) != Some(&1) {
+            return false;
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        if self.inst_index + 1 != block.insts.len() {
+            return false;
+        }
+        let Term::IndirectBr {
+            addr: Val::Reg(t), ..
+        } = &block.term
+        else {
+            return false;
+        };
+        if *t != d {
+            return false;
+        }
+        if self
+            .alloc
+            .regions
+            .iter()
+            .any(|g| g.pre == self.block.0 as usize)
+        {
+            return false;
+        }
+        let Some(mem) = self.folded_addr(ptr) else {
+            return false;
+        };
+        if mem.uses_temp() {
+            return false;
+        }
+        self.folded_indirectbr = Some((d, mem));
+        true
+    }
+
+    fn fuse_load_cmp(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val, bytes: u32) -> bool {
+        let Some(d) = def else {
+            return false;
+        };
+        if self.uses.get(d.0 as usize) != Some(&1) || !self.alloc.holes.is_empty() {
+            return false;
+        }
+        if self
+            .alloc
+            .regions
+            .iter()
+            .any(|g| g.pre == self.block.0 as usize)
+        {
+            return false;
+        }
+        let Some(mem) = self.folded_addr(ptr) else {
+            return false;
+        };
+        if mem.uses_temp() {
+            return false;
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        let Some(next) = block.insts.get(self.inst_index + 1) else {
+            return false;
+        };
+        // Case 1: load -> icmp
+        if let Op::ICmp { ty: cty, a, b, .. } = &next.op {
+            if cty == ty {
+                let other = if *a == Val::Reg(d) && *b != Val::Reg(d) {
+                    Some(b)
+                } else if *b == Val::Reg(d) && *a != Val::Reg(d) {
+                    Some(a)
+                } else {
+                    None
+                };
+                if let Some(other) = other {
+                    if matches!(self.loc(ty, other), Some(Loc::R(_) | Loc::I(_))) {
+                        // Ensure `other` is also in a non-TEMP register if fused with condbr
+                        // (or simply check loc at next position).
+                        let saved = self.pos;
+                        self.pos += 1;
+                        let ok = matches!(self.loc(ty, other), Some(Loc::R(_) | Loc::I(_)));
+                        self.pos = saved;
+                        if ok {
+                            self.folded_load_cmp.insert(d, (mem, None));
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Case 2: load -> and $imm -> icmp eq/ne 0
+        if let (
+            Some(m),
+            Op::Bin {
+                op: BinOp::And,
+                ty: bty,
+                a: ba,
+                b: bb,
+            },
+        ) = (next.def, &next.op)
+        {
+            if bty == ty && self.uses.get(m.0 as usize) == Some(&1) {
+                let mask = if *ba == Val::Reg(d) {
+                    match bb {
+                        Val::Int(v) => Some(*v),
+                        _ => None,
+                    }
+                } else if *bb == Val::Reg(d) {
+                    match ba {
+                        Val::Int(v) => Some(*v),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(mask) = mask {
+                    let imm = match bytes {
+                        1 => Some((mask as i8) as i64),
+                        2 => Some((mask as i16) as i64),
+                        4 => Some((mask as i32) as i64),
+                        8 => i32::try_from(mask).ok().map(i64::from),
+                        _ => None,
+                    };
+                    if let (Some(imm), Some(third)) = (imm, block.insts.get(self.inst_index + 2)) {
+                        if let Op::ICmp {
+                            pred,
+                            ty: cty,
+                            a: ca,
+                            b: cb,
+                        } = &third.op
+                        {
+                            if cty == ty
+                                && matches!(*pred, "eq" | "ne")
+                                && ((*ca == Val::Reg(m) && *cb == Val::Int(0))
+                                    || (*cb == Val::Reg(m) && *ca == Val::Int(0)))
+                            {
+                                self.folded_load_cmp.insert(m, (mem, Some(imm)));
+                                self.skip_next = true;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn direct_load(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val) -> Result<bool, String> {
         let Some((bytes, is_bool)) = plain_int(ty) else {
             return Ok(false);
         };
         if mem_bytes(ty)? != bytes {
             return Ok(false);
+        }
+        if self.fuse_load_indirectbr(def, ty, ptr) {
+            return Ok(true);
+        }
+        if !is_bool && self.fuse_load_cmp(def, ty, ptr, bytes) {
+            return Ok(true);
         }
         if !is_bool && self.fuse_load_ext(def, ty, ptr, bytes)? {
             return Ok(true);

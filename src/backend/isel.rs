@@ -318,6 +318,11 @@ pub(super) struct Gen<'a> {
     /// Pointers whose `lea` was skipped because every use is a folded
     /// load or store (M12, `-O1` only).
     pub(super) folded_ptrs: HashMap<VReg, super::addr::Mem>,
+    /// Single-use loads (optionally masked by `and`) folded into an
+    /// adjacent `icmp` as a memory-operand `cmp`/`test` (M46, `-O1` only).
+    pub(super) folded_load_cmp: HashMap<VReg, (super::addr::Mem, Option<i64>)>,
+    /// Single-use pointer load folded into `jmp *MEM` at block end (M46, `-O1` only).
+    pub(super) folded_indirectbr: Option<(VReg, super::addr::Mem)>,
     /// Number of uses of each value (M14, `-O1` only; empty at `-O0`).
     pub(super) uses: Vec<u32>,
     /// Number of uses of each value at `-O0` (M43; empty at `-O1`).
@@ -449,6 +454,8 @@ fn function_body_with(
         pos: 0,
         block: BlockId(0),
         folded_ptrs: HashMap::new(),
+        folded_load_cmp: HashMap::new(),
+        folded_indirectbr: None,
         uses: Vec::new(),
         o0_uses: Vec::new(),
         o0: super::o0_track::O0Tracker::default(),
@@ -574,6 +581,8 @@ fn function_body_with(
                 gen.copy_slot(ty, from, gen.slot(def)?)?;
             }
         }
+        gen.folded_load_cmp.clear();
+        gen.folded_indirectbr = None;
         gen.store_defs(tops[b])?;
         for (i, inst) in block.insts.iter().enumerate() {
             if !matches!(inst.op, Op::Phi { .. }) {
@@ -1947,7 +1956,16 @@ impl Gen<'_> {
             let (pred, ty, a, b) = self.fused_icmp(here);
             let saved = self.pos;
             self.pos -= 1;
-            let plan = self.direct_cmp_plan(pred, &ty, &a, &b);
+            let plan = if self.has_folded_load_cmp(&a, &b) {
+                Ok(Some((
+                    0,
+                    "",
+                    super::direct::Loc::I(0),
+                    super::direct::Loc::I(0),
+                )))
+            } else {
+                self.direct_cmp_plan(pred, &ty, &a, &b)
+            };
             self.pos = saved;
             plan?.is_some()
         };
@@ -2131,6 +2149,13 @@ impl Gen<'_> {
                 // (the phis of an `indirectbr` target have no home).
                 if !moves.is_empty() {
                     return Err("internal error: register moves on an indirectbr edge".into());
+                }
+                if let (Val::Reg(v), Some((d, mem))) = (addr, &self.folded_indirectbr) {
+                    if *v == *d {
+                        let op = mem.operand();
+                        self.ins(&format!("jmp *{op}"));
+                        return self.trampolines(&moves, tramps);
+                    }
                 }
                 match self.term_loc(&Ty::Ptr, addr) {
                     // M14: jump through the home register or slot.

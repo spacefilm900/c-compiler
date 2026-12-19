@@ -1861,7 +1861,49 @@ no:
     fn an_offset_used_in_a_later_block_folds_into_both_loads() {
         let s = o1(GETI);
         assert!(!s.contains("leaq 8(%rdi)"), "{s}");
-        assert_eq!(s.matches("movzbl 8(%rdi)").count(), 2, "{s}");
+        assert_eq!(s.matches("8(%rdi)").count(), 2, "{s}");
+        assert!(s.contains("testb $15, 8(%rdi)"), "{s}");
+    }
+
+    #[test]
+    fn m46_memory_cmp_test_and_indirectbr() {
+        let ir = concat!(
+            "define i32 @cmp_mem(ptr %p, i32 %x) {\n",
+            "entry:\n",
+            "  %v = load i32, ptr %p, align 4\n",
+            "  %c = icmp eq i32 %v, %x\n",
+            "  br i1 %c, label %t, label %f\n",
+            "t:\n",
+            "  ret i32 1\n",
+            "f:\n",
+            "  ret i32 0\n",
+            "}\n",
+            "define i32 @test_mem(ptr %p) {\n",
+            "entry:\n",
+            "  %v = load i8, ptr %p, align 1\n",
+            "  %m = and i8 %v, 4\n",
+            "  %c = icmp ne i8 %m, 0\n",
+            "  br i1 %c, label %t, label %f\n",
+            "t:\n",
+            "  ret i32 1\n",
+            "f:\n",
+            "  ret i32 0\n",
+            "}\n",
+            "define i32 @dispatch(ptr %tbl, i64 %idx) {\n",
+            "entry:\n",
+            "  %p = getelementptr inbounds ptr, ptr %tbl, i64 %idx\n",
+            "  %t = load ptr, ptr %p, align 8\n",
+            "  indirectbr ptr %t, [label %a, label %b]\n",
+            "a:\n",
+            "  ret i32 10\n",
+            "b:\n",
+            "  ret i32 20\n",
+            "}\n",
+        );
+        let asm = o1(ir);
+        assert!(asm.contains("cmpl %esi, (%rdi)"), "{asm}");
+        assert!(asm.contains("testb $4, (%rdi)"), "{asm}");
+        assert!(asm.contains("jmp *(%rdi,%rsi,8)"), "{asm}");
     }
 
     #[test]

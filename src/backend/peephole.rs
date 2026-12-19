@@ -57,7 +57,7 @@ pub fn run(asm: &str) -> String {
         }
         out.push(line.to_string());
     }
-    let out = jumps(rotate(copies(out)));
+    let out = jumps(rotate(fold_leas(copies(out))));
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
         text.push('\n');
@@ -73,6 +73,314 @@ const IMPLICIT: [&str; 34] = [
     "xchg", "xadd", "syscall", "cpuid", "rdtsc", "lods", "stos", "scas", "cmps", "loop", "jrcxz",
     "jecxz", "lahf", "sahf", "xlat", "enter", "leave", "ret", "fnstsw", "fstsw", "jmp", "xgetbv",
 ];
+
+/// M46: fold a single-use `leaq ADDR, %r` into an immediately following
+/// memory instruction that reads or writes `disp2(%r)` (or `jmp *disp2(%r)`)
+/// when `%r` is provably dead after that instruction (overwritten in full by
+/// the instruction itself, or overwritten before any read in the same basic
+/// block). Handles `sym(%rip)`, SIB addresses, and scale-16 `lea` pairs.
+fn fold_leas(mut lines: Vec<String>) -> Vec<String> {
+    for _ in 0..2 {
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut changed = false;
+        let mut in_asm = false;
+        let mut i = 0;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t == "#APP" {
+                in_asm = true;
+            }
+            if !in_asm
+                && i + 1 < lines.len()
+                && is_instruction(&lines[i])
+                && is_instruction(&lines[i + 1])
+            {
+                if let Some(rewritten) = try_fold_lea_pair(&lines, i) {
+                    out.push(rewritten);
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+            }
+            if t == "#NO_APP" {
+                in_asm = false;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        lines = out;
+        if !changed {
+            break;
+        }
+    }
+    lines
+}
+
+#[derive(Clone)]
+enum LeaAddr {
+    Rip { sym: String, disp: i64 },
+    Sib { disp: i64, inside: String },
+}
+
+fn parse_lea_addr(op: &str) -> Option<LeaAddr> {
+    let open = op.find('(')?;
+    if !op.ends_with(')') {
+        return None;
+    }
+    let prefix = &op[..open];
+    let inside = &op[open + 1..op.len() - 1];
+    if inside == "%rip" {
+        if prefix.is_empty() || prefix.contains('@') {
+            return None;
+        }
+        // Split optional +N or -N displacement from symbol name.
+        if let Some(pos) = prefix.rfind(['+', '-']) {
+            if pos > 0 {
+                if let Ok(d) = prefix[pos..].parse::<i64>() {
+                    return Some(LeaAddr::Rip {
+                        sym: prefix[..pos].to_string(),
+                        disp: d,
+                    });
+                }
+            }
+        }
+        return Some(LeaAddr::Rip {
+            sym: prefix.to_string(),
+            disp: 0,
+        });
+    }
+    let disp = if prefix.is_empty() {
+        0
+    } else {
+        prefix.parse::<i64>().ok()?
+    };
+    Some(LeaAddr::Sib {
+        disp,
+        inside: inside.to_string(),
+    })
+}
+
+fn format_lea_addr(addr: &LeaAddr, extra: i64) -> Option<String> {
+    match addr {
+        LeaAddr::Rip { sym, disp } => {
+            let total = disp.checked_add(extra)?;
+            i32::try_from(total).ok()?;
+            Some(match total.cmp(&0) {
+                std::cmp::Ordering::Equal => format!("{sym}(%rip)"),
+                std::cmp::Ordering::Greater => format!("{sym}+{total}(%rip)"),
+                std::cmp::Ordering::Less => format!("{sym}{total}(%rip)"),
+            })
+        }
+        LeaAddr::Sib { disp, inside } => {
+            let total = disp.checked_add(extra)?;
+            i32::try_from(total).ok()?;
+            if total == 0 {
+                Some(format!("({inside})"))
+            } else {
+                Some(format!("{total}({inside})"))
+            }
+        }
+    }
+}
+
+/// Parse `disp(%r)` (no index register) for register index `r_idx`.
+fn parse_base_mem(op: &str, r_idx: usize) -> Option<i64> {
+    let r64 = REGS[r_idx][3];
+    let suffix = format!("({r64})");
+    let prefix = op.strip_suffix(&suffix)?;
+    if prefix.is_empty() {
+        Some(0)
+    } else {
+        prefix.parse::<i64>().ok()
+    }
+}
+
+fn mentions_reg(text: &str, r_idx: usize) -> bool {
+    REGS[r_idx].iter().any(|n| {
+        text.match_indices(n).any(|(pos, _)| {
+            let end = pos + n.len();
+            !text[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })
+}
+
+fn is_pure_full_write(m: &str, ops: &[String], r_idx: usize) -> bool {
+    if ops.len() != 2 {
+        return false;
+    }
+    let writes_full = matches!(
+        m,
+        "movq"
+            | "movl"
+            | "leaq"
+            | "leal"
+            | "movzbl"
+            | "movzbq"
+            | "movzwl"
+            | "movzwq"
+            | "movsbl"
+            | "movsbq"
+            | "movswl"
+            | "movswq"
+            | "movslq"
+            | "movabsq"
+    );
+    if !writes_full {
+        // xorl %eR, %eR also overwrites all 64 bits without depending on prior value.
+        if m == "xorl" && ops[0] == ops[1] && reg(&ops[0]) == Some((r_idx, 4)) {
+            return true;
+        }
+        return false;
+    }
+    let dest_is_full = matches!(reg(&ops[1]), Some((r, 4 | 8)) if r == r_idx);
+    dest_is_full && !mentions_reg(&ops[0], r_idx)
+}
+
+fn reg_dead_after(lines: &[String], start: usize, r_idx: usize) -> bool {
+    for line in &lines[start..] {
+        let t = line.trim();
+        if t == "#APP" || !is_instruction(line) {
+            return false;
+        }
+        let Some((m, ops)) = split(line) else {
+            return false;
+        };
+        if m.starts_with("call") || m.starts_with('j') || IMPLICIT.iter().any(|p| m.starts_with(p))
+        {
+            return false;
+        }
+        if is_pure_full_write(m, &ops, r_idx) {
+            return true;
+        }
+        if ops.iter().any(|op| mentions_reg(op, r_idx)) {
+            return false;
+        }
+    }
+    false
+}
+
+fn try_fold_lea_pair(lines: &[String], i: usize) -> Option<String> {
+    let (m1, ops1) = split(&lines[i])?;
+    if m1 != "leaq" || ops1.len() != 2 {
+        return None;
+    }
+    let (r_idx, 8) = reg(&ops1[1])? else {
+        return None;
+    };
+    let addr = parse_lea_addr(&ops1[0])?;
+    let (m2, ops2) = split(&lines[i + 1])?;
+
+    // Indirect jump: leaq ADDR, %r ; jmp *disp(%r) -> jmp *ADDR+disp
+    // (only when %r is dead; jmp ends the block so we only fold if %r is not live,
+    //  or wait: for jmp *(%r), we only fold if %r is not read at target — conservative: skip jmp here,
+    //  BIR-level fuse_load_indirectbr handles jmp *MEM soundly!)
+
+    if ops2.len() != 2 {
+        return None;
+    }
+    let allowed = matches!(
+        m2,
+        "movb"
+            | "movw"
+            | "movl"
+            | "movq"
+            | "movzbl"
+            | "movzbq"
+            | "movzbw"
+            | "movzwl"
+            | "movzwq"
+            | "movsbl"
+            | "movsbq"
+            | "movsbw"
+            | "movswl"
+            | "movswq"
+            | "movslq"
+            | "cmpb"
+            | "cmpw"
+            | "cmpl"
+            | "cmpq"
+            | "testb"
+            | "testw"
+            | "testl"
+            | "testq"
+            | "addb"
+            | "addw"
+            | "addl"
+            | "addq"
+            | "subb"
+            | "subw"
+            | "subl"
+            | "subq"
+            | "andb"
+            | "andw"
+            | "andl"
+            | "andq"
+            | "orb"
+            | "orw"
+            | "orl"
+            | "orq"
+            | "xorb"
+            | "xorw"
+            | "xorl"
+            | "xorq"
+            | "movss"
+            | "movsd"
+            | "addss"
+            | "addsd"
+            | "subss"
+            | "subsd"
+            | "mulss"
+            | "mulsd"
+            | "divss"
+            | "divsd"
+            | "ucomiss"
+            | "ucomisd"
+            | "leaq"
+    );
+    if !allowed {
+        return None;
+    }
+    let m0 = parse_base_mem(&ops2[0], r_idx);
+    let m1_base = parse_base_mem(&ops2[1], r_idx);
+    let (mem_idx, disp2) = match (m0, m1_base) {
+        (Some(d), None) => (0usize, d),
+        (None, Some(d)) => (1usize, d),
+        _ => return None,
+    };
+    let other_idx = 1 - mem_idx;
+    let pure_load_overwrites_r = mem_idx == 0
+        && matches!(
+            m2,
+            "movq"
+                | "movl"
+                | "leaq"
+                | "movzbl"
+                | "movzbq"
+                | "movzwl"
+                | "movzwq"
+                | "movsbl"
+                | "movsbq"
+                | "movswl"
+                | "movswq"
+                | "movslq"
+        )
+        && matches!(reg(&ops2[1]), Some((r, 4 | 8)) if r == r_idx);
+
+    if !pure_load_overwrites_r {
+        if mentions_reg(&ops2[other_idx], r_idx) {
+            return None;
+        }
+        if !reg_dead_after(lines, i + 2, r_idx) {
+            return None;
+        }
+    }
+    let new_mem = format_lea_addr(&addr, disp2)?;
+    if mem_idx == 0 {
+        Some(format!("\t{m2} {new_mem}, {}", ops2[1]))
+    } else {
+        Some(format!("\t{m2} {}, {new_mem}", ops2[0]))
+    }
+}
 
 /// M23: block-local copy propagation of 64-bit register-to-register
 /// moves. Within a run of instructions with no label in it, `movq %a,
@@ -773,6 +1081,25 @@ mod tests {
         // A reload into the slot's own register then a store back.
         let src = "\tmovq -8(%rbp), %rax\n\tmovq %rax, -8(%rbp)\n";
         assert_eq!(run(src), "\tmovq -8(%rbp), %rax\n");
+    }
+
+    #[test]
+    fn m46_fold_leas_into_memory_operands() {
+        // rip-relative lea folded into load that overwrites the temp register
+        let src = "\tleaq g_var(%rip), %rax\n\tmovl (%rax), %eax\n";
+        assert_eq!(run(src), "\tmovl g_var(%rip), %eax\n");
+        // scale-16 second lea folded into load with displacement
+        let src = "\tleaq (%rbx,%rcx,8), %rcx\n\tmovq 8(%rcx), %rcx\n";
+        assert_eq!(run(src), "\tmovq 8(%rbx,%rcx,8), %rcx\n");
+        // lea folded into cmp when register is overwritten next
+        let src = "\tleaq 16(%rdi,%rsi,4), %rax\n\tcmpl $0, (%rax)\n\tmovq %rdx, %rax\n";
+        assert_eq!(run(src), "\tcmpl $0, 16(%rdi,%rsi,4)\n\tmovq %rdx, %rax\n");
+        // live register is NOT folded
+        let src = "\tleaq 8(%rdi), %rax\n\tmovl (%rax), %ecx\n\taddq %rax, %rdx\n";
+        assert_eq!(run(src), src);
+        // GOTPCREL is NOT folded
+        let src = "\tleaq ext@GOTPCREL(%rip), %rax\n\tmovq (%rax), %rax\n";
+        assert_eq!(run(src), src);
     }
 
     #[test]

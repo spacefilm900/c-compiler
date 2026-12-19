@@ -205,6 +205,11 @@ impl Mem {
 
     /// True if this operand names `%rax` or `%rdx`, which a store fills
     /// with the value first.
+    pub(super) fn uses_temp(&self) -> bool {
+        let is_temp = |r: &str| matches!(r, "%rax" | "%rcx" | "%rdx" | "%r10" | "%r11");
+        self.base.is_some_and(is_temp) || self.index.is_some_and(|(r, _)| is_temp(r))
+    }
+
     fn uses_ax_or_dx(&self) -> bool {
         let hit = |r: &str| r == "%rax" || r == "%rdx";
         self.base.is_some_and(hit) || self.index.is_some_and(|(r, _)| hit(r))
