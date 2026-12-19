@@ -426,10 +426,16 @@ pub fn assign(
 /// successor phi) clobbers every caller-saved register, and an `i128`
 /// `switch` uses `%r8`. So a stretch ending at the last instruction of its
 /// block is checked through the terminator.
+/// A load folded into a later compare (`fuse_load_cmp`: load then `icmp`,
+/// or load, `and`, `icmp`) reads its address registers at the compare, one
+/// or two instructions after the load, so a stretch whose last use is
+/// within three positions of the terminator is also checked through the
+/// terminator. The wider window is conservative: it can only refuse a
+/// caller-saved register.
 pub(super) fn stretch_clobber_end(e: u32, tops: &[u32], bottoms: &[u32]) -> u32 {
     for (b, &bot) in bottoms.iter().enumerate() {
         if tops[b] <= e && e <= bot {
-            return if e + 1 == bot { bot } else { e };
+            return if e + 3 >= bot { bot } else { e };
         }
     }
     e

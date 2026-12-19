@@ -1417,8 +1417,22 @@ fn m47_review_stretch_clobber_check_reaches_terminator_after_last_instruction() 
     // Last use is the block's last instruction: include the terminator.
     assert_eq!(super::region::stretch_clobber_end(3, &tops, &bottoms), 4);
     assert_eq!(super::region::stretch_clobber_end(6, &tops, &bottoms), 7);
+    // Review: a load folded into a later compare is read at the compare,
+    // so uses two or three positions before the terminator reach it too.
+    // Block 2: top 8, instructions 9..=12, terminator 13.
+    let tops3 = [1, 5, 8];
+    let bottoms3 = [4, 7, 13];
+    assert_eq!(
+        super::region::stretch_clobber_end(11, &tops3, &bottoms3),
+        13
+    );
+    assert_eq!(
+        super::region::stretch_clobber_end(10, &tops3, &bottoms3),
+        13
+    );
     // Earlier uses and terminator uses are unchanged.
-    assert_eq!(super::region::stretch_clobber_end(2, &tops, &bottoms), 2);
+    assert_eq!(super::region::stretch_clobber_end(9, &tops3, &bottoms3), 9);
+    assert_eq!(super::region::stretch_clobber_end(2, &tops, &bottoms), 4);
     assert_eq!(super::region::stretch_clobber_end(4, &tops, &bottoms), 4);
     assert_eq!(super::region::stretch_clobber_end(7, &tops, &bottoms), 7);
 }
