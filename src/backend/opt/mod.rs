@@ -218,9 +218,19 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         }
     }
     if passes.inlining && phase::time("opt/inline", || inline::run(module)) {
-        for func in &module.funcs {
-            if !func.is_declaration() {
-                check(func, "inlining")?;
+        for func in &mut module.funcs {
+            if func.is_declaration() {
+                continue;
+            }
+            check(func, "inlining")?;
+            let fname = func.name.clone();
+            if passes.sra && phase::time_func("opt/sra", &fname, Column::Opt, || sra::run(func)) {
+                check(func, "post-inline scalar replacement")?;
+            }
+            if passes.mem2reg
+                && phase::time_func("opt/mem2reg", &fname, Column::Opt, || mem2reg::run(func))
+            {
+                check(func, "post-inline register promotion")?;
             }
         }
     }

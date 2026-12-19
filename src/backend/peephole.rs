@@ -24,9 +24,6 @@ pub fn run(asm: &str) -> String {
         if let Some(end) = guard {
             if t == end {
                 guard = None;
-                if end == VOLATILE_END {
-                    continue;
-                }
             }
             out.push(line.to_string());
             continue;
@@ -38,6 +35,7 @@ pub fn run(asm: &str) -> String {
         }
         if t == VOLATILE_START {
             guard = Some(VOLATILE_END);
+            out.push(line.to_string());
             continue;
         }
         if is_instruction(line) {
@@ -57,6 +55,11 @@ pub fn run(asm: &str) -> String {
         }
         out.push(line.to_string());
     }
+    let mut out = forward_slots(out);
+    out.retain(|l| {
+        let t = l.trim();
+        t != VOLATILE_START && t != VOLATILE_END
+    });
     let out = jumps(rotate(drop_redundant_zext32(fold_leas(copies(out)))));
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
@@ -73,6 +76,144 @@ const IMPLICIT: [&str; 34] = [
     "xchg", "xadd", "syscall", "cpuid", "rdtsc", "lods", "stos", "scas", "cmps", "loop", "jrcxz",
     "jecxz", "lahf", "sahf", "xlat", "enter", "leave", "ret", "fnstsw", "fstsw", "jmp", "xgetbv",
 ];
+
+/// Parse a frame-pointer or stack-pointer slot `N(%rbp)` or `N(%rsp)`.
+fn parse_frame_slot(op: &str) -> Option<(bool, i64)> {
+    if let Some(p) = op.strip_suffix("(%rbp)") {
+        let off = if p.is_empty() {
+            0
+        } else {
+            p.parse::<i64>().ok()?
+        };
+        return Some((false, off));
+    }
+    if let Some(p) = op.strip_suffix("(%rsp)") {
+        let off = if p.is_empty() {
+            0
+        } else {
+            p.parse::<i64>().ok()?
+        };
+        return Some((true, off));
+    }
+    None
+}
+
+/// M46: block-local store-to-load forwarding for frame slots (`N(%rbp)` /
+/// `N(%rsp)`). Tracks the register last stored to each frame slot within a
+/// basic block and forwards it to later reads of the exact same slot (at no
+/// more than the stored width), even when non-overlapping slot stores or
+/// unrelated instructions lie in between (such as 16-byte `{i64,i64}` struct
+/// copies). Conservatively clears on any non-frame memory store, label, call,
+/// jump, `#APP`, or implicit-register instruction, and invalidates entries
+/// whose register is overwritten or whose slot overlaps a new frame store.
+fn forward_slots(lines: Vec<String>) -> Vec<String> {
+    // (is_rsp, offset) -> (reg_idx, stored_width_bytes)
+    let mut map: HashMap<(bool, i64), (usize, u32)> = HashMap::new();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut guard: Option<&str> = None;
+    for line in lines {
+        let t = line.trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+            }
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        if !is_instruction(&line) {
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        let Some((m, ops)) = split(&line) else {
+            map.clear();
+            out.push(line);
+            continue;
+        };
+        if m.starts_with("call") || m.starts_with('j') || IMPLICIT.iter().any(|p| m.starts_with(p))
+        {
+            map.clear();
+            out.push(line);
+            continue;
+        }
+        if moves_rsp(t) {
+            map.retain(|&(is_rsp, _), _| !is_rsp);
+        }
+        // Check if this instruction reads a tracked frame slot as ops[0].
+        let mut emitted = line.clone();
+        if ops.len() == 2 {
+            if let (Some(slot), Some(rw)) = (parse_frame_slot(&ops[0]), read_width(m)) {
+                if let Some(&(r_idx, sw)) = map.get(&slot) {
+                    if rw <= sw {
+                        if let Some(rname) = name(r_idx, rw) {
+                            // Drop identity movq %r, %r after forwarding.
+                            if m == "movq" && ops[1] == rname {
+                                continue;
+                            }
+                            emitted = format!("\t{m} {rname}, {}", ops[1]);
+                        }
+                    }
+                }
+            }
+        }
+        // Re-parse emitted to update map based on writes.
+        let Some((em, eops)) = split(&emitted) else {
+            map.clear();
+            out.push(emitted);
+            continue;
+        };
+        // Track frame-slot stores; clear map on any non-frame memory write.
+        if eops.len() == 2 {
+            if let Some(dst_slot) = parse_frame_slot(&eops[1]) {
+                let sw = store_width(em).unwrap_or(8);
+                // Invalidate overlapping frame slots with the same base.
+                map.retain(|&(is_rsp, off), &mut (_, old_w)| {
+                    if is_rsp != dst_slot.0 {
+                        return true;
+                    }
+                    let a0 = dst_slot.1;
+                    let a1 = a0.saturating_add(i64::from(sw));
+                    let b0 = off;
+                    let b1 = b0.saturating_add(i64::from(old_w));
+                    a1 <= b0 || b1 <= a0
+                });
+                if let (Some(sw), Some((r_idx, rw))) = (store_width(em), reg(&eops[0])) {
+                    if rw == sw {
+                        map.insert(dst_slot, (r_idx, sw));
+                    }
+                }
+            } else if eops[1].contains('(') && !em.starts_with("cmp") && !em.starts_with("test") {
+                // Store to an arbitrary pointer: could alias an escaped alloca.
+                map.clear();
+            } else if let Some((dst_r, _)) = reg(&eops[1]) {
+                if !em.starts_with("cmp") && !em.starts_with("test") {
+                    map.retain(|_, &mut (r, _)| r != dst_r);
+                }
+            }
+        } else if let Some(last) = eops.last() {
+            if last.contains('(') {
+                map.clear();
+            } else if let Some((dst_r, _)) = reg(last) {
+                map.retain(|_, &mut (r, _)| r != dst_r);
+            }
+        }
+        out.push(emitted);
+    }
+    out
+}
 
 /// M46: drop redundant `movl %eR, %eR` zero-extensions when bits 63..32 of
 /// register `%r` are already known to be zero on every path reaching the
@@ -1318,6 +1459,19 @@ mod tests {
         // A reload into the slot's own register then a store back.
         let src = "\tmovq -8(%rbp), %rax\n\tmovq %rax, -8(%rbp)\n";
         assert_eq!(run(src), "\tmovq -8(%rbp), %rax\n");
+    }
+
+    #[test]
+    fn m46_forward_slots_across_intervening_stores() {
+        // 16-byte {i64, i64} store pair followed by reload pair (non-adjacent!)
+        let src = "\tmovq %rax, -16(%rbp)\n\tmovq %rdx, -8(%rbp)\n\tmovq -16(%rbp), %rcx\n\tmovq -8(%rbp), %rsi\n";
+        assert_eq!(
+            run(src),
+            "\tmovq %rax, -16(%rbp)\n\tmovq %rdx, -8(%rbp)\n\tmovq %rax, %rcx\n\tmovq %rdx, %rsi\n"
+        );
+        // Arbitrary pointer store invalidates forwarding
+        let src = "\tmovq %rax, -16(%rbp)\n\tmovq %rcx, (%rdi)\n\tmovq -16(%rbp), %rdx\n";
+        assert_eq!(run(src), src);
     }
 
     #[test]

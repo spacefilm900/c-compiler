@@ -2422,3 +2422,38 @@ fn m46_ivsr_eliminates_row_stride_ptrindex_in_nested_loops() {
         "non-SIB stride PtrIndex should be eliminated:\n{out}"
     );
 }
+
+#[test]
+fn m46_sra_splits_mixed_type_jsvalue_aggregate() {
+    let ir = concat!(
+        "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n",
+        "define { i64, i64 } @dup_like(i64 %u, i64 %tag) {\n",
+        "entry:\n",
+        "  %v = alloca [16 x i8], align 8\n",
+        "  %tmp = alloca [16 x i8], align 8\n",
+        "  store i64 %u, ptr %v, align 8\n",
+        "  %v_tag = getelementptr i8, ptr %v, i64 8\n",
+        "  store i64 %tag, ptr %v_tag, align 8\n",
+        "  %p = load ptr, ptr %v, align 8\n",
+        "  %x = load i32, ptr %p, align 4\n",
+        "  %x1 = add i32 %x, 1\n",
+        "  store i32 %x1, ptr %p, align 4\n",
+        "  call void @llvm.memmove.p0.p0.i64(ptr %tmp, ptr %v, i64 16, i1 false)\n",
+        "  %r0 = load i64, ptr %tmp, align 8\n",
+        "  %tmp1 = getelementptr i8, ptr %tmp, i64 8\n",
+        "  %r1 = load i64, ptr %tmp1, align 8\n",
+        "  %s0 = insertvalue { i64, i64 } poison, i64 %r0, 0\n",
+        "  %s1 = insertvalue { i64, i64 } %s0, i64 %r1, 1\n",
+        "  ret { i64, i64 } %s1\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("sra,mem2reg,dce").unwrap());
+    assert!(
+        !out.contains("alloca"),
+        "mixed-type aggregate allocas should be promoted:\n{out}"
+    );
+    assert!(
+        !out.contains("call void @llvm.memmove"),
+        "memmove should be eliminated:\n{out}"
+    );
+}
