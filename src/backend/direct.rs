@@ -220,6 +220,13 @@ impl Gen<'_> {
             Op::ExtractValue { agg_ty, agg, index } => {
                 self.direct_extract(def, agg_ty, agg, *index)
             }
+            Op::InsertValue {
+                agg_ty,
+                agg,
+                val_ty,
+                val,
+                index,
+            } => self.direct_insert(def, agg_ty, agg, val_ty, val, *index),
             Op::Store {
                 ty,
                 val,
@@ -1152,6 +1159,113 @@ impl Gen<'_> {
             self.ins(&format!("andl $1, {}", d.name(4)));
         }
         self.finish(dest, bytes);
+        Ok(true)
+    }
+
+    /// M47: an integer/pointer `insertvalue` at `-O1` copies only the
+    /// 8-byte chunks not completely overwritten by the inserted field (using
+    /// `%r11`, no `%rax`/`%rcx` eviction), skips zeroing uncovered chunks of
+    /// `undef`/`poison`, and writes the inserted field directly to its frame
+    /// slot `N(%rbp)` so `peephole::forward_slots` can forward it without
+    /// invalidation.
+    fn direct_insert(
+        &mut self,
+        def: Option<VReg>,
+        agg_ty: &Ty,
+        agg: &Val,
+        val_ty: &Ty,
+        val: &Val,
+        index: u32,
+    ) -> Result<bool, String> {
+        let Some(def) = def else {
+            return Ok(false);
+        };
+        let (offset, field) = self.element(agg_ty, index)?;
+        if super::frame::is_aggregate(val_ty)
+            || super::frame::is_aggregate(&field)
+            || *val_ty != field
+        {
+            return Ok(false);
+        }
+        let Some((bytes, _)) = plain_int(val_ty) else {
+            return Ok(false);
+        };
+        if mem_bytes(val_ty)? != bytes {
+            return Ok(false);
+        }
+        let lv = self.loc(val_ty, val);
+        if lv.is_none() && !self.loadable(val) {
+            return Ok(false);
+        }
+        let dst = self.slot(def)?;
+        let size = super::layout::align_up(self.layout.alloc_size(agg_ty)?.max(1), 8) as i64;
+        let Ok(off) = i64::try_from(offset) else {
+            return Ok(false);
+        };
+        let Some(field_at) = dst.checked_add(off).and_then(|a| Mem::sib(a, "%rbp")) else {
+            return Ok(false);
+        };
+        let src_base = self.agg_base(agg)?;
+        // Verify every frame offset we may emit fits a 32-bit displacement.
+        for k in (0..size).step_by(8) {
+            if off <= k && k + 8 <= off + i64::from(bytes) {
+                continue;
+            }
+            if dst
+                .checked_add(k)
+                .and_then(|a| Mem::sib(a, "%rbp"))
+                .is_none()
+            {
+                return Ok(false);
+            }
+            if let Some(src) = src_base {
+                if src
+                    .checked_add(k)
+                    .and_then(|a| Mem::sib(a, "%rbp"))
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        match src_base {
+            Some(src) => {
+                if src != dst {
+                    for k in (0..size).step_by(8) {
+                        if off <= k && k + 8 <= off + i64::from(bytes) {
+                            continue;
+                        }
+                        self.ins(&format!("movq {}(%rbp), %r11", src + k));
+                        self.ins(&format!("movq %r11, {}(%rbp)", dst + k));
+                    }
+                }
+            }
+            None => {
+                // Only zero uncovered chunks for `zeroinitializer`; `undef`
+                // and `poison` have indeterminate bytes.
+                if matches!(agg, Val::Zero) {
+                    for k in (0..size).step_by(8) {
+                        if off <= k && k + 8 <= off + i64::from(bytes) {
+                            continue;
+                        }
+                        self.ins(&format!("movq $0, {}(%rbp)", dst + k));
+                    }
+                }
+            }
+        }
+        let s = suffix(bytes);
+        let src_op = match lv {
+            Some(l @ (Loc::R(_) | Loc::I(_))) => l,
+            _ => {
+                self.load(val_ty, val, Reg::R10)?;
+                Loc::R(Reg::R10)
+            }
+        };
+        self.ins(&format!(
+            "mov{s} {}, {}",
+            src_op.text(bytes),
+            field_at.operand()
+        ));
         Ok(true)
     }
 

@@ -3180,3 +3180,37 @@ fn m46_review_evacuated_operand_load_is_frame_relative() {
         }
     }
 }
+
+#[test]
+fn m47_struct16_insertvalue_avoids_leaq_rcx_and_stack_reload() {
+    let ir = "\
+define i64 @pair(i64 %a, i64 %b, ptr %out) {
+entry:
+  %s0 = insertvalue { i64, i64 } undef, i64 %a, 0
+  %s1 = insertvalue { i64, i64 } %s0, i64 %b, 1
+  %x = extractvalue { i64, i64 } %s1, 0
+  %y = extractvalue { i64, i64 } %s1, 1
+  store i64 %x, ptr %out, align 8
+  %p1 = getelementptr i64, ptr %out, i64 1
+  store i64 %y, ptr %p1, align 8
+  %sum = add i64 %x, %y
+  ret i64 %sum
+}
+";
+    let s = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::ALL).expect("compile");
+    assert!(
+        !s.contains("leaq ") || !s.contains(", %rcx"),
+        "direct_insert should not use leaq N(%rbp), %rcx:\n{s}"
+    );
+    let frame_loads = s
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("movq ") && (t.contains("(%rbp), %") || t.contains("(%rsp), %"))
+        })
+        .count();
+    assert!(
+        frame_loads <= 2,
+        "expected minimal frame loads after direct_insert + forward_slots (got {frame_loads}):\n{s}"
+    );
+}

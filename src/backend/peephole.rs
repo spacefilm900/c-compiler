@@ -215,7 +215,25 @@ fn forward_slots(lines: Vec<String>) -> Vec<String> {
             } else if let Some((dst_r, _)) = reg(&eops[1]) {
                 if !em.starts_with("cmp") && !em.starts_with("test") {
                     map.retain(|_, &mut (r, _)| r != dst_r);
+                    // M47: load-to-load reuse within the basic block: if this
+                    // instruction loaded a frame slot into `dst_r`, record
+                    // `slot -> (dst_r, lw)` so a second read of the same slot
+                    // reuses `dst_r` without hitting memory again.
+                    if let Some(src_slot) = parse_frame_slot(&eops[0]) {
+                        let load_w = match em {
+                            "movq" => Some(8),
+                            "movl" => Some(4),
+                            "movzwl" => Some(2),
+                            "movzbl" => Some(1),
+                            _ => None,
+                        };
+                        if let Some(lw) = load_w {
+                            map.insert(src_slot, (dst_r, lw));
+                        }
+                    }
                 }
+            } else if matches!(eops[1].as_str(), "%rbp" | "%ebp" | "%bp" | "%bpl") {
+                map.retain(|&(is_rsp, _), _| is_rsp);
             }
         } else if let Some(last) = eops.last() {
             if last.contains('(') {
@@ -1711,6 +1729,20 @@ mod tests {
         assert!(
             with.iter().any(|l| l.trim() == "movl %eax, %eax"),
             "a label stored in initialized data can be entered indirectly:\n{with:?}"
+        );
+    }
+
+    #[test]
+    fn m47_forward_slots_reuses_repeated_frame_load() {
+        let asm = "\tmovq -96(%rbp), %r15\n\tmovq -96(%rbp), %r9\n\tret\n";
+        let out = run(asm);
+        assert!(
+            !out.contains("movq -96(%rbp), %r9"),
+            "second load of -96(%rbp) should reuse %r15:\n{out}"
+        );
+        assert!(
+            out.contains("movq %r15, %r9"),
+            "expected register move %r15 -> %r9:\n{out}"
         );
     }
 }
