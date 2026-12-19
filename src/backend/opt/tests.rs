@@ -2257,9 +2257,11 @@ fn m46_inline_hot_single_and_small_agg() {
         &o1[caller_pos..caller_end]
     );
     let o0 = after(&ir, Passes::NONE);
+    let c0_pos = o0.find("define i32 @hot_caller").unwrap();
+    let c0_end = o0[c0_pos..].find("\n}\n").unwrap() + c0_pos;
     assert!(
-        o0.contains("call i32 @hot_helper("),
-        "-O0 must not inline non-alwaysinline helper"
+        o0[c0_pos..c0_end].contains("call i32 @hot_helper("),
+        "-O0 must not inline non-alwaysinline helper into @hot_caller"
     );
 
     // 2. Single-site internal callee between 120 and 320 cost is inlined and removed.
@@ -2284,30 +2286,34 @@ fn m46_inline_hot_single_and_small_agg() {
         "dead single-site internal callee should be removed:\n{o1s}"
     );
 
-    // 3. Small internal {i64, i64} helper with a local alloca is inlined at a hot site.
-    let agg = concat!(
-        "define internal { i64, i64 } @mk_val(i64 %a, i64 %b) {\n",
-        "entry:\n",
-        "  %slot = alloca [16 x i8], align 8\n",
-        "  store i64 %a, ptr %slot, align 8\n",
-        "  %v0 = load i64, ptr %slot, align 8\n",
-        "  %p1 = insertvalue { i64, i64 } poison, i64 %v0, 0\n",
-        "  %p2 = insertvalue { i64, i64 } %p1, i64 %b, 1\n",
-        "  ret { i64, i64 } %p2\n",
-        "}\n",
-        "define i64 @use_val(i64 %a, i64 %b) {\n",
-        "entry:\n",
-        "  %r = call { i64, i64 } @mk_val(i64 %a, i64 %b)\n",
-        "  %x = extractvalue { i64, i64 } %r, 0\n",
-        "  %y = extractvalue { i64, i64 } %r, 1\n",
-        "  %s = add i64 %x, %y\n",
-        "  ret i64 %s\n",
-        "}\n",
+    // 3. Small internal {i64, i64} helper (cost 17..32, above SMALL_COST) is inlined
+    // into a loop inside a large caller (> CALLER_MAX) via the small_agg exception.
+    let mut agg = String::from(
+        "define internal { i64, i64 } @mk_val(i64 %a, i64 %b) {\nentry:\n  %slot = alloca [16 x i8], align 8\n  store i64 %a, ptr %slot, align 8\n  %v0 = load i64, ptr %slot, align 8\n",
     );
-    let o1a = after(agg, Passes::parse("inline").unwrap());
+    let mut ap = "%v0".to_string();
+    for k in 0..16 {
+        let an = format!("%m{k}");
+        agg.push_str(&format!("  {an} = add i64 {ap}, 1\n"));
+        ap = an;
+    }
+    agg.push_str(&format!(
+        "  %p1 = insertvalue {{ i64, i64 }} poison, i64 {ap}, 0\n  %p2 = insertvalue {{ i64, i64 }} %p1, i64 %b, 1\n  ret {{ i64, i64 }} %p2\n}}\n"
+    ));
+    agg.push_str("define i64 @use_val(i64 %n, i64 %b) {\nentry:\n");
+    let mut up = "%b".to_string();
+    for k in 0..320 {
+        let un = format!("%u{k}");
+        agg.push_str(&format!("  {un} = add i64 {up}, 1\n"));
+        up = un;
+    }
+    agg.push_str(&format!(
+        "  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]\n  %acc = phi i64 [ {up}, %entry ], [ %ns, %loop ]\n  %r = call {{ i64, i64 }} @mk_val(i64 %i, i64 %acc)\n  %x = extractvalue {{ i64, i64 }} %r, 0\n  %y = extractvalue {{ i64, i64 }} %r, 1\n  %s = add i64 %x, %y\n  %ns = add i64 %acc, %s\n  %ni = add i64 %i, 1\n  %c = icmp slt i64 %ni, %n\n  br i1 %c, label %loop, label %done\ndone:\n  ret i64 %ns\n}}\n"
+    ));
+    let o1a = after(&agg, Passes::parse("inline").unwrap());
     assert!(
         !o1a.contains("call { i64, i64 } @mk_val("),
-        "small {{i64, i64}} helper should be inlined:\n{o1a}"
+        "small {{i64, i64}} helper should be inlined via small_agg:\n{o1a}"
     );
 }
 
@@ -2455,5 +2461,51 @@ fn m46_sra_splits_mixed_type_jsvalue_aggregate() {
     assert!(
         !out.contains("call void @llvm.memmove"),
         "memmove should be eliminated:\n{out}"
+    );
+}
+
+#[test]
+fn m46_review_licm_keeps_shared_load_after_acquire() {
+    let ir = concat!(
+        "@flag = global i32 0, align 4\n",
+        "@data = global i64 0, align 8\n",
+        "define i64 @spin_read() {\n",
+        "entry:\n",
+        "  br label %loop\n",
+        "loop:\n",
+        "  %f = load atomic i32, ptr @flag acquire, align 4\n",
+        "  %v = load i64, ptr @data, align 8\n",
+        "  %ok = icmp eq i32 %f, 0\n",
+        "  br i1 %ok, label %loop, label %done\n",
+        "done:\n",
+        "  ret i64 %v\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("licm").unwrap());
+    let loop_pos = out.find("loop:").unwrap();
+    let done_pos = out.find("done:").unwrap();
+    assert!(
+        out[loop_pos..done_pos].contains("load i64, ptr"),
+        "shared load must stay inside loop after acquire load:\n{out}"
+    );
+}
+
+#[test]
+fn m46_review_sra_caps_alignment_to_slot_alignment() {
+    let ir = concat!(
+        "define ptr @align16_union(i64 %x, i64 %tag) {\n",
+        "entry:\n",
+        "  %u = alloca [16 x i8], align 16\n",
+        "  %t = getelementptr i8, ptr %u, i64 8\n",
+        "  store i64 %x, ptr %u, align 16\n",
+        "  store i64 %tag, ptr %t, align 8\n",
+        "  %p = load ptr, ptr %u, align 16\n",
+        "  ret ptr %p\n",
+        "}\n",
+    );
+    let out = after(ir, Passes::parse("sra").unwrap());
+    assert!(
+        !out.contains("align 16"),
+        "redirected i64/ptr accesses must cap alignment to 8:\n{out}"
     );
 }

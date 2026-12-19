@@ -178,22 +178,27 @@ fn forward_slots(lines: Vec<String>) -> Vec<String> {
         // Track frame-slot stores; clear map on any non-frame memory write.
         if eops.len() == 2 {
             if let Some(dst_slot) = parse_frame_slot(&eops[1]) {
-                let sw = store_width(em).unwrap_or(8);
-                // Invalidate overlapping frame slots with the same base.
-                map.retain(|&(is_rsp, off), &mut (_, old_w)| {
-                    if is_rsp != dst_slot.0 {
-                        return true;
+                if let Some(sw) = store_width(em) {
+                    // Invalidate overlapping frame slots with the same base.
+                    map.retain(|&(is_rsp, off), &mut (_, old_w)| {
+                        if is_rsp != dst_slot.0 {
+                            return true;
+                        }
+                        let a0 = dst_slot.1;
+                        let a1 = a0.saturating_add(i64::from(sw));
+                        let b0 = off;
+                        let b1 = b0.saturating_add(i64::from(old_w));
+                        a1 <= b0 || b1 <= a0
+                    });
+                    if let Some((r_idx, rw)) = reg(&eops[0]) {
+                        if rw == sw {
+                            map.insert(dst_slot, (r_idx, sw));
+                        }
                     }
-                    let a0 = dst_slot.1;
-                    let a1 = a0.saturating_add(i64::from(sw));
-                    let b0 = off;
-                    let b1 = b0.saturating_add(i64::from(old_w));
-                    a1 <= b0 || b1 <= a0
-                });
-                if let (Some(sw), Some((r_idx, rw))) = (store_width(em), reg(&eops[0])) {
-                    if rw == sw {
-                        map.insert(dst_slot, (r_idx, sw));
-                    }
+                } else {
+                    // Unknown store width (e.g. 16-byte movaps/movups/movdqu):
+                    // conservatively invalidate all tracked slots.
+                    map.clear();
                 }
             } else if eops[1].contains('(') && !em.starts_with("cmp") && !em.starts_with("test") {
                 // Store to an arbitrary pointer: could alias an escaped alloca.
@@ -319,6 +324,7 @@ fn drop_redundant_zext32(lines: Vec<String>) -> Vec<String> {
 
     let mut label_in: HashMap<&str, u16> = HashMap::new();
     let mut cur: u16;
+    let mut converged = false;
     for _ in 0..16 {
         let mut changed = false;
         cur = 0;
@@ -335,7 +341,7 @@ fn drop_redundant_zext32(lines: Vec<String>) -> Vec<String> {
             if t == "#NO_APP" {
                 in_asm = false;
                 cur = 0;
-                falls_through = false;
+                falls_through = true;
                 continue;
             }
             if in_asm {
@@ -360,7 +366,6 @@ fn drop_redundant_zext32(lines: Vec<String>) -> Vec<String> {
             }
             if !is_instruction(line) {
                 cur = 0;
-                falls_through = false;
                 continue;
             }
             if let Some(to) = jmp(line) {
@@ -393,8 +398,12 @@ fn drop_redundant_zext32(lines: Vec<String>) -> Vec<String> {
             falls_through = true;
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return lines;
     }
 
     // Pass 2: drop movl %eR, %eR whenever bit r is set in cur.
@@ -1626,5 +1635,38 @@ mod tests {
         let src = ".LBB0_0:\n\tmovq %rax, %rax\n\t.p2align 4\n";
         let out = run(src);
         assert_eq!(out, ".LBB0_0:\n\t.p2align 4\n");
+    }
+    #[test]
+    fn forward_slots_invalidates_on_16byte_store() {
+        let lines = vec![
+            "\tmovq %rax, -16(%rbp)".to_string(),
+            "\tmovq %rbx, -8(%rbp)".to_string(),
+            "\tmovups %xmm0, -16(%rbp)".to_string(),
+            "\tmovq -8(%rbp), %rcx".to_string(),
+        ];
+        let out = forward_slots(lines);
+        assert!(
+            out.iter().any(|l| l.trim() == "movq -8(%rbp), %rcx"),
+            "16-byte movups to -16(%rbp) must invalidate -8(%rbp):\n{out:?}"
+        );
+    }
+
+    #[test]
+    fn drop_zext32_keeps_movl_after_inline_asm_fallthrough() {
+        let lines = vec![
+            "\tmovl %edi, %eax".to_string(),
+            "\tje .LBB0_2".to_string(),
+            "#APP".to_string(),
+            "\tmovq $-1, %rax".to_string(),
+            "#NO_APP".to_string(),
+            ".LBB0_2:".to_string(),
+            "\tmovl %eax, %eax".to_string(),
+            "\tret".to_string(),
+        ];
+        let out = drop_redundant_zext32(lines);
+        assert!(
+            out.iter().any(|l| l.trim() == "movl %eax, %eax"),
+            "movl %eax, %eax must survive fall-through from #NO_APP:\n{out:?}"
+        );
     }
 }

@@ -384,9 +384,13 @@ fn rewrite(
                     let (a, o) = split_at(ptr).expect("checked");
                     let (freg, fty) = field_reg[&(a, o)].clone();
                     if *ty == fty {
+                        let slot_align = field_bytes(&fty).expect("checked");
                         let mut inst = inst;
-                        if let Op::Load { ptr, .. } = &mut inst.op {
+                        if let Op::Load { ptr, align, .. } = &mut inst.op {
                             *ptr = Val::Reg(freg);
+                            if *align > slot_align {
+                                *align = slot_align;
+                            }
                         }
                         out.push(inst);
                     } else {
@@ -424,9 +428,13 @@ fn rewrite(
                     let (a, o) = split_at(ptr).expect("checked");
                     let (freg, fty) = field_reg[&(a, o)].clone();
                     if *ty == fty {
+                        let slot_align = field_bytes(&fty).expect("checked");
                         let mut inst = inst;
-                        if let Op::Store { ptr, .. } = &mut inst.op {
+                        if let Op::Store { ptr, align, .. } = &mut inst.op {
                             *ptr = Val::Reg(freg);
+                            if *align > slot_align {
+                                *align = slot_align;
+                            }
                         }
                         out.push(inst);
                     } else {

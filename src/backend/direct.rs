@@ -905,7 +905,19 @@ impl Gen<'_> {
                 }
                 Ok(Some(cc))
             }
-            Loc::M(_) => Ok(None),
+            Loc::M(m) => {
+                // An evacuated TEMP operand moves to a frame slot on fused
+                // branches; load it into scratch %r11 so we never fall back
+                // to reading the skipped load's unwritten home.
+                let r11 = Reg::R11.name(bytes);
+                self.ins(&format!("mov{s} {m}, {r11}"));
+                if a_folded {
+                    self.ins(&format!("cmp{s} {r11}, {mem_op}"));
+                } else {
+                    self.ins(&format!("cmp{s} {mem_op}, {r11}"));
+                }
+                Ok(Some(cc))
+            }
         }
     }
 

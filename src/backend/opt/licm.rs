@@ -76,7 +76,7 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
                     s.insert(dest);
                     s
                 });
-                fill_loop(preds, dest, src, body);
+                fill_loop(preds, idom, dest, src, body);
             }
         }
     }
@@ -86,7 +86,13 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
         .collect()
 }
 
-fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut FastSet<BlockId>) {
+fn fill_loop(
+    preds: &[Vec<BlockId>],
+    idom: &[Option<BlockId>],
+    header: BlockId,
+    tail: BlockId,
+    body: &mut FastSet<BlockId>,
+) {
     if !body.insert(tail) {
         return;
     }
@@ -96,6 +102,9 @@ fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut 
             continue;
         }
         for &p in &preds[b.0 as usize] {
+            if idom[p.0 as usize].is_none() {
+                continue;
+            }
             if body.insert(p) {
                 stack.push(p);
             }
@@ -281,6 +290,17 @@ impl LoopWrites {
                 match &inst.op {
                     Op::Call { .. } => has_call = true,
                     Op::AtomicRmw { .. } | Op::CmpXchg { .. } | Op::Fence { .. } => {
+                        has_sync = true;
+                    }
+                    Op::Load {
+                        atomic:
+                            Some(
+                                crate::backend::bir::Ordering::Acquire
+                                | crate::backend::bir::Ordering::AcqRel
+                                | crate::backend::bir::Ordering::SeqCst,
+                            ),
+                        ..
+                    } => {
                         has_sync = true;
                     }
                     Op::Store { ty, ptr, .. } => {

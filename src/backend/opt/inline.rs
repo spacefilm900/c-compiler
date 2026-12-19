@@ -279,7 +279,7 @@ fn inline_into(
             } else if big || c.cold {
                 false
             } else if (cost <= MEDIUM_COST && warm)
-                || (cost <= HOT_COST && hot && (!c.has_loop || in_loop))
+                || (internal && cost <= HOT_COST && hot && (!c.has_loop || in_loop))
             {
                 true
             } else {

@@ -67,7 +67,7 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
                     s.insert(dest);
                     s
                 });
-                fill_loop(preds, dest, src, body);
+                fill_loop(preds, idom, dest, src, body);
             }
         }
     }
@@ -77,7 +77,13 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
         .collect()
 }
 
-fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut FastSet<BlockId>) {
+fn fill_loop(
+    preds: &[Vec<BlockId>],
+    idom: &[Option<BlockId>],
+    header: BlockId,
+    tail: BlockId,
+    body: &mut FastSet<BlockId>,
+) {
     if !body.insert(tail) {
         return;
     }
@@ -87,6 +93,9 @@ fn fill_loop(preds: &[Vec<BlockId>], header: BlockId, tail: BlockId, body: &mut 
             continue;
         }
         for &p in &preds[b.0 as usize] {
+            if idom[p.0 as usize].is_none() {
+                continue;
+            }
             if body.insert(p) {
                 stack.push(p);
             }
@@ -595,7 +604,8 @@ fn ensure_preheader(
         }
     }
     let pre = BlockId(func.blocks.len() as u32);
-    let name = format!("{}.ivsr.pre", func.blocks[header.0 as usize].name);
+    let base = format!("{}.ivsr.pre", func.blocks[header.0 as usize].name);
+    let name = fresh_name(func, &base);
     let mut pre_insts = Vec::new();
     for inst in &mut func.blocks[header.0 as usize].insts {
         let Op::Phi { ty, incoming } = &mut inst.op else {
@@ -666,4 +676,17 @@ fn redirect(term: &mut Term, from: BlockId, to: BlockId) {
         }
         Term::Ret(_) | Term::IndirectBr { .. } | Term::Unreachable => {}
     }
+}
+
+fn fresh_name(func: &Function, base: &str) -> String {
+    if !func.blocks.iter().any(|b| b.name == base) {
+        return base.to_string();
+    }
+    for n in 1u32.. {
+        let cand = format!("{base}.{n}");
+        if !func.blocks.iter().any(|b| b.name == cand) {
+            return cand;
+        }
+    }
+    unreachable!()
 }
