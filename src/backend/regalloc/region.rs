@@ -526,10 +526,14 @@ fn assign_call_splits(
                 while seg_end < slice.len() && slice[seg_end].1 < c {
                     seg_end += 1;
                 }
-                if seg_end - seg_start >= 2 {
+                if seg_end - seg_start >= 3 {
                     let s = slice[seg_start].1;
                     let e = slice[seg_end - 1].1;
-                    if s < bot && s >= iv.start && e <= iv.end {
+                    let same_block_no_call = def_block[v as usize] == b
+                        && !block_calls
+                            .iter()
+                            .any(|&c| def_pos[v as usize] < c && c < s);
+                    if !same_block_no_call && s < bot && s >= iv.start && e <= iv.end {
                         let count = (seg_end - seg_start) as u64;
                         cands.push(((count - 1).saturating_mul(w), v, s, e, false));
                     }
@@ -539,17 +543,21 @@ fn assign_call_splits(
                     seg_start += 1;
                 }
             }
-            if slice.len() - seg_start >= 2 {
+            if slice.len() - seg_start >= 3 {
                 let s = slice[seg_start].1;
                 let e = slice[slice.len() - 1].1;
-                if s < bot && s >= iv.start && e <= iv.end {
+                let same_block_no_call = def_block[v as usize] == b
+                    && !block_calls
+                        .iter()
+                        .any(|&c| def_pos[v as usize] < c && c < s);
+                if !same_block_no_call && s < bot && s >= iv.start && e <= iv.end {
                     let count = (slice.len() - seg_start) as u64;
                     cands.push(((count - 1).saturating_mul(w), v, s, e, false));
                 }
             }
             // 2. Whole-block span across calls (POOL-only, since POOL
             // survives ABI calls without per-call save/restore).
-            if !block_calls.is_empty() {
+            if !block_calls.is_empty() && slice.len() >= 3 {
                 let s = slice[0].1;
                 let e = slice[slice.len() - 1].1;
                 if s < bot

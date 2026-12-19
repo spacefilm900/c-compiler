@@ -206,21 +206,6 @@ fn copy_units(func: &Function, n: usize, weight: &dyn Fn(VReg, VReg) -> f64) -> 
                         keyed.push((weight(def, *v), Unit::Pair(key)));
                     }
                 }
-                (
-                    Op::Cast {
-                        op,
-                        from,
-                        a: Val::Reg(v),
-                        to,
-                        ..
-                    },
-                    Some(def),
-                ) if is_width_cast(op, from, to) && *v != def => {
-                    let key = if *v < def { (*v, def) } else { (def, *v) };
-                    if seen.insert(key) {
-                        keyed.push((weight(def, *v) * 0.5, Unit::Pair(key)));
-                    }
-                }
                 _ => {}
             }
         }
@@ -599,15 +584,6 @@ pub(super) fn is_identity_cast(op: &CastOp, from: &Ty, to: &Ty) -> bool {
         && !from.is_float()
         && !to.is_float()
         && gpr_bits(from) == gpr_bits(to)
-}
-
-/// M47: integer `zext` and `trunc` between byte-sized GP types can share a
-/// register when non-interfering, turning `trunc` into a no-op and letting
-/// peephole drop redundant `movzbl`/`movzwl`/`movl` self-extensions.
-fn is_width_cast(op: &CastOp, from: &Ty, to: &Ty) -> bool {
-    matches!(op, CastOp::ZExt | CastOp::Trunc)
-        && matches!(from, Ty::Int(8 | 16 | 32 | 64))
-        && matches!(to, Ty::Int(8 | 16 | 32 | 64))
 }
 
 fn gpr_bits(ty: &Ty) -> u32 {
