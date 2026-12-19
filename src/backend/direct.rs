@@ -944,12 +944,7 @@ impl Gen<'_> {
         if *t != d {
             return false;
         }
-        if self
-            .alloc
-            .regions
-            .iter()
-            .any(|g| g.pre == self.block.0 as usize)
-        {
+        if self.alloc.has_block_end_reload(self.block.0 as usize) {
             return false;
         }
         let Some(mem) = self.folded_addr(ptr) else {
@@ -969,11 +964,8 @@ impl Gen<'_> {
         if self.uses.get(d.0 as usize) != Some(&1) || !self.alloc.holes.is_empty() {
             return false;
         }
-        if self
-            .alloc
-            .regions
-            .iter()
-            .any(|g| g.pre == self.block.0 as usize)
+        if self.alloc.has_block_end_reload(self.block.0 as usize)
+            || self.alloc.has_pos_reload(self.pos + 1)
         {
             return false;
         }

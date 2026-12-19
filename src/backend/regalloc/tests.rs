@@ -1018,12 +1018,21 @@ fn m27_invariants_of_a_later_loop_live_there_in_registers() {
             a.home(g.reg).is_none(),
             "a split value has no whole-life home"
         );
-        // The preheader ends in a plain branch to the loop's header.
-        assert!(matches!(f.blocks[g.pre].term, Term::Br(_)), "{g:?}");
-        assert!(g
-            .ranges
-            .iter()
-            .any(|&(s, e)| s <= bottoms[g.pre] && bottoms[g.pre] <= e));
+        assert!(!g.reloads.is_empty(), "{g:?}");
+        for &rel in &g.reloads {
+            match rel {
+                super::region::SplitReload::BlockEnd(pre) => {
+                    assert!(matches!(f.blocks[pre].term, Term::Br(_)), "{g:?}");
+                    assert!(g
+                        .ranges
+                        .iter()
+                        .any(|&(s, e)| s <= bottoms[pre] && bottoms[pre] <= e));
+                }
+                super::region::SplitReload::BeforePos(pos) => {
+                    assert!(g.ranges.iter().any(|&(s, e)| s <= pos && pos <= e));
+                }
+            }
+        }
         // Nothing else lives in the register where the split value does.
         for iv in &a.intervals {
             if iv.reg != g.reg && a.home(iv.reg) == Some(g.home) {
@@ -1067,19 +1076,19 @@ fn m27_region_home_lookup() {
             super::region::Region {
                 reg: VReg(0),
                 home: Reg::R12,
-                pre: 0,
+                reloads: vec![super::region::SplitReload::BlockEnd(0)],
                 ranges: vec![(5, 9), (20, 30)],
             },
             super::region::Region {
                 reg: VReg(0),
                 home: Reg::R13,
-                pre: 1,
+                reloads: vec![super::region::SplitReload::BlockEnd(1)],
                 ranges: vec![(40, 41)],
             },
             super::region::Region {
                 reg: VReg(1),
                 home: Reg::Di,
-                pre: 0,
+                reloads: vec![super::region::SplitReload::BeforePos(5)],
                 ranges: vec![(5, 6)],
             },
         ],
@@ -1220,4 +1229,85 @@ join:
     super::coalesce::coalesce(&f, &mut a, &allow, &live, None);
     assert_eq!(a.home[p], Some(Reg::R8), "{:?}", a.home);
     assert_eq!(a.home[v], Some(Reg::R8), "{:?}", a.home);
+}
+
+#[test]
+fn m47_call_boundary_split_gives_spilled_value_register_in_hot_stretch() {
+    // Seven values live across a call in entry fill the 5 callee-saved regs
+    // (with fp) and spill the cheapest ones; a spilled value used several
+    // times in a call-free stretch after the call gets a BeforePos Region.
+    let mut body = String::from(
+        "declare i64 @ext(i64)
+         define i64 @f(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %g, ptr %p) {
+         entry:
+           %v0 = add i64 %a, 1
+           %v1 = add i64 %b, 2
+           %v2 = add i64 %c, 3
+           %v3 = add i64 %d, 4
+           %v4 = add i64 %e, 5
+           %v5 = add i64 %g, 6
+           %v6 = load i64, ptr %p, align 8
+           %c0 = call i64 @ext(i64 %v0)
+           %c1 = call i64 @ext(i64 %c0)
+           %c2 = call i64 @ext(i64 %c1)
+           %c3 = call i64 @ext(i64 %c2)
+           %c4 = call i64 @ext(i64 %c3)
+",
+    );
+    // Keep %v0..%v5 hotter than %v6 so %v6 is spilled, then use %v6 four
+    // times in a call-free stretch.
+    for i in 0..6 {
+        body.push_str(&format!(
+            "  %h{i}_0 = add i64 %v0, %v1
+               %h{i}_1 = add i64 %v2, %v3
+               %h{i}_2 = add i64 %v4, %v5
+               %h{i}_3 = add i64 %h{i}_0, %h{i}_1
+               %h{i}_4 = add i64 %h{i}_3, %h{i}_2
+"
+        ));
+    }
+    body.push_str(
+        "  %u0 = add i64 %v6, %h5_4
+           %u1 = xor i64 %u0, %v6
+           %u2 = add i64 %u1, %v6
+           %u3 = sub i64 %u2, %v6
+           %r = add i64 %u3, %c4
+           ret i64 %r
+         }
+",
+    );
+    let m = super::super::reader::read_module(&body).expect("parse");
+    let f = &m.funcs[1];
+    let a = allocate(f);
+    let has_stretch = a.regions.iter().any(|g| {
+        g.reloads
+            .iter()
+            .any(|r| matches!(r, super::region::SplitReload::BeforePos(_)))
+    });
+    assert!(
+        has_stretch,
+        "expected BeforePos call-boundary split region; homes={:?}, regions={:?}",
+        a.home, a.regions
+    );
+    // Verify no LEAF region spans any ABI call and no region overlaps a homed interval.
+    for g in &a.regions {
+        assert!(a.home(g.reg).is_none());
+        if LEAF.contains(&g.home) {
+            for &(s, e) in &g.ranges {
+                assert!(
+                    !a.calls.iter().any(|&c| s <= c && c <= e),
+                    "LEAF region {g:?} spans call in {:?}",
+                    a.calls
+                );
+            }
+        }
+        for iv in &a.intervals {
+            if iv.reg != g.reg && a.home(iv.reg) == Some(g.home) {
+                assert!(
+                    g.ranges.iter().all(|&(s, e)| iv.end < s || e < iv.start),
+                    "{iv:?} overlaps {g:?}"
+                );
+            }
+        }
+    }
 }

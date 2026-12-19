@@ -110,11 +110,18 @@ pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> 
             }
         }
     }
-    // M27: a value split around a loop touches its register in the
-    // loop's blocks and the preheader that loads it.
+    // M27/M47: a value split into a callee-saved register touches it in
+    // its reload blocks and across its ranges (LEAF splits are ignored here).
     for g in &a.regions {
+        if !POOL.contains(&g.home) {
+            continue;
+        }
         let i = index(g.home);
-        touch[i][g.pre] = true;
+        for &rel in &g.reloads {
+            if let super::region::SplitReload::BlockEnd(pre) = rel {
+                touch[i][pre] = true;
+            }
+        }
         for &(lo, hi) in &g.ranges {
             let mut p = lo as usize;
             while p <= hi as usize {

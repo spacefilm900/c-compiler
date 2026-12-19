@@ -594,6 +594,7 @@ fn function_body_with(
                 gen.sync_holes(pos)?;
                 gen.pos = pos;
                 gen.inst_index = i;
+                gen.pos_region_reloads(pos)?;
                 if gen.skip_next {
                     // Emitted with the instruction before it (M14).
                     gen.skip_next = false;
@@ -850,18 +851,44 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// M27: at the end of a loop's preheader, load each value split
+    /// M27/M47: at the end of a loop's preheader, load each value split
     /// around that loop into its register ([`super::regalloc::region`]).
     /// A pointer folded into its uses is never read from a register.
     fn region_reloads(&mut self, b: usize) -> Result<(), String> {
         if self.alloc.regions.is_empty() {
             return Ok(());
         }
+        let target = super::regalloc::region::SplitReload::BlockEnd(b);
         let loads: Vec<(VReg, Reg)> = self
             .alloc
             .regions
             .iter()
-            .filter(|g| g.pre == b)
+            .filter(|g| g.reloads.contains(&target))
+            .map(|g| (g.reg, g.home))
+            .collect();
+        for (v, r) in loads {
+            if self.folded_ptrs.contains_key(&v) {
+                continue;
+            }
+            let at = self.frame.slot[v.0 as usize]
+                .ok_or_else(|| format!("internal error: split value {v} has no slot"))?;
+            self.ins(&format!("movq {at}(%rbp), {}", r.name(8)));
+        }
+        Ok(())
+    }
+
+    /// M47: right before instruction position `pos`, load each value split
+    /// into a hot stretch starting at `pos` into its register.
+    fn pos_region_reloads(&mut self, pos: u32) -> Result<(), String> {
+        if self.alloc.regions.is_empty() {
+            return Ok(());
+        }
+        let target = super::regalloc::region::SplitReload::BeforePos(pos);
+        let loads: Vec<(VReg, Reg)> = self
+            .alloc
+            .regions
+            .iter()
+            .filter(|g| g.reloads.contains(&target))
             .map(|g| (g.reg, g.home))
             .collect();
         for (v, r) in loads {
