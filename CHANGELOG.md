@@ -37,6 +37,21 @@ for each target.
 
 ### Changed
 
+- Native `-O1` register allocation (M47,
+  [docs/BACKEND_PROFILE_M47.md](docs/BACKEND_PROFILE_M47.md)): in
+  `src/backend/` at `-O1` only (`-O0` output stays 100% byte-identical
+  against `1cd5eac`, 730/730 files), hcc's own native back-end adds
+  explicit call-boundary live-range splitting, removes 16-byte
+  struct-copy and slot round trips, extends loop-boundary splitting to
+  loops with several preheaders and jumps straight through `indirectbr`
+  tables, and drops redundant width-conversion copies in a peephole.
+  Hole-based live-range splitting stays disabled, with its defects
+  recorded. Executed instructions across all 32 workloads drop 0.32%
+  (128.97 B to 128.56 B, 32-workload geometric mean 1.818x to 1.812x
+  Clang `-O1`), and quiet wall-clock time drops 0.4% (9.349 s to 9.310 s,
+  1.077x Clang `-O1`; Lua 1.070x, SQLite 1.192x, DOOM 0.957x, QuickJS
+  1.396x, 20 random programs 1.205x; 32-workload geometric mean 1.197x to
+  1.195x Clang `-O1`).
 - Native `-O1` speed work (M46,
   [docs/BACKEND_PROFILE_M46.md](docs/BACKEND_PROFILE_M46.md)): in
   `src/backend/` at `-O1` only (`-O0` output stays 100% byte-identical
