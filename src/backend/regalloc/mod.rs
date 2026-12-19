@@ -414,7 +414,18 @@ pub fn allocate_in(
     });
     phase::time("regalloc/region-split", || {
         let (tops, bottoms) = liveness::number_positions(func);
-        region::assign(func, &mut a, &intervals, &allow_of, &costs, &tops, &bottoms)
+        region::assign(
+            func,
+            &mut a,
+            &intervals,
+            &allow_of,
+            &costs,
+            &tops,
+            &bottoms,
+            &clobber_index,
+            &call_index,
+            no_fp,
+        )
     });
     {
         phase::time("regalloc/free-callee-saved", || {
@@ -684,11 +695,15 @@ fn fill_call_saves(
         Reg::Cx,
         Reg::Dx,
     ];
-    for home in &a.home {
-        if let Some(r) = *home {
-            if SETUP.contains(&r) && !saved.contains(&r) {
-                saved.push(r);
-            }
+    for r in a
+        .home
+        .iter()
+        .flatten()
+        .copied()
+        .chain(a.regions.iter().map(|g| g.home))
+    {
+        if SETUP.contains(&r) && !saved.contains(&r) {
+            saved.push(r);
         }
     }
     a.leaf_saved = CALLER

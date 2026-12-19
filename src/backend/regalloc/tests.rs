@@ -1018,12 +1018,21 @@ fn m27_invariants_of_a_later_loop_live_there_in_registers() {
             a.home(g.reg).is_none(),
             "a split value has no whole-life home"
         );
-        // The preheader ends in a plain branch to the loop's header.
-        assert!(matches!(f.blocks[g.pre].term, Term::Br(_)), "{g:?}");
-        assert!(g
-            .ranges
-            .iter()
-            .any(|&(s, e)| s <= bottoms[g.pre] && bottoms[g.pre] <= e));
+        assert!(!g.reloads.is_empty(), "{g:?}");
+        for &rel in &g.reloads {
+            match rel {
+                super::region::SplitReload::BlockEnd(pre) => {
+                    assert!(matches!(f.blocks[pre].term, Term::Br(_)), "{g:?}");
+                    assert!(g
+                        .ranges
+                        .iter()
+                        .any(|&(s, e)| s <= bottoms[pre] && bottoms[pre] <= e));
+                }
+                super::region::SplitReload::BeforePos(pos) => {
+                    assert!(g.ranges.iter().any(|&(s, e)| s <= pos && pos <= e));
+                }
+            }
+        }
         // Nothing else lives in the register where the split value does.
         for iv in &a.intervals {
             if iv.reg != g.reg && a.home(iv.reg) == Some(g.home) {
@@ -1067,19 +1076,19 @@ fn m27_region_home_lookup() {
             super::region::Region {
                 reg: VReg(0),
                 home: Reg::R12,
-                pre: 0,
+                reloads: vec![super::region::SplitReload::BlockEnd(0)],
                 ranges: vec![(5, 9), (20, 30)],
             },
             super::region::Region {
                 reg: VReg(0),
                 home: Reg::R13,
-                pre: 1,
+                reloads: vec![super::region::SplitReload::BlockEnd(1)],
                 ranges: vec![(40, 41)],
             },
             super::region::Region {
                 reg: VReg(1),
                 home: Reg::Di,
-                pre: 0,
+                reloads: vec![super::region::SplitReload::BeforePos(5)],
                 ranges: vec![(5, 6)],
             },
         ],
@@ -1220,4 +1229,228 @@ join:
     super::coalesce::coalesce(&f, &mut a, &allow, &live, None);
     assert_eq!(a.home[p], Some(Reg::R8), "{:?}", a.home);
     assert_eq!(a.home[v], Some(Reg::R8), "{:?}", a.home);
+}
+
+#[test]
+fn m47_call_boundary_split_gives_spilled_value_register_in_hot_stretch() {
+    // Seven values live across a call in entry fill the 5 callee-saved regs
+    // (with fp) and spill the cheapest ones; a spilled value used several
+    // times in a call-free stretch after the call gets a BeforePos Region.
+    let mut body = String::from(
+        "declare i64 @ext(i64)
+         define i64 @f(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %g, ptr %p) {
+         entry:
+           %v0 = add i64 %a, 1
+           %v1 = add i64 %b, 2
+           %v2 = add i64 %c, 3
+           %v3 = add i64 %d, 4
+           %v4 = add i64 %e, 5
+           %v5 = add i64 %g, 6
+           %v6 = load i64, ptr %p, align 8
+           %c0 = call i64 @ext(i64 %v0)
+           %c1 = call i64 @ext(i64 %c0)
+           %c2 = call i64 @ext(i64 %c1)
+           %c3 = call i64 @ext(i64 %c2)
+           %c4 = call i64 @ext(i64 %c3)
+",
+    );
+    // Keep %v0..%v5 hotter than %v6 so %v6 is spilled, then use %v6 four
+    // times in a call-free stretch.
+    for i in 0..6 {
+        body.push_str(&format!(
+            "  %h{i}_0 = add i64 %v0, %v1
+               %h{i}_1 = add i64 %v2, %v3
+               %h{i}_2 = add i64 %v4, %v5
+               %h{i}_3 = add i64 %h{i}_0, %h{i}_1
+               %h{i}_4 = add i64 %h{i}_3, %h{i}_2
+"
+        ));
+    }
+    body.push_str(
+        "  %u0 = add i64 %v6, %h5_4
+           %u1 = xor i64 %u0, %v6
+           %u2 = add i64 %u1, %v6
+           %u3 = sub i64 %u2, %v6
+           %r = add i64 %u3, %c4
+           ret i64 %r
+         }
+",
+    );
+    let m = super::super::reader::read_module(&body).expect("parse");
+    let f = &m.funcs[1];
+    let a = allocate(f);
+    let has_stretch = a.regions.iter().any(|g| {
+        g.reloads
+            .iter()
+            .any(|r| matches!(r, super::region::SplitReload::BeforePos(_)))
+    });
+    assert!(
+        has_stretch,
+        "expected BeforePos call-boundary split region; homes={:?}, regions={:?}",
+        a.home, a.regions
+    );
+    // Verify no LEAF region spans any ABI call and no region overlaps a homed interval.
+    for g in &a.regions {
+        assert!(a.home(g.reg).is_none());
+        if LEAF.contains(&g.home) {
+            for &(s, e) in &g.ranges {
+                assert!(
+                    !a.calls.iter().any(|&c| s <= c && c <= e),
+                    "LEAF region {g:?} spans call in {:?}",
+                    a.calls
+                );
+            }
+        }
+        for iv in &a.intervals {
+            if iv.reg != g.reg && a.home(iv.reg) == Some(g.home) {
+                assert!(
+                    g.ranges.iter().all(|&(s, e)| iv.end < s || e < iv.start),
+                    "{iv:?} overlaps {g:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn m47_multi_preheader_loop_splits_invariant_into_register() {
+    // Phase 1 has a hotter loop occupying all 5 callee-saved regs so %inv
+    // (used in phase 2's loop) is spilled by linear scan. Phase 2 is a loop
+    // entered from two outside unconditional-branch blocks (no single
+    // preheader) and must split %inv into a callee-saved register with
+    // BlockEnd reloads in both entry blocks.
+    let body = "declare i64 @ext(i64)
+define i64 @f(i1 %cond, i64 %inv, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %g, i64 %h) {
+entry:
+  br label %l1
+l1:
+  %i1 = phi i64 [ 0, %entry ], [ %ni1, %l1 ]
+  %s0 = phi i64 [ %a, %entry ], [ %ns0, %l1 ]
+  %s1 = phi i64 [ %b, %entry ], [ %ns1, %l1 ]
+  %s2 = phi i64 [ %c, %entry ], [ %ns2, %l1 ]
+  %s3 = phi i64 [ %d, %entry ], [ %ns3, %l1 ]
+  %s4 = phi i64 [ %e, %entry ], [ %ns4, %l1 ]
+  %s5 = phi i64 [ %g, %entry ], [ %ns5, %l1 ]
+  %s6 = phi i64 [ %h, %entry ], [ %ns6, %l1 ]
+  %k0 = call i64 @ext(i64 %i1)
+  %k1 = call i64 @ext(i64 %k0)
+  %k2 = call i64 @ext(i64 %k1)
+  %x0 = add i64 %s0, %k2
+  %x1 = add i64 %s1, %s0
+  %x2 = add i64 %s2, %s1
+  %x3 = add i64 %s3, %s2
+  %x4 = add i64 %s4, %s3
+  %x5 = add i64 %s5, %s4
+  %x6 = add i64 %s6, %s5
+  %ns0 = xor i64 %x0, %s0
+  %ns1 = xor i64 %x1, %s1
+  %ns2 = xor i64 %x2, %s2
+  %ns3 = xor i64 %x3, %s3
+  %ns4 = xor i64 %x4, %s4
+  %ns5 = xor i64 %x5, %s5
+  %ns6 = xor i64 %x6, %s6
+  %ni1 = add i64 %i1, 1
+  %c1 = icmp slt i64 %ni1, 100
+  br i1 %c1, label %l1, label %mid
+mid:
+  %m0 = add i64 %ns0, %ns1
+  %m1 = add i64 %ns2, %ns3
+  %m2 = add i64 %ns4, %ns5
+  %m3 = add i64 %m0, %m1
+  %m4 = add i64 %m2, %ns6
+  %m5 = add i64 %m3, %m4
+  br i1 %cond, label %pre1, label %pre2
+pre1:
+  %p1 = add i64 %m5, 1
+  br label %l2
+pre2:
+  %p2 = sub i64 %m5, 1
+  br label %l2
+l2:
+  %i2 = phi i64 [ 0, %pre1 ], [ 1, %pre2 ], [ %ni2, %l2 ]
+  %acc = phi i64 [ %p1, %pre1 ], [ %p2, %pre2 ], [ %nacc, %l2 ]
+  %t0 = add i64 %acc, %inv
+  %t1 = xor i64 %t0, %inv
+  %t2 = add i64 %t1, %inv
+  %nacc = call i64 @ext(i64 %t2)
+  %ni2 = add i64 %i2, 1
+  %c2 = icmp slt i64 %ni2, 100
+  br i1 %c2, label %l2, label %exit
+exit:
+  ret i64 %nacc
+}
+";
+    let m = super::super::reader::read_module(body).expect("parse");
+    let f = &m.funcs[1];
+    let a = allocate(f);
+    // Review: check the reload list of the invariant's own region, and
+    // require the two distinct entry blocks `pre1` and `pre2` (block
+    // numbers 3 and 4), so two reloads for one block cannot pass.
+    // `%inv` is the second parameter.
+    let inv = f.params[1].reg.0 as usize;
+    let mut ends: Vec<usize> = a
+        .regions
+        .iter()
+        .filter(|g| g.reg.0 as usize == inv)
+        .flat_map(|g| g.reloads.iter())
+        .filter_map(|r| match r {
+            super::region::SplitReload::BlockEnd(b) => Some(*b),
+            _ => None,
+        })
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let multi = ends == [3, 4];
+    assert!(
+        multi,
+        "expected a multi-preheader BlockEnd split region; homes={:?}, regions={:?}",
+        a.home, a.regions
+    );
+}
+
+#[test]
+fn m47_review_stretch_clobber_check_reaches_terminator_after_last_instruction() {
+    // Block 0: top 1, last instruction 3, terminator 4.
+    // Block 1: top 5 (phis), last instruction 6, terminator 7.
+    let tops = [1, 5];
+    let bottoms = [4, 7];
+    // Last use is the block's last instruction: include the terminator.
+    assert_eq!(super::region::stretch_clobber_end(3, &tops, &bottoms), 4);
+    assert_eq!(super::region::stretch_clobber_end(6, &tops, &bottoms), 7);
+    // Review: a load folded into a later compare is read at the compare,
+    // so uses two or three positions before the terminator reach it too.
+    // Block 2: top 8, instructions 9..=12, terminator 13.
+    let tops3 = [1, 5, 8];
+    let bottoms3 = [4, 7, 13];
+    assert_eq!(
+        super::region::stretch_clobber_end(11, &tops3, &bottoms3),
+        13
+    );
+    assert_eq!(
+        super::region::stretch_clobber_end(10, &tops3, &bottoms3),
+        13
+    );
+    // Earlier uses and terminator uses are unchanged.
+    assert_eq!(super::region::stretch_clobber_end(9, &tops3, &bottoms3), 9);
+    assert_eq!(super::region::stretch_clobber_end(2, &tops, &bottoms), 4);
+    assert_eq!(super::region::stretch_clobber_end(4, &tops, &bottoms), 4);
+    assert_eq!(super::region::stretch_clobber_end(7, &tops, &bottoms), 7);
+}
+
+#[test]
+fn m47_review_pos_reload_writes_reports_reload_register() {
+    use super::region::{Region, SplitReload};
+    let a = Alloc {
+        regions: vec![Region {
+            reg: super::super::bir::VReg(0),
+            home: Reg::Bx,
+            reloads: vec![SplitReload::BeforePos(12)],
+            ranges: vec![(12, 14)],
+        }],
+        ..Alloc::default()
+    };
+    assert!(a.pos_reload_writes(12, 12, "%rbx"));
+    assert!(a.pos_reload_writes(11, 13, "%rbx"));
+    assert!(!a.pos_reload_writes(13, 14, "%rbx"));
+    assert!(!a.pos_reload_writes(12, 12, "%r12"));
 }

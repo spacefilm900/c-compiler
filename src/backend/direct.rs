@@ -220,6 +220,13 @@ impl Gen<'_> {
             Op::ExtractValue { agg_ty, agg, index } => {
                 self.direct_extract(def, agg_ty, agg, *index)
             }
+            Op::InsertValue {
+                agg_ty,
+                agg,
+                val_ty,
+                val,
+                index,
+            } => self.direct_insert(def, agg_ty, agg, val_ty, val, *index),
             Op::Store {
                 ty,
                 val,
@@ -704,8 +711,10 @@ impl Gen<'_> {
     ) -> Result<bool, String> {
         if let Some(rb) = self.adjacent_address_base(def, base) {
             if let Some(mem) = Mem::sib(offset, rb.name(8)) {
-                self.folded_ptrs.insert(def.expect("checked"), mem);
-                return Ok(true);
+                if !self.reload_clobbers_folded(&mem, 1) {
+                    self.folded_ptrs.insert(def.expect("checked"), mem);
+                    return Ok(true);
+                }
             }
         }
         let Some(dest) = self.dest(def) else {
@@ -788,8 +797,10 @@ impl Gen<'_> {
                     if let Some(mem) =
                         Mem::sib(0, rb.name(8)).and_then(|m| m.with_index(ri.name(8), sc))
                     {
-                        self.folded_ptrs.insert(def.expect("checked"), mem);
-                        return Ok(true);
+                        if !self.reload_clobbers_folded(&mem, 1) {
+                            self.folded_ptrs.insert(def.expect("checked"), mem);
+                            return Ok(true);
+                        }
                     }
                 }
             }
@@ -936,26 +947,32 @@ impl Gen<'_> {
             return false;
         }
         let Term::IndirectBr {
-            addr: Val::Reg(t), ..
+            addr: Val::Reg(t),
+            dests,
         } = &block.term
         else {
             return false;
         };
-        if *t != d {
+        if *t != d || !self.alloc.holes.is_empty() {
             return false;
         }
-        if self
-            .alloc
-            .regions
-            .iter()
-            .any(|g| g.pre == self.block.0 as usize)
-        {
+        if self.alloc.has_block_end_reload(self.block.0 as usize) {
             return false;
         }
+        let has_phis = dests.iter().any(|to| {
+            self.func
+                .blocks
+                .get(to.0 as usize)
+                .and_then(|b| b.insts.first())
+                .is_some_and(|i| matches!(i.op, Op::Phi { .. }))
+        });
         let Some(mem) = self.folded_addr(ptr) else {
             return false;
         };
-        if mem.uses_temp() {
+        // M47: when no indirectbr destination has phis, nothing executes
+        // between this final load and `jmp *mem`, so a base/index in a temp
+        // register (such as `leaq dispatch_table(%rip), %r10`) stays live.
+        if has_phis && mem.uses_temp() {
             return false;
         }
         self.folded_indirectbr = Some((d, mem));
@@ -969,11 +986,8 @@ impl Gen<'_> {
         if self.uses.get(d.0 as usize) != Some(&1) || !self.alloc.holes.is_empty() {
             return false;
         }
-        if self
-            .alloc
-            .regions
-            .iter()
-            .any(|g| g.pre == self.block.0 as usize)
+        if self.alloc.has_block_end_reload(self.block.0 as usize)
+            || self.alloc.has_pos_reload(self.pos + 1)
         {
             return false;
         }
@@ -1160,6 +1174,113 @@ impl Gen<'_> {
             self.ins(&format!("andl $1, {}", d.name(4)));
         }
         self.finish(dest, bytes);
+        Ok(true)
+    }
+
+    /// M47: an integer/pointer `insertvalue` at `-O1` copies only the
+    /// 8-byte chunks not completely overwritten by the inserted field (using
+    /// `%r11`, no `%rax`/`%rcx` eviction), skips zeroing uncovered chunks of
+    /// `undef`/`poison`, and writes the inserted field directly to its frame
+    /// slot `N(%rbp)` so `peephole::forward_slots` can forward it without
+    /// invalidation.
+    fn direct_insert(
+        &mut self,
+        def: Option<VReg>,
+        agg_ty: &Ty,
+        agg: &Val,
+        val_ty: &Ty,
+        val: &Val,
+        index: u32,
+    ) -> Result<bool, String> {
+        let Some(def) = def else {
+            return Ok(false);
+        };
+        let (offset, field) = self.element(agg_ty, index)?;
+        if super::frame::is_aggregate(val_ty)
+            || super::frame::is_aggregate(&field)
+            || *val_ty != field
+        {
+            return Ok(false);
+        }
+        let Some((bytes, _)) = plain_int(val_ty) else {
+            return Ok(false);
+        };
+        if mem_bytes(val_ty)? != bytes {
+            return Ok(false);
+        }
+        let lv = self.loc(val_ty, val);
+        if lv.is_none() && !self.loadable(val) {
+            return Ok(false);
+        }
+        let dst = self.slot(def)?;
+        let size = super::layout::align_up(self.layout.alloc_size(agg_ty)?.max(1), 8) as i64;
+        let Ok(off) = i64::try_from(offset) else {
+            return Ok(false);
+        };
+        let Some(field_at) = dst.checked_add(off).and_then(|a| Mem::sib(a, "%rbp")) else {
+            return Ok(false);
+        };
+        let src_base = self.agg_base(agg)?;
+        // Verify every frame offset we may emit fits a 32-bit displacement.
+        for k in (0..size).step_by(8) {
+            if off <= k && k + 8 <= off + i64::from(bytes) {
+                continue;
+            }
+            if dst
+                .checked_add(k)
+                .and_then(|a| Mem::sib(a, "%rbp"))
+                .is_none()
+            {
+                return Ok(false);
+            }
+            if let Some(src) = src_base {
+                if src
+                    .checked_add(k)
+                    .and_then(|a| Mem::sib(a, "%rbp"))
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        match src_base {
+            Some(src) => {
+                if src != dst {
+                    for k in (0..size).step_by(8) {
+                        if off <= k && k + 8 <= off + i64::from(bytes) {
+                            continue;
+                        }
+                        self.ins(&format!("movq {}(%rbp), %r11", src + k));
+                        self.ins(&format!("movq %r11, {}(%rbp)", dst + k));
+                    }
+                }
+            }
+            None => {
+                // Only zero uncovered chunks for `zeroinitializer`; `undef`
+                // and `poison` have indeterminate bytes.
+                if matches!(agg, Val::Zero) {
+                    for k in (0..size).step_by(8) {
+                        if off <= k && k + 8 <= off + i64::from(bytes) {
+                            continue;
+                        }
+                        self.ins(&format!("movq $0, {}(%rbp)", dst + k));
+                    }
+                }
+            }
+        }
+        let s = suffix(bytes);
+        let src_op = match lv {
+            Some(l @ (Loc::R(_) | Loc::I(_))) => l,
+            _ => {
+                self.load(val_ty, val, Reg::R10)?;
+                Loc::R(Reg::R10)
+            }
+        };
+        self.ins(&format!(
+            "mov{s} {}, {}",
+            src_op.text(bytes),
+            field_at.operand()
+        ));
         Ok(true)
     }
 
@@ -1451,6 +1572,9 @@ impl Gen<'_> {
         let Some(mem) = Mem::sib(0, bname).and_then(|m| m.with_index(ix, sc)) else {
             return false;
         };
+        if self.reload_clobbers_folded(&mem, if off.is_some() { 2 } else { 1 }) {
+            return false;
+        }
         self.folded_ptrs.insert(d0, mem);
         let ok = match off {
             None => true,
@@ -1600,6 +1724,22 @@ impl Gen<'_> {
             }
             _ => None,
         }
+    }
+
+    /// M47 review: whether a split reload emitted before the access that
+    /// reads folded address `mem` (at one of `self.pos + 1..=self.pos +
+    /// ahead`) writes the address's base or index register. The fold emits
+    /// nothing for the address, so the register must keep its value until
+    /// the access; a reload into it in between would make the access use
+    /// the reloaded value. `%r10` and `%r11` are never split homes.
+    fn reload_clobbers_folded(&self, mem: &Mem, ahead: u32) -> bool {
+        if self.alloc.regions.is_empty() {
+            return false;
+        }
+        let from = self.pos + 1;
+        let to = self.pos + ahead;
+        let hit = |name: &str| self.alloc.pos_reload_writes(from, to, name);
+        mem.base.is_some_and(hit) || mem.index.is_some_and(|(ix, _)| hit(ix))
     }
 
     fn adjacent_address_base(&self, def: Option<VReg>, base: &Val) -> Option<Reg> {

@@ -61,7 +61,7 @@ pub fn run_with_data_labels(asm: &str, data_labels: &std::collections::HashSet<S
         }
         out.push(line.to_string());
     }
-    let mut out = forward_slots(out);
+    let mut out = collapse_width_copies(forward_slots(out));
     out.retain(|l| {
         let t = l.trim();
         t != VOLATILE_START && t != VOLATILE_END
@@ -152,6 +152,21 @@ fn forward_slots(lines: Vec<String>) -> Vec<String> {
             out.push(line);
             continue;
         };
+        if m == "jmp" && ops.len() == 1 {
+            if let Some(target) = ops[0].strip_prefix('*') {
+                if let Some(slot) = parse_frame_slot(target) {
+                    if let Some(&(r_idx, sw)) = map.get(&slot) {
+                        if sw == 8 {
+                            if let Some(rname) = name(r_idx, 8) {
+                                map.clear();
+                                out.push(format!("\tjmp *{rname}"));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if m.starts_with("call") || m.starts_with('j') || IMPLICIT.iter().any(|p| m.starts_with(p))
         {
             map.clear();
@@ -215,7 +230,25 @@ fn forward_slots(lines: Vec<String>) -> Vec<String> {
             } else if let Some((dst_r, _)) = reg(&eops[1]) {
                 if !em.starts_with("cmp") && !em.starts_with("test") {
                     map.retain(|_, &mut (r, _)| r != dst_r);
+                    // M47: load-to-load reuse within the basic block: if this
+                    // instruction loaded a frame slot into `dst_r`, record
+                    // `slot -> (dst_r, lw)` so a second read of the same slot
+                    // reuses `dst_r` without hitting memory again.
+                    if let Some(src_slot) = parse_frame_slot(&eops[0]) {
+                        let load_w = match em {
+                            "movq" => Some(8),
+                            "movl" => Some(4),
+                            "movzwl" => Some(2),
+                            "movzbl" => Some(1),
+                            _ => None,
+                        };
+                        if let Some(lw) = load_w {
+                            map.insert(src_slot, (dst_r, lw));
+                        }
+                    }
                 }
+            } else if matches!(eops[1].as_str(), "%rbp" | "%ebp" | "%bp" | "%bpl") {
+                map.retain(|&(is_rsp, _), _| is_rsp);
             }
         } else if let Some(last) = eops.last() {
             if last.contains('(') {
@@ -227,6 +260,223 @@ fn forward_slots(lines: Vec<String>) -> Vec<String> {
         out.push(emitted);
     }
     out
+}
+
+/// M47: eliminate redundant narrow zero-extensions (`movzbl %r8b, %r8d`
+/// after `movzbl`, `movzwl %r8w, %r8d` after `movzwl`/`movzbl`) and fold
+/// dead-temp copy / width-conversion chains (`movzbl (%r14), %r8d;
+/// movzbl %r8b, %r9d; movl %r9d, %eax` -> `movzbl (%r14), %eax`).
+fn collapse_width_copies(lines: Vec<String>) -> Vec<String> {
+    // Pass 1: drop redundant block-local self-zext (`movzbl %rb, %rd` when
+    // bits 63..8 are already zero; `movzwl %rw, %rd` when bits 63..16 are 0).
+    let mut pass1: Vec<String> = Vec::with_capacity(lines.len());
+    let mut z8: u16 = 0;
+    let mut z16: u16 = 0;
+    let mut guard: Option<&str> = None;
+    for line in lines {
+        let t = line.trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+            }
+            z8 = 0;
+            z16 = 0;
+            pass1.push(line);
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            z8 = 0;
+            z16 = 0;
+            pass1.push(line);
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            z8 = 0;
+            z16 = 0;
+            pass1.push(line);
+            continue;
+        }
+        if !is_instruction(&line) {
+            z8 = 0;
+            z16 = 0;
+            pass1.push(line);
+            continue;
+        }
+        let Some((m, ops)) = split(&line) else {
+            z8 = 0;
+            z16 = 0;
+            pass1.push(line);
+            continue;
+        };
+        if m.starts_with("call") || m.starts_with('j') || IMPLICIT.iter().any(|p| m.starts_with(p))
+        {
+            z8 = 0;
+            z16 = 0;
+            pass1.push(line);
+            continue;
+        }
+        if ops.len() == 2 {
+            if m == "movzbl" {
+                if let (Some((a, 1)), Some((b, 4))) = (reg(&ops[0]), reg(&ops[1])) {
+                    if a == b && (z8 & (1 << a)) != 0 {
+                        continue;
+                    }
+                }
+            } else if m == "movzwl" {
+                if let (Some((a, 2)), Some((b, 4))) = (reg(&ops[0]), reg(&ops[1])) {
+                    if a == b && (z16 & (1 << a)) != 0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        // Update z8/z16 based on destination register.
+        if ops.len() == 2 && !m.starts_with("cmp") && !m.starts_with("test") {
+            if let Some((dst, _)) = reg(&ops[1]) {
+                let bit = 1u16 << dst;
+                if m == "movzbl" || m == "movzbq" {
+                    z8 |= bit;
+                    z16 |= bit;
+                } else if m == "movzwl" || m == "movzwq" {
+                    z8 &= !bit;
+                    z16 |= bit;
+                } else if m == "xorl" && ops[0] == ops[1] {
+                    z8 |= bit;
+                    z16 |= bit;
+                } else if m == "andl" {
+                    if let Some(imm) = ops[0].strip_prefix('$').and_then(|s| s.parse::<i64>().ok())
+                    {
+                        if (0..=255).contains(&imm) {
+                            z8 |= bit;
+                            z16 |= bit;
+                        } else if (0..=65535).contains(&imm) {
+                            z8 &= !bit;
+                            z16 |= bit;
+                        } else {
+                            z8 &= !bit;
+                            z16 &= !bit;
+                        }
+                    } else {
+                        z8 &= !bit;
+                        z16 &= !bit;
+                    }
+                } else if m == "movl" || m == "movq" {
+                    if let Some((src, sw)) = reg(&ops[0]) {
+                        if sw >= 4 {
+                            if (z8 & (1 << src)) != 0 {
+                                z8 |= bit;
+                            } else {
+                                z8 &= !bit;
+                            }
+                            if (z16 & (1 << src)) != 0 {
+                                z16 |= bit;
+                            } else {
+                                z16 &= !bit;
+                            }
+                        } else {
+                            z8 &= !bit;
+                            z16 &= !bit;
+                        }
+                    } else {
+                        z8 &= !bit;
+                        z16 &= !bit;
+                    }
+                } else {
+                    z8 &= !bit;
+                    z16 &= !bit;
+                }
+            }
+        } else if let Some(last) = ops.last() {
+            if let Some((dst, _)) = reg(last) {
+                z8 &= !(1u16 << dst);
+                z16 &= !(1u16 << dst);
+            }
+        }
+        pass1.push(line);
+    }
+
+    // Pass 2: fold dead-temp flagless load/move/lea -> compatible copy/zext.
+    let mut out: Vec<String> = Vec::with_capacity(pass1.len());
+    let mut guard2: Option<&str> = None;
+    let mut i = 0;
+    while i < pass1.len() {
+        let t = pass1[i].trim();
+        if let Some(end) = guard2 {
+            if t == end {
+                guard2 = None;
+            }
+            out.push(pass1[i].clone());
+            i += 1;
+            continue;
+        }
+        if t == "#APP" {
+            guard2 = Some("#NO_APP");
+            out.push(pass1[i].clone());
+            i += 1;
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard2 = Some(VOLATILE_END);
+            out.push(pass1[i].clone());
+            i += 1;
+            continue;
+        }
+        let mut cur = pass1[i].clone();
+        while i + 1 < pass1.len() {
+            let nt = pass1[i + 1].trim();
+            if nt == "#APP" || nt == VOLATILE_START || !is_instruction(&pass1[i + 1]) {
+                break;
+            }
+            if let Some(folded) = try_fold_copy_pair(&cur, &pass1[i + 1], &pass1, i + 2) {
+                cur = folded;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        out.push(cur);
+        i += 1;
+    }
+    out
+}
+
+fn try_fold_copy_pair(first: &str, second: &str, lines: &[String], after: usize) -> Option<String> {
+    let (m1, ops1) = split(first)?;
+    let (m2, ops2) = split(second)?;
+    if ops1.len() != 2 || ops2.len() != 2 {
+        return None;
+    }
+    let (ra, wa) = reg(&ops1[1])?;
+    let (s2, ws2) = reg(&ops2[0])?;
+    let (rb, wb) = reg(&ops2[1])?;
+    if s2 != ra {
+        return None;
+    }
+    // Verify the second instruction is a compatible register copy / no-op zext
+    // that preserves the exact 64-bit value written by the first instruction.
+    let (ok, dst_width) = match (m1, wa, m2, ws2, wb) {
+        ("movzbl", 4, "movzbl", 1, 4)
+        | ("movzbl", 4, "movzwl", 2, 4)
+        | ("movzbl", 4, "movl", 4, 4)
+        | ("movzbl", 4, "movq", 8, 8) => (true, 4u32),
+        ("movzwl", 4, "movzwl", 2, 4)
+        | ("movzwl", 4, "movl", 4, 4)
+        | ("movzwl", 4, "movq", 8, 8) => (true, 4u32),
+        ("movl" | "movsbl" | "movswl", 4, "movl", 4, 4)
+        | ("movl" | "movsbl" | "movswl", 4, "movq", 8, 8) => (true, 4u32),
+        ("movq" | "leaq" | "movslq", 8, "movq", 8, 8) => (true, 8u32),
+        _ => (false, 0),
+    };
+    if !ok {
+        return None;
+    }
+    if ra != rb && !reg_dead_after(lines, after, ra) {
+        return None;
+    }
+    let dst_name = name(rb, dst_width)?;
+    Some(format!("\t{m1} {}, {dst_name}", ops1[0]))
 }
 
 /// M46: drop redundant `movl %eR, %eR` zero-extensions when bits 63..32 of
@@ -1711,6 +1961,52 @@ mod tests {
         assert!(
             with.iter().any(|l| l.trim() == "movl %eax, %eax"),
             "a label stored in initialized data can be entered indirectly:\n{with:?}"
+        );
+    }
+
+    #[test]
+    fn m47_forward_slots_reuses_repeated_frame_load() {
+        let asm = "\tmovq -96(%rbp), %r15\n\tmovq -96(%rbp), %r9\n\tret\n";
+        let out = run(asm);
+        assert!(
+            !out.contains("movq -96(%rbp), %r9"),
+            "second load of -96(%rbp) should reuse %r15:\n{out}"
+        );
+        assert!(
+            out.contains("movq %r15, %r9"),
+            "expected register move %r15 -> %r9:\n{out}"
+        );
+    }
+
+    #[test]
+    fn m47_forward_slots_forwards_indirect_jmp_through_slot() {
+        let asm = "\tmovq (%r10,%r9,8), %r9\n\tmovq %r9, -3440(%rbp)\n\tjmp *-3440(%rbp)\n";
+        let out = run(asm);
+        assert!(
+            out.contains("jmp *%r9"),
+            "expected indirect jump to forward through %r9:\n{out}"
+        );
+        assert!(
+            !out.contains("jmp *-3440(%rbp)"),
+            "indirect jump should not reload from stack slot:\n{out}"
+        );
+    }
+
+    #[test]
+    fn m47_collapse_width_copies_drops_redundant_zext_and_dead_chain() {
+        // Self-zext after movzbl is dropped even when %r8 is live.
+        let asm1 = "\tmovzbl (%r14), %r8d\n\tmovzbl %r8b, %r8d\n\tret\n";
+        let out1 = run(asm1);
+        assert!(
+            !out1.contains("movzbl %r8b"),
+            "redundant movzbl %r8b, %r8d should be dropped:\n{out1}"
+        );
+        // Dead-temp 3-step width-conversion chain collapses into one movzbl.
+        let asm2 = "\tmovzbl (%r14), %r8d\n\tmovzbl %r8b, %r9d\n\tmovl %r9d, %eax\n\tmovl $0, %r8d\n\tmovl $0, %r9d\n\tret\n";
+        let out2 = run(asm2);
+        assert!(
+            out2.contains("movzbl (%r14), %eax"),
+            "expected dead-temp chain to collapse to movzbl (%r14), %eax:\n{out2}"
         );
     }
 }

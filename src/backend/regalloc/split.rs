@@ -6,9 +6,21 @@
 //! coalescing, this pass gives a spilled interval a register if one is
 //! now free for its whole range (second chance). Hole-based splitting
 //! (a register for only part of the range, with the rest in a frame
-//! slot) is implemented below but stays disabled: enabling it
-//! miscompiled existing tests (Traub, Holloway and Smith, "Quality and
-//! Speed in Linear-scan Register Allocation", PLDI 1998).
+//! slot) is implemented below but stays permanently disabled (Traub,
+//! Holloway and Smith, "Quality and Speed in Linear-scan Register
+//! Allocation", PLDI 1998). M47 scoping diagnosed three separate defects
+//! in the hole-based path:
+//! 1. `split()` clones `a.holes` before the loop and writes the unmodified
+//!    clone back at the end, discarding every hole recorded during the loop.
+//! 2. `isel::sync_holes` emits a reload whenever `home_at` transitions
+//!    from `None` to `Some`, even past the end of the value's live interval
+//!    where the physical register has already been reused.
+//! 3. Holes are derived from interval records in `segs`, which do not
+//!    cover every physical-register read (folded reads and scratch uses),
+//!    so a reload can land before a temporary's last read inside the hole.
+//!
+//! Explicit split points (`region.rs`, separate intervals/regions) replace
+//! hole-based splitting cleanly.
 
 use super::super::isel::Reg;
 use super::liveness::Interval;
@@ -73,10 +85,11 @@ pub fn split(
             }
         }
         if let Some((r, blocked, cover)) = best {
-            // A hole needs a spill and a reload in instruction selection;
-            // that path still miscompiles some VLAs and tight loops, so
-            // for now only take a register that is free for the whole
-            // interval (second chance after coalescing has freed one).
+            // Hole-based splitting stays disabled (see the three defects
+            // documented in the module header); only take a register that
+            // is free for the whole interval (second chance after
+            // coalescing has freed one). Explicit split points live in
+            // `region.rs`.
             if cover == 0 || !blocked.is_empty() {
                 continue;
             }
