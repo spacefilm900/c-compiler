@@ -17,6 +17,12 @@ pub const VOLATILE_END: &str = "#NO_VOLATILE";
 /// asm (between `#APP` and `#NO_APP`) and volatile accesses are copied
 /// unchanged; neither is ever the instruction a rule drops or rewrites.
 pub fn run(asm: &str) -> String {
+    run_with_data_labels(asm, &std::collections::HashSet::new())
+}
+
+/// As [`run`], also treating every label in `data_labels` (blocks whose
+/// address is stored in initialized data) as address-taken.
+pub fn run_with_data_labels(asm: &str, data_labels: &std::collections::HashSet<String>) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut guard: Option<&str> = None;
     for line in asm.lines() {
@@ -60,7 +66,10 @@ pub fn run(asm: &str) -> String {
         let t = l.trim();
         t != VOLATILE_START && t != VOLATILE_END
     });
-    let out = jumps(rotate(drop_redundant_zext32(fold_leas(copies(out)))));
+    let out = jumps(rotate(drop_redundant_zext32(
+        fold_leas(copies(out)),
+        data_labels,
+    )));
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
         text.push('\n');
@@ -224,9 +233,21 @@ fn forward_slots(lines: Vec<String>) -> Vec<String> {
 /// register `%r` are already known to be zero on every path reaching the
 /// instruction — including across unreferenced fall-through labels (such as
 /// DOOM `DG_DrawFrame`) and merge labels whose predecessors all wrote `%eR`.
-fn drop_redundant_zext32(lines: Vec<String>) -> Vec<String> {
+fn drop_redundant_zext32(
+    lines: Vec<String>,
+    data_labels: &std::collections::HashSet<String>,
+) -> Vec<String> {
     // 1. Collect address-taken labels (mentioned outside direct jumps).
     let mut addr_taken: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Labels stored in global initializers are outside this function's
+    // text, so they are supplied by the caller.
+    for line in &lines {
+        if let Some(lbl) = line.strip_suffix(':').filter(|_| is_label(line)) {
+            if data_labels.contains(lbl) {
+                addr_taken.insert(lbl);
+            }
+        }
+    }
     let mut in_asm = false;
     for line in &lines {
         let t = line.trim();
@@ -1663,10 +1684,33 @@ mod tests {
             "\tmovl %eax, %eax".to_string(),
             "\tret".to_string(),
         ];
-        let out = drop_redundant_zext32(lines);
+        let out = drop_redundant_zext32(lines, &std::collections::HashSet::new());
         assert!(
             out.iter().any(|l| l.trim() == "movl %eax, %eax"),
             "movl %eax, %eax must survive fall-through from #NO_APP:\n{out:?}"
+        );
+    }
+    #[test]
+    fn drop_zext32_keeps_movl_at_label_stored_in_data() {
+        let lines = vec![
+            "\tmovl %edi, %eax".to_string(),
+            "\tjmp .LBB0_2".to_string(),
+            ".LBB0_2:".to_string(),
+            "\tmovl %eax, %eax".to_string(),
+            "\tmovq %rax, %rdi".to_string(),
+            "\tret".to_string(),
+        ];
+        let without = drop_redundant_zext32(lines.clone(), &std::collections::HashSet::new());
+        assert!(
+            !without.iter().any(|l| l.trim() == "movl %eax, %eax"),
+            "without a data reference the redundant movl is dropped:\n{without:?}"
+        );
+        let mut data = std::collections::HashSet::new();
+        data.insert(".LBB0_2".to_string());
+        let with = drop_redundant_zext32(lines, &data);
+        assert!(
+            with.iter().any(|l| l.trim() == "movl %eax, %eax"),
+            "a label stored in initialized data can be entered indirectly:\n{with:?}"
         );
     }
 }

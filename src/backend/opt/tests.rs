@@ -2509,3 +2509,57 @@ fn m46_review_sra_caps_alignment_to_slot_alignment() {
         "redirected i64/ptr accesses must cap alignment to 8:\n{out}"
     );
 }
+
+#[test]
+fn m46_review_loop_call_does_not_inline_external_callee() {
+    // An external callee of cost between SMALL_COST and MEDIUM_COST, called
+    // only from a loop. The loop counts as warm only for internal callees,
+    // so the external definition (which may be preempted) stays a call
+    // unless the site is warm by frequency.
+    let helper = |linkage: &str, name: &str| {
+        let mut s = format!("define {linkage}i32 @{name}(i32 %x) {{\nentry:\n");
+        let mut prev = "%x".to_string();
+        for k in 0..10 {
+            let next = format!("%h{k}");
+            s.push_str(&format!("  {next} = add i32 {prev}, 1\n"));
+            prev = next;
+        }
+        s.push_str(&format!("  ret i32 {prev}\n}}\n"));
+        s
+    };
+    let caller = |name: &str, callee: &str| {
+        // Seven halvings put the path into the loop at frequency 8; the
+        // loop multiplies by 8, so the loop body is at 64, below the warm
+        // threshold (128) but still inside a loop.
+        let mut s = format!("define i32 @{name}(i32 %n, i1 %c0, i1 %c1, i1 %c2, i1 %c3, i1 %c4, i1 %c5, i1 %c6) {{\nentry:\n");
+        for k in 0..7 {
+            let next = if k == 6 {
+                "loop".to_string()
+            } else {
+                format!("d{}", k + 1)
+            };
+            let here = if k == 0 {
+                String::new()
+            } else {
+                format!("d{k}:\n")
+            };
+            s.push_str(&format!("{here}  br i1 %c{k}, label %out, label %{next}\n"));
+        }
+        s.push_str(&format!(
+            "loop:\n  %i = phi i32 [ 0, %d6 ], [ %ni, %loop ]\n  %s = phi i32 [ 0, %d6 ], [ %ns, %loop ]\n  %v = call i32 @{callee}(i32 %i)\n  %ns = add i32 %s, %v\n  %ni = add i32 %i, 1\n  %c = icmp slt i32 %ni, %n\n  br i1 %c, label %loop, label %done\ndone:\n  ret i32 %ns\nout:\n  ret i32 0\n}}\n"
+        ));
+        s
+    };
+    let ext = helper("", "ext_mid") + &caller("use_ext", "ext_mid");
+    let o1 = after(&ext, Passes::parse("inline").unwrap());
+    assert!(
+        o1.contains("call i32 @ext_mid("),
+        "external loop callee must not be inlined:\n{o1}"
+    );
+    let int = helper("internal ", "int_mid") + &caller("use_int", "int_mid");
+    let o1i = after(&int, Passes::parse("inline").unwrap());
+    assert!(
+        !o1i.contains("call i32 @int_mid("),
+        "internal loop callee is still inlined:\n{o1i}"
+    );
+}

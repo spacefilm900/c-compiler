@@ -910,7 +910,7 @@ impl Gen<'_> {
                 // branches; load it into scratch %r11 so we never fall back
                 // to reading the skipped load's unwritten home.
                 let r11 = Reg::R11.name(bytes);
-                self.ins(&format!("mov{s} {m}, {r11}"));
+                self.ins(&format!("mov{s} {m}(%rbp), {r11}"));
                 if a_folded {
                     self.ins(&format!("cmp{s} {r11}, {mem_op}"));
                 } else {

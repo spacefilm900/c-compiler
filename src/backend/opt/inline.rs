@@ -250,10 +250,13 @@ fn inline_into(
             });
             let in_loop = depths.get(bi).copied().unwrap_or(0) > 0;
             let freq = *freqs.get(bi).unwrap_or(&1);
-            let warm = freq * COLD_DIV >= ENTRY_FREQ || in_loop;
             let hot = freq >= ENTRY_FREQ || in_loop;
             let many = sites.get(name).copied().unwrap_or(0) > MANY_SITES;
             let internal = matches!(callee_fn.linkage, Linkage::Internal | Linkage::Private);
+            // A call inside a loop counts as warm, but only for a callee
+            // that cannot be preempted: inlining an external definition
+            // would bypass a replacement supplied at link time.
+            let warm = freq * COLD_DIV >= ENTRY_FREQ || (in_loop && internal);
             let single_internal = internal && sites.get(name) == Some(&1);
             let small_agg = internal
                 && !c.cold

@@ -238,6 +238,10 @@ pub struct ModuleInfo {
     /// The assembler label of each block whose address is taken
     /// (`blockaddress(@func, %label)`), by function and block name.
     pub block_labels: HashMap<(String, String), String>,
+    /// Assembler labels of blocks whose address is stored in initialized
+    /// data (`blockaddress` in a global initializer). Such a label can be
+    /// entered indirectly without any reference in its function's text.
+    pub data_block_labels: HashSet<String>,
     /// Leave out a `jmp` to the block that follows. Enabled at every
     /// level since M45 (before that, only with dead-code removal at
     /// `-O1`, and at `-O0` every block ended in its own jump).
@@ -683,7 +687,7 @@ fn function_body_with(
     }
     if info.regalloc {
         Ok(phase::time("codegen/peephole", || {
-            super::peephole::run(&gen.out)
+            super::peephole::run_with_data_labels(&gen.out, &gen.info.data_block_labels)
         }))
     } else {
         Ok(gen.out)

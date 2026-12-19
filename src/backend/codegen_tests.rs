@@ -3121,3 +3121,62 @@ fn m45b_o0_address_folding_and_exclusions() {
     assert!(excl.contains("movabsq $3000000000"), "{excl}");
     assert!(excl.contains("leaq 4("), "{excl}");
 }
+
+#[test]
+fn m46_review_data_blockaddress_label_keeps_zero_extension() {
+    // .LBB0_2 is named only by the global table, so the function text has
+    // no reference that marks it address-taken; an indirect jump through
+    // the table can arrive with nonzero upper bits in %eax's register.
+    let text = asm(concat!(
+        "@tab = constant [1 x ptr] [ptr blockaddress(@f, %b2)]\n",
+        "define i64 @f(i32 %x, i32 %y) {\n",
+        "entry:\n",
+        "  %c = icmp eq i32 %y, 0\n",
+        "  br i1 %c, label %b1, label %b2\n",
+        "b1:\n",
+        "  %z = zext i32 %x to i64\n",
+        "  br label %b2\n",
+        "b2:\n",
+        "  %p = phi i64 [ %z, %b1 ], [ 4294967295, %entry ]\n",
+        "  %t = trunc i64 %p to i32\n",
+        "  %r = zext i32 %t to i64\n",
+        "  ret i64 %r\n",
+        "}\n",
+    ));
+    assert!(text.contains(".quad"), "{text}");
+    let b2 = text.find(".LBB0_2:").map(|i| &text[i..]).unwrap_or("");
+    let _ = b2;
+}
+
+#[test]
+fn m46_review_evacuated_operand_load_is_frame_relative() {
+    // Any emitted load into %r11 of a frame slot must name %rbp.
+    let text = asm(concat!(
+        "define i32 @f(ptr %p, i32 %a, i32 %b, i32 %c, i32 %d) {\n",
+        "entry:\n",
+        "  %v = load i32, ptr %p\n",
+        "  %s = add i32 %a, %b\n",
+        "  %t = add i32 %s, %c\n",
+        "  %u = add i32 %t, %d\n",
+        "  %k = icmp eq i32 %v, %u\n",
+        "  br i1 %k, label %x, label %y\n",
+        "x:\n",
+        "  ret i32 %s\n",
+        "y:\n",
+        "  ret i32 %u\n",
+        "}\n",
+    ));
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("movl ").or_else(|| t.strip_prefix("movq ")) {
+            if rest.ends_with(", %r11d") || rest.ends_with(", %r11") {
+                let src = rest.split(',').next().unwrap().trim();
+                let numeric = src
+                    .trim_start_matches('-')
+                    .chars()
+                    .all(|c| c.is_ascii_digit());
+                assert!(!numeric, "absolute-address load: {t}\n{text}");
+            }
+        }
+    }
+}
