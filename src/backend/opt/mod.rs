@@ -61,6 +61,9 @@ use super::verify::verify_function;
 /// Which passes run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Passes {
+    /// Addressing-mode chain folding, power-of-two shift-add, RMW memory
+    /// instructions and extended load-compare fusion (M48, `-O2`).
+    pub addr_fold_o2: bool,
     /// Code alignment (M29): not a BIR pass; when hcc assembles, the
     /// assembler keeps branches from crossing or ending on a 32-byte
     /// boundary ([`crate::link_own`]).
@@ -70,6 +73,8 @@ pub struct Passes {
     pub dce: bool,
     pub dispatch: bool,
     pub gvn: bool,
+    /// Broader `-O2` inlining heuristics (M48, [`inline`]).
+    pub inline_o2: bool,
     pub inlining: bool,
     /// Induction-variable strength reduction (M46, [`ivsr`]).
     pub ivsr: bool,
@@ -87,17 +92,21 @@ pub struct Passes {
     /// Scalar replacement of small aggregates (M39, [`sra`]), before
     /// register promotion.
     pub sra: bool,
+    /// Sibling tail-call optimisation (M48, `-O2`).
+    pub tailcall: bool,
 }
 
 impl Passes {
-    /// No pass: the spill-everything baseline.
+    /// No pass: the spill-everything baseline (`-O0`).
     pub const NONE: Passes = Passes {
+        addr_fold_o2: false,
         align: false,
         branch: false,
         constfold: false,
         dce: false,
         dispatch: false,
         gvn: false,
+        inline_o2: false,
         inlining: false,
         ivsr: false,
         layout: false,
@@ -107,15 +116,18 @@ impl Passes {
         regalloc: false,
         simplify: false,
         sra: false,
+        tailcall: false,
     };
-    /// Every pass implemented so far.
-    pub const ALL: Passes = Passes {
+    /// Frozen `-O1` pass set (byte-identical to M47).
+    pub const O1: Passes = Passes {
+        addr_fold_o2: false,
         align: true,
         branch: true,
         constfold: true,
         dce: true,
         dispatch: true,
         gvn: true,
+        inline_o2: false,
         inlining: true,
         ivsr: true,
         layout: true,
@@ -125,33 +137,47 @@ impl Passes {
         regalloc: true,
         simplify: true,
         sra: true,
+        tailcall: false,
     };
+    /// `-O2` pass set: `-O1` plus M48+ aggressive passes.
+    pub const O2: Passes = Passes {
+        addr_fold_o2: true,
+        inline_o2: true,
+        tailcall: true,
+        ..Passes::O1
+    };
+    /// Every pass implemented so far (`-O2`).
+    pub const ALL: Passes = Passes::O2;
 
-    /// The passes for an optimisation level (`-O0` is 0).
+    /// The passes for an optimisation level (`-O0` is 0, `-O1` is 1,
+    /// `-O2` and above are 2).
     pub fn for_level(level: u8) -> Passes {
-        if level == 0 {
-            Passes::NONE
-        } else {
-            Passes::ALL
+        match level {
+            0 => Passes::NONE,
+            1 => Passes::O1,
+            _ => Passes::O2,
         }
     }
 
-    /// Parse `--own-passes=LIST`: `none`, `all`, or a comma-separated list
-    /// of pass names.
+    /// Parse `--own-passes=LIST`: `none`, `o1`, `o2`, `all`, or a
+    /// comma-separated list of pass names.
     pub fn parse(list: &str) -> Result<Passes, String> {
         match list {
             "none" => return Ok(Passes::NONE),
+            "o1" => return Ok(Passes::O1),
+            "o2" => return Ok(Passes::O2),
             "all" => return Ok(Passes::ALL),
             _ => {}
         }
         let mut passes = Passes::NONE;
         for name in list.split(',') {
             match name {
-                "none" | "all" => {
+                "none" | "o1" | "o2" | "all" => {
                     return Err(format!(
                         "'{name}' stands alone in --own-passes; it cannot be part of a list"
                     ))
                 }
+                "addr_fold_o2" => passes.addr_fold_o2 = true,
                 "align" => passes.align = true,
                 "branch" => passes.branch = true,
                 "constfold" => passes.constfold = true,
@@ -159,6 +185,7 @@ impl Passes {
                 "dispatch" => passes.dispatch = true,
                 "gvn" => passes.gvn = true,
                 "inline" => passes.inlining = true,
+                "inline_o2" => passes.inline_o2 = true,
                 "ivsr" => passes.ivsr = true,
                 "layout" => passes.layout = true,
                 "licm" => passes.licm = true,
@@ -167,9 +194,10 @@ impl Passes {
                 "regalloc" => passes.regalloc = true,
                 "simplify" => passes.simplify = true,
                 "sra" => passes.sra = true,
+                "tailcall" => passes.tailcall = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, ivsr, inline, regalloc, align, layout, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, ivsr, inline, inline_o2, tailcall, addr_fold_o2, regalloc, align, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -217,7 +245,15 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             check(func, "register promotion")?;
         }
     }
-    if passes.inlining && phase::time("opt/inline", || inline::run(module)) {
+    if (passes.inlining || passes.inline_o2)
+        && phase::time("opt/inline", || {
+            if passes.inline_o2 {
+                inline::run_o2(module)
+            } else {
+                inline::run(module)
+            }
+        })
+    {
         for func in &mut module.funcs {
             if func.is_declaration() {
                 continue;

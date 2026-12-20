@@ -53,7 +53,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 COMPILE_TIMEOUT = 300
 DEFAULT_YARPGEN = ROOT / "tests" / "external" / "yarpgen" / "bin" / "yarpgen"
-BACKENDS = ("llvm", "own", "own-O1")
+BACKENDS = ("llvm", "own", "own-O1", "own-O2")
 SOURCES = ("driver.c", "func.c")
 # YARPGen's default array shapes give about one program in five a data
 # segment of several to hundreds of gigabytes, which no run can map
@@ -176,7 +176,7 @@ def candidate_compiles(args):
         if args.backend == "llvm":
             cmds.append([args.compiler, "-std=gnu11", src, "-o", src + ".ll"])
         else:
-            level = ["-O1"] if args.backend == "own-O1" else []
+            level = ["-O2"] if args.backend == "own-O2" else (["-O1"] if args.backend == "own-O1" else [])
             cmds.append([args.compiler, "-std=gnu11", "--backend=own", *level, "-c",
                          src, "-o", src + ".o"])
     return cmds

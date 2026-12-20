@@ -58,6 +58,8 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         fall_through,
         regalloc: passes.regalloc,
         layout: passes.layout,
+        tailcall: passes.tailcall,
+        addr_fold_o2: passes.addr_fold_o2,
         noreturn: module
             .funcs
             .iter()

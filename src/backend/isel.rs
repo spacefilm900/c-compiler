@@ -251,6 +251,10 @@ pub struct ModuleInfo {
     pub regalloc: bool,
     /// Emit blocks in [`super::blockorder`]'s order (M30, `-O1`).
     pub layout: bool,
+    /// Sibling tail-call optimisation (M48, `-O2`).
+    pub tailcall: bool,
+    /// Extended addressing-mode and RMW codegen (M48, `-O2`).
+    pub addr_fold_o2: bool,
     /// Functions declared or defined `noreturn` in this module.
     pub noreturn: HashSet<String>,
     /// M31: functions whose cold blocks may go to `.text.unlikely`
@@ -324,7 +328,7 @@ pub(super) struct Gen<'a> {
     pub(super) folded_ptrs: HashMap<VReg, super::addr::Mem>,
     /// Single-use loads (optionally masked by `and`) folded into an
     /// adjacent `icmp` as a memory-operand `cmp`/`test` (M46, `-O1` only).
-    pub(super) folded_load_cmp: HashMap<VReg, (super::addr::Mem, Option<i64>)>,
+    pub(super) folded_load_cmp: HashMap<VReg, (super::addr::Mem, Option<i64>, Option<u32>)>,
     /// Single-use pointer load folded into `jmp *MEM` at block end (M46, `-O1` only).
     pub(super) folded_indirectbr: Option<(VReg, super::addr::Mem)>,
     /// Number of uses of each value (M14, `-O1` only; empty at `-O0`).
@@ -344,8 +348,13 @@ pub(super) struct Gen<'a> {
     pub(super) live_buf: Vec<usize>,
     /// Index of the current instruction in its block.
     pub(super) inst_index: usize,
-    /// The next instruction was already emitted with this one (M14).
-    pub(super) skip_next: bool,
+    /// Skip the next `N` instructions: they were folded into this one (M14/M48).
+    pub(super) skip_insts: usize,
+    /// True when `func` satisfies function-wide tail-call prerequisites (M48).
+    pub(super) tailcall_ok: bool,
+    /// True when the last instruction of the current block already emitted a
+    /// tail-call epilogue and jump, so `Term::Ret` emits nothing (M48).
+    pub(super) tail_called: bool,
     /// A volatile access's lines are open; see [`Gen::close_volatile`].
     pub(super) volatile_open: bool,
     /// M25: this function has no frame pointer ([`super::fpo`]).
@@ -413,7 +422,13 @@ fn function_body_with(
     });
     let alloc = if info.regalloc {
         phase::time("codegen/regalloc", || {
-            super::regalloc::allocate_in(func, &info.thread_locals, no_fp, est.as_ref())
+            super::regalloc::allocate_in_with(
+                func,
+                &info.thread_locals,
+                no_fp,
+                est.as_ref(),
+                info.tailcall,
+            )
         })
     } else {
         Alloc {
@@ -468,7 +483,9 @@ fn function_body_with(
         homes: Default::default(),
         live_buf: Vec::new(),
         inst_index: 0,
-        skip_next: false,
+        skip_insts: 0,
+        tailcall_ok: info.tailcall && info.regalloc && super::call::func_allows_tailcall(func),
+        tail_called: false,
         volatile_open: false,
         fpo: false,
         def_saves_done: 0,
@@ -482,7 +499,7 @@ fn function_body_with(
     let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
-        gen.addr = super::addr::AddrFacts::new(func, &tops);
+        gen.addr = super::addr::AddrFacts::new(func, &tops, info.addr_fold_o2);
         gen.homes = super::regalloc::stab::HomeIndex::new(&gen.alloc);
     } else {
         gen.o0_uses = super::direct::use_counts(func);
@@ -595,9 +612,9 @@ fn function_body_with(
                 gen.pos = pos;
                 gen.inst_index = i;
                 gen.pos_region_reloads(pos)?;
-                if gen.skip_next {
-                    // Emitted with the instruction before it (M14).
-                    gen.skip_next = false;
+                if gen.skip_insts > 0 {
+                    // Emitted with the instruction before it (M14/M48).
+                    gen.skip_insts -= 1;
                     gen.store_defs(pos)?;
                     pos += 1;
                     continue;
@@ -952,7 +969,10 @@ impl Gen<'_> {
         let r = reg.name(8);
         match val {
             Val::Reg(v) => {
-                if let Some(at) = self.evac.get(v) {
+                if let Some(mem) = self.folded_ptrs.get(v) {
+                    let op = mem.operand();
+                    self.ins(&format!("leaq {op}, {r}"));
+                } else if let Some(at) = self.evac.get(v) {
                     self.ins(&format!("movq {at}(%rbp), {r}"));
                 } else if let Some(home) = self.home(*v) {
                     if home != reg {
@@ -2025,16 +2045,26 @@ impl Gen<'_> {
         let mut tramps = Vec::new();
         match term {
             Term::Ret(value) => {
-                self.ret(value.as_ref())?;
-                self.restore_saved();
-                if self.fpo {
-                    self.line(super::fpo::LEAVE);
+                if self.tail_called {
+                    self.tail_called = false;
                 } else {
-                    self.ins("leave");
+                    self.ret(value.as_ref())?;
+                    self.restore_saved();
+                    if self.fpo {
+                        self.line(super::fpo::LEAVE);
+                    } else {
+                        self.ins("leave");
+                    }
+                    self.ins("ret");
                 }
-                self.ins("ret");
             }
-            Term::Br(to) => self.goto(*to, &moves, &tramps)?,
+            Term::Br(to) => {
+                if self.tail_called {
+                    self.tail_called = false;
+                } else {
+                    self.goto(*to, &moves, &tramps)?;
+                }
+            }
             Term::CondBr(cond, then_to, else_to) => {
                 let fused = if let Val::Reg(v) = cond {
                     if self.icmp_feeds_condbr(*v, here) {

@@ -26,10 +26,14 @@
 //! and `llvm.va_start` fills the `va_list` (`gp_offset`, `fp_offset`,
 //! `overflow_arg_area`, `reg_save_area`); hcc writes `va_arg` itself.
 
+use std::collections::HashSet;
+
 use super::bir::*;
 use super::frame::is_aggregate;
 use super::isel::{is_pair, is_sse, symbol, width, Gen, Reg, Xmm, ARG_REGS};
 use super::layout::align_up;
+use super::opt::mem2reg::calls_setjmp;
+use super::verify::{for_each_op_use, term_uses};
 
 /// Where an argument travels.
 #[derive(Clone, Copy)]
@@ -161,6 +165,210 @@ fn assign<'t>(args: impl Iterator<Item = (&'t Ty, &'t ArgAttrs)>) -> Result<Assi
 
 /// The largest alignment of a `byval` argument.
 pub(super) const MAX_BYVAL_ALIGN: u64 = 4096;
+
+/// True when no `alloca` in `func` can have its address observed by a
+/// callee after the caller's stack frame is torn down (M48 tail-call
+/// safety). Every `alloca` and any `PtrOff`/`PtrIndex` derived from it
+/// may only be used as the address of a `Load`, `Store` (not the stored
+/// value), `MemZero`, or non-escaping `llvm.mem*` intrinsic.
+fn all_allocas_non_escaping(func: &Function) -> bool {
+    let mut derived: HashSet<VReg> = HashSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if matches!(inst.op, Op::Alloca { .. }) {
+                if let Some(d) = inst.def {
+                    derived.insert(d);
+                }
+            }
+        }
+    }
+    if derived.is_empty() {
+        return true;
+    }
+    // Fixed-point propagate derived pointer arithmetic.
+    loop {
+        let before = derived.len();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match &inst.op {
+                    Op::PtrOff {
+                        base: Val::Reg(r), ..
+                    }
+                    | Op::PtrIndex {
+                        base: Val::Reg(r), ..
+                    } if derived.contains(r) => {
+                        if let Some(d) = inst.def {
+                            derived.insert(d);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if derived.len() == before {
+            break;
+        }
+    }
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let mut escaped = false;
+            match &inst.op {
+                Op::Load { .. } | Op::MemZero { .. } => {}
+                Op::Store { val, .. } => {
+                    if let Val::Reg(r) = val {
+                        if derived.contains(r) {
+                            escaped = true;
+                        }
+                    }
+                }
+                Op::PtrOff { .. } => {}
+                Op::PtrIndex { index, .. } => {
+                    if let Val::Reg(r) = index {
+                        if derived.contains(r) {
+                            escaped = true;
+                        }
+                    }
+                }
+                Op::Call {
+                    callee: Callee::Direct(name),
+                    ..
+                } if name.starts_with("llvm.memcpy.")
+                    || name.starts_with("llvm.memmove.")
+                    || name.starts_with("llvm.memset.") => {}
+                op => for_each_op_use(op, &mut |v| {
+                    if let Val::Reg(r) = v {
+                        if derived.contains(r) {
+                            escaped = true;
+                        }
+                    }
+                }),
+            }
+            if escaped {
+                return false;
+            }
+        }
+        for v in term_uses(&block.term) {
+            if let Val::Reg(r) = v {
+                if derived.contains(r) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `func` satisfies function-wide prerequisites for sibling
+/// tail-call optimisation (M48, `-O2`).
+pub(super) fn func_allows_tailcall(func: &Function) -> bool {
+    !func.blocks.is_empty()
+        && !func.variadic
+        && !calls_setjmp(func)
+        && func.ret != Ty::F80
+        && !func.params.iter().any(|p| p.attrs.sret.is_some())
+        && super::fpo::eligible(func)
+        && all_allocas_non_escaping(func)
+}
+
+/// Whether instruction `inst_idx` in `block_idx` is a legal sibling tail
+/// call (M48, `-O2`): last instruction before `Term::Ret`, matching return
+/// ABI (or void caller with non-x87 callee), register-only arguments
+/// (`assigned.stack == 0`), non-variadic, and no escaping `alloca`.
+pub(super) fn is_tail_call_site(func: &Function, block_idx: usize, inst_idx: usize) -> bool {
+    let Some(block) = func.blocks.get(block_idx) else {
+        return false;
+    };
+    if inst_idx + 1 != block.insts.len() {
+        return false;
+    }
+    let inst = &block.insts[inst_idx];
+    let Op::Call {
+        ret,
+        ret_attrs,
+        callee,
+        sig,
+        args,
+    } = &inst.op
+    else {
+        return false;
+    };
+    if sig.as_ref().is_some_and(|s| s.variadic) {
+        return false;
+    }
+    match callee {
+        Callee::Direct(name) if !name.starts_with("llvm.") => {}
+        Callee::Indirect(_) => {}
+        _ => return false,
+    }
+    if args
+        .iter()
+        .any(|(_, a, _)| a.sret.is_some() || a.byval.is_some())
+    {
+        return false;
+    }
+    // Match either direct `Term::Ret` or `Term::Br(target)` to a return
+    // block with no non-phi instructions (the common shared-return block
+    // emitted by frontends for functions with multiple return paths).
+    let ret_ok = match &block.term {
+        Term::Ret(ret_val) => {
+            if func.ret == Ty::Void {
+                ret_val.is_none() && *ret != Ty::F80
+            } else {
+                matches!(
+                    ret_val,
+                    Some((rty, Val::Reg(d)))
+                        if *rty == func.ret
+                            && Some(*d) == inst.def
+                            && *ret == func.ret
+                            && *ret_attrs == func.ret_attrs
+                )
+            }
+        }
+        Term::Br(target) => {
+            let Some(tb) = func.blocks.get(target.0 as usize) else {
+                return false;
+            };
+            if tb.insts.iter().any(|i| !matches!(i.op, Op::Phi { .. })) {
+                return false;
+            }
+            let Term::Ret(ret_val) = &tb.term else {
+                return false;
+            };
+            if func.ret == Ty::Void {
+                ret_val.is_none() && *ret != Ty::F80
+            } else if *ret != func.ret || *ret_attrs != func.ret_attrs {
+                false
+            } else {
+                match ret_val {
+                    Some((rty, Val::Reg(d))) if *rty == func.ret && Some(*d) == inst.def => true,
+                    Some((rty, Val::Reg(phi_reg))) if *rty == func.ret => {
+                        let from = BlockId(block_idx as u32);
+                        tb.insts.iter().any(|pi| {
+                            pi.def == Some(*phi_reg)
+                                && matches!(
+                                    &pi.op,
+                                    Op::Phi { incoming, .. }
+                                        if incoming.iter().any(|(val, pred)| {
+                                            *pred == from
+                                                && matches!(val, Val::Reg(v) if Some(*v) == inst.def)
+                                        })
+                                )
+                        })
+                    }
+                    _ => false,
+                }
+            }
+        }
+        _ => false,
+    };
+    if !ret_ok {
+        return false;
+    }
+    let Ok(assigned) = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs))) else {
+        return false;
+    };
+    assigned.stack == 0
+}
 
 /// Where one element of an aggregate result travels.
 #[derive(Clone, Copy)]
@@ -840,6 +1048,55 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// Emit a sibling tail call (M48, `-O2`): load register arguments (and
+    /// any indirect target into `%r10`), restore callee-saved registers, tear
+    /// down the caller's stack frame so `%rsp` returns to its exact entry
+    /// alignment (8 mod 16 with the original return address on top), and jump.
+    fn tail_call(&mut self, callee: &Callee, args: &[(Ty, ArgAttrs, Val)]) -> Result<(), String> {
+        let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
+        let places = assigned.places;
+        self.evac.clear();
+        self.evac_setup_scratches(&places, args)?;
+        for ((ty, _, val), place) in args.iter().zip(&places) {
+            if let Place::Xmm(n) = *place {
+                self.xmm(ty, val, n)?;
+            }
+        }
+        let early_target = if let Callee::Indirect(Val::Reg(v)) = callee {
+            self.home(*v)
+                .is_some_and(|r| ARG_REGS.contains(&r) || r == Reg::Ax || r == Reg::Cx)
+        } else {
+            false
+        };
+        if let (Callee::Indirect(target), true) = (callee, early_target) {
+            self.load(&Ty::Ptr, target, Reg::R10)?;
+        }
+        self.setup_gp_args(args, &places)?;
+        if let (Callee::Indirect(target), false) = (callee, early_target) {
+            self.load(&Ty::Ptr, target, Reg::R10)?;
+        }
+        self.evac.clear();
+        self.restore_saved();
+        if self.fpo {
+            self.line(super::fpo::LEAVE);
+        } else {
+            self.ins("leave");
+        }
+        match callee {
+            Callee::Direct(name) => {
+                let sym = symbol(name)?;
+                if self.info.local.contains(name) {
+                    self.ins(&format!("jmp {sym}"));
+                } else {
+                    self.ins(&format!("jmp {sym}@PLT"));
+                }
+            }
+            _ => self.ins("jmpq *%r10"),
+        }
+        self.tail_called = true;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn call(
         &mut self,
@@ -864,6 +1121,13 @@ impl Gen<'_> {
                 return Err("inline asm with operands is not supported".into());
             }
             return self.asm(template, constraints);
+        }
+        if self.info.tailcall
+            && self.info.regalloc
+            && self.tailcall_ok
+            && is_tail_call_site(self.func, self.block.0 as usize, self.inst_index)
+        {
+            return self.tail_call(callee, args);
         }
         let assigned = assign(args.iter().map(|(ty, attrs, _)| (ty, attrs)))?;
         let places = assigned.places;

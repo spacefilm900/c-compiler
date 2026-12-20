@@ -43,8 +43,12 @@ fn ret_of(ty: &str, op: &str) -> String {
 #[test]
 fn levels_and_pass_lists() {
     assert_eq!(Passes::for_level(0), Passes::NONE);
-    assert_eq!(Passes::for_level(1), Passes::ALL);
+    assert_eq!(Passes::for_level(1), Passes::O1);
+    assert_eq!(Passes::for_level(2), Passes::O2);
+    assert_eq!(Passes::for_level(3), Passes::O2);
     assert_eq!(Passes::parse("none"), Ok(Passes::NONE));
+    assert_eq!(Passes::parse("o1"), Ok(Passes::O1));
+    assert_eq!(Passes::parse("o2"), Ok(Passes::O2));
     assert_eq!(Passes::parse("all"), Ok(Passes::ALL));
     assert_eq!(
         Passes::parse("dce"),
@@ -58,7 +62,13 @@ fn levels_and_pass_lists() {
         Passes::parse(
             "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,ivsr,inline,regalloc,align,layout"
         ),
-        Ok(Passes::ALL)
+        Ok(Passes::O1)
+    );
+    assert_eq!(
+        Passes::parse(
+            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,ivsr,inline,inline_o2,tailcall,addr_fold_o2,regalloc,align,layout"
+        ),
+        Ok(Passes::O2)
     );
     assert!(Passes::parse("foo").unwrap_err().contains("unknown"));
     assert_eq!(
@@ -68,7 +78,23 @@ fn levels_and_pass_lists() {
             ..Passes::NONE
         })
     );
-    for mixed in ["none,dce", "all,dce", "dce,none", "constfold,all"] {
+    assert_eq!(
+        Passes::parse("inline_o2,tailcall,addr_fold_o2"),
+        Ok(Passes {
+            inline_o2: true,
+            tailcall: true,
+            addr_fold_o2: true,
+            ..Passes::NONE
+        })
+    );
+    for mixed in [
+        "none,dce",
+        "o1,dce",
+        "o2,dce",
+        "all,dce",
+        "dce,none",
+        "constfold,all",
+    ] {
         assert!(
             Passes::parse(mixed).unwrap_err().contains("stands alone"),
             "{mixed}"
@@ -2561,5 +2587,67 @@ fn m46_review_loop_call_does_not_inline_external_callee() {
     assert!(
         !o1i.contains("call i32 @int_mid("),
         "internal loop callee is still inlined:\n{o1i}"
+    );
+}
+
+#[test]
+fn m48_inline_o2_single_site_and_small_leaf() {
+    // An internal single-site callee of ~400 instructions exceeds O1's
+    // SINGLE_COST (320) so -O1 leaves the call, while -O2 inlines it.
+    let mut ir = chain("big_helper", "", 380)
+        .replace("define i32 @big_helper", "define internal i32 @big_helper");
+    ir += "define i32 @caller(i32 %x) {
+entry:
+  %r = call i32 @big_helper(i32 %x)
+  ret i32 %r
+}
+";
+    let o1 = after(&ir, Passes::O1);
+    let o2 = after(&ir, Passes::O2);
+    assert!(
+        o1.contains("call i32 @big_helper"),
+        "O1 should keep >320 single-site call:
+{o1}"
+    );
+    assert!(
+        !o2.contains("call i32 @big_helper"),
+        "O2 should inline >320 single-site call:
+{o2}"
+    );
+
+    // A small leaf helper (cost ~10) called 40 times in a small caller
+    // exceeds O1's 50% caller-growth cap (CALLER_MIN = 256), while O2
+    // exempts small leaf callees up to SMALL_LEAF_BUDGET_O2.
+    let mut ir2 = chain("leaf_hash", "", 10)
+        .replace("define i32 @leaf_hash", "define internal i32 @leaf_hash");
+    ir2 += "define i32 @checksum(i32 %x) {
+entry:
+";
+    let mut prev = "%x".to_string();
+    for k in 0..40 {
+        ir2 += &format!(
+            "  %h{k} = call i32 @leaf_hash(i32 {prev})
+"
+        );
+        prev = format!("%h{k}");
+    }
+    ir2 += &format!(
+        "  ret i32 {prev}
+}}
+"
+    );
+    let o1_leaf = after(&ir2, Passes::O1);
+    let o2_leaf = after(&ir2, Passes::O2);
+    let o1_calls = o1_leaf.matches("call i32 @leaf_hash").count();
+    let o2_calls = o2_leaf.matches("call i32 @leaf_hash").count();
+    assert!(
+        o1_calls > 0,
+        "O1 should hit caller budget on 40x small leaf:
+{o1_leaf}"
+    );
+    assert_eq!(
+        o2_calls, 0,
+        "O2 should inline all 40 small leaf calls:
+{o2_leaf}"
     );
 }
