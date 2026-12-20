@@ -499,7 +499,7 @@ fn function_body_with(
     let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
-        gen.addr = super::addr::AddrFacts::new(func, &tops, info.addr_fold_o2);
+        gen.addr = super::addr::AddrFacts::new(func, &tops, info.addr_fold_o2, &info.thread_locals);
         gen.homes = super::regalloc::stab::HomeIndex::new(&gen.alloc);
     } else {
         gen.o0_uses = super::direct::use_counts(func);
@@ -1984,6 +1984,9 @@ impl Gen<'_> {
         // jump (and the phi copies) that follow it in the IR are left out
         // at `-O1`.
         if matches!(term, Term::Br(_)) && self.after_noreturn_call(here) {
+            // A tail-called `noreturn` call leaves the flag set; clear it so
+            // a later cold block keeps its branch and phi copies.
+            self.tail_called = false;
             return Ok(());
         }
         // A fused icmp's operands may still live in TEMP homes at the

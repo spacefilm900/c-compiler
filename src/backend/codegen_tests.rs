@@ -3424,3 +3424,73 @@ entry:
         "expected shlq $4 in chain_two_fields:\n{chain_fn}"
     );
 }
+
+#[test]
+fn m48_addr_fold_o2_rejects_implicit_pair_select_clobber() {
+    // CodeRabbit review of M48: `%p` (the fifth integer argument) lives in
+    // its incoming `%r8` and dies at `q`. The pair `select` between `q` and
+    // the load writes `%r8:%r9` as scratch registers, so the load must not
+    // read `8(%r8)`.
+    let ir = "
+define i64 @sel_clobber(i64 %a, i64 %b, i64 %c, i64 %d, ptr %p, i1 %cond, i128 %x, i128 %y) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %s = select i1 %cond, i128 %x, i128 %y
+  %v = load i64, ptr %q, align 8
+  %t = trunc i128 %s to i64
+  %r = add i64 %v, %t
+  %r2 = add i64 %r, %a
+  ret i64 %r2
+}
+";
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    assert!(
+        !o2.contains("movq 8(%r8)"),
+        "folded address must not read %r8 after the pair select overwrites it:\n{o2}"
+    );
+    assert!(
+        o2.contains("leaq 8(%r8)"),
+        "the address should be materialised before the pair select:\n{o2}"
+    );
+}
+
+#[test]
+fn m48_tailcall_noreturn_clears_flag_for_later_blocks() {
+    // CodeRabbit review of M48: the `noreturn` call in `nr` is emitted as a
+    // tail jump, and `term` then returns early for the `br` after it. The
+    // flag must be cleared there, or the return block `ret` that follows in
+    // the layout loses its `ret`.
+    let ir = "
+declare void @die() noreturn
+declare void @cold_side(i32)
+define void @tc_noreturn(i32 %x, i1 %c) {
+entry:
+  br i1 %c, label %hot, label %nr
+nr:
+  call void @die()
+  br label %ret
+ret:
+  ret void
+hot:
+  br i1 %c, label %h2, label %h3
+h2:
+  call void @cold_side(i32 1)
+  br label %h4
+h3:
+  call void @cold_side(i32 2)
+  br label %h4
+h4:
+  ret void
+}
+";
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    let after_die = o2
+        .split("jmp die@PLT")
+        .nth(1)
+        .and_then(|s| s.split(".size").next())
+        .expect("tail jump to die");
+    assert!(
+        after_die.contains("\tret"),
+        "the block after the tail-called noreturn call must keep its ret:\n{o2}"
+    );
+}

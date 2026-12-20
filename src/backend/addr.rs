@@ -51,6 +51,10 @@ pub(super) struct AddrFacts {
     /// Block, index and position of each value's definition by an
     /// instruction other than a phi (`u32::MAX` block if none).
     def_at: Vec<(u32, u32, u32)>,
+    /// M48 review: implicit scratch-register clobbers by position
+    /// ([`super::regalloc::liveness::leaf_clobbers`]), computed once per
+    /// function at `-O2` so the same-block fold check stays linear.
+    clobbers: Vec<(u32, Vec<super::isel::Reg>)>,
 }
 
 impl AddrFacts {
@@ -58,12 +62,22 @@ impl AddrFacts {
     /// When `chain_o2` is true (M48, `-O2`), `PtrOff`/`PtrIndex` chains in
     /// the same block propagate address-only uses so `base + off + idx*scale`
     /// can fold into a single memory operand.
-    pub(super) fn new(func: &Function, tops: &[u32], chain_o2: bool) -> AddrFacts {
+    pub(super) fn new(
+        func: &Function,
+        tops: &[u32],
+        chain_o2: bool,
+        thread_locals: &std::collections::HashSet<String>,
+    ) -> AddrFacts {
         let n = func.vreg_types.len();
         let mut f = AddrFacts {
             other_use: vec![false; n],
             def_block: vec![u32::MAX; n],
             def_at: vec![(u32::MAX, 0, 0); n],
+            clobbers: if chain_o2 {
+                super::regalloc::liveness::leaf_clobbers(func, thread_locals)
+            } else {
+                Vec::new()
+            },
             ..AddrFacts::default()
         };
         // (value, position, block), in scan order.
@@ -493,6 +507,21 @@ impl Gen<'_> {
         };
         if !self.alloc.regions.is_empty() && last > def_pos {
             let hit = |name: &str| self.alloc.pos_reload_writes(def_pos + 1, last, name);
+            if mem.base.is_some_and(hit) || mem.index.is_some_and(|(ix, _)| hit(ix)) {
+                return None;
+            }
+        }
+        // Implicit scratch writes (pair `select`, `rep stosb`, wide and
+        // floating helpers, atomics, TLS lookups, calls) between the
+        // definition and the last use can overwrite a base or index that
+        // died at its last use, so reject the fold when one names an
+        // operand register.
+        if last > def_pos + 1 {
+            let hit = |name: &str| {
+                self.addr.clobbers.iter().any(|(p, regs)| {
+                    *p > def_pos && *p < last && regs.iter().any(|r| r.name(8) == name)
+                })
+            };
             if mem.base.is_some_and(hit) || mem.index.is_some_and(|(ix, _)| hit(ix)) {
                 return None;
             }
