@@ -39,11 +39,8 @@ impl Gen<'_> {
     ) -> Result<Vec<EdgeMoves>, String> {
         let mut copies = Vec::new();
         let mut out = Vec::new();
-        let tops = self
-            .alloc
-            .o2
-            .as_deref()
-            .map(|_| super::regalloc::liveness::number_positions(self.func).0);
+        // M49 review: reuse the position table computed once per function.
+        let tops = self.alloc.o2.as_deref().map(|o2| o2.tops.as_slice());
         for to in targets {
             let mut moves: Vec<(Reg, Ty, Val)> = Vec::new();
             let mut xmm_moves: Vec<(Xmm, Ty, Val)> = Vec::new();

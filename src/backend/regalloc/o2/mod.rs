@@ -76,6 +76,10 @@ pub struct O2Plan {
     /// Whether a `VReg` needs its frame slot even if it has register segments
     /// (because at least one segment or use is spilled to its slot).
     pub needs_slot: Vec<bool>,
+    /// Position of the top of each block, from
+    /// [`super::liveness::number_positions`], computed once per function so
+    /// edge emission does not renumber positions for every block.
+    pub tops: Vec<u32>,
 }
 
 impl O2Plan {

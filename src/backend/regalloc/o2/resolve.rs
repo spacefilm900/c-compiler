@@ -240,6 +240,7 @@ pub fn finish(
         edge_moves,
         pos_moves: Vec::new(),
         needs_slot,
+        tops: facts.tops.clone(),
     };
 
     let mut a = Alloc {
