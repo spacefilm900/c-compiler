@@ -462,7 +462,29 @@ impl Gen<'_> {
         index: Option<(&Val, &Ty, i64)>,
         uses: &[u32],
     ) -> Option<Mem> {
-        let mut mem = self.folded_addr(base)?;
+        let &(block, inst_idx, def_pos) = self.addr.def_at.get(def.0 as usize)?;
+        if block == u32::MAX {
+            return None;
+        }
+        let mut mem = match base {
+            Val::Reg(v) if self.folded_ptrs.contains_key(v) => self.folded_ptrs[v].clone(),
+            Val::Reg(v) if !self.evac.contains_key(v) => {
+                if let Some(r) = self.alloc.home_at(*v, def_pos) {
+                    Mem::sib(0, r.name(8))?
+                } else if let Some(&at) = self.frame.fixed.get(v) {
+                    Mem::sib(at, "%rbp")?
+                } else {
+                    return None;
+                }
+            }
+            Val::Sym(name, off)
+                if !self.info.thread_locals.contains(name) && self.info.local.contains(name) =>
+            {
+                let sym = super::isel::symbol(name).ok()?;
+                Mem::rip(sym, *off)?
+            }
+            _ => return None,
+        };
         if let Some((ix, ix_ty, scale)) = index {
             if let Some(off) = const_index_offset(ix, ix_ty, scale) {
                 mem = mem.plus(off)?;
@@ -476,7 +498,7 @@ impl Gen<'_> {
                 if self.evac.contains_key(iv) || self.frame.fixed.contains_key(iv) {
                     return None;
                 }
-                let ir = self.home(*iv)?;
+                let ir = self.alloc.home_at(*iv, def_pos)?;
                 if TEMP.contains(&ir) {
                     return None;
                 }
@@ -497,10 +519,6 @@ impl Gen<'_> {
             return None;
         }
         let &last = uses.iter().max()?;
-        let &(block, inst_idx, def_pos) = self.addr.def_at.get(def.0 as usize)?;
-        if block == u32::MAX {
-            return None;
-        }
         let reads = |r: Reg| {
             let n = r.name(8);
             mem.base == Some(n) || mem.index.is_some_and(|(i, _)| i == n)
@@ -768,6 +786,15 @@ impl Gen<'_> {
         // of its ranges, which lie within the value's interval.
         if let Some(r) = self.alloc.region_home(v, pos) {
             return Some(r);
+        }
+        // M49: an O2 split segment holds the value across its exact range.
+        if let Some(o2) = self.alloc.o2.as_deref() {
+            if let Some(r) = o2.home_at(v, pos) {
+                if TEMP.contains(&r) || !self.home_holds_across(v, pos) {
+                    return None;
+                }
+                return Some(r);
+            }
         }
         if !self.homes.covers(&self.alloc.intervals, v, pos) {
             return None;

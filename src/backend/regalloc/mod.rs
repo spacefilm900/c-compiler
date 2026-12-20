@@ -59,6 +59,7 @@ pub mod coalesce;
 pub mod cost;
 pub mod linear;
 pub mod liveness;
+pub mod o2;
 pub mod region;
 pub mod slots;
 pub mod split;
@@ -188,6 +189,8 @@ pub struct Alloc {
     /// M28: the positions of the ABI calls, in the order of
     /// [`Alloc::call_saves`].
     pub calls: Vec<u32>,
+    /// M49: optional `-O2` register allocator side-table (`None` at `-O0`/`-O1`).
+    pub o2: Option<Box<o2::O2Plan>>,
 }
 
 impl Alloc {
@@ -220,6 +223,27 @@ impl Alloc {
             .get(reg.0 as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// M49: rematerialisation recipe for `reg`, if any.
+    pub fn o2_remat(&self, reg: VReg) -> Option<&o2::RematKind> {
+        self.o2.as_deref().and_then(|p| p.remat_of(reg))
+    }
+
+    /// M49: whether `reg` is rematerialised whenever spilled and has no
+    /// register home at `pos`.
+    pub fn o2_is_remat_at(&self, reg: VReg, pos: u32) -> bool {
+        self.o2_remat(reg).is_some() && self.home_at(reg, pos).is_none()
+    }
+
+    /// M49: whether `reg` has split segments in `O2Plan`.
+    pub fn o2_has_segments(&self, reg: VReg) -> bool {
+        self.o2.as_deref().is_some_and(|p| p.has_segments(reg))
+    }
+
+    /// M49: whether `reg` needs a frame slot under `O2Plan`.
+    pub fn o2_needs_slot(&self, reg: VReg) -> bool {
+        self.o2.as_deref().is_some_and(|p| p.needs_slot(reg))
     }
 }
 

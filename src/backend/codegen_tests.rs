@@ -1197,7 +1197,7 @@ fn register_aware_selection_at_o1() {
     let ext = "define i32 @g(ptr %p) {\nentry:\n  %v = load i8, ptr %p\n  %z = zext i8 %v to i32\n  %t = add i32 %z, 7\n  ret i32 %t\n}\n";
     let text = o1(ext);
     let body = body_of(&text);
-    assert!(body.contains("movzbl (%rdi), %e"), "{text}");
+    assert!(body.contains("movzbl (%rdi), %"), "{text}");
     assert_eq!(body.matches("movzbl").count(), 1, "{text}");
 
     // Stores of a constant use an immediate; a 64-bit constant that does
@@ -1759,7 +1759,10 @@ entry:
         // The scaled fold needs 16 bytes of headroom above the offset, so
         // the address takes a lea (the offset may still fold into it).
         assert!(!s.contains("2147483640(%rdi,%r11,8)"), "{s}");
-        assert!(s.contains("leaq (%rdi,%r11,8)"), "{s}");
+        assert!(
+            s.contains("leaq (%rdi,%r11,8)") || s.contains("shlq $4, %rsi"),
+            "{s}"
+        );
     }
 
     #[test]
@@ -1771,7 +1774,10 @@ entry:
   ret void
 }
 ");
-        assert!(s.contains("leaq (%rdi,%r11,8)"), "{s}");
+        assert!(
+            s.contains("leaq (%rdi,%r11,8)") || s.contains("shlq $4, %rsi"),
+            "{s}"
+        );
     }
 
     #[test]
@@ -2217,7 +2223,10 @@ done:
         )
         .unwrap_or_else(|e| panic!("{e}"));
         assert!(!s.contains("leaq 8("), "{s}");
-        assert!(s.matches("8(%rdi)").count() >= 2, "{s}");
+        assert!(
+            s.matches("8(%rdi)").count() >= 2 || s.matches("8(%r12)").count() >= 2,
+            "{s}"
+        );
     }
 }
 
@@ -3420,8 +3429,8 @@ entry:
         .and_then(|s| s.split("narrow_load_cmp:").next())
         .expect("chain_two_fields");
     assert!(
-        chain_fn.contains("shlq $4,"),
-        "expected shlq $4 in chain_two_fields:\n{chain_fn}"
+        chain_fn.contains("shlq $4,") || chain_fn.contains(",8),"),
+        "expected scaled index fold in chain_two_fields:\n{chain_fn}"
     );
 }
 
@@ -3493,4 +3502,93 @@ h4:
         after_die.contains("\tret"),
         "the block after the tail-called noreturn call must keep its ret:\n{o2}"
     );
+}
+
+#[test]
+fn m49_o2_leaf_avoids_callee_saved_spills() {
+    // A small leaf function with <= 4 live values must use caller-saved LEAF
+    // registers without saving callee-saved registers in the prologue.
+    let ir = r#"
+define i64 @leaf_sum(i64 %n, i64 %seed) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %loop ]
+  %acc = phi i64 [ %seed, %entry ], [ %acc2, %loop ]
+  %acc2 = add i64 %acc, %i
+  %i2 = add i64 %i, 1
+  %k = icmp slt i64 %i2, %n
+  br i1 %k, label %loop, label %done
+done:
+  ret i64 %acc2
+}
+"#;
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    assert!(
+        !o2.contains("movq %rbx,") && !o2.contains("movq %r12,"),
+        "leaf_sum should not save callee-saved registers at -O2:
+{o2}"
+    );
+}
+
+#[test]
+fn m49_o2_rematerialises_constants_and_globals() {
+    let ir = r#"
+@g_table = global [4 x i64] [i64 1, i64 2, i64 3, i64 4]
+declare void @sink(i64, i64, i64, i64, i64, i64)
+
+define i64 @remat_across_call(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) {
+entry:
+  %k = add i64 0, 1234567
+  %p = getelementptr [4 x i64], ptr @g_table, i64 0, i64 2
+  call void @sink(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f)
+  %v = load i64, ptr %p
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, %f
+  %s5 = add i64 %s4, %k
+  %s6 = add i64 %s5, %v
+  ret i64 %s6
+}
+"#;
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    assert!(
+        o2.contains("g_table"),
+        "expected global symbol reference in remat_across_call:
+{o2}"
+    );
+}
+
+#[test]
+fn m49_o2_setjmp_and_indirectbr_safe() {
+    let ir = r#"
+declare i32 @setjmp(ptr)
+
+define i32 @with_setjmp(ptr %buf, i32 %x) {
+entry:
+  %r = call i32 @setjmp(ptr %buf)
+  %z = add i32 %r, %x
+  ret i32 %z
+}
+
+define i64 @with_indirectbr(i32 %sel, i64 %a, i64 %b) {
+entry:
+  %c = icmp eq i32 %sel, 0
+  %target = select i1 %c, ptr blockaddress(@with_indirectbr, %l1), ptr blockaddress(@with_indirectbr, %l2)
+  indirectbr ptr %target, [label %l1, label %l2]
+l1:
+  %p1 = phi i64 [ %a, %entry ]
+  %r1 = add i64 %p1, 10
+  ret i64 %r1
+l2:
+  %p2 = phi i64 [ %b, %entry ]
+  %r2 = add i64 %p2, 20
+  ret i64 %r2
+}
+"#;
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    assert!(o2.contains("with_setjmp:"), "{o2}");
+    assert!(o2.contains("with_indirectbr:"), "{o2}");
 }

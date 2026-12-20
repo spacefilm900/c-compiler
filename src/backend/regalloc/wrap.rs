@@ -100,7 +100,7 @@ pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet], tailcall: bool) 
     for (b, block) in func.blocks.iter().enumerate() {
         for inst in &block.insts {
             if let (Op::Phi { incoming, .. }, Some(d)) = (&inst.op, inst.def) {
-                if let Some(r) = pool_of(d.0 as usize) {
+                if let Some(r) = a.home_at(d, top[b]).filter(|r| POOL.contains(r)) {
                     let i = index(r);
                     touch[i][b] = true;
                     for (_, from) in incoming {
@@ -131,6 +131,56 @@ pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet], tailcall: bool) 
                         p = bottom[b] as usize + 1;
                     }
                     _ => p += 1,
+                }
+            }
+        }
+    }
+    // M49: callee-saved registers used by O2 split segments or moves.
+    if let Some(o2) = a.o2.as_deref() {
+        for segs in &o2.segments {
+            for &(lo, hi, r) in segs {
+                if !POOL.contains(&r) {
+                    continue;
+                }
+                let i = index(r);
+                let mut p = lo as usize;
+                while p <= hi as usize {
+                    match block_at.get(p) {
+                        Some(&b) if b != usize::MAX => {
+                            touch[i][b] = true;
+                            p = bottom[b] as usize + 1;
+                        }
+                        _ => {
+                            entry[i] = true;
+                            p += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (&(from, to), moves) in &o2.edge_moves {
+            for m in moves {
+                for loc in [m.src, m.dst] {
+                    if let super::o2::MoveLoc::Reg(r) = loc {
+                        if POOL.contains(&r) {
+                            let i = index(r);
+                            touch[i][from.0 as usize] = true;
+                            touch[i][to.0 as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for &(pos, m) in &o2.pos_moves {
+            for loc in [m.src, m.dst] {
+                if let super::o2::MoveLoc::Reg(r) = loc {
+                    if POOL.contains(&r) {
+                        let i = index(r);
+                        match block_at.get(pos as usize) {
+                            Some(&b) if b != usize::MAX => touch[i][b] = true,
+                            _ => entry[i] = true,
+                        }
+                    }
                 }
             }
         }

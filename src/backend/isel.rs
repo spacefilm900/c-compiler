@@ -249,6 +249,8 @@ pub struct ModuleInfo {
     /// Keep values in registers chosen by linear scan
     /// ([`super::regalloc`], `-O1`); at `-O0` every value has a slot.
     pub regalloc: bool,
+    /// General `-O2` register allocator (M49, `-O2`).
+    pub regalloc_o2: bool,
     /// Emit blocks in [`super::blockorder`]'s order (M30, `-O1`).
     pub layout: bool,
     /// Sibling tail-call optimisation (M48, `-O2`).
@@ -420,7 +422,17 @@ fn function_body_with(
     let est = info.regalloc.then(|| {
         super::blockorder::Estimate::new(func, &info.noreturn, super::blockorder::Knobs::from_env())
     });
-    let alloc = if info.regalloc {
+    let alloc = if info.regalloc && info.regalloc_o2 {
+        phase::time("codegen/regalloc", || {
+            super::regalloc::o2::allocate(
+                func,
+                &info.thread_locals,
+                no_fp,
+                est.as_ref(),
+                info.tailcall,
+            )
+        })
+    } else if info.regalloc {
         phase::time("codegen/regalloc", || {
             super::regalloc::allocate_in_with(
                 func,
@@ -592,7 +604,7 @@ fn function_body_with(
                 if is_aggregate(ty) {
                     return Err("a phi of an aggregate value is not supported".into());
                 }
-                if gen.alloc.home(def).is_some()
+                if gen.alloc.home_at(def, tops[b]).is_some()
                     || gen.alloc.xmm_home(def).is_some()
                     || gen.alloc.is_direct_phi(def)
                 {
@@ -612,6 +624,12 @@ fn function_body_with(
                 gen.pos = pos;
                 gen.inst_index = i;
                 gen.pos_region_reloads(pos)?;
+                gen.emit_o2_pos_moves(pos)?;
+                if inst.def.is_some_and(|d| gen.alloc.o2_is_remat_at(d, pos)) {
+                    gen.store_defs(pos)?;
+                    pos += 1;
+                    continue;
+                }
                 if gen.skip_insts > 0 {
                     // Emitted with the instruction before it (M14/M48).
                     gen.skip_insts -= 1;
@@ -679,6 +697,7 @@ fn function_body_with(
         debug_assert_eq!(pos, bottoms[b]);
         gen.pos = bottoms[b];
         gen.region_reloads(b)?;
+        gen.emit_o2_pos_moves(bottoms[b])?;
         gen.term(BlockId(b as u32), &block.term)?;
         gen.end_o0_inst();
     }
@@ -894,6 +913,144 @@ impl Gen<'_> {
         Ok(())
     }
 
+    /// M49: emit a rematerialised SSA value directly into `reg`.
+    pub(super) fn emit_remat(
+        &mut self,
+        remat: &super::regalloc::o2::RematKind,
+        reg: Reg,
+    ) -> Result<(), String> {
+        let r = reg.name(8);
+        match remat {
+            super::regalloc::o2::RematKind::Imm(value) => {
+                if *value == 0 {
+                    self.ins(&format!("xorl {0}, {0}", reg.name(4)));
+                } else if i32::try_from(*value).is_ok() {
+                    self.ins(&format!("movq ${value}, {r}"));
+                } else {
+                    self.ins(&format!("movabsq ${value}, {r}"));
+                }
+            }
+            super::regalloc::o2::RematKind::Sym(name, offset) => {
+                let sym = symbol(name)?;
+                if self.info.local.contains(name) {
+                    self.ins(&format!("leaq {sym}(%rip), {r}"));
+                } else {
+                    self.ins(&format!("movq {sym}@GOTPCREL(%rip), {r}"));
+                }
+                self.add_offset(reg, *offset);
+            }
+            super::regalloc::o2::RematKind::FixedAlloca(base, offset) => {
+                let at =
+                    *self.frame.fixed.get(base).ok_or_else(|| {
+                        format!("internal error: remat fixed alloca {base} missing")
+                    })?;
+                let disp = at
+                    .checked_add(*offset)
+                    .filter(|d| i32::try_from(*d).is_ok())
+                    .ok_or_else(|| "remat fixed-alloca offset out of 32-bit range".to_string())?;
+                self.ins(&format!("leaq {disp}(%rbp), {r}"));
+            }
+            super::regalloc::o2::RematKind::BlockAddr(func, block) => {
+                let label = self
+                    .info
+                    .block_labels
+                    .get(&(func.clone(), block.clone()))
+                    .ok_or_else(|| format!("blockaddress(@{func}, %{block}): no such block"))?;
+                self.ins(&format!("leaq {label}(%rip), {r}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// M49: emit explicit mid-block split moves scheduled before `pos`.
+    fn emit_o2_pos_moves(&mut self, pos: u32) -> Result<(), String> {
+        let moves: Vec<super::regalloc::o2::SplitMove> = match self.alloc.o2.as_deref() {
+            Some(o2) => o2.pos_moves_at(pos).iter().map(|&(_, m)| m).collect(),
+            None => return Ok(()),
+        };
+        if moves.is_empty() {
+            return Ok(());
+        }
+        self.emit_split_moves(&moves)
+    }
+
+    /// M49: emit a batch of explicit split moves in parallel-move order:
+    /// 1. Reg -> Slot stores (reading sources before any register changes);
+    /// 2. Reg -> Reg parallel moves (breaking cycles with `%r10`, never a home);
+    /// 3. Slot/Remat -> Reg reloads.
+    pub(super) fn emit_split_moves(
+        &mut self,
+        moves: &[super::regalloc::o2::SplitMove],
+    ) -> Result<(), String> {
+        use super::regalloc::o2::MoveLoc;
+        let mut regs: Vec<(Reg, Reg)> = Vec::new();
+        let mut loads: Vec<(Reg, MoveLoc, VReg)> = Vec::new();
+        for &m in moves {
+            if self.folded_ptrs.contains_key(&m.vreg) {
+                continue;
+            }
+            match (m.src, m.dst) {
+                (MoveLoc::Reg(src), MoveLoc::Slot(v)) => {
+                    let at = self.frame.slot[v.0 as usize]
+                        .ok_or_else(|| format!("internal error: split value {v} has no slot"))?;
+                    self.ins(&format!("movq {}, {at}(%rbp)", src.name(8)));
+                }
+                (MoveLoc::Reg(src), MoveLoc::Reg(dst)) => {
+                    if src != dst {
+                        regs.push((dst, src));
+                    }
+                }
+                (src, MoveLoc::Reg(dst)) => {
+                    loads.push((dst, src, m.vreg));
+                }
+                _ => {}
+            }
+        }
+        while !regs.is_empty() {
+            let ready = regs
+                .iter()
+                .position(|(dst, _)| !regs.iter().any(|(_, src)| src == dst));
+            match ready {
+                Some(i) => {
+                    let (dst, src) = regs.remove(i);
+                    self.ins(&format!("movq {}, {}", src.name(8), dst.name(8)));
+                }
+                None => {
+                    let src = regs[0].1;
+                    let tmp = Reg::R10;
+                    self.ins(&format!("movq {}, {}", src.name(8), tmp.name(8)));
+                    for item in regs.iter_mut().filter(|(_, s)| *s == src) {
+                        item.1 = tmp;
+                    }
+                }
+            }
+        }
+        for (dst, src, v) in loads {
+            match src {
+                MoveLoc::Slot(sv) => {
+                    let at = self.frame.slot[sv.0 as usize]
+                        .ok_or_else(|| format!("internal error: split value {sv} has no slot"))?;
+                    self.ins(&format!("movq {at}(%rbp), {}", dst.name(8)));
+                }
+                MoveLoc::Remat(rv) => {
+                    let remat = self
+                        .alloc
+                        .o2_remat(rv)
+                        .cloned()
+                        .ok_or_else(|| format!("internal error: missing remat for {rv}"))?;
+                    self.emit_remat(&remat, dst)?;
+                }
+                MoveLoc::Reg(sr) => {
+                    if sr != dst {
+                        self.ins(&format!("movq {}, {}", sr.name(8), dst.name(8)));
+                    }
+                }
+            }
+            let _ = v;
+        }
+        Ok(())
+    }
+
     /// M47: right before instruction position `pos`, load each value split
     /// into a hot stretch starting at `pos` into its register.
     fn pos_region_reloads(&mut self, pos: u32) -> Result<(), String> {
@@ -980,6 +1137,8 @@ impl Gen<'_> {
                     }
                 } else if let Some(xmm) = self.xmm_home(*v) {
                     self.ins(&format!("movq {}, {r}", xmm.name()));
+                } else if let Some(remat) = self.alloc.o2_remat(*v).cloned() {
+                    self.emit_remat(&remat, reg)?;
                 } else if let Some(at) = self.frame.fixed.get(v) {
                     self.ins(&format!("leaq {at}(%rbp), {r}"));
                 } else if !self.info.regalloc {
@@ -2102,7 +2261,7 @@ impl Gen<'_> {
                     }
                     ("ne", "e")
                 };
-                let has = |to: &BlockId| moves.iter().any(|(t, _, _)| t == to);
+                let has = |to: &BlockId| moves.iter().any(|(t, _, _, _)| t == to);
                 if then_to == else_to {
                     self.goto(*else_to, &moves, &tramps)?;
                 } else if self.info.fall_through

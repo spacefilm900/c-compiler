@@ -125,7 +125,13 @@ pub fn plan(
     let once = weights.as_ref().map_or(0, |w| w.once);
     let homed = |reg: VReg| {
         alloc.is_some_and(|a| {
-            (a.home(reg).is_some() || a.xmm_home(reg).is_some())
+            if a.o2_remat(reg).is_some() {
+                return true;
+            }
+            if a.o2_needs_slot(reg) {
+                return false;
+            }
+            (a.home(reg).is_some() || a.xmm_home(reg).is_some() || a.o2_has_segments(reg))
                 && !a.holes.iter().any(|h| h.reg == reg)
         })
     };

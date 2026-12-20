@@ -88,6 +88,8 @@ pub struct Passes {
     pub loadelim: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
+    /// General `-O2` register allocator (M49, [`super::regalloc::o2`]).
+    pub regalloc_o2: bool,
     pub simplify: bool,
     /// Scalar replacement of small aggregates (M39, [`sra`]), before
     /// register promotion.
@@ -114,6 +116,7 @@ impl Passes {
         loadelim: false,
         mem2reg: false,
         regalloc: false,
+        regalloc_o2: false,
         simplify: false,
         sra: false,
         tailcall: false,
@@ -135,6 +138,7 @@ impl Passes {
         loadelim: true,
         mem2reg: true,
         regalloc: true,
+        regalloc_o2: false,
         simplify: true,
         sra: true,
         tailcall: false,
@@ -143,6 +147,7 @@ impl Passes {
     pub const O2: Passes = Passes {
         addr_fold_o2: true,
         inline_o2: true,
+        regalloc_o2: true,
         tailcall: true,
         ..Passes::O1
     };
@@ -192,12 +197,13 @@ impl Passes {
                 "loadelim" => passes.loadelim = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
+                "regalloc_o2" => passes.regalloc_o2 = true,
                 "simplify" => passes.simplify = true,
                 "sra" => passes.sra = true,
                 "tailcall" => passes.tailcall = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, ivsr, inline, inline_o2, tailcall, addr_fold_o2, regalloc, align, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, ivsr, inline, inline_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, align, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }

@@ -103,6 +103,13 @@ impl Gen<'_> {
                     Some(Loc::M(*at))
                 } else if let Some(home) = self.home(*v) {
                     Some(Loc::R(home))
+                } else if let Some(remat) = self.alloc.o2_remat(*v) {
+                    match remat {
+                        super::regalloc::o2::RematKind::Imm(x) if i32::try_from(*x).is_ok() => {
+                            Some(Loc::I(*x))
+                        }
+                        _ => None,
+                    }
                 } else if self.xmm_home(*v).is_some() || self.frame.fixed.contains_key(v) {
                     None
                 } else {
@@ -155,7 +162,10 @@ impl Gen<'_> {
         if let Some(r) = self.home(def) {
             return Some(Dest::R(r));
         }
-        if self.xmm_home(def).is_some() || self.frame.fixed.contains_key(&def) {
+        if self.alloc.o2_remat(def).is_some()
+            || self.xmm_home(def).is_some()
+            || self.frame.fixed.contains_key(&def)
+        {
             return None;
         }
         self.frame.slot[def.0 as usize].map(Dest::Slot)

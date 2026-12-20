@@ -1189,3 +1189,8 @@ fn m43_long_double_reloads() {
 fn m48_o2() {
     check_units_with(&["m48_o2.c"], "gnu11", &[]);
 }
+
+#[test]
+fn m49_regalloc() {
+    check_units_with(&["m49_regalloc.c"], "gnu11", &[]);
+}
