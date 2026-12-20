@@ -216,6 +216,8 @@ pub fn colour(func: &Function, a: &Alloc, eligible: impl Fn(VReg) -> bool) -> Ve
                 && !phi[r.0 as usize]
                 && a.home(r).is_none()
                 && a.xmm_home(r).is_none()
+                && !a.o2_has_segments(r)
+                && a.o2_remat(r).is_none()
                 && !holed.contains(&r)
                 && a.slot_class(r).is_none()
                 && !a.is_direct_phi(r)

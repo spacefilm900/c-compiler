@@ -130,6 +130,16 @@ fn merge(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     out
 }
 
+fn o2_busy(a: &Alloc, r: Reg, s: u32, e: u32) -> bool {
+    let Some(o2) = a.o2.as_deref() else {
+        return false;
+    };
+    o2.segments.iter().any(|segs| {
+        segs.iter()
+            .any(|&(lo, hi, reg)| reg == r && lo <= e && s <= hi)
+    })
+}
+
 fn overlaps(ranges: &[(u32, u32)], s: u32, e: u32) -> bool {
     let i = ranges.partition_point(|&(_, re)| re < s);
     ranges.get(i).is_some_and(|&(rs, _)| rs <= e)
@@ -204,6 +214,8 @@ pub fn assign(
     let loop_splittable = |v: usize, a: &Alloc| {
         v < n
             && a.home[v].is_none()
+            && !a.o2_has_segments(VReg(v as u32))
+            && a.o2_remat(VReg(v as u32)).is_none()
             && iv_of[v] != u32::MAX
             && allow_of
                 .get(v)
@@ -326,6 +338,9 @@ pub fn assign(
                 let mut best: Option<(u64, Reg, Vec<u32>)> = None;
                 for &r in &allow_of[vu] {
                     let Some(k) = pidx(r) else { continue };
+                    if ranges.iter().any(|&(s, e)| o2_busy(a, r, s, e)) {
+                        continue;
+                    }
                     if granted.iter().any(|g| {
                         g.home == r && ranges.iter().any(|&(s, e)| overlaps(&g.ranges, s, e))
                     }) {
@@ -462,7 +477,13 @@ fn assign_call_splits(
 ) {
     let n = a.home.len();
     let pool: &[Reg] = if no_fp { &POOL } else { &POOL_FP };
-    let is_spilled = |v: usize| v < n && a.home[v].is_none() && iv_of[v] != u32::MAX;
+    let is_spilled = |v: usize| {
+        v < n
+            && a.home[v].is_none()
+            && !a.o2_has_segments(VReg(v as u32))
+            && a.o2_remat(VReg(v as u32)).is_none()
+            && iv_of[v] != u32::MAX
+    };
     if !(0..n).any(is_spilled) {
         return;
     }
@@ -633,7 +654,7 @@ fn assign_call_splits(
         let mut chosen: Option<Reg> = None;
         if !pool_only {
             for (k, &r) in LEAF.iter().enumerate() {
-                if clobbered.contains(&r) {
+                if clobbered.contains(&r) || o2_busy(a, r, s, e) {
                     continue;
                 }
                 if granted
@@ -664,7 +685,7 @@ fn assign_call_splits(
         if chosen.is_none() && *budget > 0 {
             let mut best_pool: Option<(u64, Reg)> = None;
             for &r in pool {
-                if clobbered.contains(&r) {
+                if clobbered.contains(&r) || o2_busy(a, r, s, e) {
                     continue;
                 }
                 let Some(k) = pidx(r) else { continue };

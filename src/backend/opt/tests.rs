@@ -66,7 +66,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,ivsr,inline,inline_o2,tailcall,addr_fold_o2,regalloc,align,layout"
+            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,ivsr,inline,inline_o2,tailcall,addr_fold_o2,regalloc,regalloc_o2,align,layout"
         ),
         Ok(Passes::O2)
     );
@@ -79,11 +79,12 @@ fn levels_and_pass_lists() {
         })
     );
     assert_eq!(
-        Passes::parse("inline_o2,tailcall,addr_fold_o2"),
+        Passes::parse("inline_o2,tailcall,addr_fold_o2,regalloc_o2"),
         Ok(Passes {
             inline_o2: true,
             tailcall: true,
             addr_fold_o2: true,
+            regalloc_o2: true,
             ..Passes::NONE
         })
     );

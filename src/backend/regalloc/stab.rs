@@ -107,11 +107,22 @@ impl HomeIndex {
     pub fn new(a: &Alloc) -> HomeIndex {
         let mut lists: Vec<(Reg, Vec<Leaf>)> = Vec::new();
         for (i, iv) in a.intervals.iter().enumerate() {
-            let Some(r) = a.home(iv.reg) else { continue };
-            let leaf = (iv.start, iv.end, i as u32);
-            match lists.iter_mut().find(|(x, _)| *x == r) {
-                Some((_, v)) => v.push(leaf),
-                None => lists.push((r, vec![leaf])),
+            if let Some(r) = a.home(iv.reg) {
+                let leaf = (iv.start, iv.end, i as u32);
+                match lists.iter_mut().find(|(x, _)| *x == r) {
+                    Some((_, v)) => v.push(leaf),
+                    None => lists.push((r, vec![leaf])),
+                }
+            } else if let Some(o2) = a.o2.as_deref() {
+                if let Some(segs) = o2.segments.get(iv.reg.0 as usize) {
+                    for &(s, e, r) in segs {
+                        let leaf = (s, e, i as u32);
+                        match lists.iter_mut().find(|(x, _)| *x == r) {
+                            Some((_, v)) => v.push(leaf),
+                            None => lists.push((r, vec![leaf])),
+                        }
+                    }
+                }
             }
         }
         let n = a.home.len().max(

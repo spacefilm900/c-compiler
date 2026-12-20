@@ -15,8 +15,13 @@
 use super::bir::*;
 use super::isel::{Gen, Reg, Xmm, SCRATCH};
 
-/// The register moves the phis with homes need on the edge to a block.
-pub(super) type EdgeMoves = (BlockId, Vec<(Reg, Ty, Val)>, Vec<(Xmm, Ty, Val)>);
+/// The register moves the phis (and M49 split edges) need on the edge to a block.
+pub(super) type EdgeMoves = (
+    BlockId,
+    Vec<(Reg, Ty, Val)>,
+    Vec<(Xmm, Ty, Val)>,
+    Vec<super::regalloc::o2::SplitMove>,
+);
 
 impl Gen<'_> {
     /// Copy the values the phis of `targets` take on the edges from
@@ -34,6 +39,11 @@ impl Gen<'_> {
     ) -> Result<Vec<EdgeMoves>, String> {
         let mut copies = Vec::new();
         let mut out = Vec::new();
+        let tops = self
+            .alloc
+            .o2
+            .as_deref()
+            .map(|_| super::regalloc::liveness::number_positions(self.func).0);
         for to in targets {
             let mut moves: Vec<(Reg, Ty, Val)> = Vec::new();
             let mut xmm_moves: Vec<(Xmm, Ty, Val)> = Vec::new();
@@ -45,7 +55,11 @@ impl Gen<'_> {
                         .find(|(_, b)| *b == from)
                         .map(|(v, _)| v.clone())
                         .ok_or("a phi without a value for an edge")?;
-                    if let Some(home) = self.home(def) {
+                    let dest_home = match &tops {
+                        Some(t) => self.alloc.home_at(def, t[to.0 as usize]),
+                        None => self.home(def),
+                    };
+                    if let Some(home) = dest_home {
                         // A coalesced incoming value already sits in
                         // the phi's register; the move would be a no-op.
                         let same = matches!(&val, Val::Reg(v) if self.home(*v) == Some(home));
@@ -72,8 +86,34 @@ impl Gen<'_> {
                     }
                 }
             }
-            if !moves.is_empty() || !xmm_moves.is_empty() {
-                out.push((*to, moves, xmm_moves));
+            let split_moves: Vec<super::regalloc::o2::SplitMove> = self
+                .alloc
+                .o2
+                .as_deref()
+                .and_then(|o2| o2.edge_moves.get(&(from, *to)))
+                .cloned()
+                .unwrap_or_default();
+            let mut reg_spills = Vec::new();
+            for m in split_moves {
+                if self.folded_ptrs.contains_key(&m.vreg) {
+                    continue;
+                }
+                match (m.src, m.dst) {
+                    (
+                        super::regalloc::o2::MoveLoc::Reg(_),
+                        super::regalloc::o2::MoveLoc::Slot(_),
+                    ) => {
+                        reg_spills.push(m);
+                    }
+                    (_, super::regalloc::o2::MoveLoc::Reg(dst)) => {
+                        let ty = self.func.vreg_types[m.vreg.0 as usize].clone();
+                        moves.push((dst, ty, Val::Reg(m.vreg)));
+                    }
+                    _ => {}
+                }
+            }
+            if !moves.is_empty() || !xmm_moves.is_empty() || !reg_spills.is_empty() {
+                out.push((*to, moves, xmm_moves, reg_spills));
             }
         }
         // The slot copies read their sources before any register changes.
@@ -102,7 +142,7 @@ impl Gen<'_> {
         moves: &[EdgeMoves],
         tramps: &mut Vec<(String, BlockId)>,
     ) -> String {
-        if !moves.iter().any(|(t, _, _)| *t == to) {
+        if !moves.iter().any(|(t, _, _, _)| *t == to) {
             return format!("{}{}", self.prefix, to.0);
         }
         if let Some((label, _)) = tramps.iter().find(|(_, t)| *t == to) {
@@ -121,7 +161,10 @@ impl Gen<'_> {
         moves: &[EdgeMoves],
         tramps: &[(String, BlockId)],
     ) -> Result<(), String> {
-        if let Some((_, list, xmm_list)) = moves.iter().find(|(t, _, _)| *t == to) {
+        if let Some((_, list, xmm_list, spills)) = moves.iter().find(|(t, _, _, _)| *t == to) {
+            if !spills.is_empty() {
+                self.emit_split_moves(spills)?;
+            }
             self.parallel_move(list.clone())?;
             self.parallel_move_xmm(xmm_list.clone())?;
         }
@@ -142,7 +185,10 @@ impl Gen<'_> {
         let count = tramps.len();
         for (i, (label, to)) in tramps.into_iter().enumerate() {
             self.line(&format!("{label}:"));
-            if let Some((_, list, xmm_list)) = moves.iter().find(|(t, _, _)| *t == to) {
+            if let Some((_, list, xmm_list, spills)) = moves.iter().find(|(t, _, _, _)| *t == to) {
+                if !spills.is_empty() {
+                    self.emit_split_moves(spills)?;
+                }
                 self.parallel_move(list.clone())?;
                 self.parallel_move_xmm(xmm_list.clone())?;
             }
@@ -167,7 +213,10 @@ impl Gen<'_> {
         let mark = self.out.len();
         for (label, to) in tramps {
             self.line(&format!("{label}:"));
-            if let Some((_, list, xmm_list)) = moves.iter().find(|(t, _, _)| *t == to) {
+            if let Some((_, list, xmm_list, spills)) = moves.iter().find(|(t, _, _, _)| *t == to) {
+                if !spills.is_empty() {
+                    self.emit_split_moves(spills)?;
+                }
                 self.parallel_move(list.clone())?;
                 self.parallel_move_xmm(xmm_list.clone())?;
             }

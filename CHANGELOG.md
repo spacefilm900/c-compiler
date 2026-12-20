@@ -37,6 +37,17 @@ for each target.
 
 ### Changed
 
+- General `-O2` register allocator (M49,
+  [docs/BACKEND_PROFILE_M49.md](docs/BACKEND_PROFILE_M49.md)): hcc's own native
+  back-end gains a dedicated `-O2` register allocator
+  (`src/backend/regalloc/o2/`, gated on `Passes::regalloc_o2`) with
+  hole-aware exact liveness, SSA rematerialisation, priority-guided allocation
+  with eviction and exact-cost live-range splitting, frequency-weighted
+  coalescing hints, and hole-aware XMM allocation. `-O0` and `-O1` assembly
+  remain 100% byte-identical (732/732 corpus files at each level). On 32
+  workloads, executed instructions drop by 1.465 B (−1.17%, 1.316x → 1.300x
+  Clang `-O2`; geo mean 2.345x → 2.303x) and quiet wall-clock improves on
+  QuickJS (−6.96%), Lua (−1.42%), and SQLite (−1.07%).
 - Native `-O2` tier foundation (M48,
   [docs/BACKEND_PROFILE_M48.md](docs/BACKEND_PROFILE_M48.md)): hcc's own native
   back-end gains a `-O2` level (also selected by `-O3`, `-Os` and `-Oz`)

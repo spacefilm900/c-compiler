@@ -57,6 +57,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         block_labels,
         fall_through,
         regalloc: passes.regalloc,
+        regalloc_o2: passes.regalloc_o2,
         layout: passes.layout,
         tailcall: passes.tailcall,
         addr_fold_o2: passes.addr_fold_o2,

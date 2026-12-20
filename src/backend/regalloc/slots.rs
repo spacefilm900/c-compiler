@@ -76,6 +76,8 @@ pub fn share(func: &Function, a: &mut Alloc, shared: &[PosSet]) {
         spilled[v] = defined[v]
             && a.home(r).is_none()
             && a.xmm_home(r).is_none()
+            && !a.o2_has_segments(r)
+            && a.o2_remat(r).is_none()
             && !holed.contains(&r)
             && eight_byte(&func.vreg_types[v]);
     }

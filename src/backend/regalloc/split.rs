@@ -116,13 +116,15 @@ impl Alloc {
         if self.in_hole(reg, pos) {
             None
         } else {
-            self.home(reg).or_else(|| self.region_home(reg, pos))
+            self.home(reg)
+                .or_else(|| self.o2.as_deref().and_then(|p| p.home_at(reg, pos)))
+                .or_else(|| self.region_home(reg, pos))
         }
     }
 
     /// Whether `reg` has a home at some position (possibly with holes).
     pub fn has_home(&self, reg: super::super::bir::VReg) -> bool {
-        self.home(reg).is_some()
+        self.home(reg).is_some() || self.o2_has_segments(reg)
     }
 }
 
