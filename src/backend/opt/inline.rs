@@ -66,6 +66,17 @@ pub const SMALL_AGG_COST: usize = 32;
 /// An internal callee with a single call site in the module and its
 /// address never taken: its body goes away once inlined.
 pub const SINGLE_COST: usize = 320;
+/// `-O2` medium callee cost threshold (M48).
+pub const MEDIUM_COST_O2: usize = 80;
+/// `-O2` hot/loop-site callee cost threshold (M48).
+pub const HOT_COST_O2: usize = 160;
+/// `-O2` single-site internal callee cost threshold (M48).
+pub const SINGLE_COST_O2: usize = 2000;
+/// `-O2` per-caller growth cap for small leaf callees exempted from the
+/// 50% caller-growth cap (M48).
+const SMALL_LEAF_BUDGET_O2: usize = 2048;
+/// `-O2` minimum module growth budget (M48).
+const MODULE_MIN_O2: usize = 8192;
 /// Cap for `alwaysinline`, which ignores the growth budgets.
 pub const ALWAYS_MAX: usize = 256;
 /// A site is cold when its block runs less often than the caller's entry
@@ -99,10 +110,23 @@ struct CalleeInfo {
     rets: usize,
 }
 
-/// Inline legal call sites in every function of `module`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    AlwaysOnly,
+    O1,
+    O2,
+}
+
+/// Inline legal call sites in every function of `module` (`-O1`).
 /// Returns whether anything changed.
 pub fn run(module: &mut Module) -> bool {
-    run_mode(module, false)
+    run_mode(module, Mode::O1)
+}
+
+/// Inline legal call sites with broader `-O2` thresholds (M48).
+/// Returns whether anything changed.
+pub fn run_o2(module: &mut Module) -> bool {
+    run_mode(module, Mode::O2)
 }
 
 /// Inline only `alwaysinline` callees in `module` (M45, `-O0`).
@@ -115,10 +139,11 @@ pub fn run_always_inline(module: &mut Module) -> bool {
     {
         return false;
     }
-    run_mode(module, true)
+    run_mode(module, Mode::AlwaysOnly)
 }
 
-fn run_mode(module: &mut Module, always_only: bool) -> bool {
+fn run_mode(module: &mut Module, mode: Mode) -> bool {
+    let always_only = mode == Mode::AlwaysOnly;
     let taken = taken_labels(module);
     let index: HashMap<String, usize> = module
         .funcs
@@ -128,9 +153,14 @@ fn run_mode(module: &mut Module, always_only: bool) -> bool {
         .map(|(i, f)| (f.name.clone(), i))
         .collect();
     let (order, scc) = bottom_up(module, &index);
+    let max_cost = if mode == Mode::O2 {
+        SINGLE_COST_O2
+    } else {
+        SINGLE_COST
+    };
     let mut callees: HashMap<String, CalleeInfo> = HashMap::new();
     for func in &module.funcs {
-        if let Some(c) = can_inline(func, &taken) {
+        if let Some(c) = can_inline(func, &taken, max_cost) {
             if !always_only || c.always {
                 callees.insert(func.name.clone(), c);
             }
@@ -145,7 +175,11 @@ fn run_mode(module: &mut Module, always_only: bool) -> bool {
         };
         let mut costs: Vec<usize> = module.funcs.iter().map(cost).collect();
         let module_cost: usize = costs.iter().sum();
-        let mut module_left = (module_cost / 4).max(MODULE_MIN);
+        let mut module_left = if mode == Mode::O2 {
+            (module_cost / 2).max(MODULE_MIN_O2)
+        } else {
+            (module_cost / 4).max(MODULE_MIN)
+        };
         for &i in &order {
             changed |= inline_into(
                 module,
@@ -156,12 +190,12 @@ fn run_mode(module: &mut Module, always_only: bool) -> bool {
                 &sites,
                 &mut costs,
                 &mut module_left,
-                always_only,
+                mode,
             );
             // The finished body (allocas hoisted, calls added) is what
             // later callers copy: judge it again.
             let name = module.funcs[i].name.clone();
-            match can_inline(&module.funcs[i], &taken) {
+            match can_inline(&module.funcs[i], &taken, max_cost) {
                 Some(info) if !always_only || info.always => {
                     callees.insert(name, info);
                 }
@@ -192,8 +226,13 @@ fn inline_into(
     sites: &HashMap<String, usize>,
     costs: &mut [usize],
     module_left: &mut usize,
-    always_only: bool,
+    mode: Mode,
 ) -> bool {
+    let always_only = mode == Mode::AlwaysOnly;
+    let o2 = mode == Mode::O2;
+    let medium_cost = if o2 { MEDIUM_COST_O2 } else { MEDIUM_COST };
+    let hot_cost = if o2 { HOT_COST_O2 } else { HOT_COST };
+    let single_cost = if o2 { SINGLE_COST_O2 } else { SINGLE_COST };
     let caller = &module.funcs[i];
     let setjmp = calls_setjmp(caller);
     let caller_cost = costs[i];
@@ -205,6 +244,7 @@ fn inline_into(
         callee: usize,
         always: bool,
         single_internal: bool,
+        small_leaf: bool,
         freq: u64,
         cost: usize,
         growth: usize,
@@ -281,14 +321,14 @@ fn inline_into(
                 warm
             } else if big || c.cold {
                 false
-            } else if (cost <= MEDIUM_COST && warm)
-                || (internal && cost <= HOT_COST && hot && (!c.has_loop || in_loop))
+            } else if (cost <= medium_cost && warm)
+                || (internal && cost <= hot_cost && hot && (!c.has_loop || in_loop))
             {
                 true
             } else {
-                cost <= SINGLE_COST
+                cost <= single_cost
                     && single_internal
-                    && (!c.has_loop || caller_cost <= 64 || in_loop)
+                    && (o2 || !c.has_loop || caller_cost <= 64 || in_loop)
             };
             if ok {
                 cands.push(Cand {
@@ -297,6 +337,7 @@ fn inline_into(
                     callee: ci,
                     always: c.always,
                     single_internal,
+                    small_leaf,
                     freq,
                     cost,
                     growth: growth(inst, callee_fn, cost, c.rets),
@@ -318,6 +359,7 @@ fn inline_into(
             .then((a.block, a.inst).cmp(&(b.block, b.inst)))
     });
     let mut caller_left = (caller_cost / 2).max(CALLER_MIN);
+    let mut small_leaf_left = SMALL_LEAF_BUDGET_O2;
     let mut alloca_left = CALLER_ALLOCA_MAX;
     let mut chosen: Vec<&Cand> = Vec::new();
     for c in &cands {
@@ -328,10 +370,20 @@ fn inline_into(
         if !c.always {
             if c.single_internal {
                 // Body is deleted after inlining: net module growth is 0.
-                if growth > caller_left.max(SINGLE_COST) {
+                if growth > caller_left.max(single_cost) {
                     continue;
                 }
                 caller_left = caller_left.saturating_sub(growth);
+            } else if o2 && c.small_leaf {
+                // At -O2, exempt small leaf helpers (<= SMALL_COST, no
+                // allocas) from the strict 50% caller-growth cap, bounded
+                // by SMALL_LEAF_BUDGET_O2 and the module budget.
+                if growth > small_leaf_left || growth > *module_left {
+                    continue;
+                }
+                small_leaf_left -= growth;
+                caller_left = caller_left.saturating_sub(growth);
+                *module_left -= growth;
             } else {
                 if growth > caller_left || growth > *module_left {
                     continue;
@@ -602,7 +654,7 @@ fn frame_intrinsic(name: &str) -> bool {
 }
 
 /// The callee's properties if this function may be inlined at all.
-fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<CalleeInfo> {
+fn can_inline(func: &Function, taken: &HashSet<String>, max_cost: usize) -> Option<CalleeInfo> {
     if func.is_declaration() || func.variadic {
         return None;
     }
@@ -674,7 +726,7 @@ fn can_inline(func: &Function, taken: &HashSet<String>) -> Option<CalleeInfo> {
     }
     let always = func.attrs.iter().any(|a| a == "alwaysinline");
     let cold = func.attrs.iter().any(|a| a == "cold");
-    let cap = if always { ALWAYS_MAX } else { SINGLE_COST };
+    let cap = if always { ALWAYS_MAX } else { max_cost };
     if cost(func) > cap {
         return None;
     }

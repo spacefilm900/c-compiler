@@ -104,7 +104,7 @@ fn check_units_with(files: &[&str], std: &str, extra: &[&str]) {
     // program is checked against the LLVM-path build").
     // Each optimisation level (section 13, item 7): -O0 is the
     // spill-everything baseline, -O1 runs the optimisations.
-    for level in ["llvm", "-O0", "-O1"] {
+    for level in ["llvm", "-O0", "-O1", "-O2"] {
         let ours = dir.join(&format!("ours{level}"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
         cmd.arg(format!("-std={std}"));
@@ -1183,4 +1183,9 @@ fn m43_long_double_reloads() {
     }
     assert!(bad.is_empty(), "fldt after two movq stores: {bad:?}");
     assert!(forwarded > 40, "only {forwarded} fstpt/fldt pairs");
+}
+
+#[test]
+fn m48_o2() {
+    check_units_with(&["m48_o2.c"], "gnu11", &[]);
 }

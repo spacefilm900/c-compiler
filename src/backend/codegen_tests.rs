@@ -476,8 +476,11 @@ mod driver {
         let s = ["--backend=own", "-S", "a.c", "-o", "a.s"];
         assert_eq!(passes(&s), Passes::NONE);
         assert_eq!(passes(&[&s[..], &["-O0"]].concat()), Passes::NONE);
-        for level in ["-O", "-O1", "-O2", "-O3", "-Os", "-Oz"] {
-            assert_eq!(passes(&[&s[..], &[level]].concat()), Passes::ALL, "{level}");
+        for level in ["-O", "-O1"] {
+            assert_eq!(passes(&[&s[..], &[level]].concat()), Passes::O1, "{level}");
+        }
+        for level in ["-O2", "-O3", "-Os", "-Oz"] {
+            assert_eq!(passes(&[&s[..], &[level]].concat()), Passes::O2, "{level}");
         }
         // The last level wins, and --own-passes overrides the level.
         assert_eq!(passes(&[&s[..], &["-O2", "-O0"]].concat()), Passes::NONE);
@@ -3234,5 +3237,260 @@ b:
     assert!(
         s.contains("jmp *(%r10,"),
         "expected direct table jump through %r10 without stack slot:\n{s}"
+    );
+}
+
+#[test]
+fn m48_tailcall_direct_indirect_and_negative_guards() {
+    // Direct sibling tail call + indirect tail call through a shared ret block.
+    let ir = "declare i32 @ext_fn(i32, i32)
+define i32 @direct_tc(i32 %a, i32 %b) {
+entry:
+  %r = call i32 @ext_fn(i32 %b, i32 %a)
+  ret i32 %r
+}
+define void @indirect_shared_tc(ptr %p, ptr %fn_ptr) {
+entry:
+  %v = load i16, ptr %p, align 2
+  %z = zext i16 %v to i32
+  %c = icmp eq i32 %z, 0
+  br i1 %c, label %slow, label %done
+slow:
+  call void %fn_ptr(ptr %p)
+  br label %done
+done:
+  ret void
+}
+";
+    let o1 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O1).expect("O1");
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    assert!(
+        o1.contains("call ext_fn@PLT"),
+        "O1 must not tail-call:
+{o1}"
+    );
+    assert!(
+        o2.contains("jmp ext_fn@PLT"),
+        "O2 should emit direct tail call:
+{o2}"
+    );
+    assert!(
+        o2.contains("jmpq *%r10"),
+        "O2 should emit indirect tail call:
+{o2}"
+    );
+    assert!(
+        o2.contains("cmpw $0, (%rdi)"),
+        "O2 should fold load+zext+icmp to cmpw:
+{o2}"
+    );
+
+    // Negative tests: escaping alloca pointer and stack arguments (> 6 GP args)
+    // must NOT be tail-called.
+    let neg_ir = "declare i32 @takes_ptr(ptr)
+declare i32 @seven_args(i32, i32, i32, i32, i32, i32, i32)
+define i32 @alloca_escape(i32 %x) {
+entry:
+  %slot = alloca i32, align 4
+  store i32 %x, ptr %slot, align 4
+  %r = call i32 @takes_ptr(ptr %slot)
+  ret i32 %r
+}
+define i32 @stack_arg_call(i32 %a) {
+entry:
+  %r = call i32 @seven_args(i32 %a, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7)
+  ret i32 %r
+}
+";
+    let neg_o2 =
+        super::compile_with(&format!("{HEAD}{neg_ir}"), super::opt::Passes::O2).expect("O2 neg");
+    assert!(
+        neg_o2.contains("call takes_ptr@PLT") && !neg_o2.contains("jmp takes_ptr@PLT"),
+        "escaping alloca must not tail-call:
+{neg_o2}"
+    );
+    assert!(
+        neg_o2.contains("call seven_args@PLT") && !neg_o2.contains("jmp seven_args@PLT"),
+        "call with stack arguments must not tail-call:
+{neg_o2}"
+    );
+}
+
+#[test]
+fn m48_addr_fold_o2_chain_shift_rmw_and_volatile_guard() {
+    let ir = "define i32 @chain_load(ptr %base, i64 %idx) {
+entry:
+  %p1 = getelementptr i8, ptr %base, i64 48
+  %p2 = getelementptr i32, ptr %p1, i64 %idx
+  %v = load i32, ptr %p2, align 4
+  ret i32 %v
+}
+define ptr @scale16_idx(ptr %base, i32 %idx) {
+entry:
+  %p = getelementptr [16 x i8], ptr %base, i32 %idx
+  ret ptr %p
+}
+define void @rmw_promoted_u8(ptr %p) {
+entry:
+  %p1 = getelementptr i8, ptr %p, i64 1
+  %v = load i8, ptr %p1, align 1
+  %z = zext i8 %v to i32
+  %o = or i32 %z, 2
+  %t = trunc i32 %o to i8
+  store i8 %t, ptr %p1, align 1
+  ret void
+}
+define void @rmw_ptr_dec(ptr %slot) {
+entry:
+  %p = load ptr, ptr %slot, align 8
+  %q = getelementptr i8, ptr %p, i64 -16
+  store ptr %q, ptr %slot, align 8
+  ret void
+}
+define void @volatile_no_rmw(ptr %p) {
+entry:
+  %v = load volatile i32, ptr %p, align 4
+  %a = add i32 %v, 1
+  store volatile i32 %a, ptr %p, align 4
+  ret void
+}
+";
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    assert!(
+        o2.contains("48(%rdi,%rsi,4)"),
+        "expected PtrOff+PtrIndex chain folded to 48(%rdi,%rsi,4):\n{o2}"
+    );
+    assert!(
+        o2.contains("shlq $4,"),
+        "expected shlq $4 for scale-16 indexing:\n{o2}"
+    );
+    assert!(
+        o2.contains("orb $2, 1("),
+        "expected promoted narrow RMW orb $2, 1(%rdi):\n{o2}"
+    );
+    assert!(
+        o2.contains("subq $16, (%rdi)"),
+        "expected pointer RMW subq $16, (%rdi):\n{o2}"
+    );
+    // Volatile load-add-store must NOT become addl $1, (%rdi).
+    let vol_fn = o2
+        .split("volatile_no_rmw:")
+        .nth(1)
+        .expect("volatile_no_rmw");
+    assert!(
+        !vol_fn.contains("addl $1, (%rdi)"),
+        "volatile access must not fold to RMW:\n{vol_fn}"
+    );
+}
+
+#[test]
+fn m48_addr_fold_o2_chain_coalesce_and_narrow_cmp() {
+    // Regression test for coalesced PtrIndex -> PtrOff chains where the inner
+    // PtrIndex is folded away and the outer PtrOff is referenced by sibling
+    // memory accesses, plus narrow load -> zext -> icmp folding.
+    let ir = "
+define i32 @chain_two_fields(ptr %arr, i64 %i) {
+entry:
+  %elem = getelementptr [16 x i8], ptr %arr, i64 %i
+  %f0 = getelementptr i8, ptr %elem, i64 4
+  %f1 = getelementptr i8, ptr %elem, i64 8
+  %a = load i32, ptr %f0, align 4
+  %b = load i32, ptr %f1, align 4
+  %s = add i32 %a, %b
+  ret i32 %s
+}
+define i32 @narrow_load_cmp(ptr %p) {
+entry:
+  %p1 = getelementptr i8, ptr %p, i64 22
+  %v = load i16, ptr %p1, align 2
+  %z = zext i16 %v to i32
+  %c = icmp eq i32 %z, 0
+  %r = zext i1 %c to i32
+  ret i32 %r
+}
+";
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    assert!(
+        o2.contains("cmpw $0, 22(%rdi)"),
+        "expected narrow load+zext+icmp folded to cmpw $0, 22(%rdi):\n{o2}"
+    );
+    let chain_fn = o2
+        .split("chain_two_fields:")
+        .nth(1)
+        .and_then(|s| s.split("narrow_load_cmp:").next())
+        .expect("chain_two_fields");
+    assert!(
+        chain_fn.contains("shlq $4,"),
+        "expected shlq $4 in chain_two_fields:\n{chain_fn}"
+    );
+}
+
+#[test]
+fn m48_addr_fold_o2_rejects_implicit_pair_select_clobber() {
+    // CodeRabbit review of M48: `%p` (the fifth integer argument) lives in
+    // its incoming `%r8` and dies at `q`. The pair `select` between `q` and
+    // the load writes `%r8:%r9` as scratch registers, so the load must not
+    // read `8(%r8)`.
+    let ir = "
+define i64 @sel_clobber(i64 %a, i64 %b, i64 %c, i64 %d, ptr %p, i1 %cond, i128 %x, i128 %y) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %s = select i1 %cond, i128 %x, i128 %y
+  %v = load i64, ptr %q, align 8
+  %t = trunc i128 %s to i64
+  %r = add i64 %v, %t
+  %r2 = add i64 %r, %a
+  ret i64 %r2
+}
+";
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    assert!(
+        !o2.contains("movq 8(%r8)"),
+        "folded address must not read %r8 after the pair select overwrites it:\n{o2}"
+    );
+    assert!(
+        o2.contains("leaq 8(%r8)"),
+        "the address should be materialised before the pair select:\n{o2}"
+    );
+}
+
+#[test]
+fn m48_tailcall_noreturn_clears_flag_for_later_blocks() {
+    // CodeRabbit review of M48: the `noreturn` call in `nr` is emitted as a
+    // tail jump, and `term` then returns early for the `br` after it. The
+    // flag must be cleared there, or the return block `ret` that follows in
+    // the layout loses its `ret`.
+    let ir = "
+declare void @die() noreturn
+declare void @cold_side(i32)
+define void @tc_noreturn(i32 %x, i1 %c) {
+entry:
+  br i1 %c, label %hot, label %nr
+nr:
+  call void @die()
+  br label %ret
+ret:
+  ret void
+hot:
+  br i1 %c, label %h2, label %h3
+h2:
+  call void @cold_side(i32 1)
+  br label %h4
+h3:
+  call void @cold_side(i32 2)
+  br label %h4
+h4:
+  ret void
+}
+";
+    let o2 = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    let after_die = o2
+        .split("jmp die@PLT")
+        .nth(1)
+        .and_then(|s| s.split(".size").next())
+        .expect("tail jump to die");
+    assert!(
+        after_die.contains("\tret"),
+        "the block after the tail-called noreturn call must keep its ret:\n{o2}"
     );
 }

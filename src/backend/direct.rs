@@ -97,7 +97,9 @@ impl Gen<'_> {
         let (bytes, _) = plain_int(ty)?;
         match val {
             Val::Reg(v) => {
-                if let Some(at) = self.evac.get(v) {
+                if self.folded_ptrs.contains_key(v) {
+                    None
+                } else if let Some(at) = self.evac.get(v) {
                     Some(Loc::M(*at))
                 } else if let Some(home) = self.home(*v) {
                     Some(Loc::R(home))
@@ -215,8 +217,9 @@ impl Gen<'_> {
                 ty,
                 ptr,
                 atomic: None,
+                volatile,
                 ..
-            } => self.direct_load(def, ty, ptr),
+            } => self.direct_load(def, ty, ptr, *volatile),
             Op::ExtractValue { agg_ty, agg, index } => {
                 self.direct_extract(def, agg_ty, agg, *index)
             }
@@ -815,6 +818,52 @@ impl Gen<'_> {
             self.finish(dest, 8);
             return Ok(true);
         }
+        // M48 (-O2): power-of-two scale > 8 (e.g. *16 TValue indexing in Lua,
+        // *32, *64): emit shift + add instead of double-lea or imul.
+        if self.info.addr_fold_o2 && scale > 8 && (scale as u64).is_power_of_two() {
+            let shift = (scale as u64).trailing_zeros();
+            if let (Dest::R(dr), Some(Loc::R(rb))) = (dest, lbase) {
+                if dr != rb && (bytes < 8 || scale > 16 || (bytes == 8 && li == Loc::R(dr))) {
+                    match bytes {
+                        1 => self.ins(&format!("movsbq {}, {}", li.text(1), dr.name(8))),
+                        2 => self.ins(&format!("movswq {}, {}", li.text(2), dr.name(8))),
+                        4 => self.ins(&format!("movslq {}, {}", li.text(4), dr.name(8))),
+                        _ => {
+                            if li != Loc::R(dr) {
+                                self.ins(&format!("movq {}, {}", li.text(8), dr.name(8)));
+                            }
+                        }
+                    }
+                    self.ins(&format!("shlq ${shift}, {}", dr.name(8)));
+                    self.ins(&format!("addq {}, {}", rb.name(8), dr.name(8)));
+                    return Ok(true);
+                }
+            }
+            if scale > 16 {
+                match bytes {
+                    1 => self.ins(&format!("movsbq {}, %r11", li.text(1))),
+                    2 => self.ins(&format!("movswq {}, %r11", li.text(2))),
+                    4 => self.ins(&format!("movslq {}, %r11", li.text(4))),
+                    _ => self.ins(&format!("movq {}, %r11", li.text(8))),
+                }
+                self.ins(&format!("shlq ${shift}, %r11"));
+                let rb = match lbase {
+                    Some(Loc::R(rb)) => rb,
+                    _ => {
+                        let tmp = if d == Reg::R11 { Reg::R10 } else { d };
+                        self.load(&Ty::Ptr, base, tmp)?;
+                        tmp
+                    }
+                };
+                if rb == d {
+                    self.ins(&format!("addq %r11, {}", d.name(8)));
+                } else {
+                    self.ins(&format!("leaq ({},%r11,1), {}", rb.name(8), d.name(8)));
+                }
+                self.finish(dest, 8);
+                return Ok(true);
+            }
+        }
         // The sign-extended (and, for an odd scale, multiplied) index in
         // %r11; a 64-bit index in a register is used where it is when
         // the base does not need its register.
@@ -879,26 +928,35 @@ impl Gen<'_> {
         a: &Val,
         b: &Val,
     ) -> Result<Option<&'static str>, String> {
-        let (a_folded, other, mem, mask) = match (a, b) {
+        let (a_folded, other, mem, mask, ext_bytes) = match (a, b) {
             (Val::Reg(r), o) if self.folded_load_cmp.contains_key(r) => {
-                let (m, k) = self.folded_load_cmp[r].clone();
-                (true, o, m, k)
+                let (m, k, eb) = self.folded_load_cmp[r].clone();
+                (true, o, m, k, eb)
             }
             (o, Val::Reg(r)) if self.folded_load_cmp.contains_key(r) => {
-                let (m, k) = self.folded_load_cmp[r].clone();
-                (false, o, m, k)
+                let (m, k, eb) = self.folded_load_cmp[r].clone();
+                (false, o, m, k, eb)
             }
             _ => return Ok(None),
         };
-        let Some((bytes, _)) = plain_int(ty) else {
+        let Some((orig_bytes, _)) = plain_int(ty) else {
             return Ok(None);
         };
+        let bytes = ext_bytes.unwrap_or(orig_bytes);
         let cc = condition(pred)?;
         let s = suffix(bytes);
         let mem_op = mem.operand();
         if let Some(imm) = mask {
             self.ins(&format!("test{s} ${imm}, {mem_op}"));
             return Ok(Some(cc));
+        }
+        if let Some(eb) = ext_bytes {
+            if let Val::Int(bits) = other {
+                let imm = signed_imm(*bits, eb);
+                self.ins(&format!("cmp{s} ${imm}, {mem_op}"));
+                return Ok(Some(if a_folded { cc } else { swap_cc(cc) }));
+            }
+            return Ok(None);
         }
         let Some(other_loc) = self.loc(ty, other) else {
             return Ok(None);
@@ -979,11 +1037,230 @@ impl Gen<'_> {
         true
     }
 
+    /// M48 (-O2): fold a single-use non-volatile `load -> binop/ptroff -> store`
+    /// to the same address into a single x86-64 RMW memory instruction
+    /// (`orb/andb/addq/subq/xorq`).
+    fn fuse_rmw(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val, bytes: u32) -> bool {
+        let Some(d) = def else {
+            return false;
+        };
+        if self.uses.get(d.0 as usize) != Some(&1) {
+            return false;
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        let (Some(next), Some(third)) = (
+            block.insts.get(self.inst_index + 1),
+            block.insts.get(self.inst_index + 2),
+        ) else {
+            return false;
+        };
+        if self.alloc.has_pos_reload(self.pos + 1) || self.alloc.has_pos_reload(self.pos + 2) {
+            return false;
+        }
+        let Some(v2) = next.def else {
+            return false;
+        };
+        if self.uses.get(v2.0 as usize) != Some(&1) {
+            return false;
+        }
+        // Promoted narrow RMW (C integer promotion on u8/i8/u16/i16):
+        // Load(i8/i16) -> ZExt/SExt(to i32/i64) -> Bin(Add/Sub/Or/And/Xor) -> Trunc -> Store
+        if bytes < 4 {
+            if let Op::Cast {
+                op: CastOp::ZExt | CastOp::SExt,
+                from,
+                a: ca,
+                to,
+            } = &next.op
+            {
+                if from == ty
+                    && *ca == Val::Reg(d)
+                    && plain_int(to).is_some_and(|(tb, is_b)| !is_b && tb > bytes)
+                {
+                    if let (Some(fourth), Some(fifth)) = (
+                        block.insts.get(self.inst_index + 3),
+                        block.insts.get(self.inst_index + 4),
+                    ) {
+                        if !self.alloc.has_pos_reload(self.pos + 3)
+                            && !self.alloc.has_pos_reload(self.pos + 4)
+                        {
+                            if let (
+                                Some(v3),
+                                Some(v4),
+                                Op::Bin { op, ty: bty, a, b },
+                                Op::Cast {
+                                    op: CastOp::Trunc,
+                                    from: tfrom,
+                                    a: ta,
+                                    to: tto,
+                                },
+                                Op::Store {
+                                    ty: sty,
+                                    val: Val::Reg(sv),
+                                    ptr: sptr,
+                                    atomic: None,
+                                    volatile: false,
+                                    ..
+                                },
+                            ) = (third.def, fourth.def, &third.op, &fourth.op, &fifth.op)
+                            {
+                                if bty == to
+                                    && tfrom == to
+                                    && tto == ty
+                                    && *ta == Val::Reg(v3)
+                                    && *sv == v4
+                                    && sty == ty
+                                    && sptr == ptr
+                                    && self.uses.get(v3.0 as usize) == Some(&1)
+                                    && self.uses.get(v4.0 as usize) == Some(&1)
+                                {
+                                    let Some(mem) = self.folded_addr(ptr) else {
+                                        return false;
+                                    };
+                                    if self.reload_clobbers_folded(&mem, 4) {
+                                        return false;
+                                    }
+                                    let (mnem, other) = match op {
+                                        BinOp::Add if *a == Val::Reg(v2) && *b != Val::Reg(v2) => {
+                                            ("add", b)
+                                        }
+                                        BinOp::Add if *b == Val::Reg(v2) && *a != Val::Reg(v2) => {
+                                            ("add", a)
+                                        }
+                                        BinOp::Sub if *a == Val::Reg(v2) && *b != Val::Reg(v2) => {
+                                            ("sub", b)
+                                        }
+                                        BinOp::Or if *a == Val::Reg(v2) && *b != Val::Reg(v2) => {
+                                            ("or", b)
+                                        }
+                                        BinOp::Or if *b == Val::Reg(v2) && *a != Val::Reg(v2) => {
+                                            ("or", a)
+                                        }
+                                        BinOp::And if *a == Val::Reg(v2) && *b != Val::Reg(v2) => {
+                                            ("and", b)
+                                        }
+                                        BinOp::And if *b == Val::Reg(v2) && *a != Val::Reg(v2) => {
+                                            ("and", a)
+                                        }
+                                        BinOp::Xor if *a == Val::Reg(v2) && *b != Val::Reg(v2) => {
+                                            ("xor", b)
+                                        }
+                                        BinOp::Xor if *b == Val::Reg(v2) && *a != Val::Reg(v2) => {
+                                            ("xor", a)
+                                        }
+                                        _ => return false,
+                                    };
+                                    let mem_op = mem.operand();
+                                    let s = suffix(bytes);
+                                    match other {
+                                        Val::Int(bits) => {
+                                            let imm = signed_imm(*bits, bytes);
+                                            self.ins(&format!("{mnem}{s} ${imm}, {mem_op}"));
+                                            self.skip_insts = 4;
+                                            return true;
+                                        }
+                                        _ => {
+                                            if let Some(Loc::R(reg)) = self.loc(to, other) {
+                                                self.ins(&format!(
+                                                    "{mnem}{s} {}, {mem_op}",
+                                                    reg.name(bytes)
+                                                ));
+                                                self.skip_insts = 4;
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Op::Store {
+            ty: sty,
+            val: Val::Reg(sv),
+            ptr: sptr,
+            atomic: None,
+            volatile: false,
+            ..
+        } = &third.op
+        else {
+            return false;
+        };
+        if *sv != v2 || sty != ty || sptr != ptr {
+            return false;
+        }
+        let Some(mem) = self.folded_addr(ptr) else {
+            return false;
+        };
+        if self.reload_clobbers_folded(&mem, 2) {
+            return false;
+        }
+        let mem_op = mem.operand();
+        let s = suffix(bytes);
+        match &next.op {
+            Op::Bin { op, ty: bty, a, b } if bty == ty => {
+                let (mnem, other) = match op {
+                    BinOp::Add if *a == Val::Reg(d) && *b != Val::Reg(d) => ("add", b),
+                    BinOp::Add if *b == Val::Reg(d) && *a != Val::Reg(d) => ("add", a),
+                    BinOp::Sub if *a == Val::Reg(d) && *b != Val::Reg(d) => ("sub", b),
+                    BinOp::Or if *a == Val::Reg(d) && *b != Val::Reg(d) => ("or", b),
+                    BinOp::Or if *b == Val::Reg(d) && *a != Val::Reg(d) => ("or", a),
+                    BinOp::And if *a == Val::Reg(d) && *b != Val::Reg(d) => ("and", b),
+                    BinOp::And if *b == Val::Reg(d) && *a != Val::Reg(d) => ("and", a),
+                    BinOp::Xor if *a == Val::Reg(d) && *b != Val::Reg(d) => ("xor", b),
+                    BinOp::Xor if *b == Val::Reg(d) && *a != Val::Reg(d) => ("xor", a),
+                    _ => return false,
+                };
+                match self.loc(ty, other) {
+                    Some(Loc::I(imm)) => {
+                        self.ins(&format!("{mnem}{s} ${imm}, {mem_op}"));
+                        self.skip_insts = 2;
+                        true
+                    }
+                    Some(Loc::R(reg)) => {
+                        self.ins(&format!("{mnem}{s} {}, {mem_op}", reg.name(bytes)));
+                        self.skip_insts = 2;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Op::PtrOff {
+                base: Val::Reg(b),
+                offset,
+            } if *ty == Ty::Ptr && *b == d && i32::try_from(*offset).is_ok() => {
+                match (*offset).cmp(&0) {
+                    std::cmp::Ordering::Greater => {
+                        self.ins(&format!("addq ${offset}, {mem_op}"));
+                    }
+                    std::cmp::Ordering::Less => {
+                        if let Some(neg) =
+                            offset.checked_neg().filter(|&n| i32::try_from(n).is_ok())
+                        {
+                            self.ins(&format!("subq ${neg}, {mem_op}"));
+                        } else {
+                            self.ins(&format!("addq ${offset}, {mem_op}"));
+                        }
+                    }
+                    std::cmp::Ordering::Equal => {}
+                }
+                self.skip_insts = 2;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn fuse_load_cmp(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val, bytes: u32) -> bool {
         let Some(d) = def else {
             return false;
         };
-        if self.uses.get(d.0 as usize) != Some(&1) || !self.alloc.holes.is_empty() {
+        if self.uses.get(d.0 as usize) != Some(&1) {
+            return false;
+        }
+        if !self.info.addr_fold_o2 && !self.alloc.holes.is_empty() {
             return false;
         }
         if self.alloc.has_block_end_reload(self.block.0 as usize)
@@ -994,7 +1271,7 @@ impl Gen<'_> {
         let Some(mem) = self.folded_addr(ptr) else {
             return false;
         };
-        if mem.uses_temp() {
+        if mem.uses_temp() || (self.info.addr_fold_o2 && self.reload_clobbers_folded(&mem, 1)) {
             return false;
         }
         let block = &self.func.blocks[self.block.0 as usize];
@@ -1020,7 +1297,7 @@ impl Gen<'_> {
                         let ok = matches!(self.loc(ty, other), Some(Loc::R(_) | Loc::I(_)));
                         self.pos = saved;
                         if ok {
-                            self.folded_load_cmp.insert(d, (mem, None));
+                            self.folded_load_cmp.insert(d, (mem, None, None));
                             return true;
                         }
                     }
@@ -1073,9 +1350,93 @@ impl Gen<'_> {
                                 && ((*ca == Val::Reg(m) && *cb == Val::Int(0))
                                     || (*cb == Val::Reg(m) && *ca == Val::Int(0)))
                             {
-                                self.folded_load_cmp.insert(m, (mem, Some(imm)));
-                                self.skip_next = true;
+                                self.folded_load_cmp.insert(m, (mem, Some(imm), None));
+                                self.skip_insts = 1;
                                 return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Case 3 (M48, -O2): load(i8/i16/i32) -> zext/sext -> icmp imm.
+        if self.info.addr_fold_o2
+            && bytes < 8
+            && !self.alloc.has_pos_reload(self.pos + 2)
+            && !self.reload_clobbers_folded(&mem, 2)
+        {
+            if let (
+                Some(ext),
+                Op::Cast {
+                    op: cop @ (CastOp::ZExt | CastOp::SExt),
+                    from,
+                    a: ca,
+                    to,
+                },
+            ) = (next.def, &next.op)
+            {
+                if from == ty
+                    && *ca == Val::Reg(d)
+                    && self.uses.get(ext.0 as usize) == Some(&1)
+                    && plain_int(to).is_some_and(|(tb, is_b)| !is_b && tb > bytes)
+                {
+                    if let Some(third) = block.insts.get(self.inst_index + 2) {
+                        if let Op::ICmp {
+                            pred,
+                            ty: cty,
+                            a: ia,
+                            b: ib,
+                        } = &third.op
+                        {
+                            let imm_bits = if *ia == Val::Reg(ext) {
+                                match ib {
+                                    Val::Int(bits) => Some(*bits),
+                                    _ => None,
+                                }
+                            } else if *ib == Val::Reg(ext) {
+                                match ia {
+                                    Val::Int(bits) => Some(*bits),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let (true, Some(bits)) = (cty == to, imm_bits) {
+                                let (to_bytes, _) = plain_int(to).expect("checked");
+                                let fits = match cop {
+                                    CastOp::ZExt
+                                        if matches!(
+                                            *pred,
+                                            "eq" | "ne" | "ult" | "ule" | "ugt" | "uge"
+                                        ) =>
+                                    {
+                                        let to_mask = if to_bytes == 8 {
+                                            u64::MAX
+                                        } else {
+                                            (1u64 << (8 * to_bytes)) - 1
+                                        };
+                                        let u = (bits as u64) & to_mask;
+                                        let max_u = (1u64 << (8 * bytes)) - 1;
+                                        u <= max_u
+                                    }
+                                    CastOp::SExt
+                                        if matches!(
+                                            *pred,
+                                            "eq" | "ne" | "slt" | "sle" | "sgt" | "sge"
+                                        ) =>
+                                    {
+                                        let s = signed_imm(bits, to_bytes);
+                                        let min_s = -(1i64 << (8 * bytes - 1));
+                                        let max_s = (1i64 << (8 * bytes - 1)) - 1;
+                                        s >= min_s && s <= max_s
+                                    }
+                                    _ => false,
+                                };
+                                if fits {
+                                    self.folded_load_cmp.insert(ext, (mem, None, Some(bytes)));
+                                    self.skip_insts = 1;
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -1085,7 +1446,13 @@ impl Gen<'_> {
         false
     }
 
-    fn direct_load(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val) -> Result<bool, String> {
+    fn direct_load(
+        &mut self,
+        def: Option<VReg>,
+        ty: &Ty,
+        ptr: &Val,
+        volatile: bool,
+    ) -> Result<bool, String> {
         let Some((bytes, is_bool)) = plain_int(ty) else {
             return Ok(false);
         };
@@ -1093,6 +1460,9 @@ impl Gen<'_> {
             return Ok(false);
         }
         if self.fuse_load_indirectbr(def, ty, ptr) {
+            return Ok(true);
+        }
+        if self.info.addr_fold_o2 && !is_bool && !volatile && self.fuse_rmw(def, ty, ptr, bytes) {
             return Ok(true);
         }
         if !is_bool && self.fuse_load_cmp(def, ty, ptr, bytes) {
@@ -1506,7 +1876,7 @@ impl Gen<'_> {
         self.pos = here + 1;
         self.finish(dest, tb);
         self.pos = here;
-        self.skip_next = true;
+        self.skip_insts = 1;
         Ok(true)
     }
 }

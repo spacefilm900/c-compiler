@@ -37,6 +37,17 @@ for each target.
 
 ### Changed
 
+- Native `-O2` tier foundation (M48,
+  [docs/BACKEND_PROFILE_M48.md](docs/BACKEND_PROFILE_M48.md)): hcc's own native
+  back-end gains a `-O2` level (also selected by `-O3`, `-Os` and `-Oz`)
+  with broader inlining, direct and indirect sibling tail calls, and
+  addressing-mode and read-modify-write code generation. `-O0` and `-O1`
+  output stay 100% byte-identical against `7260b6e` (731/731 files each).
+  Executed instructions across all 32 workloads drop 2.85% (128.380 B to
+  124.721 B, 1.354x to 1.315x Clang `-O2`), and quiet wall-clock time drops
+  1.2% (9.396 s to 9.281 s, 1.106x to 1.093x Clang `-O2`; Lua 1.025x, SQLite
+  1.207x, DOOM 0.985x, QuickJS 1.471x, 20 random programs 1.457x;
+  32-workload geometric mean 1.311x to 1.301x Clang `-O2`).
 - Native `-O1` register allocation (M47,
   [docs/BACKEND_PROFILE_M47.md](docs/BACKEND_PROFILE_M47.md)): in
   `src/backend/` at `-O1` only (`-O0` output stays 100% byte-identical

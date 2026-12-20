@@ -263,6 +263,18 @@ pub fn allocate_in(
     no_fp: bool,
     est: Option<&super::blockorder::Estimate>,
 ) -> Alloc {
+    allocate_in_with(func, thread_locals, no_fp, est, false)
+}
+
+/// Like [`allocate_in`], with `tailcall` controlling whether sibling tail
+/// calls are excluded from ABI call-clobber positions (M48, `-O2`).
+pub fn allocate_in_with(
+    func: &Function,
+    thread_locals: &HashSet<String>,
+    no_fp: bool,
+    est: Option<&super::blockorder::Estimate>,
+    tailcall: bool,
+) -> Alloc {
     let pool: &[Reg] = if no_fp { &POOL } else { &POOL_FP };
     let n = func.vreg_types.len();
     if func.blocks.is_empty() || calls_setjmp(func) {
@@ -306,7 +318,7 @@ pub fn allocate_in(
         (
             liveness::intervals(func, &candidate),
             liveness::leaf_clobbers(func, thread_locals),
-            liveness::call_positions(func),
+            liveness::call_positions_with(func, tailcall),
             liveness::boundary_positions(func),
         )
     });
@@ -456,7 +468,7 @@ pub fn allocate_in(
     phase::time("regalloc/xmm", || allocate_xmm(func, &mut a, &calls, cost));
     phase::time("regalloc/slots", || slots::share(func, &mut a, &live));
     a.wrap = phase::time("regalloc/shrink-wrap", || {
-        wrap::shrink_wrap(func, &a, &live)
+        wrap::shrink_wrap(func, &a, &live, tailcall)
     });
     a.live_exact = phase::time("regalloc/live-everywhere", || {
         mark_live_everywhere(&a, &live, n)

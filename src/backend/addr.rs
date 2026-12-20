@@ -51,20 +51,39 @@ pub(super) struct AddrFacts {
     /// Block, index and position of each value's definition by an
     /// instruction other than a phi (`u32::MAX` block if none).
     def_at: Vec<(u32, u32, u32)>,
+    /// M48 review: implicit scratch-register clobbers by position
+    /// ([`super::regalloc::liveness::leaf_clobbers`]), computed once per
+    /// function at `-O2` so the same-block fold check stays linear.
+    clobbers: Vec<(u32, Vec<super::isel::Reg>)>,
 }
 
 impl AddrFacts {
     /// `tops` is [`super::regalloc::liveness::number_positions`] of `func`.
-    pub(super) fn new(func: &Function, tops: &[u32]) -> AddrFacts {
+    /// When `chain_o2` is true (M48, `-O2`), `PtrOff`/`PtrIndex` chains in
+    /// the same block propagate address-only uses so `base + off + idx*scale`
+    /// can fold into a single memory operand.
+    pub(super) fn new(
+        func: &Function,
+        tops: &[u32],
+        chain_o2: bool,
+        thread_locals: &std::collections::HashSet<String>,
+    ) -> AddrFacts {
         let n = func.vreg_types.len();
         let mut f = AddrFacts {
             other_use: vec![false; n],
             def_block: vec![u32::MAX; n],
             def_at: vec![(u32::MAX, 0, 0); n],
+            clobbers: if chain_o2 {
+                super::regalloc::liveness::leaf_clobbers(func, thread_locals)
+            } else {
+                Vec::new()
+            },
             ..AddrFacts::default()
         };
         // (value, position, block), in scan order.
         let mut found: Vec<(u32, u32, u32)> = Vec::new();
+        // (parent_vreg, child_vreg, block) for PtrOff/PtrIndex chains at -O2.
+        let mut chains: Vec<(u32, u32, u32)> = Vec::new();
         for (b, block) in func.blocks.iter().enumerate() {
             let mut pos = tops[b];
             for (i, inst) in block.insts.iter().enumerate() {
@@ -107,6 +126,34 @@ impl AddrFacts {
                             }
                         }
                     }
+                    Op::PtrOff {
+                        base: Val::Reg(p), ..
+                    } if chain_o2 => {
+                        if let Some(d) = inst.def {
+                            chains.push((p.0, d.0, b as u32));
+                        } else {
+                            f.block_value(*p);
+                        }
+                    }
+                    Op::PtrIndex {
+                        base: Val::Reg(p),
+                        index,
+                        scale,
+                        ..
+                    } if chain_o2 => {
+                        if let Val::Reg(ix) = index {
+                            f.block_value(*ix);
+                        }
+                        if let Some(d) = inst.def {
+                            if matches!(*scale, 1 | 2 | 4 | 8) && *index != Val::Reg(*p) {
+                                chains.push((p.0, d.0, b as u32));
+                            } else {
+                                f.block_value(*p);
+                            }
+                        } else {
+                            f.block_value(*p);
+                        }
+                    }
                     op => for_each_op_use(op, &mut |val| {
                         if let Val::Reg(r) = val {
                             f.block_value(*r);
@@ -119,6 +166,36 @@ impl AddrFacts {
                     f.block_value(*r);
                 }
             });
+        }
+        if chain_o2 && !chains.is_empty() {
+            // Propagate non-address uses and cross-block constraints
+            // backwards from child to parent so a parent is only folded
+            // when all transitive uses are same-block Load/Store addresses.
+            let mut direct_uses: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
+            for &(v, pos, b) in &found {
+                if let Some(list) = direct_uses.get_mut(v as usize) {
+                    list.push((pos, b));
+                }
+            }
+            for &(parent, child, b) in chains.iter().rev() {
+                let p = parent as usize;
+                let c = child as usize;
+                let child_bad = f.other_use.get(c).copied().unwrap_or(true)
+                    || f.def_block.get(p).copied().unwrap_or(u32::MAX) != b
+                    || direct_uses[c].is_empty()
+                    || direct_uses[c].iter().any(|&(_, ub)| ub != b);
+                if child_bad {
+                    if let Some(slot) = f.other_use.get_mut(p) {
+                        *slot = true;
+                    }
+                } else {
+                    let c_uses = direct_uses[c].clone();
+                    for &(upos, ub) in &c_uses {
+                        found.push((parent, upos, ub));
+                        direct_uses[p].push((upos, ub));
+                    }
+                }
+            }
         }
         // Group by value, keeping the scan order within a value.
         f.start = vec![0; n + 1];
@@ -301,7 +378,8 @@ impl Gen<'_> {
         let mut addr = None;
         for &pos in uses {
             let Some(mut mem) = self.folded_addr_at(base, pos) else {
-                return false;
+                addr = None;
+                break;
             };
             if let Some((ix, ix_ty, scale)) = index {
                 if let Some(off) = const_index_offset(ix, ix_ty, scale) {
@@ -311,7 +389,8 @@ impl Gen<'_> {
                     mem = next;
                 } else {
                     let Some(ixr) = self.stable_index_reg(ix, ix_ty, pos) else {
-                        return false;
+                        addr = None;
+                        break;
                     };
                     let Ok(sc) = i32::try_from(scale) else {
                         return false;
@@ -336,8 +415,19 @@ impl Gen<'_> {
                 Some(_) => return false,
             }
         }
+        // M48 (-O2): when base/index dies at this PtrOff/PtrIndex (e.g.
+        // coalesced into a PtrOff->PtrIndex->Load chain), its non-TEMP
+        // register still holds the value throughout this block as long as
+        // no intervening instruction, split reload, or call clobbers it.
+        if addr.is_none() && self.info.addr_fold_o2 && self.same_block_address_uses(def) {
+            if let Some(cand) = self.fold_same_block_o2(def, base, offset, index, uses) {
+                self.folded_ptrs.insert(def, cand);
+                return true;
+            }
+            return false;
+        }
         let Some(addr) = addr else {
-            return true;
+            return false;
         };
         // A register operand is only safe if every use is in the block
         // that defines the pointer. After GVN, a GEP can be reused in a
@@ -360,6 +450,124 @@ impl Gen<'_> {
         true
     }
 
+    /// M48 (-O2): fold a same-block `PtrOff`/`PtrIndex` (or chain) using the
+    /// live non-TEMP homes at `self.pos`, verifying that no intervening
+    /// instruction, split reload, or call clobbers any register in the operand
+    /// before the last transitive address use.
+    fn fold_same_block_o2(
+        &self,
+        def: VReg,
+        base: &Val,
+        offset: i64,
+        index: Option<(&Val, &Ty, i64)>,
+        uses: &[u32],
+    ) -> Option<Mem> {
+        let mut mem = self.folded_addr(base)?;
+        if let Some((ix, ix_ty, scale)) = index {
+            if let Some(off) = const_index_offset(ix, ix_ty, scale) {
+                mem = mem.plus(off)?;
+            } else {
+                if !matches!(ix_ty, Ty::Int(64) | Ty::Ptr) {
+                    return None;
+                }
+                let Val::Reg(iv) = ix else {
+                    return None;
+                };
+                if self.evac.contains_key(iv) || self.frame.fixed.contains_key(iv) {
+                    return None;
+                }
+                let ir = self.home(*iv)?;
+                if TEMP.contains(&ir) {
+                    return None;
+                }
+                let sc = i32::try_from(scale).ok()?;
+                mem = mem.with_index(ir.name(8), sc)?;
+            }
+        }
+        mem = mem.plus(offset)?;
+        if mem.uses_temp() {
+            return None;
+        }
+        if !mem.needs_live_reg() {
+            return Some(mem);
+        }
+        // Refuse when live-range holes exist (sync_holes can rewrite homes
+        // at arbitrary positions).
+        if !self.alloc.holes.is_empty() {
+            return None;
+        }
+        let &last = uses.iter().max()?;
+        let &(block, inst_idx, def_pos) = self.addr.def_at.get(def.0 as usize)?;
+        if block == u32::MAX {
+            return None;
+        }
+        let reads = |r: Reg| {
+            let n = r.name(8);
+            mem.base == Some(n) || mem.index.is_some_and(|(i, _)| i == n)
+        };
+        if !self.alloc.regions.is_empty() && last > def_pos {
+            let hit = |name: &str| self.alloc.pos_reload_writes(def_pos + 1, last, name);
+            if mem.base.is_some_and(hit) || mem.index.is_some_and(|(ix, _)| hit(ix)) {
+                return None;
+            }
+        }
+        // Implicit scratch writes (pair `select`, `rep stosb`, wide and
+        // floating helpers, atomics, TLS lookups, calls) between the
+        // definition and the last use can overwrite a base or index that
+        // died at its last use, so reject the fold when one names an
+        // operand register.
+        if last > def_pos + 1 {
+            let hit = |name: &str| {
+                self.addr.clobbers.iter().any(|(p, regs)| {
+                    *p > def_pos && *p < last && regs.iter().any(|r| r.name(8) == name)
+                })
+            };
+            if mem.base.is_some_and(hit) || mem.index.is_some_and(|(ix, _)| hit(ix)) {
+                return None;
+            }
+        }
+        let mut pos = def_pos;
+        for inst in &self.func.blocks[block as usize].insts[inst_idx as usize + 1..] {
+            if matches!(inst.op, Op::Phi { .. }) {
+                continue;
+            }
+            pos += 1;
+            if pos >= last {
+                break;
+            }
+            if matches!(
+                inst.op,
+                Op::Call { .. } | Op::MemZero { .. } | Op::AtomicRmw { .. } | Op::CmpXchg { .. }
+            ) {
+                return None;
+            }
+            // Only exempt a single-use chain child (PtrOff/PtrIndex): if `def`
+            // has only one transitive use, no later instruction reads `def`, so
+            // the child either folds away or reads `mem` before writing its home.
+            let is_single_chain_child = uses.len() == 1
+                && matches!(
+                    &inst.op,
+                    Op::PtrOff {
+                        base: Val::Reg(p), ..
+                    }
+                    | Op::PtrIndex {
+                        base: Val::Reg(p), ..
+                    } if *p == def
+                        && inst
+                            .def
+                            .is_some_and(|d| self.address_only_uses(d).is_some())
+                );
+            if !is_single_chain_child {
+                if let Some(w) = inst.def {
+                    if self.alloc.home_at(w, pos).is_some_and(reads) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(mem)
+    }
+
     /// M33: a constant offset `def = base + offset` whose home is the
     /// register the base dies in (the allocator gave both the same
     /// register, so `lea offset(%r), %r` would be emitted), and whose only
@@ -379,7 +587,10 @@ impl Gen<'_> {
         let Val::Reg(b) = base else {
             return false;
         };
-        if self.evac.contains_key(b) || self.frame.fixed.contains_key(b) {
+        if self.evac.contains_key(b)
+            || self.frame.fixed.contains_key(b)
+            || self.folded_ptrs.contains_key(b)
+        {
             return false;
         }
         let (Some(rb), Some(rd)) = (self.home(*b), self.home(def)) else {
@@ -444,6 +655,12 @@ impl Gen<'_> {
         };
         if block == u32::MAX {
             return false;
+        }
+        if self.info.addr_fold_o2 && !self.alloc.regions.is_empty() && last > def_pos {
+            let hit = |name: &str| self.alloc.pos_reload_writes(def_pos + 1, last, name);
+            if addr.base.is_some_and(hit) || addr.index.is_some_and(|(ix, _)| hit(ix)) {
+                return true;
+            }
         }
         let mut pos = def_pos;
         for inst in &self.func.blocks[block as usize].insts[index as usize + 1..] {

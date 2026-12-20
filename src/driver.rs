@@ -94,12 +94,14 @@ Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
                   (else cc). Experimental: anything the back end does
                   not handle is an error naming what is missing
   -O0             (the default) spill-everything code, no optimisation;
-                  -O1 and above keep variables and values in registers,
-                  fold constants and remove dead code
+                  -O1 keeps variables and values in registers, folds
+                  constants and removes dead code; -O2 and above add
+                  broader inlining, tail calls and addressing/RMW folding
   --own-passes=LIST
                   run exactly these optimisations whatever the -O level:
-                  sra, mem2reg, constfold, simplify, branch, dce, gvn,
-                  loadelim, licm, inline, regalloc, align, layout, all
+                  dispatch, sra, mem2reg, constfold, simplify, branch, dce,
+                  gvn, loadelim, licm, ivsr, inline, inline_o2, tailcall,
+                  addr_fold_o2, regalloc, align, layout, o1, o2, all, none
                   or none,
                   comma-separated (layout orders blocks only with
                   regalloc: use regalloc,layout)
@@ -679,7 +681,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                     continue;
                 } else if let Some(takes_value) = link_option(arg) {
                     if is_opt_level(arg) {
-                        opt_level = u8::from(arg != "-O0");
+                        opt_level = match arg.as_str() {
+                            "-O0" => 0,
+                            "-O" | "-O1" => 1,
+                            _ => 2,
+                        };
                     }
                     let mut option = vec![arg.clone()];
                     if takes_value {

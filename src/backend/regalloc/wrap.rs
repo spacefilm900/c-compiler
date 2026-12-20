@@ -42,7 +42,7 @@ pub struct Wrapped {
 /// The callee-saved registers whose save leaves the prologue. A register
 /// in [`Alloc::used`] and not listed here is saved in the prologue and
 /// restored by every return, as before.
-pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> {
+pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet], tailcall: bool) -> Vec<Wrapped> {
     let nb = func.blocks.len();
     if a.used.is_empty() || nb < 2 {
         return Vec::new();
@@ -135,6 +135,14 @@ pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> 
             }
         }
     }
+    let tc_ok = tailcall && super::super::call::func_allows_tailcall(func);
+    let is_tc: Vec<bool> = (0..nb)
+        .map(|b| {
+            tc_ok
+                && !func.blocks[b].insts.is_empty()
+                && super::super::call::is_tail_call_site(func, b, func.blocks[b].insts.len() - 1)
+        })
+        .collect();
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut out = Vec::new();
@@ -143,7 +151,7 @@ pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> 
         if entry[i] || touch[i][0] {
             continue;
         }
-        if let Some(w) = place(func, &idom, &touch[i]) {
+        if let Some(w) = place(func, &idom, &touch[i], &is_tc) {
             out.push(Wrapped {
                 reg,
                 save: w.0,
@@ -155,7 +163,12 @@ pub fn shrink_wrap(func: &Function, a: &Alloc, live: &[PosSet]) -> Vec<Wrapped> 
 }
 
 /// The save block and the restoring returns for one register's blocks.
-fn place(func: &Function, idom: &[Option<BlockId>], touch: &[bool]) -> Option<(usize, Vec<bool>)> {
+fn place(
+    func: &Function,
+    idom: &[Option<BlockId>],
+    touch: &[bool],
+    is_tc: &[bool],
+) -> Option<(usize, Vec<bool>)> {
     let nb = func.blocks.len();
     let mut save: Option<BlockId> = None;
     for (b, &t) in touch.iter().enumerate() {
@@ -179,14 +192,22 @@ fn place(func: &Function, idom: &[Option<BlockId>], touch: &[bool]) -> Option<(u
         return None;
     }
     // The blocks reachable from `s`, which must not include `s` again.
+    // A tail-call block exits the function directly and does not flow into
+    // its BIR successor (e.g. a shared `ret` block).
     let mut seen = vec![false; nb];
-    let mut stack: Vec<BlockId> = func.blocks[s.0 as usize].term.successors();
+    let mut stack: Vec<BlockId> = if is_tc[s.0 as usize] {
+        Vec::new()
+    } else {
+        func.blocks[s.0 as usize].term.successors()
+    };
     while let Some(b) = stack.pop() {
         if seen[b.0 as usize] {
             continue;
         }
         seen[b.0 as usize] = true;
-        stack.extend(func.blocks[b.0 as usize].term.successors());
+        if !is_tc[b.0 as usize] {
+            stack.extend(func.blocks[b.0 as usize].term.successors());
+        }
     }
     if seen[s.0 as usize] {
         return None;
@@ -194,7 +215,7 @@ fn place(func: &Function, idom: &[Option<BlockId>], touch: &[bool]) -> Option<(u
     seen[s.0 as usize] = true;
     let mut restore = vec![false; nb];
     for (b, block) in func.blocks.iter().enumerate() {
-        if matches!(block.term, Term::Ret(_)) && seen[b] {
+        if (matches!(block.term, Term::Ret(_)) || is_tc[b]) && seen[b] {
             if !dominates(idom, s, BlockId(b as u32)) {
                 return None;
             }

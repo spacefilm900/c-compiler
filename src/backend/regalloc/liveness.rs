@@ -551,16 +551,26 @@ fn is_mem_libcall(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> bool {
 
 /// Positions of ABI calls in the numbering [`intervals`] uses.
 pub fn call_positions(func: &Function) -> Vec<u32> {
+    call_positions_with(func, false)
+}
+
+/// Like [`call_positions`], optionally excluding sibling tail-call sites
+/// (M48, `-O2`) so values on other arms of a branch are not forced into
+/// callee-saved registers across a tail call.
+pub fn call_positions_with(func: &Function, tailcall: bool) -> Vec<u32> {
+    let tc_ok = tailcall && super::super::call::func_allows_tailcall(func);
     let mut out = Vec::new();
     let (tops, _bottoms) = number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
         let mut pos = tops[b];
-        for inst in &block.insts {
+        for (i, inst) in block.insts.iter().enumerate() {
             if matches!(inst.op, Op::Phi { .. }) {
                 continue;
             }
             pos += 1;
-            if is_abi_call(&inst.op) {
+            if is_abi_call(&inst.op)
+                && !(tc_ok && super::super::call::is_tail_call_site(func, b, i))
+            {
                 out.push(pos);
             }
         }

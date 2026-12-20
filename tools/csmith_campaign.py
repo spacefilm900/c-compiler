@@ -136,6 +136,8 @@ def candidate_compile_cmd(
         cmd += ["--backend=own", "-c"]
     elif backend == "own-O1":
         cmd += ["--backend=own", "-O1", "-c"]
+    elif backend == "own-O2":
+        cmd += ["--backend=own", "-O2", "-c"]
     if include:
         cmd += ["-I", include]
     cmd += [source, "-o", output]
@@ -444,7 +446,11 @@ def maybe_reduce(
     own = cfg.backend.startswith("own")
     # `own-O1` builds the candidate at -O1; the level goes to our compiler
     # only (Clang's reference keeps `opt`).
-    flags = (include + " -O1").strip() if cfg.backend == "own-O1" else include
+    flags = (
+        (include + " -O2").strip()
+        if cfg.backend == "own-O2"
+        else ((include + " -O1").strip() if cfg.backend == "own-O1" else include)
+    )
     result = auto_reduce.reduce_failure(
         source,
         work,
@@ -841,7 +847,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mode", choices=["gnu11", "strict"], default="gnu11")
     p.add_argument(
         "--backend",
-        choices=["llvm", "own", "own-O1"],
+        choices=["llvm", "own", "own-O1", "own-O2"],
         default="llvm",
         help="Build the candidate as IR linked by Clang (llvm) or with hcc's own back end "
         "at -O0 (own) or -O1 (own-O1).",
