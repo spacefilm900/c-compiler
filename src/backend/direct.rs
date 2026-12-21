@@ -611,11 +611,29 @@ impl Gen<'_> {
             }
             CastOp::ZExt | CastOp::PtrToInt | CastOp::IntToPtr | CastOp::Bitcast => {
                 if from_bool {
-                    if !self.loadable(a) {
-                        return Ok(false);
+                    let cmp_byte = self.info.known_bits_o2
+                        && matches!(
+                            (a, la),
+                            (Val::Reg(r), Some(Loc::R(_) | Loc::M(_)))
+                                if self.func.blocks[self.block.0 as usize].insts
+                                    [..self.inst_index]
+                                    .iter()
+                                    .rev()
+                                    .find(|inst| inst.def == Some(*r))
+                                    .is_some_and(|inst| {
+                                        matches!(inst.op, Op::ICmp { .. } | Op::FCmp { .. })
+                                    })
+                        );
+                    if cmp_byte {
+                        let src = la.expect("checked");
+                        self.ins(&format!("movzbl {}, {}", src.text(1), d.name(4)));
+                    } else {
+                        if !self.loadable(a) {
+                            return Ok(false);
+                        }
+                        self.load(from, a, d)?;
+                        self.ins(&format!("andl $1, {}", d.name(4)));
                     }
-                    self.load(from, a, d)?;
-                    self.ins(&format!("andl $1, {}", d.name(4)));
                 } else {
                     let Some(src @ (Loc::R(_) | Loc::M(_))) = la else {
                         return Ok(false);
@@ -1306,7 +1324,7 @@ impl Gen<'_> {
                         self.pos += 1;
                         let ok = matches!(self.loc(ty, other), Some(Loc::R(_) | Loc::I(_)));
                         self.pos = saved;
-                        if ok {
+                        if ok && !self.terminator_tls_clobbers_folded(&mem, 1) {
                             self.folded_load_cmp.insert(d, (mem, None, None));
                             return true;
                         }
@@ -1360,6 +1378,9 @@ impl Gen<'_> {
                                 && ((*ca == Val::Reg(m) && *cb == Val::Int(0))
                                     || (*cb == Val::Reg(m) && *ca == Val::Int(0)))
                             {
+                                if self.terminator_tls_clobbers_folded(&mem, 2) {
+                                    return false;
+                                }
                                 self.folded_load_cmp.insert(m, (mem, Some(imm), None));
                                 self.skip_insts = 1;
                                 return true;
@@ -1442,10 +1463,109 @@ impl Gen<'_> {
                                     }
                                     _ => false,
                                 };
-                                if fits {
+                                if fits && !self.terminator_tls_clobbers_folded(&mem, 2) {
                                     self.folded_load_cmp.insert(ext, (mem, None, Some(bytes)));
                                     self.skip_insts = 1;
                                     return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Case 4 (M51, -O2): load(i8/i16/i32) -> zext -> and $imm -> icmp eq/ne 0
+        // becomes `test{b,w,l} $imm, mem` directly when `imm` fits in the narrow type.
+        if self.info.known_bits_o2
+            && bytes < 8
+            && !self.alloc.has_pos_reload(self.pos + 2)
+            && !self.alloc.has_pos_reload(self.pos + 3)
+            && !self.reload_clobbers_folded(&mem, 3)
+        {
+            if let (
+                Some(ext),
+                Op::Cast {
+                    op: CastOp::ZExt,
+                    from,
+                    a: ca,
+                    to,
+                },
+            ) = (next.def, &next.op)
+            {
+                if from == ty
+                    && *ca == Val::Reg(d)
+                    && self.uses.get(ext.0 as usize) == Some(&1)
+                    && plain_int(to).is_some_and(|(tb, is_b)| !is_b && tb > bytes)
+                {
+                    if let (Some(third), Some(fourth)) = (
+                        block.insts.get(self.inst_index + 2),
+                        block.insts.get(self.inst_index + 3),
+                    ) {
+                        if let (
+                            Some(m),
+                            Op::Bin {
+                                op: BinOp::And,
+                                ty: bty,
+                                a: ba,
+                                b: bb,
+                            },
+                        ) = (third.def, &third.op)
+                        {
+                            if bty == to && self.uses.get(m.0 as usize) == Some(&1) {
+                                let mask = if *ba == Val::Reg(ext) {
+                                    match bb {
+                                        Val::Int(v) => Some(*v),
+                                        _ => None,
+                                    }
+                                } else if *bb == Val::Reg(ext) {
+                                    match ba {
+                                        Val::Int(v) => Some(*v),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(mask) = mask {
+                                    let (to_bytes, _) = plain_int(to).expect("checked");
+                                    let to_mask = if to_bytes == 8 {
+                                        u64::MAX
+                                    } else {
+                                        (1u64 << (8 * to_bytes)) - 1
+                                    };
+                                    let u = (mask as u64) & to_mask;
+                                    let max_u = (1u64 << (8 * bytes)) - 1;
+                                    if u <= max_u {
+                                        let imm = match bytes {
+                                            1 => Some((u as i8) as i64),
+                                            2 => Some((u as i16) as i64),
+                                            4 => Some((u as i32) as i64),
+                                            _ => None,
+                                        };
+                                        if let (
+                                            Some(imm),
+                                            Op::ICmp {
+                                                pred,
+                                                ty: cty,
+                                                a: ia,
+                                                b: ib,
+                                            },
+                                        ) = (imm, &fourth.op)
+                                        {
+                                            if cty == to
+                                                && matches!(*pred, "eq" | "ne")
+                                                && ((*ia == Val::Reg(m) && *ib == Val::Int(0))
+                                                    || (*ib == Val::Reg(m) && *ia == Val::Int(0)))
+                                            {
+                                                if self.terminator_tls_clobbers_folded(&mem, 3) {
+                                                    return false;
+                                                }
+                                                self.folded_load_cmp
+                                                    .insert(m, (mem, Some(imm), Some(bytes)));
+                                                self.skip_insts = 2;
+                                                return true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2104,6 +2224,46 @@ impl Gen<'_> {
             }
             _ => None,
         }
+    }
+
+    /// M51 review: whether a load folded into a compare reads its address
+    /// after a thread-local lookup at the block's terminator. When the
+    /// compare (`ahead` instructions after the load) feeds the block's
+    /// `condbr`, it is emitted with that terminator, after the
+    /// `__tls_get_addr` calls that a thread-local symbol among the
+    /// terminator's operands or successor phi operands needs. Such a call
+    /// clobbers every caller-saved register, so the fold is refused when
+    /// the address names one of them. The linker may relax the call to a
+    /// `%fs`-relative access that keeps `%rdi`, but the emitted code must
+    /// also be correct where it does not (shared objects, general dynamic).
+    fn terminator_tls_clobbers_folded(&self, mem: &Mem, ahead: usize) -> bool {
+        if self.info.thread_locals.is_empty() {
+            return false;
+        }
+        let caller_saved = |name: &str| {
+            matches!(
+                name,
+                "%rdi" | "%rsi" | "%r8" | "%r9" | "%rax" | "%rcx" | "%rdx"
+            )
+        };
+        let uses_caller_saved = mem.base.is_some_and(caller_saved)
+            || mem.index.is_some_and(|(index, _)| caller_saved(index));
+        if !uses_caller_saved {
+            return false;
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        let Some(cmp) = block.insts.get(self.inst_index + ahead) else {
+            return false;
+        };
+        let (Some(def), Op::ICmp { .. }) = (cmp.def, &cmp.op) else {
+            return false;
+        };
+        if !self.icmp_feeds_condbr(def, self.block) {
+            return false;
+        }
+        super::verify::term_and_edge_uses(self.func, self.block, &block.term)
+            .iter()
+            .any(|v| matches!(v, Val::Sym(name, _) if self.info.thread_locals.contains(name)))
     }
 
     /// M47 review: whether a split reload emitted before the access that

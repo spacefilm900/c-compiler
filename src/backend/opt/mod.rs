@@ -47,6 +47,8 @@ pub mod dse;
 pub mod gvn;
 pub mod inline;
 pub mod ivsr;
+pub mod jump_thread;
+pub mod known_bits;
 pub mod licm;
 pub mod loadelim;
 pub mod loop_idiom;
@@ -80,11 +82,17 @@ pub struct Passes {
     /// Dead-store elimination (M50, `-O2`, [`dse`]).
     pub dse: bool,
     pub gvn: bool,
+    /// Extended `-O2` GVN: canonical compares, reassociation, congruent phis (M51, `-O2`).
+    pub gvn_o2: bool,
     /// Broader `-O2` inlining heuristics (M48, [`inline`]).
     pub inline_o2: bool,
     pub inlining: bool,
     /// Induction-variable strength reduction (M46, [`ivsr`]).
     pub ivsr: bool,
+    /// Bounded `-O2` jump threading across correlated branches (M51, `-O2`).
+    pub jump_thread_o2: bool,
+    /// Known-bits and value-range analysis + `-O2` test/mask cleanups (M51, `-O2`).
+    pub known_bits_o2: bool,
     /// Block order by estimated branch frequency (M30): not a BIR pass;
     /// instruction selection emits the blocks in the order
     /// [`super::blockorder`] chooses, and only when `regalloc` is on too
@@ -105,6 +113,8 @@ pub struct Passes {
     /// Scalar replacement of small aggregates (M39, [`sra`]), before
     /// register promotion.
     pub sra: bool,
+    /// Extended `-O2` multi-field SROA for by-value chunks and aggregates (M51, `-O2`).
+    pub sroa_o2: bool,
     /// Sibling tail-call optimisation (M48, `-O2`).
     pub tailcall: bool,
 }
@@ -121,9 +131,12 @@ impl Passes {
         dispatch: false,
         dse: false,
         gvn: false,
+        gvn_o2: false,
         inline_o2: false,
         inlining: false,
         ivsr: false,
+        jump_thread_o2: false,
+        known_bits_o2: false,
         layout: false,
         licm: false,
         loadelim: false,
@@ -134,6 +147,7 @@ impl Passes {
         regalloc_o2: false,
         simplify: false,
         sra: false,
+        sroa_o2: false,
         tailcall: false,
     };
     /// Frozen `-O1` pass set (byte-identical to M47).
@@ -147,9 +161,12 @@ impl Passes {
         dispatch: true,
         dse: false,
         gvn: true,
+        gvn_o2: false,
         inline_o2: false,
         inlining: true,
         ivsr: true,
+        jump_thread_o2: false,
+        known_bits_o2: false,
         layout: true,
         licm: true,
         loadelim: true,
@@ -160,6 +177,7 @@ impl Passes {
         regalloc_o2: false,
         simplify: true,
         sra: true,
+        sroa_o2: false,
         tailcall: false,
     };
     /// `-O2` pass set: `-O1` plus M48+ aggressive passes.
@@ -167,6 +185,10 @@ impl Passes {
         addr_fold_o2: true,
         alias_o2: true,
         dse: true,
+        gvn_o2: true,
+        jump_thread_o2: false,
+        known_bits_o2: true,
+        sroa_o2: true,
         inline_o2: true,
         loop_idiom: true,
         loop_unroll: true,
@@ -214,9 +236,12 @@ impl Passes {
                 "dispatch" => passes.dispatch = true,
                 "dse" => passes.dse = true,
                 "gvn" => passes.gvn = true,
+                "gvn_o2" => passes.gvn_o2 = true,
                 "inline" => passes.inlining = true,
                 "inline_o2" => passes.inline_o2 = true,
                 "ivsr" => passes.ivsr = true,
+                "jump_thread_o2" => passes.jump_thread_o2 = true,
+                "known_bits_o2" => passes.known_bits_o2 = true,
                 "layout" => passes.layout = true,
                 "licm" => passes.licm = true,
                 "loadelim" => passes.loadelim = true,
@@ -227,10 +252,11 @@ impl Passes {
                 "regalloc_o2" => passes.regalloc_o2 = true,
                 "simplify" => passes.simplify = true,
                 "sra" => passes.sra = true,
+                "sroa_o2" => passes.sroa_o2 = true,
                 "tailcall" => passes.tailcall = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, dse, licm, alias_o2, ivsr, loop_idiom, loop_unroll, inline, inline_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, align, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, ivsr, loop_idiom, loop_unroll, inline, inline_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, align, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -253,7 +279,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     }
     // Dead-code removal deletes blocks and branch threading bypasses
     // them, so those two need the labels.
-    let taken = if passes.dce || passes.branch {
+    let taken = if passes.dce || passes.branch || passes.jump_thread_o2 {
         phase::time("opt/address-taken", || address_taken_blocks(module))
     } else {
         HashMap::new()
@@ -269,7 +295,15 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         {
             check(func, "computed-goto dispatch")?;
         }
-        if passes.sra && phase::time_func("opt/sra", &fname, Column::Opt, || sra::run(func)) {
+        if (passes.sra || passes.sroa_o2)
+            && phase::time_func("opt/sra", &fname, Column::Opt, || {
+                if passes.sroa_o2 {
+                    sra::run_o2(func)
+                } else {
+                    sra::run(func)
+                }
+            })
+        {
             check(func, "scalar replacement")?;
         }
         if passes.mem2reg
@@ -293,7 +327,15 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
             check(func, "inlining")?;
             let fname = func.name.clone();
-            if passes.sra && phase::time_func("opt/sra", &fname, Column::Opt, || sra::run(func)) {
+            if (passes.sra || passes.sroa_o2)
+                && phase::time_func("opt/sra", &fname, Column::Opt, || {
+                    if passes.sroa_o2 {
+                        sra::run_o2(func)
+                    } else {
+                        sra::run(func)
+                    }
+                })
+            {
                 check(func, "post-inline scalar replacement")?;
             }
             if passes.mem2reg
@@ -338,6 +380,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 check(func, "algebraic simplification")?;
                 changed = true;
             }
+            if passes.known_bits_o2
+                && phase::time_func("opt/known_bits", &fname, Column::Opt, || {
+                    known_bits::run(func)
+                })
+            {
+                check(func, "known-bits simplification")?;
+                changed = true;
+            }
             if passes.branch
                 && phase::time_func("opt/branch", &fname, Column::Opt, || {
                     branch::run(func, keep)
@@ -347,8 +397,22 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 check(func, "branch simplification")?;
                 changed = true;
             }
-            if passes.gvn {
-                changed |= phase::time_func("opt/gvn", &fname, Column::Opt, || gvn::run(func));
+            if passes.jump_thread_o2
+                && phase::time_func("opt/jump_thread", &fname, Column::Opt, || {
+                    jump_thread::run(func, keep)
+                })
+            {
+                check(func, "jump threading")?;
+                changed = true;
+            }
+            if passes.gvn || passes.gvn_o2 {
+                changed |= phase::time_func("opt/gvn", &fname, Column::Opt, || {
+                    if passes.gvn_o2 {
+                        gvn::run_o2(func)
+                    } else {
+                        gvn::run(func)
+                    }
+                });
                 check(func, "value numbering")?;
             }
             if passes.loadelim
@@ -428,6 +492,13 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             {
                 check(func, "post-loop algebraic simplification")?;
             }
+            if passes.known_bits_o2
+                && phase::time_func("opt/known_bits", &fname, Column::Opt, || {
+                    known_bits::run(func)
+                })
+            {
+                check(func, "post-loop known-bits simplification")?;
+            }
             if passes.branch
                 && phase::time_func("opt/branch", &fname, Column::Opt, || {
                     branch::run(func, keep)
@@ -435,8 +506,21 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             {
                 check(func, "post-loop branch simplification")?;
             }
-            if passes.gvn {
-                phase::time_func("opt/gvn", &fname, Column::Opt, || gvn::run(func));
+            if passes.jump_thread_o2
+                && phase::time_func("opt/jump_thread", &fname, Column::Opt, || {
+                    jump_thread::run(func, keep)
+                })
+            {
+                check(func, "post-loop jump threading")?;
+            }
+            if passes.gvn || passes.gvn_o2 {
+                phase::time_func("opt/gvn", &fname, Column::Opt, || {
+                    if passes.gvn_o2 {
+                        gvn::run_o2(func)
+                    } else {
+                        gvn::run(func)
+                    }
+                });
                 check(func, "post-loop value numbering")?;
             }
             if passes.loadelim

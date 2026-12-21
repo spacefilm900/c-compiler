@@ -23,6 +23,16 @@ pub fn run(asm: &str) -> String {
 /// As [`run`], also treating every label in `data_labels` (blocks whose
 /// address is stored in initialized data) as address-taken.
 pub fn run_with_data_labels(asm: &str, data_labels: &std::collections::HashSet<String>) -> String {
+    run_with_options(asm, data_labels, false)
+}
+
+/// As [`run_with_data_labels`], with `-O2` known-bits peepholes enabled when
+/// `known_bits_o2` is true.
+pub fn run_with_options(
+    asm: &str,
+    data_labels: &std::collections::HashSet<String>,
+    known_bits_o2: bool,
+) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut guard: Option<&str> = None;
     for line in asm.lines() {
@@ -62,6 +72,9 @@ pub fn run_with_data_labels(asm: &str, data_labels: &std::collections::HashSet<S
         out.push(line.to_string());
     }
     let mut out = collapse_width_copies(forward_slots(out));
+    if known_bits_o2 {
+        out = drop_redundant_tests(out);
+    }
     out.retain(|l| {
         let t = l.trim();
         t != VOLATILE_START && t != VOLATILE_END
@@ -1589,6 +1602,77 @@ fn combine(a: &str, b: &str) -> Option<Fold> {
         name(src, read_w)?,
         bops[1]
     )))
+}
+
+/// M51 (`-O2`, `known_bits_o2`): drop `test{s} %r, %r` immediately after
+/// `and{s}`/`or{s}`/`xor{s} X, %r` of the same width and destination register.
+/// Per Intel SDM Vol. 2, `AND`/`OR`/`XOR` clear CF and OF and set SF, ZF, PF
+/// from the result identically to `TEST %r, %r`.
+fn drop_redundant_tests(lines: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut guard: Option<&str> = None;
+    for line in lines {
+        let t = line.trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+            }
+            out.push(line);
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            out.push(line);
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            out.push(line);
+            continue;
+        }
+        if is_instruction(&line) {
+            if let Some(prev) = out.last().filter(|l| is_instruction(l)) {
+                if is_redundant_test_after_logic(prev, &line) {
+                    continue;
+                }
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+fn is_redundant_test_after_logic(prev: &str, cur: &str) -> bool {
+    let (Some((pm, pops)), Some((cm, cops))) = (split(prev), split(cur)) else {
+        return false;
+    };
+    if pops.len() != 2 || cops.len() != 2 {
+        return false;
+    }
+    let test_suffix = match cm {
+        "testb" => "b",
+        "testw" => "w",
+        "testl" => "l",
+        "testq" => "q",
+        _ => return false,
+    };
+    if cops[0] != cops[1] {
+        return false;
+    }
+    let Some((tr, tw)) = reg(&cops[0]) else {
+        return false;
+    };
+    let logic_suffix = match pm {
+        "andb" | "orb" | "xorb" => "b",
+        "andw" | "orw" | "xorw" => "w",
+        "andl" | "orl" | "xorl" => "l",
+        "andq" | "orq" | "xorq" => "q",
+        _ => return false,
+    };
+    if logic_suffix != test_suffix {
+        return false;
+    }
+    reg(&pops[1]).is_some_and(|(pr, pw)| pr == tr && pw == tw)
 }
 
 /// The mnemonic and comma-separated operands of an instruction line.

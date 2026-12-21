@@ -3592,3 +3592,53 @@ l2:
     assert!(o2.contains("with_setjmp:"), "{o2}");
     assert!(o2.contains("with_indirectbr:"), "{o2}");
 }
+
+#[test]
+fn m51_review_folded_load_cmp_is_not_read_after_terminator_tls_lookup() {
+    // Review of M51: a successor phi takes a thread-local address from a
+    // block whose `condbr` tests a folded load through `%rdi`. The
+    // terminator looks the thread-local address up with `__tls_get_addr`
+    // before the fused compare, which clobbers `%rdi`, so none of the four
+    // load-compare folds may leave a memory operand in the delayed compare.
+    let head = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n@tv = thread_local global i32 0, align 4\n@tw = thread_local global i32 0, align 4\n";
+    let bodies = [
+        // Case 4 (M51): load i8, zext, and, icmp.
+        "define i32 @f(ptr %p, i32 %k) {\nentry:\n  %k0 = icmp eq i32 %k, 0\n  br i1 %k0, label %b, label %other\nother:\n  br label %t\nb:\n  %b0 = load i8, ptr %p, align 1\n  %z = zext i8 %b0 to i32\n  %m = and i32 %z, 1\n  %c = icmp eq i32 %m, 0\n  br i1 %c, label %t, label %e\nt:\n  %q = phi ptr [ @tv, %b ], [ @tw, %other ]\n  %v = load i32, ptr %q, align 4\n  ret i32 %v\ne:\n  ret i32 7\n}\n",
+        // Case 2: load i32, and, icmp.
+        "define i32 @f(ptr %p, i32 %k) {\nentry:\n  %k0 = icmp eq i32 %k, 0\n  br i1 %k0, label %b, label %other\nother:\n  br label %t\nb:\n  %b0 = load i32, ptr %p, align 4\n  %m = and i32 %b0, 16\n  %c = icmp ne i32 %m, 0\n  br i1 %c, label %t, label %e\nt:\n  %q = phi ptr [ @tv, %b ], [ @tw, %other ]\n  %v = load i32, ptr %q, align 4\n  ret i32 %v\ne:\n  ret i32 7\n}\n",
+        // Case 1: load i8, icmp.
+        "define i32 @f(ptr %p, i32 %k) {\nentry:\n  %k0 = icmp eq i32 %k, 0\n  br i1 %k0, label %b, label %other\nother:\n  br label %t\nb:\n  %b0 = load i8, ptr %p, align 1\n  %c = icmp eq i8 %b0, 7\n  br i1 %c, label %t, label %e\nt:\n  %q = phi ptr [ @tv, %b ], [ @tw, %other ]\n  %v = load i32, ptr %q, align 4\n  ret i32 %v\ne:\n  ret i32 7\n}\n",
+        // Case 3: load i8, zext, icmp.
+        "define i32 @f(ptr %p, i32 %k) {\nentry:\n  %k0 = icmp eq i32 %k, 0\n  br i1 %k0, label %b, label %other\nother:\n  br label %t\nb:\n  %b0 = load i8, ptr %p, align 1\n  %z = zext i8 %b0 to i32\n  %c = icmp eq i32 %z, 7\n  br i1 %c, label %t, label %e\nt:\n  %q = phi ptr [ @tv, %b ], [ @tw, %other ]\n  %v = load i32, ptr %q, align 4\n  ret i32 %v\ne:\n  ret i32 7\n}\n",
+    ];
+    for (i, body) in bodies.iter().enumerate() {
+        let text = super::compile_with(&format!("{head}{body}"), super::opt::Passes::O2)
+            .unwrap_or_else(|e| panic!("case {i}: {e}"));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let mut after_tls_call = false;
+        let mut saw_tls_call = false;
+        for line in &lines {
+            if line.starts_with("f:") {
+                after_tls_call = false;
+            }
+            if *line == "call __tls_get_addr@PLT" {
+                after_tls_call = true;
+                saw_tls_call = true;
+                continue;
+            }
+            if line.ends_with(':') {
+                after_tls_call = false;
+            }
+            let mem_cmp =
+                (line.starts_with("test") || line.starts_with("cmp")) && line.contains("(%rdi)");
+            assert!(
+                !(after_tls_call && mem_cmp),
+                "case {i}: `{line}` reads (%rdi) after the thread-local lookup clobbered %rdi:\n{text}"
+            );
+        }
+        assert!(
+            saw_tls_call,
+            "case {i}: expected a thread-local lookup:\n{text}"
+        );
+    }
+}

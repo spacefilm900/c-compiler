@@ -66,7 +66,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,dse,licm,alias_o2,ivsr,loop_idiom,loop_unroll,inline,inline_o2,tailcall,addr_fold_o2,regalloc,regalloc_o2,align,layout"
+            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,ivsr,loop_idiom,loop_unroll,inline,inline_o2,tailcall,addr_fold_o2,regalloc,regalloc_o2,align,layout"
         ),
         Ok(Passes::O2)
     );
@@ -3054,5 +3054,240 @@ entry:
     assert!(
         text.contains("store i32 10,"),
         "atomicrmw on local must keep earlier store live:\n{text}"
+    );
+}
+
+// --- M51 scalar IR depth unit tests ---
+
+#[test]
+fn m51_known_bits_and_range_edge_sext_to_zext_and_redundant_cmp() {
+    let ir = "define i64 @f(i32 %x) {
+entry:
+  %c1 = icmp sge i32 %x, 0
+  br i1 %c1, label %pos, label %neg
+pos:
+  %c2 = icmp slt i32 %x, 0
+  br i1 %c2, label %dead, label %ok
+ok:
+  %ext = sext i32 %x to i64
+  ret i64 %ext
+dead:
+  ret i64 -1
+neg:
+  ret i64 0
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.known_bits_o2 = true;
+    p.constfold = true;
+    p.dce = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("zext i32 %r0 to i64"),
+        "expected sext->zext after x >= 0 edge:\n{text}"
+    );
+    assert!(
+        !text.contains("icmp slt"),
+        "expected redundant x < 0 compare to fold:\n{text}"
+    );
+    assert!(
+        !text.contains("dead:"),
+        "expected dead block to be removed:\n{text}"
+    );
+}
+
+#[test]
+fn m51_known_bits_drops_redundant_and_and_folds_shift_mask_scale() {
+    let ir = "define i32 @f(i8 %b, i32 %inst) {
+entry:
+  %z = zext i8 %b to i32
+  %m = and i32 %z, 255
+  %sh = lshr i32 %inst, 16
+  %lo = and i32 %sh, 255
+  %sc = shl i32 %lo, 4
+  %sum = add i32 %m, %sc
+  ret i32 %sum
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.known_bits_o2 = true;
+    p.dce = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    // The printer renames registers (`%z` becomes `%rN`), so look for any
+    // `and` by 255 rather than for the original name.
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.contains(" = and i32 ") && l.trim_end().ends_with(", 255")),
+        "redundant mask after zext i8 should be dropped:\n{text}"
+    );
+    assert!(
+        !text.contains("shl i32"),
+        "shift-mask-scale should fold into lshr 12 + and 4080:\n{text}"
+    );
+    assert!(
+        text.contains("lshr i32 %r1, 12") && text.contains("4080"),
+        "expected folded shift 12 and mask 4080:\n{text}"
+    );
+}
+
+#[test]
+fn m51_sroa_o2_splits_overlapping_chunk_and_folds_insert_extract() {
+    let ir = "define i64 @f(i32 %a, i32 %b) {
+entry:
+  %p = alloca [8 x i8], align 8
+  store i32 %a, ptr %p, align 4
+  %p4 = getelementptr i8, ptr %p, i64 4
+  store i32 %b, ptr %p4, align 4
+  %chunk = load i64, ptr %p, align 8
+  %agg0 = insertvalue { i64, i64 } undef, i64 %chunk, 0
+  %agg1 = insertvalue { i64, i64 } %agg0, i64 42, 1
+  %e0 = extractvalue { i64, i64 } %agg1, 0
+  %e1 = extractvalue { i64, i64 } %agg1, 1
+  %res = add i64 %e0, %e1
+  ret i64 %res
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.sroa_o2 = true;
+    p.mem2reg = true;
+    p.dce = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        !text.contains("alloca"),
+        "overlapping 8-byte chunk alloca should be split and promoted:\n{text}"
+    );
+    assert!(
+        !text.contains("extractvalue"),
+        "extractvalue(insertvalue) should fold away:\n{text}"
+    );
+}
+
+#[test]
+fn m51_sroa_o2_keeps_volatile_and_setjmp_in_memory() {
+    let ir = "declare i32 @setjmp(ptr)
+define i64 @vol(i32 %a) {
+entry:
+  %p = alloca [8 x i8], align 8
+  store volatile i32 %a, ptr %p, align 4
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+define i64 @sj(ptr %jb, i32 %a) {
+entry:
+  %p = alloca [8 x i8], align 8
+  store i32 %a, ptr %p, align 4
+  %r = call i32 @setjmp(ptr %jb)
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.sroa_o2 = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert_eq!(
+        text.matches("alloca").count(),
+        2,
+        "volatile and setjmp allocas must stay in memory:\n{text}"
+    );
+}
+
+#[test]
+fn m51_gvn_o2_canonical_cmp_reassoc_and_congruent_phi() {
+    let ir = "define i32 @f(i32 %a, i32 %b, i1 %c) {
+entry:
+  %c1 = icmp slt i32 %a, %b
+  %c2 = icmp sgt i32 %b, %a
+  %t1 = add i32 %a, 3
+  %t2 = add i32 %t1, 5
+  %t3 = add i32 %a, 8
+  %diff = sub i32 %t2, %t3
+  br i1 %c, label %l1, label %l2
+l1:
+  br label %join
+l2:
+  br label %join
+join:
+  %p1 = phi i32 [ %a, %l1 ], [ %b, %l2 ]
+  %p2 = phi i32 [ %a, %l1 ], [ %b, %l2 ]
+  %eq = icmp eq i1 %c1, %c2
+  %ez = zext i1 %eq to i32
+  %pd = sub i32 %p1, %p2
+  %s1 = add i32 %ez, %diff
+  %s2 = add i32 %s1, %pd
+  ret i32 %s2
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.gvn_o2 = true;
+    p.constfold = true;
+    p.simplify = true;
+    p.dce = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("ret i32 1"),
+        "swapped cmp, reassociated add, and congruent phi should collapse to 1:\n{text}"
+    );
+}
+
+#[test]
+fn m51_jump_thread_o2_threads_small_join_and_skips_loop_header() {
+    let ir = "define i32 @f(i1 %cond, i32 %x) {
+entry:
+  br i1 %cond, label %left, label %right
+left:
+  %a = add i32 %x, 1
+  br label %join
+right:
+  %b = add i32 %x, 2
+  br label %join
+join:
+  %flag = phi i1 [ true, %left ], [ false, %right ]
+  %val = phi i32 [ %a, %left ], [ %b, %right ]
+  %k = mul i32 %val, 3
+  br i1 %flag, label %t, label %f
+t:
+  %r1 = add i32 %k, 10
+  ret i32 %r1
+f:
+  %r2 = add i32 %k, 20
+  ret i32 %r2
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.jump_thread_o2 = true;
+    p.dce = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains(".jt"),
+        "expected jump_thread_o2 to thread through non-empty join block:\n{text}"
+    );
+}
+
+#[test]
+fn m51_peephole_drops_redundant_test_only_when_known_bits_o2() {
+    let asm = "\tandl $15, %edi\n\ttestl %edi, %edi\n\tje .L1\n";
+    let empty = std::collections::HashSet::new();
+    let o1 = super::super::peephole::run_with_options(asm, &empty, false);
+    let o2 = super::super::peephole::run_with_options(asm, &empty, true);
+    assert!(
+        o1.contains("testl %edi, %edi"),
+        "-O1 must keep testl:\n{o1}"
+    );
+    assert!(
+        !o2.contains("testl %edi, %edi"),
+        "-O2 known_bits_o2 must drop redundant testl:\n{o2}"
     );
 }
