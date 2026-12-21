@@ -70,7 +70,7 @@ CPU 7 (5 rounds). All three variants (`clang -O2`, M49 `own -O2` built from
   1.045 B fewer instructions.
 - **Correctness:** all 32 workloads give the same results as Clang `-O2`
   (32/32 agree, 0 mismatches); zlib (`-O2`, `zbench`) and One True AWK
-  (`-O2`, `awk:mixed`) give the same results as Clang; **730/730** unit tests
+  (`-O2`, `awk:mixed`) give the same results as Clang; **735/735** unit tests
   and **64/64** back-end program tests (including `tests/backend/m50_loops.c`)
   pass; **1,000/1,000 YARPGen `-O2`** seeds agree (**0 candidate failures**);
   **909/909 valid Csmith `-O2`** comparisons across seeds 1–1,000 agree

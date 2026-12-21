@@ -2888,3 +2888,147 @@ exit:
         "expected load of %x to be hoisted out of loop:\n{text}"
     );
 }
+
+#[test]
+fn m50_dse_overlapping_memmove_keeps_earlier_store() {
+    let ir = "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+define void @f(ptr %p) {
+entry:
+  store i32 7, ptr %p, align 4
+  call void @llvm.memmove.p0.p0.i64(ptr %p, ptr %p, i64 4, i1 false)
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.dse = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("store i32 7,"),
+        "overlapping memmove must not kill earlier store:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_zext_high_unsigned_start_preserves_ext() {
+    let ir = "define void @f(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 2147483648, %entry ], [ %ni, %body ]
+  %cmp = icmp ult i32 %i, 2147483664
+  br i1 %cmp, label %body, label %exit
+body:
+  %ext = zext i32 %i to i64
+  %q = getelementptr inbounds i8, ptr %p, i64 %ext
+  store i8 0, ptr %q, align 1
+  %ni = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("i64 2147483648"),
+        "expected zero-extended i64 2147483648 start index, not sign-extended i32:\n{text}"
+    );
+    assert!(
+        !text.contains("i32 2147483648"),
+        "must not emit raw i32 index for zext start:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_rejects_wrapping_zext_from_negative_signed_iv() {
+    let ir = "define void @f(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ -1, %entry ], [ %ni, %body ]
+  %cmp = icmp slt i32 %i, 1
+  br i1 %cmp, label %body, label %exit
+body:
+  %ext = zext i32 %i to i64
+  %q = getelementptr inbounds i8, ptr %p, i64 %ext
+  store i8 0, ptr %q, align 1
+  %ni = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        !text.contains("llvm.memset"),
+        "non-contiguous zext from [-1, 1) must not lower to memset:\n{text}"
+    );
+    assert!(
+        text.contains("store i8 0,"),
+        "original scalar store must remain:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_declares_inserted_intrinsics() {
+    let ir = "define void @f(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %cmp = icmp slt i64 %i, %n
+  br i1 %cmp, label %body, label %exit
+body:
+  %q = getelementptr inbounds i8, ptr %p, i64 %i
+  store i8 42, ptr %q, align 1
+  %ni = add i64 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"),
+        "expected declaration for inserted llvm.memset.p0.i64:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_unroll_preserves_cmp_with_data_uses() {
+    let ir = "define void @f(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %ni = add i64 %i, 1
+  %cmp = icmp slt i64 %ni, 16
+  %z = zext i1 %cmp to i8
+  %q = getelementptr inbounds i8, ptr %p, i64 %i
+  store i8 %z, ptr %q, align 1
+  br i1 %cmp, label %loop, label %exit
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.loop_unroll = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+}

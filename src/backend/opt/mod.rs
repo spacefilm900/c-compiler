@@ -314,6 +314,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     } else {
         loadelim::Globals::default()
     };
+    let mut any_loop_idiom = false;
     for func in &mut module.funcs {
         if func.is_declaration() {
             continue;
@@ -405,6 +406,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         {
             check(func, "loop-idiom recognition")?;
             loop_changed = true;
+            any_loop_idiom = true;
         }
         if passes.loop_unroll
             && phase::time_func("opt/loop_unroll", &fname, Column::Opt, || {
@@ -499,6 +501,9 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         {
             check(func, "address copies")?;
         }
+    }
+    if any_loop_idiom {
+        loop_idiom::ensure_intrinsic_decls(module);
     }
     Ok(())
 }

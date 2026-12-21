@@ -19,7 +19,7 @@ use std::collections::HashSet;
 
 use super::super::bir::*;
 use super::super::fasthash::{FastMap, FastSet};
-use super::super::verify::{dominators, predecessors};
+use super::super::verify::{dominators, for_each_op_use, for_each_term_use, predecessors};
 use super::constfold::{rewrite_op_once, rewrite_term_once};
 use super::licm::{ensure_preheader, fresh_name, natural_loops, retarget, Loop};
 use super::loop_idiom::{analyze_counted_loop, has_outside_uses, CountedLoop, LoopForm, TripCount};
@@ -249,7 +249,8 @@ fn full_unroll(func: &mut Function, lp: &Loop, cl: &CountedLoop, n: usize) -> bo
         return false;
     };
 
-    let body_insts = collect_body_insts(func, cl, false);
+    let keep_cmp = cmp_has_data_uses(func, lp, cl);
+    let body_insts = collect_body_insts(func, cl, false, keep_cmp);
 
     let mut cur_phi: FastMap<VReg, Val> = FastMap::default();
     for p in &phis {
@@ -337,7 +338,8 @@ fn partial_unroll_exact(func: &mut Function, lp: &Loop, cl: &CountedLoop) -> boo
         return false;
     };
 
-    let body_insts = collect_body_insts(func, cl, false);
+    let keep_cmp = cmp_has_data_uses(func, lp, cl);
+    let body_insts = collect_body_insts(func, cl, false, keep_cmp);
 
     let mut cur_phi: FastMap<VReg, Val> = FastMap::default();
     for p in &phis {
@@ -351,10 +353,12 @@ fn partial_unroll_exact(func: &mut Function, lp: &Loop, cl: &CountedLoop) -> boo
         let mut iter_map = cur_phi.clone();
         // On iter < 3 in Rotated form, skip cloning the loop exit compare
         // since it is only tested after the 4th copy.
-        let slice: Vec<Inst> = if matches!(
-            cl.form,
-            LoopForm::Rotated | LoopForm::RotatedTwoBlock { .. }
-        ) && iter + 1 < UNROLL_FACTOR
+        let slice: Vec<Inst> = if !keep_cmp
+            && matches!(
+                cl.form,
+                LoopForm::Rotated | LoopForm::RotatedTwoBlock { .. }
+            )
+            && iter + 1 < UNROLL_FACTOR
         {
             body_insts
                 .iter()
@@ -478,7 +482,8 @@ fn partial_unroll_with_epilogue(
     let (pre, _) = ensure_preheader(func, lp)?;
     let phis = extract_header_phis(func, cl, pre)?;
 
-    let body_insts = collect_body_insts(func, cl, true);
+    let keep_cmp = cmp_has_data_uses(func, lp, cl);
+    let body_insts = collect_body_insts(func, cl, !keep_cmp, keep_cmp);
 
     let hname = func.blocks[cl.header.0 as usize].name.clone();
 
@@ -709,7 +714,46 @@ fn count_body_insts(func: &Function, cl: &CountedLoop) -> usize {
     }
 }
 
-fn collect_body_insts(func: &Function, cl: &CountedLoop, skip_cmp: bool) -> Vec<Inst> {
+/// True when `cl.cmp_reg` is consumed by any instruction inside the loop
+/// (or any terminator other than the loop's own exit branch).
+fn cmp_has_data_uses(func: &Function, lp: &Loop, cl: &CountedLoop) -> bool {
+    let exit_br_blk = match &cl.form {
+        LoopForm::While { .. } => cl.header,
+        LoopForm::Rotated | LoopForm::RotatedTwoBlock { .. } => cl.latch,
+    };
+    let mut used = false;
+    for &b in &lp.blocks {
+        let blk = &func.blocks[b.0 as usize];
+        for inst in &blk.insts {
+            for_each_op_use(&inst.op, &mut |v| {
+                if *v == Val::Reg(cl.cmp_reg) {
+                    used = true;
+                }
+            });
+            if used {
+                return true;
+            }
+        }
+        if b != exit_br_blk {
+            for_each_term_use(&blk.term, &mut |v| {
+                if *v == Val::Reg(cl.cmp_reg) {
+                    used = true;
+                }
+            });
+            if used {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_body_insts(
+    func: &Function,
+    cl: &CountedLoop,
+    skip_cmp: bool,
+    include_while_cmp: bool,
+) -> Vec<Inst> {
     let mut out = Vec::new();
     let keep =
         |i: &Inst| !matches!(i.op, Op::Phi { .. }) && (!skip_cmp || i.def != Some(cl.cmp_reg));
@@ -740,6 +784,15 @@ fn collect_body_insts(func: &Function, cl: &CountedLoop, skip_cmp: bool) -> Vec<
             );
         }
         LoopForm::While { chain } => {
+            if include_while_cmp {
+                if let Some(ci) = func.blocks[cl.header.0 as usize]
+                    .insts
+                    .iter()
+                    .find(|i| i.def == Some(cl.cmp_reg))
+                {
+                    out.push(ci.clone());
+                }
+            }
             for &b in chain {
                 out.extend(
                     func.blocks[b.0 as usize]

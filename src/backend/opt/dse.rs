@@ -158,15 +158,10 @@ pub fn run(func: &mut Function, globals: &Globals) -> bool {
                                 Val::Int(n) => u64::try_from(*n).ok(),
                                 _ => None,
                             });
-                            if is_mem_copy_intrinsic(cname) && args.len() >= 2 {
-                                let src = fm.addr_of(&args[1].2);
-                                if let MemBase::Local(l) = src.base {
-                                    dead_locals.remove(&l);
-                                }
-                                killed.retain(|(ka, kb)| {
-                                    !addrs_may_alias(ka, *kb, &src, len, globals, &fm)
-                                });
-                            }
+                            // Record destination writes first, then invalidate
+                            // source reads: in forward order the copy reads src
+                            // before/while writing dst, so an overlapping
+                            // memmove(p, p, n) must keep earlier stores to p live.
                             let is_non_volatile =
                                 args.get(3).is_some_and(|(_, _, v)| *v == Val::Int(0));
                             if is_non_volatile && !args.is_empty() {
@@ -176,6 +171,15 @@ pub fn run(func: &mut Function, globals: &Globals) -> bool {
                                         record_killed(&mut killed, dst, n);
                                     }
                                 }
+                            }
+                            if is_mem_copy_intrinsic(cname) && args.len() >= 2 {
+                                let src = fm.addr_of(&args[1].2);
+                                if let MemBase::Local(l) = src.base {
+                                    dead_locals.remove(&l);
+                                }
+                                killed.retain(|(ka, kb)| {
+                                    !addrs_may_alias(ka, *kb, &src, len, globals, &fm)
+                                });
                             }
                             true
                         } else {

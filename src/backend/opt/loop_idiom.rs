@@ -707,10 +707,22 @@ struct ContigPtr {
     elem_size: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexExt {
+    None,
+    SExt(u32),
+    ZExt(u32),
+}
+
 #[derive(Clone, Debug)]
 enum StartAddr {
     Direct(Val),
-    Offset { base: Val, init: Val, scale: i64 },
+    Offset {
+        base: Val,
+        init: Val,
+        ext: IndexExt,
+        scale: i64,
+    },
 }
 
 fn match_contig_ptr(
@@ -728,7 +740,8 @@ fn match_contig_ptr(
         Op::PtrIndex {
             base, index, scale, ..
         } if *scale == elem_size as i64 && is_loop_invariant(base, lp, def_block) => {
-            if !is_iv_or_ext(index, cl.iv, def_inst) {
+            let ext = match_iv_ext(index, cl.iv, def_inst)?;
+            if !ext_is_contiguous(ext, cl) {
                 return None;
             }
             let start = if cl.init == Val::Int(0) {
@@ -737,12 +750,17 @@ fn match_contig_ptr(
                 StartAddr::Offset {
                     base: base.clone(),
                     init: cl.init.clone(),
+                    ext,
                     scale: elem_size as i64,
                 }
             };
             let mut base_addr = fm.addr_of(base);
             if let Val::Int(ib) = cl.init {
-                let off = sext_val(ib, cl.iv_bits).checked_mul(elem_size as i64);
+                let idx_i64 = match ext {
+                    IndexExt::ZExt(_) => i64::try_from(zext_val(ib, cl.iv_bits)).ok(),
+                    IndexExt::None | IndexExt::SExt(_) => Some(sext_val(ib, cl.iv_bits)),
+                };
+                let off = idx_i64.and_then(|v| v.checked_mul(elem_size as i64));
                 base_addr.offset = match (base_addr.offset, off) {
                     (Some(a), Some(b)) => a.checked_add(b),
                     _ => None,
@@ -792,22 +810,68 @@ fn match_contig_ptr(
     }
 }
 
-fn is_iv_or_ext(v: &Val, iv: VReg, def_inst: &FastMap<VReg, &Inst>) -> bool {
-    let Val::Reg(r) = v else { return false };
+fn match_iv_ext(v: &Val, iv: VReg, def_inst: &FastMap<VReg, &Inst>) -> Option<IndexExt> {
+    let Val::Reg(r) = v else { return None };
     if *r == iv {
-        return true;
+        return Some(IndexExt::None);
     }
     if let Some(inst) = def_inst.get(r) {
-        if let Op::Cast {
-            op: CastOp::SExt | CastOp::ZExt,
-            a: Val::Reg(inner),
-            ..
-        } = &inst.op
-        {
-            return *inner == iv;
+        match &inst.op {
+            Op::Cast {
+                op: CastOp::SExt,
+                to: Ty::Int(bits),
+                a: Val::Reg(inner),
+                ..
+            } if *inner == iv => return Some(IndexExt::SExt(*bits)),
+            Op::Cast {
+                op: CastOp::ZExt,
+                to: Ty::Int(bits),
+                a: Val::Reg(inner),
+                ..
+            } if *inner == iv => return Some(IndexExt::ZExt(*bits)),
+            _ => {}
         }
     }
-    false
+    None
+}
+
+/// Prove that extending the IV stays contiguous (+1 per iteration) across
+/// the full IV interval [init, bound) without wrapping across 0 (for ZExt)
+/// or SMAX -> SMIN (for SExt).
+fn ext_is_contiguous(ext: IndexExt, cl: &CountedLoop) -> bool {
+    match ext {
+        IndexExt::None => true,
+        IndexExt::ZExt(dst_bits) => {
+            if dst_bits <= cl.iv_bits {
+                return false;
+            }
+            match cl.pred {
+                "ult" | "ule" => true,
+                "slt" | "sle" => matches!(cl.init, Val::Int(c) if sext_val(c, cl.iv_bits) >= 0),
+                "ne" => matches!(
+                    (&cl.init, &cl.bound),
+                    (Val::Int(a), Val::Int(b))
+                        if zext_val(*a, cl.iv_bits) <= zext_val(*b, cl.iv_bits)
+                ),
+                _ => false,
+            }
+        }
+        IndexExt::SExt(dst_bits) => {
+            if dst_bits <= cl.iv_bits {
+                return false;
+            }
+            match cl.pred {
+                "slt" | "sle" => true,
+                "ult" | "ule" | "ne" => matches!(
+                    (&cl.init, &cl.bound),
+                    (Val::Int(a), Val::Int(b))
+                        if zext_val(*a, cl.iv_bits) <= zext_val(*b, cl.iv_bits)
+                            && sext_val(*a, cl.iv_bits) <= sext_val(*b, cl.iv_bits)
+                ),
+                _ => false,
+            }
+        }
+    }
 }
 
 pub(super) fn has_outside_uses(func: &Function, lp: &Loop) -> bool {
@@ -1054,15 +1118,72 @@ fn uniform_byte(bits: u64, elem_size: u64) -> Option<u8> {
 fn emit_start_ptr(func: &mut Function, blk: BlockId, start: &StartAddr, iv_ty: &Ty) -> Val {
     match start {
         StartAddr::Direct(v) => v.clone(),
-        StartAddr::Offset { base, init, scale } => {
+        StartAddr::Offset {
+            base,
+            init,
+            ext,
+            scale,
+        } => {
+            let iv_bits = iv_ty.int_bits().unwrap_or(64);
+            let (index_ty, index) = match ext {
+                IndexExt::None => (iv_ty.clone(), init.clone()),
+                IndexExt::ZExt(dst_bits) => {
+                    let dst_ty = Ty::Int(*dst_bits);
+                    match init {
+                        Val::Int(c) => (dst_ty, Val::Int(zext_val(*c, iv_bits) as u128)),
+                        _ => {
+                            let er = VReg(func.vreg_types.len() as u32);
+                            func.vreg_types.push(dst_ty.clone());
+                            func.blocks[blk.0 as usize].insts.push(Inst {
+                                def: Some(er),
+                                op: Op::Cast {
+                                    op: CastOp::ZExt,
+                                    from: iv_ty.clone(),
+                                    to: dst_ty.clone(),
+                                    a: init.clone(),
+                                },
+                            });
+                            (dst_ty, Val::Reg(er))
+                        }
+                    }
+                }
+                IndexExt::SExt(dst_bits) => {
+                    let dst_ty = Ty::Int(*dst_bits);
+                    match init {
+                        Val::Int(c) => {
+                            let sv = sext_val(*c, iv_bits) as u64;
+                            let masked = if *dst_bits >= 64 {
+                                sv
+                            } else {
+                                sv & ((1u64 << *dst_bits) - 1)
+                            };
+                            (dst_ty, Val::Int(masked as u128))
+                        }
+                        _ => {
+                            let er = VReg(func.vreg_types.len() as u32);
+                            func.vreg_types.push(dst_ty.clone());
+                            func.blocks[blk.0 as usize].insts.push(Inst {
+                                def: Some(er),
+                                op: Op::Cast {
+                                    op: CastOp::SExt,
+                                    from: iv_ty.clone(),
+                                    to: dst_ty.clone(),
+                                    a: init.clone(),
+                                },
+                            });
+                            (dst_ty, Val::Reg(er))
+                        }
+                    }
+                }
+            };
             let r = VReg(func.vreg_types.len() as u32);
             func.vreg_types.push(Ty::Ptr);
             func.blocks[blk.0 as usize].insts.push(Inst {
                 def: Some(r),
                 op: Op::PtrIndex {
                     base: base.clone(),
-                    index_ty: iv_ty.clone(),
-                    index: init.clone(),
+                    index_ty,
+                    index,
                     scale: *scale,
                 },
             });
@@ -1702,5 +1823,58 @@ fn lower_copy(
             });
             true
         }
+    }
+}
+
+/// Ensure every memory intrinsic introduced by `loop_idiom` has a matching
+/// declaration in `module.funcs` so printed BIR remains valid LLVM IR.
+pub(super) fn ensure_intrinsic_decls(module: &mut Module) {
+    let mut declared: FastSet<String> = module.funcs.iter().map(|f| f.name.clone()).collect();
+    let mut needed: Vec<String> = Vec::new();
+    for func in &module.funcs {
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                if let Op::Call {
+                    callee: Callee::Direct(name),
+                    ..
+                } = &inst.op
+                {
+                    if matches!(
+                        name.as_str(),
+                        "llvm.memset.p0.i64" | "llvm.memcpy.p0.p0.i64" | "llvm.memmove.p0.p0.i64"
+                    ) && declared.insert(name.clone())
+                    {
+                        needed.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    for name in needed {
+        let param_tys = match name.as_str() {
+            "llvm.memset.p0.i64" => vec![Ty::Ptr, Ty::Int(8), Ty::Int(64), Ty::Int(1)],
+            _ => vec![Ty::Ptr, Ty::Ptr, Ty::Int(64), Ty::Int(1)],
+        };
+        let params = param_tys
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| Param {
+                ty: ty.clone(),
+                attrs: ArgAttrs::default(),
+                reg: VReg(i as u32),
+            })
+            .collect();
+        module.funcs.push(Function {
+            name,
+            linkage: Linkage::External,
+            ret: Ty::Void,
+            ret_attrs: ArgAttrs::default(),
+            params,
+            variadic: false,
+            attrs: Vec::new(),
+            section: None,
+            blocks: Vec::new(),
+            vreg_types: param_tys,
+        });
     }
 }

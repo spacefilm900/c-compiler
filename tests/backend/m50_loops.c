@@ -98,7 +98,7 @@ static unsigned int checksum16(const unsigned short *a, int n) {
 
 int main(void) {
     unsigned int buf[128];
-    unsigned short sbuf[128];
+    unsigned short sbuf[128] = {0};
 
     init_screen(320, 200, 32, 7);
     unsigned int r1 = render_pixels(buf, 64);
@@ -115,8 +115,8 @@ int main(void) {
         h ^= checksum32(buf, 64);
         fill_wide_32(buf, n);
         h ^= checksum32(buf, 64);
-        fill_wide_16(sbuf, 64);
-        h ^= checksum16(sbuf, 64);
+        fill_wide_16(sbuf, n);
+        h = h * 31u + checksum16(sbuf, 64);
         inc_runtime(buf, n);
         h ^= checksum32(buf, 64);
     }
