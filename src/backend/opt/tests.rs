@@ -66,7 +66,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,licm,ivsr,inline,inline_o2,tailcall,addr_fold_o2,regalloc,regalloc_o2,align,layout"
+            "dispatch,sra,mem2reg,constfold,simplify,branch,dce,gvn,loadelim,dse,licm,alias_o2,ivsr,loop_idiom,loop_unroll,inline,inline_o2,tailcall,addr_fold_o2,regalloc,regalloc_o2,align,layout"
         ),
         Ok(Passes::O2)
     );
@@ -2650,5 +2650,409 @@ entry:
         o2_calls, 0,
         "O2 should inline all 40 small leaf calls:
 {o2_leaf}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_zero_and_splat_fill() {
+    let ir = "define void @f(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %cmp = icmp slt i64 %i, %n
+  br i1 %cmp, label %body, label %exit
+body:
+  %q = getelementptr inbounds i8, ptr %p, i64 %i
+  store i8 0, ptr %q, align 1
+  %ni = add i64 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("llvm.memset.p0.i64"),
+        "expected llvm.memset lowering:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_wide_const_fill() {
+    let ir = "define void @f(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %cmp = icmp slt i64 %i, %n
+  br i1 %cmp, label %body, label %exit
+body:
+  %q = getelementptr inbounds i32, ptr %p, i64 %i
+  store i32 305419896, ptr %q, align 4
+  %ni = add i64 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("store i64 "),
+        "expected 64-bit wide store lowering:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_memcpy_non_aliasing() {
+    let ir = "define void @f(i64 %n) {
+entry:
+  %src = alloca [64 x i32], align 4
+  %dst = alloca [64 x i32], align 4
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %cmp = icmp slt i64 %i, %n
+  br i1 %cmp, label %body, label %exit
+body:
+  %ps = getelementptr inbounds i32, ptr %src, i64 %i
+  %v = load i32, ptr %ps, align 4
+  %pd = getelementptr inbounds i32, ptr %dst, i64 %i
+  store i32 %v, ptr %pd, align 4
+  %ni = add i64 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("llvm.memcpy.p0.p0.i64"),
+        "expected llvm.memcpy lowering:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_unroll_full_and_partial() {
+    let ir = "define i64 @f(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %nacc, %body ]
+  %cmp = icmp slt i64 %i, 4
+  br i1 %cmp, label %body, label %exit
+body:
+  %q = getelementptr inbounds i64, ptr %p, i64 %i
+  %v = load i64, ptr %q, align 8
+  %nacc = add i64 %acc, %v
+  %ni = add i64 %i, 1
+  br label %loop
+exit:
+  ret i64 %acc
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.loop_unroll = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert_eq!(
+        text.matches("= load i64").count(),
+        4,
+        "expected 4 unrolled loads:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_unroll_parallel_rotating_phis() {
+    // Rotating loop-carried phis (x = y; y = z; z = x + y) must use
+    // simultaneous single-step substitution when unrolling so chains
+    // x -> y -> z -> t do not collapse transitively.
+    let mut m = module(
+        "define i64 @f() {
+entry:
+  br label %loop
+loop:
+  %x = phi i64 [ 1, %entry ], [ %y, %body ]
+  %y = phi i64 [ 2, %entry ], [ %z, %body ]
+  %z = phi i64 [ 3, %entry ], [ %t, %body ]
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %cmp = icmp slt i64 %i, 20
+  br i1 %cmp, label %body, label %exit
+body:
+  %t = add i64 %x, %y
+  %ni = add i64 %i, 1
+  br label %loop
+exit:
+  %s1 = add i64 %x, %y
+  %s2 = add i64 %s1, %z
+  ret i64 %s2
+}",
+    );
+    let mut p = Passes::NONE;
+    p.loop_unroll = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    let adds: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("= add i64 ") && !l.contains(", 1"))
+        .collect();
+    assert!(adds.len() >= 6, "expected 4x unrolled body:\n{text}");
+    for a in &adds {
+        let rhs = a.split("= add i64 ").nth(1).unwrap();
+        let parts: Vec<&str> = rhs.split(", ").collect();
+        assert_ne!(
+            parts[0], parts[1],
+            "transitive phi substitution collapsed operands in {a}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn m50_dse_intrablock_and_alloca_exit() {
+    let ir = "define i32 @f(ptr %p) {
+entry:
+  %loc = alloca i32, align 4
+  store i32 1, ptr %p, align 4
+  store i32 2, ptr %p, align 4
+  store i32 99, ptr %loc, align 4
+  ret i32 7
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.dse = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert_eq!(
+        text.matches("store i32 ").count(),
+        1,
+        "expected only store 2 to survive:\n{text}"
+    );
+    assert!(text.contains("store i32 2,"));
+}
+
+#[test]
+fn m50_alias_o2_memzero_non_escaping() {
+    let ir = "define i32 @f(i32 %n) {
+entry:
+  %buf = alloca [16 x i32], align 4
+  %x = alloca i32, align 4
+  store i32 42, ptr %x, align 4
+  call void @llvm.memset.p0.i64(ptr %buf, i8 0, i64 64, i1 false)
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+  %acc = phi i32 [ 0, %entry ], [ %nacc, %loop ]
+  %v = load i32, ptr %x, align 4
+  %nacc = add i32 %acc, %v
+  %ni = add i32 %i, 1
+  %c = icmp slt i32 %ni, %n
+  br i1 %c, label %loop, label %exit
+exit:
+  ret i32 %nacc
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.licm = true;
+    p.alias_o2 = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    let loop_body = text
+        .split("loop:")
+        .nth(1)
+        .unwrap()
+        .split("exit:")
+        .next()
+        .unwrap();
+    assert!(
+        !loop_body.contains("= load i32"),
+        "expected load of %x to be hoisted out of loop:\n{text}"
+    );
+}
+
+#[test]
+fn m50_dse_overlapping_memmove_keeps_earlier_store() {
+    let ir = "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+define void @f(ptr %p) {
+entry:
+  store i32 7, ptr %p, align 4
+  call void @llvm.memmove.p0.p0.i64(ptr %p, ptr %p, i64 4, i1 false)
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.dse = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("store i32 7,"),
+        "overlapping memmove must not kill earlier store:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_zext_high_unsigned_start_preserves_ext() {
+    let ir = "define void @f(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 2147483648, %entry ], [ %ni, %body ]
+  %cmp = icmp ult i32 %i, 2147483664
+  br i1 %cmp, label %body, label %exit
+body:
+  %ext = zext i32 %i to i64
+  %q = getelementptr inbounds i8, ptr %p, i64 %ext
+  store i8 0, ptr %q, align 1
+  %ni = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("i64 2147483648"),
+        "expected zero-extended i64 2147483648 start index, not sign-extended i32:\n{text}"
+    );
+    assert!(
+        !text.contains("i32 2147483648"),
+        "must not emit raw i32 index for zext start:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_rejects_wrapping_zext_from_negative_signed_iv() {
+    let ir = "define void @f(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ -1, %entry ], [ %ni, %body ]
+  %cmp = icmp slt i32 %i, 1
+  br i1 %cmp, label %body, label %exit
+body:
+  %ext = zext i32 %i to i64
+  %q = getelementptr inbounds i8, ptr %p, i64 %ext
+  store i8 0, ptr %q, align 1
+  %ni = add i32 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        !text.contains("llvm.memset"),
+        "non-contiguous zext from [-1, 1) must not lower to memset:\n{text}"
+    );
+    assert!(
+        text.contains("store i8 0,"),
+        "original scalar store must remain:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_idiom_declares_inserted_intrinsics() {
+    let ir = "define void @f(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %cmp = icmp slt i64 %i, %n
+  br i1 %cmp, label %body, label %exit
+body:
+  %q = getelementptr inbounds i8, ptr %p, i64 %i
+  store i8 42, ptr %q, align 1
+  %ni = add i64 %i, 1
+  br label %loop
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.constfold = true;
+    p.loop_idiom = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"),
+        "expected declaration for inserted llvm.memset.p0.i64:\n{text}"
+    );
+}
+
+#[test]
+fn m50_loop_unroll_preserves_cmp_with_data_uses() {
+    let ir = "define void @f(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %ni = add i64 %i, 1
+  %cmp = icmp slt i64 %ni, 16
+  %z = zext i1 %cmp to i8
+  %q = getelementptr inbounds i8, ptr %p, i64 %i
+  store i8 %z, ptr %q, align 1
+  br i1 %cmp, label %loop, label %exit
+exit:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.loop_unroll = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+}
+
+#[test]
+fn m50_dse_atomic_rmw_keeps_earlier_local_store() {
+    let ir = "define i32 @f() {
+entry:
+  %loc = alloca i32, align 4
+  store i32 10, ptr %loc, align 4
+  %old = atomicrmw add ptr %loc, i32 5 seq_cst
+  store i32 20, ptr %loc, align 4
+  %after = load i32, ptr %loc, align 4
+  %sum = add i32 %old, %after
+  ret i32 %sum
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.dse = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("store i32 10,"),
+        "atomicrmw on local must keep earlier store live:\n{text}"
     );
 }

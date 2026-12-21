@@ -1194,3 +1194,8 @@ fn m48_o2() {
 fn m49_regalloc() {
     check_units_with(&["m49_regalloc.c"], "gnu11", &[]);
 }
+
+#[test]
+fn m50_loops() {
+    check_units_with(&["m50_loops.c"], "gnu11", &[]);
+}

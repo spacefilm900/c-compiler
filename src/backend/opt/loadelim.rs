@@ -142,6 +142,141 @@ pub fn globals(module: &Module) -> Globals {
     }
 }
 
+/// Whether `name` is a non-capturing LLVM memory intrinsic
+/// (`memset`, `memcpy`, `memmove`).
+pub(super) fn is_mem_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "llvm.memset.p0.i64"
+            | "llvm.memset.p0.i32"
+            | "llvm.memcpy.p0.p0.i64"
+            | "llvm.memcpy.p0.p0.i32"
+            | "llvm.memmove.p0.p0.i64"
+            | "llvm.memmove.p0.p0.i32"
+    )
+}
+
+/// Whether `name` is a non-capturing LLVM copy intrinsic (`memcpy` or
+/// `memmove`), where both `args[0]` (dst) and `args[1]` (src) are
+/// non-escaping pointer operands.
+pub(super) fn is_mem_copy_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "llvm.memcpy.p0.p0.i64"
+            | "llvm.memcpy.p0.p0.i32"
+            | "llvm.memmove.p0.p0.i64"
+            | "llvm.memmove.p0.p0.i32"
+    )
+}
+
+/// Collect [`Globals`] for `module` with `-O2` provenance tracking (M50):
+/// traces `PtrOff` and `PtrIndex` derivations from internal globals and
+/// treats `Op::MemZero` and `llvm.memset`/`memcpy`/`memmove` pointer
+/// operands as non-escaping.
+pub fn globals_o2(module: &Module) -> Globals {
+    let mut aliased: FastSet<&str> = FastSet::default();
+    for a in &module.aliases {
+        aliased.insert(&a.name);
+        aliased.insert(&a.target);
+    }
+    let mut distinct = FastSet::default();
+    let mut private = FastSet::default();
+    let mut sizes = FastMap::default();
+    for g in &module.globals {
+        if !g.thread_local && !matches!(g.linkage, Linkage::ExternWeak) && g.size > 0 {
+            sizes.insert(g.name.clone(), g.size);
+        }
+        if aliased.contains(g.name.as_str()) {
+            continue;
+        }
+        distinct.insert(g.name.clone());
+        if matches!(g.linkage, Linkage::Internal | Linkage::Private) && !g.thread_local {
+            private.insert(g.name.clone());
+        }
+    }
+    for name in &module.used {
+        private.remove(name);
+    }
+    for g in &module.globals {
+        for reloc in g.init.iter().flat_map(|d| &d.relocs) {
+            if let RelocTarget::Sym(name) = &reloc.target {
+                private.remove(name);
+            }
+        }
+    }
+    for f in &module.funcs {
+        if f.blocks.is_empty() {
+            continue;
+        }
+        let order = reverse_postorder(f);
+        let mut sym_base: FastMap<VReg, String> = FastMap::default();
+        for &b in &order {
+            for inst in &f.blocks[b.0 as usize].insts {
+                let Some(def) = inst.def else { continue };
+                let base_val = match &inst.op {
+                    Op::PtrOff { base, .. } | Op::PtrIndex { base, .. } => base,
+                    _ => continue,
+                };
+                let found = match base_val {
+                    Val::Sym(name, _) if private.contains(name) => Some(name.clone()),
+                    Val::Reg(r) => sym_base.get(r).cloned(),
+                    _ => None,
+                };
+                if let Some(name) = found {
+                    sym_base.insert(def, name);
+                }
+            }
+        }
+        for b in &f.blocks {
+            for inst in &b.insts {
+                let mut escape = |v: &Val| match v {
+                    Val::Sym(name, _) => {
+                        private.remove(name);
+                    }
+                    Val::Reg(r) => {
+                        if let Some(name) = sym_base.get(r) {
+                            private.remove(name);
+                        }
+                    }
+                    _ => {}
+                };
+                match &inst.op {
+                    Op::Load { .. } | Op::PtrOff { .. } | Op::MemZero { .. } => {}
+                    Op::Store { val, .. } => escape(val),
+                    Op::PtrIndex { index, .. } => escape(index),
+                    Op::Call {
+                        callee: Callee::Direct(cname),
+                        args,
+                        ..
+                    } if is_mem_intrinsic(cname) => {
+                        let skip = if is_mem_copy_intrinsic(cname) { 2 } else { 1 };
+                        for (_, _, a) in args.iter().skip(skip) {
+                            escape(a);
+                        }
+                    }
+                    op => for_each_op_use(op, &mut escape),
+                }
+            }
+            super::super::verify::for_each_term_use(&b.term, &mut |v| match v {
+                Val::Sym(name, _) => {
+                    private.remove(name);
+                }
+                Val::Reg(r) => {
+                    if let Some(name) = sym_base.get(r) {
+                        private.remove(name);
+                    }
+                }
+                _ => {}
+            });
+        }
+    }
+    Globals {
+        distinct,
+        private,
+        sizes,
+    }
+}
+
 /// What an address is relative to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Base {
