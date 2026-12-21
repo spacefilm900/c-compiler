@@ -1324,7 +1324,7 @@ impl Gen<'_> {
                         self.pos += 1;
                         let ok = matches!(self.loc(ty, other), Some(Loc::R(_) | Loc::I(_)));
                         self.pos = saved;
-                        if ok {
+                        if ok && !self.terminator_tls_clobbers_folded(&mem, 1) {
                             self.folded_load_cmp.insert(d, (mem, None, None));
                             return true;
                         }
@@ -1378,6 +1378,9 @@ impl Gen<'_> {
                                 && ((*ca == Val::Reg(m) && *cb == Val::Int(0))
                                     || (*cb == Val::Reg(m) && *ca == Val::Int(0)))
                             {
+                                if self.terminator_tls_clobbers_folded(&mem, 2) {
+                                    return false;
+                                }
                                 self.folded_load_cmp.insert(m, (mem, Some(imm), None));
                                 self.skip_insts = 1;
                                 return true;
@@ -1460,7 +1463,7 @@ impl Gen<'_> {
                                     }
                                     _ => false,
                                 };
-                                if fits {
+                                if fits && !self.terminator_tls_clobbers_folded(&mem, 2) {
                                     self.folded_load_cmp.insert(ext, (mem, None, Some(bytes)));
                                     self.skip_insts = 1;
                                     return true;
@@ -1553,6 +1556,9 @@ impl Gen<'_> {
                                                 && ((*ia == Val::Reg(m) && *ib == Val::Int(0))
                                                     || (*ib == Val::Reg(m) && *ia == Val::Int(0)))
                                             {
+                                                if self.terminator_tls_clobbers_folded(&mem, 3) {
+                                                    return false;
+                                                }
                                                 self.folded_load_cmp
                                                     .insert(m, (mem, Some(imm), Some(bytes)));
                                                 self.skip_insts = 2;
@@ -2218,6 +2224,46 @@ impl Gen<'_> {
             }
             _ => None,
         }
+    }
+
+    /// M51 review: whether a load folded into a compare reads its address
+    /// after a thread-local lookup at the block's terminator. When the
+    /// compare (`ahead` instructions after the load) feeds the block's
+    /// `condbr`, it is emitted with that terminator, after the
+    /// `__tls_get_addr` calls that a thread-local symbol among the
+    /// terminator's operands or successor phi operands needs. Such a call
+    /// clobbers every caller-saved register, so the fold is refused when
+    /// the address names one of them. The linker may relax the call to a
+    /// `%fs`-relative access that keeps `%rdi`, but the emitted code must
+    /// also be correct where it does not (shared objects, general dynamic).
+    fn terminator_tls_clobbers_folded(&self, mem: &Mem, ahead: usize) -> bool {
+        if self.info.thread_locals.is_empty() {
+            return false;
+        }
+        let caller_saved = |name: &str| {
+            matches!(
+                name,
+                "%rdi" | "%rsi" | "%r8" | "%r9" | "%rax" | "%rcx" | "%rdx"
+            )
+        };
+        let uses_caller_saved = mem.base.is_some_and(caller_saved)
+            || mem.index.is_some_and(|(index, _)| caller_saved(index));
+        if !uses_caller_saved {
+            return false;
+        }
+        let block = &self.func.blocks[self.block.0 as usize];
+        let Some(cmp) = block.insts.get(self.inst_index + ahead) else {
+            return false;
+        };
+        let (Some(def), Op::ICmp { .. }) = (cmp.def, &cmp.op) else {
+            return false;
+        };
+        if !self.icmp_feeds_condbr(def, self.block) {
+            return false;
+        }
+        super::verify::term_and_edge_uses(self.func, self.block, &block.term)
+            .iter()
+            .any(|v| matches!(v, Val::Sym(name, _) if self.info.thread_locals.contains(name)))
     }
 
     /// M47 review: whether a split reload emitted before the access that

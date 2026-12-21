@@ -66,7 +66,7 @@ were measured on the same 32 workloads.
   more instructions, and QuickJS improves **−12.08%**.
 - **Correctness:** all 32 workloads, zlib (`-O2`), and One True AWK (`-O2`,
   over the regenerated `awk_input.txt`, exit status 0) give the same results
-  as Clang `-O2` (34/34 agree, 0 mismatches). **743/743** unit tests and
+  as Clang `-O2` (34/34 agree, 0 mismatches). **744/744** unit tests and
   **66/66** back-end program tests (including the two new header-free tests)
   pass. **1,000/1,000 YARPGen `-O2`** seeds agree (**0 candidate failures**).
   **909/909 valid Csmith `-O2`** comparisons across seeds 1–1,000 agree
@@ -181,3 +181,43 @@ improves by 4.30%.
 Wall-clock geometric mean is pulled up by 50 ms timer steps on short
 workloads (`lua:strings`, `lua:gc`, `yarpgen-101`) even though those
 workloads execute fewer instructions. Total wall-clock still falls 1.48%.
+
+## Review fixes
+
+The pull request review found three issues, all confirmed and fixed:
+
+- **Folded load-compare read after a thread-local lookup.** A load folded
+  into a compare (`fuse_load_cmp`) is read at the compare. When that compare
+  feeds the block's `condbr`, it is emitted with the terminator, after the
+  `__tls_get_addr` calls that a thread-local symbol among the terminator's
+  operands or successor phi operands needs. That call clobbers `%rdi` and the
+  other caller-saved registers, so a folded memory operand based on `%rdi`
+  read the wrong address. The M51 fold (`load` → `zext` → `and` → `icmp`)
+  had this gap, and so did the earlier `-O2` folds (plain `load` → `icmp`,
+  `load` → `and` → `icmp`, and `load` → `zext`/`sext` → `icmp`), which the
+  M50 `36fdecb` compiler also miscompiled in the same case. An executable
+  usually hides it, because the linker relaxes the call to a `%fs`-relative
+  access that keeps `%rdi`; a shared object does not. A reproducer built as a
+  shared object gave wrong results before the fix. The fix refuses all four
+  folds when the delayed compare feeds the `condbr`, the terminator looks up
+  a thread-local address, and the address names a caller-saved register. The
+  reproducer then gives the same results as Clang. The unit test
+  `m51_review_folded_load_cmp_is_not_read_after_terminator_tls_lookup` fails
+  without the fix.
+- **Jump-threading growth budget.** `jump_thread_o2` counted only the cloned
+  non-phi instructions against its growth budget, not the phis it can insert
+  at the target. The full cost is now checked and charged. The flag stays
+  disabled in `Passes::O2`.
+- **Mask assertion in a unit test.** The assertion that the redundant
+  `and …, 255` after `zext i8` is dropped searched for the unprinted name
+  `%z`. It now checks for any `and` by 255.
+
+After these fixes, `-O0` and `-O1` stay 735/735 byte-identical to
+`36fdecb`, all 34 workloads still give the same results as Clang `-O2`,
+YARPGen `-O2` agrees on 1,000/1,000 seeds, and Csmith `-O2` has 0 wrong
+results, crashes, or internal errors (908 agreements, 91
+reference-timeouts because the gcc reference build of seed 552 timed out
+under load, and the pre-existing seed 139 candidate-timeout). The `-O2`
+objects of the workloads are unchanged apart from a pre-existing
+nondeterministic stack-slot assignment in QuickJS `quickjs.c`, which both
+the earlier and the fixed compiler produce.

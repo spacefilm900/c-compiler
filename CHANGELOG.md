@@ -49,7 +49,11 @@ for each target.
   workloads, executed instructions drop by 3.960 B (−3.37%, 1.249x → 1.207x
   Clang `-O2`; geo mean 2.096x → 2.033x), with Lua −5.10%, QuickJS −3.79%,
   Random 20 −2.89%, SQLite −0.88%, and DOOM +1.45%. Quiet wall-clock total
-  improves −1.48%.
+  improves −1.48%. Review fix: a load folded into a compare that feeds a
+  `condbr` is no longer read from memory after a thread-local lookup at the
+  terminator has clobbered `%rdi`; this also affected the earlier `-O2`
+  load-compare folds in shared objects. The jump-threading growth budget now
+  counts the phis it inserts.
 - `-O2` loop optimisations (M50,
   [docs/BACKEND_PROFILE_M50.md](docs/BACKEND_PROFILE_M50.md)): hcc's own native
   back-end gains four `-O2`-only passes (`alias_o2`, `loop_idiom`,

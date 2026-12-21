@@ -3117,8 +3117,12 @@ entry:
     run(&mut m, p).unwrap();
     verify_module(&m).unwrap();
     let text = print_module(&m).unwrap();
+    // The printer renames registers (`%z` becomes `%rN`), so look for any
+    // `and` by 255 rather than for the original name.
     assert!(
-        !text.contains("and i32 %z, 255"),
+        !text
+            .lines()
+            .any(|l| l.contains(" = and i32 ") && l.trim_end().ends_with(", 255")),
         "redundant mask after zext i8 should be dropped:\n{text}"
     );
     assert!(

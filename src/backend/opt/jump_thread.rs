@@ -431,7 +431,8 @@ fn can_duplicate_op(op: &Op) -> bool {
 }
 
 /// Find and execute one valid jump-threading transformation.
-/// Returns the number of instructions added to the function if threaded.
+/// Returns the number of instructions added to the function (cloned
+/// instructions plus phis inserted at the target) if threaded.
 fn try_thread_one(func: &mut Function, keep: &HashSet<String>, budget: usize) -> Option<usize> {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
@@ -511,8 +512,14 @@ fn try_thread_one(func: &mut Function, keep: &HashSet<String>, budget: usize) ->
             else {
                 continue;
             };
-            let added = thread_edge(func, &idom, p, b, target, first_non_phi, &need_target_phis);
-            return Some(added);
+            // M51 review: the phis inserted at `target` count toward the
+            // growth budget as well as the cloned non-phi instructions.
+            let cost = non_phi_count + need_target_phis.len();
+            if cost > budget {
+                continue;
+            }
+            thread_edge(func, &idom, p, b, target, first_non_phi, &need_target_phis);
+            return Some(cost);
         }
     }
     None
@@ -608,7 +615,7 @@ fn thread_edge(
     target: BlockId,
     first_non_phi: usize,
     need_target_phis: &[VReg],
-) -> usize {
+) {
     let dup_id = BlockId(func.blocks.len() as u32);
     let mut val_map: FastMap<VReg, Val> = FastMap::default();
 
@@ -624,8 +631,7 @@ fn thread_edge(
 
     // 2. Clone `b`'s non-phi instructions into `b_dup` with fresh VRegs.
     let orig_non_phis: Vec<Inst> = func.blocks[b.0 as usize].insts[first_non_phi..].to_vec();
-    let added = orig_non_phis.len();
-    let mut dup_insts = Vec::with_capacity(added);
+    let mut dup_insts = Vec::with_capacity(orig_non_phis.len());
     for mut inst in orig_non_phis {
         rewrite_op(&mut inst.op, &val_map);
         if let Some(old_def) = inst.def {
@@ -721,6 +727,4 @@ fn thread_edge(
         }
         func.blocks[target.0 as usize].insts.splice(0..0, new_phis);
     }
-
-    added
 }
