@@ -61,6 +61,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         layout: passes.layout,
         tailcall: passes.tailcall,
         addr_fold_o2: passes.addr_fold_o2,
+        known_bits_o2: passes.known_bits_o2,
         noreturn: module
             .funcs
             .iter()

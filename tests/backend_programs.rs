@@ -1199,3 +1199,13 @@ fn m49_regalloc() {
 fn m50_loops() {
     check_units_with(&["m50_loops.c"], "gnu11", &[]);
 }
+
+#[test]
+fn m51_scalar() {
+    check_units_with(&["m51_scalar.c"], "gnu11", &[]);
+}
+
+#[test]
+fn m51_thread() {
+    check_units_with(&["m51_thread.c"], "gnu11", &[]);
+}

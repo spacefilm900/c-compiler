@@ -611,11 +611,29 @@ impl Gen<'_> {
             }
             CastOp::ZExt | CastOp::PtrToInt | CastOp::IntToPtr | CastOp::Bitcast => {
                 if from_bool {
-                    if !self.loadable(a) {
-                        return Ok(false);
+                    let cmp_byte = self.info.known_bits_o2
+                        && matches!(
+                            (a, la),
+                            (Val::Reg(r), Some(Loc::R(_) | Loc::M(_)))
+                                if self.func.blocks[self.block.0 as usize].insts
+                                    [..self.inst_index]
+                                    .iter()
+                                    .rev()
+                                    .find(|inst| inst.def == Some(*r))
+                                    .is_some_and(|inst| {
+                                        matches!(inst.op, Op::ICmp { .. } | Op::FCmp { .. })
+                                    })
+                        );
+                    if cmp_byte {
+                        let src = la.expect("checked");
+                        self.ins(&format!("movzbl {}, {}", src.text(1), d.name(4)));
+                    } else {
+                        if !self.loadable(a) {
+                            return Ok(false);
+                        }
+                        self.load(from, a, d)?;
+                        self.ins(&format!("andl $1, {}", d.name(4)));
                     }
-                    self.load(from, a, d)?;
-                    self.ins(&format!("andl $1, {}", d.name(4)));
                 } else {
                     let Some(src @ (Loc::R(_) | Loc::M(_))) = la else {
                         return Ok(false);
@@ -1446,6 +1464,102 @@ impl Gen<'_> {
                                     self.folded_load_cmp.insert(ext, (mem, None, Some(bytes)));
                                     self.skip_insts = 1;
                                     return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Case 4 (M51, -O2): load(i8/i16/i32) -> zext -> and $imm -> icmp eq/ne 0
+        // becomes `test{b,w,l} $imm, mem` directly when `imm` fits in the narrow type.
+        if self.info.known_bits_o2
+            && bytes < 8
+            && !self.alloc.has_pos_reload(self.pos + 2)
+            && !self.alloc.has_pos_reload(self.pos + 3)
+            && !self.reload_clobbers_folded(&mem, 3)
+        {
+            if let (
+                Some(ext),
+                Op::Cast {
+                    op: CastOp::ZExt,
+                    from,
+                    a: ca,
+                    to,
+                },
+            ) = (next.def, &next.op)
+            {
+                if from == ty
+                    && *ca == Val::Reg(d)
+                    && self.uses.get(ext.0 as usize) == Some(&1)
+                    && plain_int(to).is_some_and(|(tb, is_b)| !is_b && tb > bytes)
+                {
+                    if let (Some(third), Some(fourth)) = (
+                        block.insts.get(self.inst_index + 2),
+                        block.insts.get(self.inst_index + 3),
+                    ) {
+                        if let (
+                            Some(m),
+                            Op::Bin {
+                                op: BinOp::And,
+                                ty: bty,
+                                a: ba,
+                                b: bb,
+                            },
+                        ) = (third.def, &third.op)
+                        {
+                            if bty == to && self.uses.get(m.0 as usize) == Some(&1) {
+                                let mask = if *ba == Val::Reg(ext) {
+                                    match bb {
+                                        Val::Int(v) => Some(*v),
+                                        _ => None,
+                                    }
+                                } else if *bb == Val::Reg(ext) {
+                                    match ba {
+                                        Val::Int(v) => Some(*v),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(mask) = mask {
+                                    let (to_bytes, _) = plain_int(to).expect("checked");
+                                    let to_mask = if to_bytes == 8 {
+                                        u64::MAX
+                                    } else {
+                                        (1u64 << (8 * to_bytes)) - 1
+                                    };
+                                    let u = (mask as u64) & to_mask;
+                                    let max_u = (1u64 << (8 * bytes)) - 1;
+                                    if u <= max_u {
+                                        let imm = match bytes {
+                                            1 => Some((u as i8) as i64),
+                                            2 => Some((u as i16) as i64),
+                                            4 => Some((u as i32) as i64),
+                                            _ => None,
+                                        };
+                                        if let (
+                                            Some(imm),
+                                            Op::ICmp {
+                                                pred,
+                                                ty: cty,
+                                                a: ia,
+                                                b: ib,
+                                            },
+                                        ) = (imm, &fourth.op)
+                                        {
+                                            if cty == to
+                                                && matches!(*pred, "eq" | "ne")
+                                                && ((*ia == Val::Reg(m) && *ib == Val::Int(0))
+                                                    || (*ib == Val::Reg(m) && *ia == Val::Int(0)))
+                                            {
+                                                self.folded_load_cmp
+                                                    .insert(m, (mem, Some(imm), Some(bytes)));
+                                                self.skip_insts = 2;
+                                                return true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

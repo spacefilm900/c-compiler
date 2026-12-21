@@ -37,6 +37,19 @@ for each target.
 
 ### Changed
 
+- `-O2` scalar IR depth (M51,
+  [docs/BACKEND_PROFILE_M51.md](docs/BACKEND_PROFILE_M51.md)): hcc's own native
+  back-end gains known-bits and value-range simplification (`known_bits_o2`),
+  multi-field scalar replacement for overlapping by-value chunks (`sroa_o2`),
+  and extended GVN (`gvn_o2`), all `-O2`-only. Bounded jump threading
+  (`jump_thread_o2`) is implemented and selectable with `--own-passes`, but
+  stays disabled at `-O2` because it added 7.8 M instructions (+0.01%).
+  `-O0` and `-O1` assembly remain 100% byte-identical to `36fdecb`
+  (735/735 corpus files at each level, including the two new tests). On 32
+  workloads, executed instructions drop by 3.960 B (−3.37%, 1.249x → 1.207x
+  Clang `-O2`; geo mean 2.096x → 2.033x), with Lua −5.10%, QuickJS −3.79%,
+  Random 20 −2.89%, SQLite −0.88%, and DOOM +1.45%. Quiet wall-clock total
+  improves −1.48%.
 - `-O2` loop optimisations (M50,
   [docs/BACKEND_PROFILE_M50.md](docs/BACKEND_PROFILE_M50.md)): hcc's own native
   back-end gains four `-O2`-only passes (`alias_o2`, `loop_idiom`,

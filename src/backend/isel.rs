@@ -257,6 +257,8 @@ pub struct ModuleInfo {
     pub tailcall: bool,
     /// Extended addressing-mode and RMW codegen (M48, `-O2`).
     pub addr_fold_o2: bool,
+    /// `-O2` known-bits codegen/peephole cleanups (M51).
+    pub known_bits_o2: bool,
     /// Functions declared or defined `noreturn` in this module.
     pub noreturn: HashSet<String>,
     /// M31: functions whose cold blocks may go to `.text.unlikely`
@@ -724,7 +726,11 @@ fn function_body_with(
     }
     if info.regalloc {
         Ok(phase::time("codegen/peephole", || {
-            super::peephole::run_with_data_labels(&gen.out, &gen.info.data_block_labels)
+            super::peephole::run_with_options(
+                &gen.out,
+                &gen.info.data_block_labels,
+                gen.info.known_bits_o2,
+            )
         }))
     } else {
         Ok(gen.out)
