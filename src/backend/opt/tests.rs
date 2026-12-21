@@ -3041,7 +3041,9 @@ entry:
   store i32 10, ptr %loc, align 4
   %old = atomicrmw add ptr %loc, i32 5 seq_cst
   store i32 20, ptr %loc, align 4
-  ret i32 %old
+  %after = load i32, ptr %loc, align 4
+  %sum = add i32 %old, %after
+  ret i32 %sum
 }";
     let mut m = module(ir);
     let mut p = Passes::NONE;
