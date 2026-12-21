@@ -105,6 +105,30 @@ static void fill_gapped_and_volatile(void) {
         vol_arr[i] = 99;
 }
 
+static short rt_short[64][13];
+static unsigned char rt_byte[64][26];
+static unsigned char rt_zero[64][24];
+static volatile unsigned int vn = 37;
+static volatile short vv = 0x3a7c;
+
+static void fill_runtime_outer_rows(unsigned int n, short v) {
+    for (unsigned int i = 0; i < n; i++)
+        for (unsigned int k = 0; k < 13; k++)
+            rt_short[i][k] = v;
+}
+
+static void fill_runtime_outer_bytes(unsigned int n, unsigned char v) {
+    for (unsigned int i = 0; i < n; i++)
+        for (unsigned int k = 0; k < 26; k++)
+            rt_byte[i][k] = v;
+}
+
+static void fill_runtime_outer_zero(unsigned int n) {
+    for (unsigned int i = 0; i < n; i++)
+        for (unsigned int k = 0; k < 24; k++)
+            rt_zero[i][k] = 0;
+}
+
 int main(void) {
     fill_nested_uniform();
     fill_nested_short();
@@ -116,12 +140,27 @@ int main(void) {
     fill_gapped_and_volatile();
 
     /* Unaligned start + medium sizes */
-    unsigned char raw[300];
-    for (unsigned long i = 0; i < 300; i++)
+    /* 16-byte-aligned short storage; start at element 1 so the fill starts
+     * 2 bytes past a 16-byte boundary without misaligned short accesses. */
+    _Alignas(16) unsigned short raws[160];
+    unsigned char *raw = (unsigned char *)raws;
+    for (unsigned long i = 0; i < sizeof(raws); i++)
         raw[i] = (unsigned char)(i ^ 0x5a);
-    unsigned short *unaligned = (unsigned short *)(raw + 3);
-    fill_runtime_val(unaligned, 25, 0x3a7c);
-    fill_runtime_val(unaligned + 27, 80, 0x1b2c);
+    fill_runtime_val(raws + 1, 25, 0x3a7c);
+    fill_runtime_val(raws + 1 + 27, 80, 0x1b2c);
+
+    /* Runtime outer counts with non-power-of-two row lengths. */
+    for (unsigned long i = 0; i < 64; i++) {
+        for (unsigned long k = 0; k < 13; k++)
+            rt_short[i][k] = 1;
+        for (unsigned long k = 0; k < 26; k++)
+            rt_byte[i][k] = 1;
+        for (unsigned long k = 0; k < 24; k++)
+            rt_zero[i][k] = 1;
+    }
+    fill_runtime_outer_rows(vn, vv);
+    fill_runtime_outer_bytes(vn, (unsigned char)vv);
+    fill_runtime_outer_zero(vn);
 
     int vsum = 0;
     for (int i = 0; i < 32; i++)
@@ -137,7 +176,11 @@ int main(void) {
     printf("dst2d=%llu\n", checksum_bytes((const unsigned char *)dst2d, sizeof(dst2d)));
     printf("ov=%llu\n", checksum_bytes(overlap_buf, sizeof(overlap_buf)));
     printf("gap=%llu\n", checksum_bytes((const unsigned char *)gapped, sizeof(gapped)));
-    printf("raw=%llu\n", checksum_bytes(raw, sizeof(raw)));
+    printf("raw=%llu\n", checksum_bytes(raw, sizeof(raws)));
     printf("vol=%d\n", vsum);
+    printf("rt=%llu %llu %llu\n",
+           checksum_bytes((const unsigned char *)rt_short, sizeof(rt_short)),
+           checksum_bytes((const unsigned char *)rt_byte, sizeof(rt_byte)),
+           checksum_bytes((const unsigned char *)rt_zero, sizeof(rt_zero)));
     return 0;
 }

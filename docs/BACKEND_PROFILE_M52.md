@@ -49,10 +49,31 @@ Two independent `-O2`-only `Passes` flags were added, both `false` in
   `m52_align.c`). `-O1` object files (`-c`) are also 100% byte-identical
   (5/5 checked, including `m29_align.c`, `m52_align.c`, and `m52_fill.c`).
 - **Tests:** `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
-  clean; **749/749** unit tests pass (including 5 new M52 unit tests plus
+  clean; **750/750** unit tests pass (including 6 new M52 unit tests plus
   `link_own` assembler-option tests); **69/69** back-end program tests pass
   (including new header-free `tests/backend/m52_fill.c`,
   `tests/backend/m52_align.c`, and `m52_sse2_only_opcodes`).
+- **Review fix:** review of PR #150 found that `emit_byte_len_i64` computed a
+  runtime length by shifting left by `trailing_zeros()` of its multiplier.
+  That is right for M50's power-of-two element sizes, but M52's nested fills
+  pass a whole row length (inner trip count times element size), which need
+  not be a power of two; for example a runtime outer count of `n` over rows
+  of 26 bytes produced `n << 1` instead of `n * 26`. The helper now multiplies
+  when the multiplier is not a power of two and keeps the shift otherwise.
+  The frontend's own `-O2` output did not reach this path on the tests tried,
+  but hand-written IR in the new unit test
+  `m52_runtime_outer_non_power_of_two_row_uses_multiply` does, and
+  `tests/backend/m52_fill.c` gained runtime-outer-count cases with
+  non-power-of-two rows. The review also tightened two unit-test assertions
+  (the gapped 2D fill must not become a contiguous 32-byte fill and must keep
+  per-row writes; the unswitching test counts `memset` calls, not the
+  declaration) and replaced a misaligned `unsigned short *` access into an
+  `unsigned char` array in `m52_fill.c` with aligned short storage. After the
+  fix, all `-O2` workload objects are byte-identical to the pre-review build
+  (QuickJS `quickjs.c` differs only by its known nondeterministic stack-slot
+  assignment), 34/34 real programs still give the same results as Clang
+  `-O2`, and the YARPGen and Csmith `-O2` campaigns were rerun with the same
+  results.
 - **Real programs (34/34):** all 32 benchmarks (9 Lua, SQLite, DOOM, QuickJS,
   20 Random) plus zlib (`-O2`) and One True AWK (`-O2`) give the same results
   as Clang `-O2`.

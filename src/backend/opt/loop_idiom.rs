@@ -1299,6 +1299,24 @@ pub(super) fn emit_byte_len_i64(
     if elem_size == 1 {
         return trips_i64;
     }
+    // M52 review: the multiplier is an element size in M50, but M52's nested
+    // fills pass a whole row length (inner trip count times element size),
+    // which need not be a power of two. Shifting by trailing_zeros() would
+    // then under-count the bytes, so only powers of two use a shift.
+    if !elem_size.is_power_of_two() {
+        let r = VReg(func.vreg_types.len() as u32);
+        func.vreg_types.push(Ty::Int(64));
+        func.blocks[blk.0 as usize].insts.push(Inst {
+            def: Some(r),
+            op: Op::Bin {
+                op: BinOp::Mul,
+                ty: Ty::Int(64),
+                a: trips_i64,
+                b: Val::Int(u128::from(elem_size)),
+            },
+        });
+        return Val::Reg(r);
+    }
     let shift = elem_size.trailing_zeros();
     let r = VReg(func.vreg_types.len() as u32);
     func.vreg_types.push(Ty::Int(64));

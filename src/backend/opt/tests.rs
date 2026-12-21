@@ -3372,10 +3372,20 @@ done:
     run(&mut m, p).unwrap();
     verify_module(&m).unwrap();
     let text = print_module(&m).unwrap();
-    // Outer loop must NOT collapse into a 64-byte fill across the gaps.
+    // Outer loop must NOT collapse into a 64-byte fill across the gaps, nor
+    // into a contiguous 32-byte fill (the payload size 4 * 4 * 2), which
+    // would clear the gaps of the first rows and skip the last rows.
     assert!(
-        !text.contains("i64 64"),
-        "gapped 2D fill must not collapse into 64-byte fill:
+        !text.contains("i64 64") && !text.contains("i64 32"),
+        "gapped 2D fill must not collapse into one contiguous fill:
+{text}"
+    );
+    // The row traversal must remain: either the outer loop survives, or each
+    // row became its own 8-byte fill (4 rows x 4 x i16).
+    let row_fills = text.matches("i64 8").count();
+    assert!(
+        text.contains("icmp ult i64") || row_fills >= 4,
+        "gapped 2D fill must keep per-row writes:
 {text}"
     );
 }
@@ -3418,7 +3428,12 @@ done:
     run(&mut m, p).unwrap();
     verify_module(&m).unwrap();
     let text = print_module(&m).unwrap();
-    let count = text.matches("@llvm.memset.p0.i64").count();
+    // Count call instructions only; the intrinsic declaration also names
+    // @llvm.memset.p0.i64.
+    let count = text
+        .lines()
+        .filter(|l| l.contains("call ") && l.contains("@llvm.memset.p0.i64"))
+        .count();
     assert!(
         count >= 2,
         "expected unswitched invariant-branch fill to emit two memset calls:
@@ -3514,4 +3529,70 @@ done:
         "volatile store must not be replaced by fill_nest_o2:
 {text}"
     );
+}
+
+/// M52 review: a nested fill whose runtime outer count is multiplied by a
+/// non-power-of-two row length must multiply, not shift by trailing_zeros.
+#[test]
+fn m52_runtime_outer_non_power_of_two_row_uses_multiply() {
+    for (elem, decl, store, row, mult) in [
+        ("i8", "align 1", "store i8 %v", "26 x i8", 26),
+        ("i16", "align 2", "store i16 %v", "13 x i16", 26),
+    ] {
+        let ir = format!(
+            "
+@a = global [64 x [{row}]] zeroinitializer, {decl}
+define void @f(i32 %n, {elem} %v) {{
+entry:
+  br label %outer
+outer:
+  %i = phi i32 [ 0, %entry ], [ %inext, %outer_latch ]
+  %oc = icmp ult i32 %i, %n
+  br i1 %oc, label %inner_pre, label %done
+inner_pre:
+  %iz = zext i32 %i to i64
+  %row = getelementptr [{row}], ptr @a, i64 %iz
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %inner_pre ], [ %jnext, %inner_body ]
+  %ic = icmp ult i64 %j, {k}
+  br i1 %ic, label %inner_body, label %outer_latch
+inner_body:
+  %p = getelementptr {elem}, ptr %row, i64 %j
+  {store}, ptr %p, {decl}
+  %jnext = add i64 %j, 1
+  br label %inner
+outer_latch:
+  %inext = add i32 %i, 1
+  br label %outer
+done:
+  ret void
+}}",
+            k = if elem == "i8" { 26 } else { 13 },
+        );
+        let mut m = module(&ir);
+        let mut p = Passes::O1;
+        p.loop_idiom = true;
+        p.fill_nest_o2 = true;
+        run(&mut m, p).unwrap();
+        verify_module(&m).unwrap();
+        let text = print_module(&m).unwrap();
+        // Bytes: length = n * 26. Shorts: element count = n * 13.
+        let factor = if elem == "i8" { mult } else { 13 };
+        let collapsed = text
+            .lines()
+            .any(|l| l.contains("mul i64") && l.ends_with(&format!(", {factor}")));
+        let shifted = text
+            .lines()
+            .any(|l| l.contains("shl i64") && l.contains("%r16"));
+        assert!(
+            collapsed && !shifted,
+            "runtime outer count must be multiplied by the {mult}-byte row length:\n{text}"
+        );
+        // The loop must have been collapsed: no per-row store loop remains.
+        assert!(
+            !text.contains("label %inner"),
+            "nested fill with runtime outer count should collapse:\n{text}"
+        );
+    }
 }
