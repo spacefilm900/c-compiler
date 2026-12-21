@@ -21,23 +21,35 @@ use super::super::bir::*;
 use super::super::fasthash::{FastMap, FastSet};
 use super::super::regalloc::cost::{block_freqs, loop_depths};
 use super::super::verify::{dominates, dominators, for_each_op_use, predecessors};
-use super::loadelim::Globals;
+use super::loadelim::{is_mem_copy_intrinsic, is_mem_intrinsic, Globals};
 
 /// A natural loop: the header and the blocks that reach a back edge
 /// into it without passing through the header.
-struct Loop {
-    header: BlockId,
-    blocks: FastSet<BlockId>,
+pub(super) struct Loop {
+    pub(super) header: BlockId,
+    pub(super) blocks: FastSet<BlockId>,
 }
 
 /// Hoist must-execute loop-invariant instructions to each loop's
 /// preheader, innermost first. Returns whether anything moved.
-/// Maximum number of loop-invariant loads hoisted per loop (M46).
+/// Maximum number of loop-invariant loads hoisted per loop (M46, -O1).
 const MAX_HOISTED_LOADS: usize = 6;
+/// Maximum number of loop-invariant loads hoisted per loop at -O2 (M50).
+const MAX_HOISTED_LOADS_O2: usize = 16;
 /// Maximum number of rebuilt 64-bit constants hoisted per loop (M46).
 const WIDE_CONSTS_PER_LOOP: usize = 4;
 
 pub fn run(func: &mut Function, globals: &Globals) -> bool {
+    run_inner(func, globals, false)
+}
+
+/// `-O2` loop-invariant code motion (M50): uses non-escaping `MemZero` /
+/// `llvm.mem*` local tracking and raises the per-loop hoisted-load cap.
+pub fn run_o2(func: &mut Function, globals: &Globals) -> bool {
+    run_inner(func, globals, true)
+}
+
+fn run_inner(func: &mut Function, globals: &Globals, o2: bool) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut loops = natural_loops(func, &preds, &idom);
@@ -51,17 +63,40 @@ pub fn run(func: &mut Function, globals: &Globals) -> bool {
     // (rebuilding it for every loop made the pass quadratic in the size
     // of the function, M18).
     let mut def_of = def_blocks(func);
-    let func_mem = FuncMem::new(func);
+    let func_mem = if o2 {
+        FuncMem::new_o2(func)
+    } else {
+        FuncMem::new(func)
+    };
+    let max_loads = if o2 {
+        MAX_HOISTED_LOADS_O2
+    } else {
+        MAX_HOISTED_LOADS
+    };
     let mut changed = false;
     for i in 0..loops.len() {
-        if hoist_one(func, &idom, &mut loops, i, &mut def_of, globals, &func_mem) {
+        if hoist_one(
+            func,
+            &idom,
+            &mut loops,
+            i,
+            &mut def_of,
+            globals,
+            &func_mem,
+            max_loads,
+            o2,
+        ) {
             changed = true;
         }
     }
     changed
 }
 
-fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId>]) -> Vec<Loop> {
+pub(super) fn natural_loops(
+    func: &Function,
+    preds: &[Vec<BlockId>],
+    idom: &[Option<BlockId>],
+) -> Vec<Loop> {
     // Union loops that share a header (several back edges into one).
     let mut by_header: HashMap<BlockId, FastSet<BlockId>> = HashMap::new();
     for (index, block) in func.blocks.iter().enumerate() {
@@ -129,7 +164,7 @@ fn def_blocks(func: &Function) -> Vec<u32> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum MemBase {
+pub(super) enum MemBase {
     Local(VReg),
     Global(String),
     Reg(VReg),
@@ -137,19 +172,27 @@ enum MemBase {
 }
 
 #[derive(Clone, Debug)]
-struct MemAddr {
-    base: MemBase,
-    offset: Option<i64>,
+pub(super) struct MemAddr {
+    pub(super) base: MemBase,
+    pub(super) offset: Option<i64>,
 }
 
-struct FuncMem {
-    alloca_size: FastMap<VReg, u64>,
-    escaped_locals: FastSet<VReg>,
+pub(super) struct FuncMem {
+    pub(super) alloca_size: FastMap<VReg, u64>,
+    pub(super) escaped_locals: FastSet<VReg>,
     addrs: FastMap<VReg, MemAddr>,
 }
 
 impl FuncMem {
     fn new(func: &Function) -> Self {
+        Self::build(func, false)
+    }
+
+    pub(super) fn new_o2(func: &Function) -> Self {
+        Self::build(func, true)
+    }
+
+    fn build(func: &Function, o2: bool) -> Self {
         let mut alloca_size = FastMap::default();
         let mut addrs: FastMap<VReg, MemAddr> = FastMap::default();
         let order = super::super::verify::reverse_postorder(func);
@@ -213,6 +256,7 @@ impl FuncMem {
             for inst in &block.insts {
                 match &inst.op {
                     Op::Load { .. } | Op::PtrOff { .. } => {}
+                    Op::MemZero { .. } if o2 => {}
                     Op::Store { val, .. } => {
                         if let Some(l) = local_of(val) {
                             escaped_locals.insert(l);
@@ -221,6 +265,18 @@ impl FuncMem {
                     Op::PtrIndex { index, .. } => {
                         if let Some(l) = local_of(index) {
                             escaped_locals.insert(l);
+                        }
+                    }
+                    Op::Call {
+                        callee: Callee::Direct(cname),
+                        args,
+                        ..
+                    } if o2 && is_mem_intrinsic(cname) => {
+                        let skip = if is_mem_copy_intrinsic(cname) { 2 } else { 1 };
+                        for (_, _, a) in args.iter().skip(skip) {
+                            if let Some(l) = local_of(a) {
+                                escaped_locals.insert(l);
+                            }
                         }
                     }
                     op => for_each_op_use(op, &mut |v| {
@@ -243,7 +299,7 @@ impl FuncMem {
         }
     }
 
-    fn addr_of(&self, v: &Val) -> MemAddr {
+    pub(super) fn addr_of(&self, v: &Val) -> MemAddr {
         resolve_addr(&self.addrs, v)
     }
 }
@@ -265,7 +321,7 @@ fn resolve_addr(addrs: &FastMap<VReg, MemAddr>, v: &Val) -> MemAddr {
     }
 }
 
-fn scalar_load_bytes(ty: &Ty) -> Option<u64> {
+pub(super) fn scalar_load_bytes(ty: &Ty) -> Option<u64> {
     match ty {
         Ty::Int(bits) if matches!(bits, 8 | 16 | 32 | 64) => Some(u64::from(*bits / 8)),
         Ty::Ptr | Ty::F64 => Some(8),
@@ -281,14 +337,27 @@ struct LoopWrites {
 }
 
 impl LoopWrites {
-    fn analyze(func: &Function, blocks: &FastSet<BlockId>, fm: &FuncMem) -> Self {
+    fn analyze(func: &Function, blocks: &FastSet<BlockId>, fm: &FuncMem, o2: bool) -> Self {
         let mut has_call = false;
         let mut has_sync = false;
         let mut stores = Vec::new();
         for &b in blocks {
             for inst in &func.blocks[b.0 as usize].insts {
                 match &inst.op {
-                    Op::Call { .. } => has_call = true,
+                    Op::Call { callee, args, .. } => {
+                        has_call = true;
+                        if o2 {
+                            if let Callee::Direct(cname) = callee {
+                                if is_mem_intrinsic(cname) && !args.is_empty() {
+                                    let len = args.get(2).and_then(|(_, _, v)| match v {
+                                        Val::Int(n) => u64::try_from(*n).ok(),
+                                        _ => None,
+                                    });
+                                    stores.push((fm.addr_of(&args[0].2), len));
+                                }
+                            }
+                        }
+                    }
                     Op::AtomicRmw { .. } | Op::CmpXchg { .. } | Op::Fence { .. } => {
                         has_sync = true;
                     }
@@ -343,7 +412,7 @@ impl LoopWrites {
     }
 }
 
-fn addrs_may_alias(
+pub(super) fn addrs_may_alias(
     a: &MemAddr,
     a_bytes: u64,
     b: &MemAddr,
@@ -379,6 +448,7 @@ fn addrs_may_alias(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hoist_one(
     func: &mut Function,
     idom: &[Option<BlockId>],
@@ -387,6 +457,8 @@ fn hoist_one(
     def_of: &mut Vec<u32>,
     globals: &Globals,
     fm: &FuncMem,
+    max_loads: usize,
+    o2: bool,
 ) -> bool {
     let header = loops[i].header;
     if loops[i].blocks.len() == 1 && !has_self_loop(func, header) {
@@ -394,7 +466,7 @@ fn hoist_one(
     }
     let lp = &loops[i];
     let exiting = exiting_blocks(func, lp);
-    let writes = LoopWrites::analyze(func, &lp.blocks, fm);
+    let writes = LoopWrites::analyze(func, &lp.blocks, fm, o2);
     let mut hoisted_loads = 0usize;
     let mut hoist: Vec<(BlockId, usize)> = Vec::new();
     let mut moving: FastSet<VReg> = FastSet::default();
@@ -414,7 +486,7 @@ fn hoist_one(
                 ..
             } = &inst.op
             {
-                if hoisted_loads < MAX_HOISTED_LOADS
+                if hoisted_loads < max_loads
                     && operands_invariant(&inst.op, def_of, &lp.blocks, &moving)
                 {
                     if let Some(bytes) = scalar_load_bytes(ty) {
@@ -633,7 +705,7 @@ fn operands_invariant(
 /// by an indirect branch from outside (the block address still points
 /// at the header, so a rewritten destination list would be wrong).
 /// The flag is `true` when a new block was inserted.
-fn ensure_preheader(func: &mut Function, lp: &Loop) -> Option<(BlockId, bool)> {
+pub(super) fn ensure_preheader(func: &mut Function, lp: &Loop) -> Option<(BlockId, bool)> {
     let preds = predecessors(func);
     let header = lp.header;
     let outside: Vec<BlockId> = preds[header.0 as usize]
@@ -727,7 +799,7 @@ fn ensure_preheader(func: &mut Function, lp: &Loop) -> Option<(BlockId, bool)> {
     Some((pre, true))
 }
 
-fn retarget(term: &mut Term, from: BlockId, to: BlockId) {
+pub(super) fn retarget(term: &mut Term, from: BlockId, to: BlockId) {
     match term {
         Term::Br(b) if *b == from => *b = to,
         Term::CondBr(_, a, b) => {
@@ -759,7 +831,7 @@ fn retarget(term: &mut Term, from: BlockId, to: BlockId) {
     }
 }
 
-fn fresh_name(func: &Function, hint: &str) -> String {
+pub(super) fn fresh_name(func: &Function, hint: &str) -> String {
     if func.blocks.iter().all(|b| b.name != hint) {
         return hint.to_string();
     }
@@ -795,6 +867,26 @@ pub const SYMBOLS_PER_LOOP: usize = 8;
 /// thread and is computed per use). Inline `asm` keeps its operands.
 /// Returns whether anything changed.
 pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet<String>) -> bool {
+    hoist_symbols_inner(func, local, tls, false)
+}
+
+/// `-O2` symbol hoisting (M50): in addition to GOT symbols, also hoists
+/// local (non-TLS) symbols used as the `base` of `Op::PtrIndex` inside
+/// loops, where x86-64 cannot fold `sym(%rip)` with a variable index.
+pub fn hoist_symbols_o2(
+    func: &mut Function,
+    local: &HashSet<String>,
+    tls: &HashSet<String>,
+) -> bool {
+    hoist_symbols_inner(func, local, tls, true)
+}
+
+fn hoist_symbols_inner(
+    func: &mut Function,
+    local: &HashSet<String>,
+    tls: &HashSet<String>,
+    hoist_local_ptrindex: bool,
+) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut loops = natural_loops(func, &preds, &idom);
@@ -837,6 +929,18 @@ pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet
                     if is_asm(&inst.op) {
                         continue;
                     }
+                    if hoist_local_ptrindex {
+                        if let Op::PtrIndex {
+                            base: Val::Sym(name, off),
+                            ..
+                        } = &inst.op
+                        {
+                            if local.contains(name) && !tls.contains(name) {
+                                let c = counts.entry((name.clone(), *off)).or_default();
+                                *c = c.saturating_add(w);
+                            }
+                        }
+                    }
                     for_each_sym(&inst.op, &lp.blocks, &mut |name, off, from| {
                         if movable_sym(name) {
                             let at = from
@@ -873,6 +977,7 @@ pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet
             }
         }
         let mut map: HashMap<(String, i64), VReg> = HashMap::new();
+        let mut got_map: HashMap<(String, i64), VReg> = HashMap::new();
         for ((name, off), _) in &chosen {
             let r = VReg(func.vreg_types.len() as u32);
             func.vreg_types.push(Ty::Ptr);
@@ -884,6 +989,9 @@ pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet
                 },
             });
             map.insert((name.clone(), *off), r);
+            if movable_sym(name) {
+                got_map.insert((name.clone(), *off), r);
+            }
         }
         let blocks: Vec<BlockId> = loops[i].blocks.iter().copied().collect();
         let inside = &loops[i].blocks;
@@ -893,9 +1001,42 @@ pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet
                 if is_asm(&inst.op) {
                     continue;
                 }
-                replace_syms(&mut inst.op, inside, &map);
+                if hoist_local_ptrindex {
+                    if let Op::PtrIndex {
+                        base: Val::Sym(name, off),
+                        ..
+                    } = &mut inst.op
+                    {
+                        if local.contains(name) {
+                            if let Some(&r) = map.get(&(name.clone(), *off)) {
+                                inst.op = match std::mem::replace(
+                                    &mut inst.op,
+                                    Op::PtrOff {
+                                        base: Val::Null,
+                                        offset: 0,
+                                    },
+                                ) {
+                                    Op::PtrIndex {
+                                        index_ty,
+                                        index,
+                                        scale,
+                                        ..
+                                    } => Op::PtrIndex {
+                                        base: Val::Reg(r),
+                                        index_ty,
+                                        index,
+                                        scale,
+                                    },
+                                    other => other,
+                                };
+                                continue;
+                            }
+                        }
+                    }
+                }
+                replace_syms(&mut inst.op, inside, &got_map);
             }
-            replace_term_sym(&mut block.term, &map);
+            replace_term_sym(&mut block.term, &got_map);
         }
         changed = true;
     }

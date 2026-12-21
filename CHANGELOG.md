@@ -37,6 +37,19 @@ for each target.
 
 ### Changed
 
+- `-O2` loop optimisations (M50,
+  [docs/BACKEND_PROFILE_M50.md](docs/BACKEND_PROFILE_M50.md)): hcc's own native
+  back-end gains four `-O2`-only passes (`alias_o2`, `loop_idiom`,
+  `loop_unroll`, and `dse`) covering stronger alias analysis and loop
+  hoisting, loop-idiom lowering (zero/splat fills to `MemZero`/`llvm.memset`,
+  constant fills to 64-bit wide stores, contiguous copies to
+  `llvm.memcpy`/`llvm.memmove`), bounded full and 4× partial loop unrolling,
+  and intra-block plus local-alloca dead-store elimination. `-O0` and `-O1`
+  assembly remain 100% byte-identical (733/733 corpus files at each level). On
+  32 workloads, executed instructions drop by 1.763 B (−1.48%, 1.266x → 1.247x
+  Clang `-O2`; geo mean 2.200x → 2.095x, −4.77%), with Random 20 −6.67% Ir /
+  −4.28% quiet wall-clock, DOOM −4.22% Ir, QuickJS −1.30% Ir, and wall-clock
+  geo mean 1.320x → 1.293x Clang `-O2`.
 - General `-O2` register allocator (M49,
   [docs/BACKEND_PROFILE_M49.md](docs/BACKEND_PROFILE_M49.md)): hcc's own native
   back-end gains a dedicated `-O2` register allocator

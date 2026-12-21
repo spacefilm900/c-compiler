@@ -43,11 +43,14 @@ pub mod branch;
 pub mod constfold;
 pub mod dce;
 pub mod dispatch;
+pub mod dse;
 pub mod gvn;
 pub mod inline;
 pub mod ivsr;
 pub mod licm;
 pub mod loadelim;
+pub mod loop_idiom;
+pub mod loop_unroll;
 pub mod mem2reg;
 pub mod simplify;
 pub mod sra;
@@ -64,6 +67,8 @@ pub struct Passes {
     /// Addressing-mode chain folding, power-of-two shift-add, RMW memory
     /// instructions and extended load-compare fusion (M48, `-O2`).
     pub addr_fold_o2: bool,
+    /// Enhanced `-O2` pointer provenance and LICM load cap (M50, `-O2`).
+    pub alias_o2: bool,
     /// Code alignment (M29): not a BIR pass; when hcc assembles, the
     /// assembler keeps branches from crossing or ending on a 32-byte
     /// boundary ([`crate::link_own`]).
@@ -72,6 +77,8 @@ pub struct Passes {
     pub constfold: bool,
     pub dce: bool,
     pub dispatch: bool,
+    /// Dead-store elimination (M50, `-O2`, [`dse`]).
+    pub dse: bool,
     pub gvn: bool,
     /// Broader `-O2` inlining heuristics (M48, [`inline`]).
     pub inline_o2: bool,
@@ -86,6 +93,10 @@ pub struct Passes {
     pub licm: bool,
     /// Redundant load elimination (M39, [`loadelim`]).
     pub loadelim: bool,
+    /// Loop-idiom recognition: memset, wide constant fills, memcpy/memmove (M50, `-O2`, [`loop_idiom`]).
+    pub loop_idiom: bool,
+    /// Loop unrolling: full and 4x partial (M50, `-O2`, [`loop_unroll`]).
+    pub loop_unroll: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
     /// General `-O2` register allocator (M49, [`super::regalloc::o2`]).
@@ -102,11 +113,13 @@ impl Passes {
     /// No pass: the spill-everything baseline (`-O0`).
     pub const NONE: Passes = Passes {
         addr_fold_o2: false,
+        alias_o2: false,
         align: false,
         branch: false,
         constfold: false,
         dce: false,
         dispatch: false,
+        dse: false,
         gvn: false,
         inline_o2: false,
         inlining: false,
@@ -114,6 +127,8 @@ impl Passes {
         layout: false,
         licm: false,
         loadelim: false,
+        loop_idiom: false,
+        loop_unroll: false,
         mem2reg: false,
         regalloc: false,
         regalloc_o2: false,
@@ -124,11 +139,13 @@ impl Passes {
     /// Frozen `-O1` pass set (byte-identical to M47).
     pub const O1: Passes = Passes {
         addr_fold_o2: false,
+        alias_o2: false,
         align: true,
         branch: true,
         constfold: true,
         dce: true,
         dispatch: true,
+        dse: false,
         gvn: true,
         inline_o2: false,
         inlining: true,
@@ -136,6 +153,8 @@ impl Passes {
         layout: true,
         licm: true,
         loadelim: true,
+        loop_idiom: false,
+        loop_unroll: false,
         mem2reg: true,
         regalloc: true,
         regalloc_o2: false,
@@ -146,7 +165,11 @@ impl Passes {
     /// `-O2` pass set: `-O1` plus M48+ aggressive passes.
     pub const O2: Passes = Passes {
         addr_fold_o2: true,
+        alias_o2: true,
+        dse: true,
         inline_o2: true,
+        loop_idiom: true,
+        loop_unroll: true,
         regalloc_o2: true,
         tailcall: true,
         ..Passes::O1
@@ -183,11 +206,13 @@ impl Passes {
                     ))
                 }
                 "addr_fold_o2" => passes.addr_fold_o2 = true,
+                "alias_o2" => passes.alias_o2 = true,
                 "align" => passes.align = true,
                 "branch" => passes.branch = true,
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
                 "dispatch" => passes.dispatch = true,
+                "dse" => passes.dse = true,
                 "gvn" => passes.gvn = true,
                 "inline" => passes.inlining = true,
                 "inline_o2" => passes.inline_o2 = true,
@@ -195,6 +220,8 @@ impl Passes {
                 "layout" => passes.layout = true,
                 "licm" => passes.licm = true,
                 "loadelim" => passes.loadelim = true,
+                "loop_idiom" => passes.loop_idiom = true,
+                "loop_unroll" => passes.loop_unroll = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
                 "regalloc_o2" => passes.regalloc_o2 = true,
@@ -203,7 +230,7 @@ impl Passes {
                 "tailcall" => passes.tailcall = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, licm, ivsr, inline, inline_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, align, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, mem2reg, constfold, simplify, branch, dce, gvn, loadelim, dse, licm, alias_o2, ivsr, loop_idiom, loop_unroll, inline, inline_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, align, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -278,8 +305,12 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     }
     let local = super::emit::local_symbols(module);
     let tls = super::emit::thread_local_symbols(module);
-    let globals = if passes.loadelim || passes.licm {
-        loadelim::globals(module)
+    let globals = if passes.loadelim || passes.licm || passes.dse || passes.loop_idiom {
+        if passes.alias_o2 {
+            loadelim::globals_o2(module)
+        } else {
+            loadelim::globals(module)
+        }
     } else {
         loadelim::Globals::default()
     };
@@ -328,9 +359,19 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 check(func, "load elimination")?;
                 changed = true;
             }
+            if passes.dse
+                && phase::time_func("opt/dse", &fname, Column::Opt, || dse::run(func, &globals))
+            {
+                check(func, "dead-store elimination")?;
+                changed = true;
+            }
             if passes.licm {
                 changed |= phase::time_func("opt/licm", &fname, Column::Opt, || {
-                    licm::run(func, &globals)
+                    if passes.alias_o2 {
+                        licm::run_o2(func, &globals)
+                    } else {
+                        licm::run(func, &globals)
+                    }
                 });
                 check(func, "loop-invariant motion")?;
             }
@@ -356,6 +397,73 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 break;
             }
         }
+        let mut loop_changed = false;
+        if passes.loop_idiom
+            && phase::time_func("opt/loop_idiom", &fname, Column::Opt, || {
+                loop_idiom::run(func, &globals)
+            })
+        {
+            check(func, "loop-idiom recognition")?;
+            loop_changed = true;
+        }
+        if passes.loop_unroll
+            && phase::time_func("opt/loop_unroll", &fname, Column::Opt, || {
+                loop_unroll::run(func, keep)
+            })
+        {
+            check(func, "loop unrolling")?;
+            loop_changed = true;
+        }
+        if loop_changed {
+            if passes.constfold {
+                phase::time_func("opt/constfold", &fname, Column::Opt, || {
+                    constfold::run(func)
+                });
+                check(func, "post-loop constant folding")?;
+            }
+            if passes.simplify
+                && phase::time_func("opt/simplify", &fname, Column::Opt, || simplify::run(func))
+            {
+                check(func, "post-loop algebraic simplification")?;
+            }
+            if passes.branch
+                && phase::time_func("opt/branch", &fname, Column::Opt, || {
+                    branch::run(func, keep)
+                })
+            {
+                check(func, "post-loop branch simplification")?;
+            }
+            if passes.gvn {
+                phase::time_func("opt/gvn", &fname, Column::Opt, || gvn::run(func));
+                check(func, "post-loop value numbering")?;
+            }
+            if passes.loadelim
+                && phase::time_func("opt/loadelim", &fname, Column::Opt, || {
+                    loadelim::run(func, &globals)
+                })
+            {
+                check(func, "post-loop load elimination")?;
+            }
+            if passes.dse
+                && phase::time_func("opt/dse", &fname, Column::Opt, || dse::run(func, &globals))
+            {
+                check(func, "post-loop dead-store elimination")?;
+            }
+            if passes.licm {
+                phase::time_func("opt/licm", &fname, Column::Opt, || {
+                    if passes.alias_o2 {
+                        licm::run_o2(func, &globals)
+                    } else {
+                        licm::run(func, &globals)
+                    }
+                });
+                check(func, "post-loop loop-invariant motion")?;
+            }
+            if passes.dce {
+                phase::time_func("opt/dce", &fname, Column::Opt, || dce::run(func, keep));
+                check(func, "post-loop dead-code removal")?;
+            }
+        }
         if passes.branch
             && phase::time_func("opt/branch", &fname, Column::Opt, || {
                 branch::sink_compares(func)
@@ -369,7 +477,11 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         }
         if passes.licm
             && phase::time_func("opt/licm", &fname, Column::Opt, || {
-                licm::hoist_symbols(func, &local, &tls)
+                if passes.alias_o2 {
+                    licm::hoist_symbols_o2(func, &local, &tls)
+                } else {
+                    licm::hoist_symbols(func, &local, &tls)
+                }
             })
         {
             check(func, "symbol address hoisting")?;

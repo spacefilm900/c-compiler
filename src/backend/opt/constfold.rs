@@ -93,70 +93,105 @@ fn rewrite(val: &mut Val, subst: &FastMap<VReg, Val>) {
     }
 }
 
-pub(super) fn rewrite_op(op: &mut Op, subst: &FastMap<VReg, Val>) {
-    if subst.is_empty() {
-        return;
+fn rewrite_once(val: &mut Val, subst: &FastMap<VReg, Val>) {
+    if let Val::Reg(reg) = val {
+        if let Some(new) = subst.get(reg) {
+            *val = new.clone();
+        }
     }
+}
+
+fn rewrite_op_with(op: &mut Op, mut f: impl FnMut(&mut Val)) {
     match op {
         Op::Bin { a, b, .. } | Op::ICmp { a, b, .. } | Op::FCmp { a, b, .. } => {
-            rewrite(a, subst);
-            rewrite(b, subst);
+            f(a);
+            f(b);
         }
-        Op::FNeg { a, .. } | Op::Cast { a, .. } => rewrite(a, subst),
-        Op::Load { ptr, .. } | Op::MemZero { ptr, .. } => rewrite(ptr, subst),
+        Op::FNeg { a, .. } | Op::Cast { a, .. } => f(a),
+        Op::Load { ptr, .. } | Op::MemZero { ptr, .. } => f(ptr),
         Op::Store { val, ptr, .. } => {
-            rewrite(val, subst);
-            rewrite(ptr, subst);
+            f(val);
+            f(ptr);
         }
         Op::Alloca { count, .. } => {
             if let Some((_, v)) = count {
-                rewrite(v, subst);
+                f(v);
             }
         }
-        Op::PtrOff { base, .. } => rewrite(base, subst),
+        Op::PtrOff { base, .. } => f(base),
         Op::PtrIndex { base, index, .. } => {
-            rewrite(base, subst);
-            rewrite(index, subst);
+            f(base);
+            f(index);
         }
-        Op::Phi { incoming, .. } => incoming.iter_mut().for_each(|(v, _)| rewrite(v, subst)),
+        Op::Phi { incoming, .. } => incoming.iter_mut().for_each(|(v, _)| f(v)),
         Op::Select { cond, a, b, .. } => {
-            rewrite(cond, subst);
-            rewrite(a, subst);
-            rewrite(b, subst);
+            f(cond);
+            f(a);
+            f(b);
         }
         Op::Call { callee, args, .. } => {
             if let Callee::Indirect(v) = callee {
-                rewrite(v, subst);
+                f(v);
             }
-            args.iter_mut().for_each(|(_, _, v)| rewrite(v, subst));
+            args.iter_mut().for_each(|(_, _, v)| f(v));
         }
-        Op::ExtractValue { agg, .. } => rewrite(agg, subst),
+        Op::ExtractValue { agg, .. } => f(agg),
         Op::InsertValue { agg, val, .. } => {
-            rewrite(agg, subst);
-            rewrite(val, subst);
+            f(agg);
+            f(val);
         }
         Op::AtomicRmw { ptr, val, .. } => {
-            rewrite(ptr, subst);
-            rewrite(val, subst);
+            f(ptr);
+            f(val);
         }
         Op::CmpXchg {
             ptr, expected, new, ..
         } => {
-            rewrite(ptr, subst);
-            rewrite(expected, subst);
-            rewrite(new, subst);
+            f(ptr);
+            f(expected);
+            f(new);
         }
         Op::Fence { .. } => {}
     }
 }
 
-pub(super) fn rewrite_term(term: &mut Term, subst: &FastMap<VReg, Val>) {
+pub(super) fn rewrite_op(op: &mut Op, subst: &FastMap<VReg, Val>) {
+    if subst.is_empty() {
+        return;
+    }
+    rewrite_op_with(op, |v| rewrite(v, subst));
+}
+
+/// Simultaneous single-step substitution (does not follow chains in `subst`).
+pub(super) fn rewrite_op_once(op: &mut Op, subst: &FastMap<VReg, Val>) {
+    if subst.is_empty() {
+        return;
+    }
+    rewrite_op_with(op, |v| rewrite_once(v, subst));
+}
+
+fn rewrite_term_with(term: &mut Term, mut f: impl FnMut(&mut Val)) {
     match term {
-        Term::Ret(Some((_, v))) | Term::CondBr(v, ..) => rewrite(v, subst),
-        Term::Switch { val, .. } => rewrite(val, subst),
-        Term::IndirectBr { addr, .. } => rewrite(addr, subst),
+        Term::Ret(Some((_, v))) | Term::CondBr(v, ..) => f(v),
+        Term::Switch { val, .. } => f(val),
+        Term::IndirectBr { addr, .. } => f(addr),
         Term::Ret(None) | Term::Br(_) | Term::Unreachable => {}
     }
+}
+
+pub(super) fn rewrite_term(term: &mut Term, subst: &FastMap<VReg, Val>) {
+    if subst.is_empty() {
+        return;
+    }
+    rewrite_term_with(term, |v| rewrite(v, subst));
+}
+
+/// Simultaneous single-step terminator substitution (does not follow chains).
+pub(super) fn rewrite_term_once(term: &mut Term, subst: &FastMap<VReg, Val>) {
+    if subst.is_empty() {
+        return;
+    }
+    rewrite_term_with(term, |v| rewrite_once(v, subst));
 }
 
 /// The widths this pass computes with.
