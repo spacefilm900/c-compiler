@@ -45,8 +45,8 @@ for each target.
   contiguous fill/copy collapsing, and baseline SSE2 16-byte `movdqu` wide
   fills). Across the 32 workloads at `-O2`, Callgrind executed instructions
   drop 2.01% (1.205x to 1.181x Clang `-O2`; geometric mean 2.032x to 1.832x)
-  and quiet CPU 7 wall-clock time drops 1.99% (1.090x to 1.068x Clang `-O2`;
-  geometric mean 1.233x to 1.152x).
+  and quiet CPU 7 wall-clock time drops 1.95% (1.083x to 1.062x Clang `-O2`;
+  geometric mean 1.231x to 1.152x; medians of three 5-round runs).
 - `-O2` scalar IR depth (M51,
   [docs/BACKEND_PROFILE_M51.md](docs/BACKEND_PROFILE_M51.md)): hcc's own native
   back-end gains known-bits and value-range simplification (`known_bits_o2`),

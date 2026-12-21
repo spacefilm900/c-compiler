@@ -7,8 +7,9 @@ Measured 2026-12-21 (Europe/London) on `backend-m52` vs `own-backend` base
 instruction counts are Valgrind Callgrind `totals:` (program + C library).
 Padding `nop` and `cs`/`data16`-prefixed instruction counts come from
 `--dump-instr=yes` profiles mapped onto `objdump -d`. Wall-clock timings are
-quiet single-core interleaved medians on CPU 7 (5 rounds; the harness timer
-steps in ~50 ms increments).
+quiet single-core interleaved medians on CPU 7 (three independent 5-round
+runs, 15 samples per workload and variant; the harness timer steps in ~50 ms
+increments, so single runs vary).
 
 ## 1. What changed (strictly `-O2`-only)
 
@@ -91,17 +92,26 @@ Static `.text` sizes shrink across all four big programs: Lua `315,217 →
 `367,710 → 359,966 B` (−7,744 B), QuickJS `1,249,646 → 1,221,006 B`
 (−28,640 B).
 
-## 4. Quiet wall-clock timings (CPU 7, 5 interleaved rounds, medians)
+## 4. Quiet wall-clock timings (CPU 7, three interleaved 5-round runs, medians of 15 samples)
+
+Three independent 5-round runs were taken after all fuzzing and Callgrind jobs
+had finished. Individual runs vary because of the ~50 ms timer steps and
+occasional outliers: the M52-vs-M51 total change was −1.99%, −0.32% and +0.56%
+in the three runs (the last driven by Lua `tables.lua` outliers). The table
+uses the median of all 15 samples per workload and variant.
 
 | Suite | Clang `-O2` | M51 (`c34d7624`) | M52 combined | M52 vs M51 | M52 vs Clang |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Lua (9) | 4.887 s | 5.037 s (1.031x) | **4.987 s** | −0.99% | 1.021x |
-| SQLite | 0.314 s | 0.365 s (1.160x) | **0.365 s** | +0.01% | 1.160x |
-| DOOM | 2.118 s | 2.219 s (1.048x) | **2.169 s** | −2.26% | 1.024x |
-| QuickJS | 0.315 s | 0.365 s (1.159x) | **0.365 s** | −0.02% | 1.159x |
-| Random 20 | 1.412 s | 1.873 s (1.327x) | **1.776 s** | −5.15% | 1.258x |
-| **All 32** | **9.045 s** | **9.858 s (1.090x)** | **9.661 s** | **−1.99% (−0.197 s)** | **1.068x** |
-| **32-wl geomean vs Clang** | – | **1.233x** | **1.152x** | **−6.57%** | – |
+| Lua (9) | 4.988 s | 5.087 s (1.020x) | **5.039 s** | −0.95% | 1.010x |
+| SQLite | 0.315 s | 0.365 s (1.160x) | **0.365 s** | −0.01% | 1.160x |
+| DOOM | 2.119 s | 2.219 s (1.047x) | **2.171 s** | −2.19% | 1.024x |
+| QuickJS | 0.315 s | 0.365 s (1.160x) | **0.365 s** | −0.02% | 1.159x |
+| Random 20 | 1.412 s | 1.873 s (1.327x) | **1.777 s** | −5.12% | 1.259x |
+| **All 32** | **9.148 s** | **9.910 s (1.083x)** | **9.717 s** | **−1.95% (−0.193 s)** | **1.062x** |
+| **32-wl geomean vs Clang** | – | **1.231x** | **1.152x** | **−6.42%** | – |
 
-Wall-clock geometric mean by flag: M51 `1.233x`, `align_o2` alone `1.230x`,
-`fill_nest_o2` alone `1.158x`, combined M52 **`1.152x`**.
+Wall-clock geometric mean by flag: M51 `1.231x`, `align_o2` alone `1.221x`,
+`fill_nest_o2` alone `1.166x`, combined M52 **`1.152x`**. Much of the
+geometric-mean improvement comes from three short Random 20 programs
+(`yarpgen-54`, `yarpgen-170`, `yarpgen-174`) that drop from about 64 ms to
+about 32 ms, one timer step.
