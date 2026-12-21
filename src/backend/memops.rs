@@ -43,8 +43,11 @@ pub const MEMMOVE_MAX: u64 = 56;
 /// to 128, so the cut follows the point where `rep` itself gets slower
 /// and keeps a copy at 16 or fewer instructions.
 pub const AGGREGATE_MAX: u64 = 128;
+/// Longest `llvm.hcc.memfill64.p0.i64` 64-bit pattern fill emitted inline
+/// with baseline SSE2 `movdqu` stores (M52, `-O2`, `fill_nest_o2`).
+pub const MEMFILL64_MAX: u64 = 256;
 
-/// The library function (`memcpy`, `memmove`, `memset`) and constant
+/// The library function (`memcpy`, `memmove`, `memset`, `memfill64`) and constant
 /// length of an `llvm.mem*` intrinsic that `-O1` copies inline, or
 /// `None`. `name` is the intrinsic name without `llvm.`.
 pub fn inline_len(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> Option<(&'static str, u64)> {
@@ -52,6 +55,7 @@ pub fn inline_len(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> Option<(&'static 
         "memcpy.p0.p0.i64" | "memcpy.p0.p0.i32" => "memcpy",
         "memmove.p0.p0.i64" | "memmove.p0.p0.i32" => "memmove",
         "memset.p0.i64" | "memset.p0.i32" => "memset",
+        "hcc.memfill64.p0.i64" => "memfill64",
         _ => return None,
     };
     if args.len() != 4 || args[3].2 != Val::Int(0) {
@@ -61,6 +65,9 @@ pub fn inline_len(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> Option<(&'static 
         return None;
     };
     let n = u64::try_from(n).ok()?;
+    if base == "memfill64" {
+        return (n % 8 == 0 && n <= MEMFILL64_MAX).then_some((base, n));
+    }
     let max = if base == "memmove" {
         MEMMOVE_MAX
     } else {
@@ -155,7 +162,7 @@ impl Gen<'_> {
         if n == 0 {
             return Ok(());
         }
-        let src = if base == "memset" {
+        let src = if base == "memset" || base == "memfill64" {
             None
         } else {
             Some(self.mem_ptr(&args[1].2, Reg::R10, Reg::Ax, n)?)
@@ -200,6 +207,35 @@ impl Gen<'_> {
                         let r = Reg::Ax.name(c.size as u32);
                         self.ins(&format!("mov{} {r}, {d}", gpr_suffix(c.size)));
                     }
+                }
+            }
+            ("memfill64", _) => {
+                let (ty, _, val) = &args[1];
+                match val {
+                    Val::Int(0) => {
+                        let dst = dst.clone();
+                        return self.zero_pieces(&dst, n);
+                    }
+                    Val::Int(pat) => {
+                        self.ins(&format!("movabsq ${}, %rax", *pat as u64 as i64));
+                    }
+                    _ => {
+                        self.load(ty, val, Reg::Ax)?;
+                    }
+                }
+                if n >= 16 {
+                    self.ins("movq %rax, %xmm0");
+                    self.ins("punpcklqdq %xmm0, %xmm0");
+                }
+                let mut off = 0u64;
+                while off + 16 <= n {
+                    let d = at(&dst, off)?;
+                    self.ins(&format!("movdqu %xmm0, {d}"));
+                    off += 16;
+                }
+                if off + 8 <= n {
+                    let d = at(&dst, off)?;
+                    self.ins(&format!("movq %rax, {d}"));
                 }
             }
             ("memcpy", Some(src)) => {

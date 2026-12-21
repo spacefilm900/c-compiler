@@ -66,7 +66,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,ivsr,loop_idiom,loop_unroll,inline,inline_o2,tailcall,addr_fold_o2,regalloc,regalloc_o2,align,layout"
+            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,ivsr,loop_idiom,fill_nest_o2,loop_unroll,inline,inline_o2,tailcall,addr_fold_o2,regalloc,regalloc_o2,align,align_o2,layout"
         ),
         Ok(Passes::O2)
     );
@@ -3289,5 +3289,229 @@ fn m51_peephole_drops_redundant_test_only_when_known_bits_o2() {
     assert!(
         !o2.contains("testl %edi, %edi"),
         "-O2 known_bits_o2 must drop redundant testl:\n{o2}"
+    );
+}
+
+#[test]
+fn m52_fill_nest_collapses_2d_short_fill_into_memfill64() {
+    let ir = "
+@a = global [4 x [8 x i16]] zeroinitializer, align 2
+define void @f() {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %inext, %outer_latch ]
+  %oc = icmp ult i64 %i, 4
+  br i1 %oc, label %inner_pre, label %done
+inner_pre:
+  %row = getelementptr [8 x i16], ptr @a, i64 %i
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %inner_pre ], [ %jnext, %inner_body ]
+  %ic = icmp ult i64 %j, 8
+  br i1 %ic, label %inner_body, label %outer_latch
+inner_body:
+  %p = getelementptr i16, ptr %row, i64 %j
+  store i16 12345, ptr %p, align 2
+  %jnext = add i64 %j, 1
+  br label %inner
+outer_latch:
+  %inext = add i64 %i, 1
+  br label %outer
+done:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::O1;
+    p.loop_idiom = true;
+    p.fill_nest_o2 = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("@llvm.hcc.memfill64.p0.i64") && text.contains("i64 64"),
+        "expected collapsed 64-byte memfill64:
+{text}"
+    );
+}
+
+#[test]
+fn m52_fill_nest_declines_gapped_2d_fill() {
+    // Row stride is 16 bytes (8 x i16), inner writes only 4 x i16 (8 bytes) -> gap!
+    let ir = "
+@a = global [4 x [8 x i16]] zeroinitializer, align 2
+define void @f() {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %inext, %outer_latch ]
+  %oc = icmp ult i64 %i, 4
+  br i1 %oc, label %inner_pre, label %done
+inner_pre:
+  %row = getelementptr [8 x i16], ptr @a, i64 %i
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %inner_pre ], [ %jnext, %inner_body ]
+  %ic = icmp ult i64 %j, 4
+  br i1 %ic, label %inner_body, label %outer_latch
+inner_body:
+  %p = getelementptr i16, ptr %row, i64 %j
+  store i16 0, ptr %p, align 2
+  %jnext = add i64 %j, 1
+  br label %inner
+outer_latch:
+  %inext = add i64 %i, 1
+  br label %outer
+done:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::O1;
+    p.loop_idiom = true;
+    p.fill_nest_o2 = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    // Outer loop must NOT collapse into a 64-byte fill across the gaps.
+    assert!(
+        !text.contains("i64 64"),
+        "gapped 2D fill must not collapse into 64-byte fill:
+{text}"
+    );
+}
+
+#[test]
+fn m52_invariant_branch_diamond_fill_unswitches() {
+    let ir = "
+@a = global [32 x i8] zeroinitializer, align 1
+define void @f(i64 %flag) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]
+  %c = icmp ult i64 %i, 32
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr i8, ptr @a, i64 %i
+  %bit = and i64 %flag, 1
+  %cond = icmp eq i64 %bit, 0
+  br i1 %cond, label %tb, label %fb
+tb:
+  br label %merge
+fb:
+  br label %merge
+merge:
+  %v = phi i32 [ 124, %tb ], [ -64, %fb ]
+  %b = trunc i32 %v to i8
+  store i8 %b, ptr %p, align 1
+  br label %latch
+latch:
+  %inext = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::O1;
+    p.loop_idiom = true;
+    p.fill_nest_o2 = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    let count = text.matches("@llvm.memset.p0.i64").count();
+    assert!(
+        count >= 2,
+        "expected unswitched invariant-branch fill to emit two memset calls:
+{text}"
+    );
+}
+
+#[test]
+fn m52_nested_copy_collapses_into_single_memcpy() {
+    let ir = "
+@src = global [4 x [8 x i32]] zeroinitializer, align 4
+@dst = global [4 x [8 x i32]] zeroinitializer, align 4
+define void @f() {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %inext, %outer_latch ]
+  %oc = icmp ult i64 %i, 4
+  br i1 %oc, label %inner_pre, label %done
+inner_pre:
+  %srow = getelementptr [8 x i32], ptr @src, i64 %i
+  %drow = getelementptr [8 x i32], ptr @dst, i64 %i
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %inner_pre ], [ %jnext, %inner_body ]
+  %ic = icmp ult i64 %j, 8
+  br i1 %ic, label %inner_body, label %outer_latch
+inner_body:
+  %sp = getelementptr i32, ptr %srow, i64 %j
+  %dp = getelementptr i32, ptr %drow, i64 %j
+  %v = load i32, ptr %sp, align 4
+  store i32 %v, ptr %dp, align 4
+  %jnext = add i64 %j, 1
+  br label %inner
+outer_latch:
+  %inext = add i64 %i, 1
+  br label %outer
+done:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::O1;
+    p.loop_idiom = true;
+    p.fill_nest_o2 = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("@llvm.memcpy.p0.p0.i64") && text.contains("i64 128"),
+        "expected nested copy to collapse into 128-byte memcpy:
+{text}"
+    );
+}
+
+#[test]
+fn m52_volatile_nested_fill_is_declined() {
+    let ir = "
+@a = global [4 x [8 x i32]] zeroinitializer, align 4
+define void @f() {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %inext, %outer_latch ]
+  %oc = icmp ult i64 %i, 4
+  br i1 %oc, label %inner_pre, label %done
+inner_pre:
+  %row = getelementptr [8 x i32], ptr @a, i64 %i
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %inner_pre ], [ %jnext, %inner_body ]
+  %ic = icmp ult i64 %j, 8
+  br i1 %ic, label %inner_body, label %outer_latch
+inner_body:
+  %p = getelementptr i32, ptr %row, i64 %j
+  store volatile i32 0, ptr %p, align 4
+  %jnext = add i64 %j, 1
+  br label %inner
+outer_latch:
+  %inext = add i64 %i, 1
+  br label %outer
+done:
+  ret void
+}";
+    let mut m = module(ir);
+    let mut p = Passes::O1;
+    p.loop_idiom = true;
+    p.fill_nest_o2 = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("store volatile i32 0"),
+        "volatile store must not be replaced by fill_nest_o2:
+{text}"
     );
 }
