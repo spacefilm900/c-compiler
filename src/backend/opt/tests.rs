@@ -3032,3 +3032,25 @@ exit:
     run(&mut m, p).unwrap();
     verify_module(&m).unwrap();
 }
+
+#[test]
+fn m50_dse_atomic_rmw_keeps_earlier_local_store() {
+    let ir = "define i32 @f() {
+entry:
+  %loc = alloca i32, align 4
+  store i32 10, ptr %loc, align 4
+  %old = atomicrmw add ptr %loc, i32 5 seq_cst
+  store i32 20, ptr %loc, align 4
+  ret i32 %old
+}";
+    let mut m = module(ir);
+    let mut p = Passes::NONE;
+    p.dse = true;
+    run(&mut m, p).unwrap();
+    verify_module(&m).unwrap();
+    let text = print_module(&m).unwrap();
+    assert!(
+        text.contains("store i32 10,"),
+        "atomicrmw on local must keep earlier store live:\n{text}"
+    );
+}

@@ -200,7 +200,7 @@ pub fn run(func: &mut Function, globals: &Globals) -> bool {
                         dead_locals.remove(&l);
                     }
                     killed.retain(|(ka, _)| {
-                        matches!(ka.base, MemBase::Local(l) if !fm.escaped_locals.contains(&l))
+                        matches!(ka.base, MemBase::Local(l) if !fm.escaped_locals.contains(&l) && ka.base != addr.base)
                     });
                 }
                 Op::Fence { .. } => {
