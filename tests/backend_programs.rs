@@ -1314,21 +1314,36 @@ fn m53_base_hoist_asm() {
         .take_while(|l| !l.contains(".size\trun_vm"))
         .collect::<Vec<_>>()
         .join("\n");
-    let leaq_count = vm_body
-        .lines()
+    let lines: Vec<&str> = vm_body.lines().collect();
+    let first_dispatch = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("jmp *"))
+        .unwrap_or_else(|| panic!("expected indirect dispatch jmp in run_vm:\n{vm_body}"));
+    let (entry, handlers) = lines.split_at(first_dispatch + 1);
+    let entry_disp = entry
+        .iter()
+        .filter(|l| l.contains("leaq") && l.contains("disptab"))
+        .count();
+    let loop_disp = handlers
+        .iter()
         .filter(|l| l.contains("leaq") && l.contains("disptab"))
         .count();
     assert!(
-        leaq_count <= 2,
-        "expected run_vm dispatch table base to be hoisted out of all 9 handlers (<=2 leaq in entry), got {leaq_count}:\n{vm_body}"
+        (1..=2).contains(&entry_disp) && loop_disp == 0,
+        "expected run_vm dispatch table base in entry only (1..=2 in entry, 0 in handlers), got entry={entry_disp}, handlers={loop_disp}:\n{vm_body}"
     );
-    let lut_leaq = vm_body
-        .lines()
+    let entry_lut = entry
+        .iter()
+        .filter(|l| l.contains("leaq") && l.contains("lut(%rip)"))
+        .count();
+    let loop_lut = handlers
+        .iter()
         .filter(|l| l.contains("leaq") && l.contains("lut(%rip)"))
         .count();
     assert_eq!(
-        lut_leaq, 1,
-        "expected lut table base to be hoisted to 1 leaq, got {lut_leaq}:\n{vm_body}"
+        (entry_lut, loop_lut),
+        (1, 0),
+        "expected lut table base in entry only (1 in entry, 0 in handlers), got entry={entry_lut}, handlers={loop_lut}:\n{vm_body}"
     );
 }
 
