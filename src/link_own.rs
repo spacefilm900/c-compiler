@@ -92,7 +92,7 @@ pub(crate) fn assembler_options(passes: Passes) -> Vec<OsString> {
 /// used GNU `as`), but keeps the same rule: no jump crosses or ends on a
 /// 32-byte boundary.
 fn branch_alignment(passes: Passes, clang: bool) -> Vec<OsString> {
-    if !passes.align {
+    if !passes.align || passes.align_o2 {
         Vec::new()
     } else if clang {
         vec!["-mbranches-within-32B-boundaries".into()]
@@ -259,5 +259,22 @@ mod m29_tests {
             vec![OsString::from("-mbranches-within-32B-boundaries")]
         );
         assert!(branch_alignment(Passes::NONE, true).is_empty());
+        assert_eq!(
+            branch_alignment(Passes::O1, false),
+            vec![OsString::from("-Wa,-mbranches-within-32B-boundaries")]
+        );
+        assert_eq!(
+            branch_alignment(Passes::O1, true),
+            vec![OsString::from("-mbranches-within-32B-boundaries")]
+        );
+        assert!(branch_alignment(Passes::O2, false).is_empty());
+        assert!(branch_alignment(Passes::O2, true).is_empty());
+        let o2_align = Passes {
+            align: true,
+            align_o2: true,
+            ..Passes::NONE
+        };
+        assert!(branch_alignment(o2_align, false).is_empty());
+        assert!(branch_alignment(o2_align, true).is_empty());
     }
 }

@@ -52,6 +52,7 @@ pub mod known_bits;
 pub mod licm;
 pub mod loadelim;
 pub mod loop_idiom;
+mod loop_idiom_o2;
 pub mod loop_unroll;
 pub mod mem2reg;
 pub mod simplify;
@@ -75,12 +76,17 @@ pub struct Passes {
     /// assembler keeps branches from crossing or ending on a 32-byte
     /// boundary ([`crate::link_own`]).
     pub align: bool,
+    /// `-O2` branch-alignment policy (M52): suppresses the M29 assembler
+    /// 32-byte branch-boundary padding at `-O2` only ([`crate::link_own`]).
+    pub align_o2: bool,
     pub branch: bool,
     pub constfold: bool,
     pub dce: bool,
     pub dispatch: bool,
     /// Dead-store elimination (M50, `-O2`, [`dse`]).
     pub dse: bool,
+    /// Nested/conditional fill & copy idiom + SSE2 wide fills (M52, `-O2`, [`loop_idiom`]).
+    pub fill_nest_o2: bool,
     pub gvn: bool,
     /// Extended `-O2` GVN: canonical compares, reassociation, congruent phis (M51, `-O2`).
     pub gvn_o2: bool,
@@ -125,11 +131,13 @@ impl Passes {
         addr_fold_o2: false,
         alias_o2: false,
         align: false,
+        align_o2: false,
         branch: false,
         constfold: false,
         dce: false,
         dispatch: false,
         dse: false,
+        fill_nest_o2: false,
         gvn: false,
         gvn_o2: false,
         inline_o2: false,
@@ -155,11 +163,13 @@ impl Passes {
         addr_fold_o2: false,
         alias_o2: false,
         align: true,
+        align_o2: false,
         branch: true,
         constfold: true,
         dce: true,
         dispatch: true,
         dse: false,
+        fill_nest_o2: false,
         gvn: true,
         gvn_o2: false,
         inline_o2: false,
@@ -184,7 +194,9 @@ impl Passes {
     pub const O2: Passes = Passes {
         addr_fold_o2: true,
         alias_o2: true,
+        align_o2: true,
         dse: true,
+        fill_nest_o2: true,
         gvn_o2: true,
         jump_thread_o2: false,
         known_bits_o2: true,
@@ -230,11 +242,13 @@ impl Passes {
                 "addr_fold_o2" => passes.addr_fold_o2 = true,
                 "alias_o2" => passes.alias_o2 = true,
                 "align" => passes.align = true,
+                "align_o2" => passes.align_o2 = true,
                 "branch" => passes.branch = true,
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
                 "dispatch" => passes.dispatch = true,
                 "dse" => passes.dse = true,
+                "fill_nest_o2" => passes.fill_nest_o2 = true,
                 "gvn" => passes.gvn = true,
                 "gvn_o2" => passes.gvn_o2 = true,
                 "inline" => passes.inlining = true,
@@ -256,7 +270,7 @@ impl Passes {
                 "tailcall" => passes.tailcall = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, ivsr, loop_idiom, loop_unroll, inline, inline_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, align, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, inline, inline_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -347,15 +361,17 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     }
     let local = super::emit::local_symbols(module);
     let tls = super::emit::thread_local_symbols(module);
-    let globals = if passes.loadelim || passes.licm || passes.dse || passes.loop_idiom {
-        if passes.alias_o2 {
-            loadelim::globals_o2(module)
+    let globals =
+        if passes.loadelim || passes.licm || passes.dse || passes.loop_idiom || passes.fill_nest_o2
+        {
+            if passes.alias_o2 {
+                loadelim::globals_o2(module)
+            } else {
+                loadelim::globals(module)
+            }
         } else {
-            loadelim::globals(module)
-        }
-    } else {
-        loadelim::Globals::default()
-    };
+            loadelim::Globals::default()
+        };
     let mut any_loop_idiom = false;
     for func in &mut module.funcs {
         if func.is_declaration() {
@@ -463,9 +479,9 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
         }
         let mut loop_changed = false;
-        if passes.loop_idiom
+        if (passes.loop_idiom || passes.fill_nest_o2)
             && phase::time_func("opt/loop_idiom", &fname, Column::Opt, || {
-                loop_idiom::run(func, &globals)
+                loop_idiom::run_with(func, &globals, passes.fill_nest_o2)
             })
         {
             check(func, "loop-idiom recognition")?;

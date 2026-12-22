@@ -146,7 +146,7 @@ fn swap_pred(pred: &'static str) -> &'static str {
     }
 }
 
-fn is_loop_invariant(v: &Val, lp: &Loop, def_block: &FastMap<VReg, BlockId>) -> bool {
+pub(super) fn is_loop_invariant(v: &Val, lp: &Loop, def_block: &FastMap<VReg, BlockId>) -> bool {
     match v {
         Val::Reg(r) => def_block.get(r).is_none_or(|b| !lp.blocks.contains(b)),
         Val::Undef | Val::Poison => false,
@@ -273,6 +273,30 @@ pub(super) fn analyze_counted_loop(
         _ => return None,
     };
 
+    finish_counted_loop(
+        func,
+        lp,
+        preds,
+        form,
+        latch,
+        exit,
+        cmp_reg,
+        continue_on_true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_counted_loop(
+    func: &Function,
+    lp: &Loop,
+    preds: &[Vec<BlockId>],
+    form: LoopForm,
+    latch: BlockId,
+    exit: BlockId,
+    cmp_reg: VReg,
+    continue_on_true: bool,
+) -> Option<CountedLoop> {
+    let header = lp.header;
     // Header must have at least one outside predecessor and no IndirectBr from outside.
     let outside: Vec<BlockId> = preds[header.0 as usize]
         .iter()
@@ -657,8 +681,13 @@ fn preheader_guards_entry(
     false
 }
 
-/// Run loop-idiom recognition on func. Returns whether anything changed.
+/// Run loop-idiom recognition on func (M50 baseline). Returns whether anything changed.
 pub fn run(func: &mut Function, globals: &Globals) -> bool {
+    run_with(func, globals, false)
+}
+
+/// Run loop-idiom recognition on func, optionally enabling M52 `fill_nest_o2`.
+pub fn run_with(func: &mut Function, globals: &Globals, fill_nest_o2: bool) -> bool {
     let mut changed = false;
     let mut done_headers: FastSet<BlockId> = FastSet::default();
     loop {
@@ -676,14 +705,43 @@ pub fn run(func: &mut Function, globals: &Globals) -> bool {
                 continue;
             }
             done_headers.insert(lp.header);
-            let Some(cl) = analyze_counted_loop(func, lp, &preds) else {
-                continue;
-            };
-            if cl.step != 1 {
-                continue;
-            }
             let prev_blocks = func.blocks.len();
-            if try_lower_idiom(func, lp, &cl, globals, &fm) {
+            let lowered = if fill_nest_o2 {
+                if let Some(cl) = analyze_counted_loop(func, lp, &preds) {
+                    if cl.step == 1 {
+                        super::loop_idiom_o2::try_lower_idiom_o2(
+                            func,
+                            lp,
+                            &cl,
+                            &loops,
+                            &preds,
+                            globals,
+                            &fm,
+                            &mut done_headers,
+                        )
+                    } else {
+                        false
+                    }
+                } else {
+                    super::loop_idiom_o2::try_lower_diamond_fill(
+                        func,
+                        lp,
+                        &loops,
+                        &preds,
+                        &fm,
+                        &mut done_headers,
+                    )
+                }
+            } else if let Some(cl) = analyze_counted_loop(func, lp, &preds) {
+                if cl.step == 1 {
+                    try_lower_idiom(func, lp, &cl, globals, &fm)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if lowered {
                 // Never re-process any blocks created by lowering this loop.
                 for b in prev_blocks..func.blocks.len() {
                     done_headers.insert(BlockId(b as u32));
@@ -701,21 +759,21 @@ pub fn run(func: &mut Function, globals: &Globals) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct ContigPtr {
-    start: StartAddr,
-    base_addr: MemAddr,
-    elem_size: u64,
+pub(super) struct ContigPtr {
+    pub(super) start: StartAddr,
+    pub(super) base_addr: MemAddr,
+    pub(super) elem_size: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IndexExt {
+pub(super) enum IndexExt {
     None,
     SExt(u32),
     ZExt(u32),
 }
 
 #[derive(Clone, Debug)]
-enum StartAddr {
+pub(super) enum StartAddr {
     Direct(Val),
     Offset {
         base: Val,
@@ -725,7 +783,7 @@ enum StartAddr {
     },
 }
 
-fn match_contig_ptr(
+pub(super) fn match_contig_ptr(
     ptr: &Val,
     elem_size: u64,
     cl: &CountedLoop,
@@ -1086,11 +1144,11 @@ fn try_lower_idiom(
     ok
 }
 
-fn is_const_fill_val(v: &Val) -> bool {
+pub(super) fn is_const_fill_val(v: &Val) -> bool {
     matches!(v, Val::Int(_) | Val::Float(_) | Val::Null | Val::Zero)
 }
 
-fn fill_bits(ty: &Ty, val: &Val) -> Option<u64> {
+pub(super) fn fill_bits(ty: &Ty, val: &Val) -> Option<u64> {
     let bytes = scalar_load_bytes(ty)?;
     let mask = if bytes >= 8 {
         u64::MAX
@@ -1105,7 +1163,7 @@ fn fill_bits(ty: &Ty, val: &Val) -> Option<u64> {
     }
 }
 
-fn uniform_byte(bits: u64, elem_size: u64) -> Option<u8> {
+pub(super) fn uniform_byte(bits: u64, elem_size: u64) -> Option<u8> {
     let b0 = (bits & 0xff) as u8;
     for i in 1..elem_size {
         if ((bits >> (i * 8)) & 0xff) as u8 != b0 {
@@ -1115,7 +1173,12 @@ fn uniform_byte(bits: u64, elem_size: u64) -> Option<u8> {
     Some(b0)
 }
 
-fn emit_start_ptr(func: &mut Function, blk: BlockId, start: &StartAddr, iv_ty: &Ty) -> Val {
+pub(super) fn emit_start_ptr(
+    func: &mut Function,
+    blk: BlockId,
+    start: &StartAddr,
+    iv_ty: &Ty,
+) -> Val {
     match start {
         StartAddr::Direct(v) => v.clone(),
         StartAddr::Offset {
@@ -1192,7 +1255,7 @@ fn emit_start_ptr(func: &mut Function, blk: BlockId, start: &StartAddr, iv_ty: &
     }
 }
 
-fn emit_trips_i64(func: &mut Function, blk: BlockId, cl: &CountedLoop) -> Val {
+pub(super) fn emit_trips_i64(func: &mut Function, blk: BlockId, cl: &CountedLoop) -> Val {
     let diff = if cl.init == Val::Int(0) {
         cl.bound.clone()
     } else {
@@ -1227,9 +1290,32 @@ fn emit_trips_i64(func: &mut Function, blk: BlockId, cl: &CountedLoop) -> Val {
     }
 }
 
-fn emit_byte_len_i64(func: &mut Function, blk: BlockId, trips_i64: Val, elem_size: u64) -> Val {
+pub(super) fn emit_byte_len_i64(
+    func: &mut Function,
+    blk: BlockId,
+    trips_i64: Val,
+    elem_size: u64,
+) -> Val {
     if elem_size == 1 {
         return trips_i64;
+    }
+    // M52 review: the multiplier is an element size in M50, but M52's nested
+    // fills pass a whole row length (inner trip count times element size),
+    // which need not be a power of two. Shifting by trailing_zeros() would
+    // then under-count the bytes, so only powers of two use a shift.
+    if !elem_size.is_power_of_two() {
+        let r = VReg(func.vreg_types.len() as u32);
+        func.vreg_types.push(Ty::Int(64));
+        func.blocks[blk.0 as usize].insts.push(Inst {
+            def: Some(r),
+            op: Op::Bin {
+                op: BinOp::Mul,
+                ty: Ty::Int(64),
+                a: trips_i64,
+                b: Val::Int(u128::from(elem_size)),
+            },
+        });
+        return Val::Reg(r);
     }
     let shift = elem_size.trailing_zeros();
     let r = VReg(func.vreg_types.len() as u32);
@@ -1246,7 +1332,11 @@ fn emit_byte_len_i64(func: &mut Function, blk: BlockId, trips_i64: Val, elem_siz
     Val::Reg(r)
 }
 
-fn prepare_replacement_block(func: &mut Function, pre: BlockId, cl: &CountedLoop) -> BlockId {
+pub(super) fn prepare_replacement_block(
+    func: &mut Function,
+    pre: BlockId,
+    cl: &CountedLoop,
+) -> BlockId {
     match (&cl.form, &cl.trips) {
         (LoopForm::While { .. }, TripCount::Runtime) => {
             let cmp = VReg(func.vreg_types.len() as u32);
@@ -1841,7 +1931,10 @@ pub(super) fn ensure_intrinsic_decls(module: &mut Module) {
                 {
                     if matches!(
                         name.as_str(),
-                        "llvm.memset.p0.i64" | "llvm.memcpy.p0.p0.i64" | "llvm.memmove.p0.p0.i64"
+                        "llvm.memset.p0.i64"
+                            | "llvm.memcpy.p0.p0.i64"
+                            | "llvm.memmove.p0.p0.i64"
+                            | "llvm.hcc.memfill64.p0.i64"
                     ) && declared.insert(name.clone())
                     {
                         needed.push(name.clone());
@@ -1853,6 +1946,7 @@ pub(super) fn ensure_intrinsic_decls(module: &mut Module) {
     for name in needed {
         let param_tys = match name.as_str() {
             "llvm.memset.p0.i64" => vec![Ty::Ptr, Ty::Int(8), Ty::Int(64), Ty::Int(1)],
+            "llvm.hcc.memfill64.p0.i64" => vec![Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Int(1)],
             _ => vec![Ty::Ptr, Ty::Ptr, Ty::Int(64), Ty::Int(1)],
         };
         let params = param_tys

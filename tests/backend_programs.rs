@@ -1209,3 +1209,70 @@ fn m51_scalar() {
 fn m51_thread() {
     check_units_with(&["m51_thread.c"], "gnu11", &[]);
 }
+
+/// M52: nested contiguous fills, invariant-branch fills, nested copies,
+/// SSE2 movdqu wide fills, unaligned starts, and negative cases.
+#[test]
+fn m52_fill() {
+    check_units_with(&["m52_fill.c"], "gnu11", &[]);
+}
+
+/// M52: loops and branches exercising -O2 branch-alignment policy (align_o2).
+#[test]
+fn m52_align() {
+    check_units_with(&["m52_align.c"], "gnu11", &[]);
+}
+
+/// M52: verify -O2 assembly for m52_fill.c emits baseline SSE2 movdqu
+/// stores and zero SSE4.1 or newer instructions.
+#[test]
+fn m52_sse2_only_opcodes() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m52_fill.c");
+    let dir = Scratch::new("m52_sse2_only");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+    assert!(
+        listing.contains("movdqu %xmm0,"),
+        "expected baseline SSE2 movdqu store in -O2 assembly"
+    );
+    let forbidden = [
+        "pmulld",
+        "pinsrd",
+        "pinsrb",
+        "pinsrq",
+        "pextrd",
+        "pextrb",
+        "pextrq",
+        "pshufb",
+        "pblend",
+        "blendv",
+        "vpadd",
+        "vmovdqu",
+        "vpxor",
+        "vpbroadcast",
+    ];
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        let mnemonic = trimmed.split_whitespace().next().unwrap_or("");
+        for bad in forbidden {
+            assert!(
+                !mnemonic.starts_with(bad),
+                "non-SSE2 opcode '{mnemonic}' emitted in -O2 assembly: {trimmed}"
+            );
+        }
+    }
+}

@@ -1407,10 +1407,11 @@ impl Gen<'_> {
             "memcpy.p0.p0.i64" | "memcpy.p0.p0.i32" => "memcpy",
             "memmove.p0.p0.i64" | "memmove.p0.p0.i32" => "memmove",
             "memset.p0.i64" | "memset.p0.i32" => "memset",
+            "hcc.memfill64.p0.i64" => "memfill64",
             _ => "",
         };
         match base {
-            "memcpy" | "memmove" | "memset" if args.len() == 4 && def.is_none() => {
+            "memcpy" | "memmove" | "memset" | "memfill64" if args.len() == 4 && def.is_none() => {
                 // M15 / M45: small constant lengths are copied inline at
                 // both -O0 and -O1; at -O1 the allocator does not treat
                 // them as calls either (`liveness::is_abi_call`).
