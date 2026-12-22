@@ -1223,6 +1223,115 @@ fn m52_align() {
     check_units_with(&["m52_align.c"], "gnu11", &[]);
 }
 
+/// M53: small external-linkage leaf inlining at loop sites (inline_leaf_o2),
+/// address-taken/noinline guards, and frameless leaf functions (leaf_frame_o2).
+#[test]
+fn m53_inline() {
+    check_units_with(&["m53_inline.c"], "gnu11", &[]);
+}
+
+/// M53: computed-goto dispatch table hoisting, indexed local tables in loops,
+/// invariant const global loads, and mutated-global negative cases (base_hoist_o2).
+#[test]
+fn m53_base() {
+    check_units_with(&["m53_base.c"], "gnu11", &[]);
+}
+
+/// M53: verify -O2 assembly for m53_inline.c inlines ext_leaf_mix into
+/// big_caller, keeps noinline_leaf as a call, and makes leaf_fixed_mul
+/// frameless (no subq/addq %rsp).
+#[test]
+fn m53_inline_and_leaf_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m53_inline.c");
+    let dir = Scratch::new("m53_inline_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+    let big_body: String = listing
+        .lines()
+        .skip_while(|l| *l != "big_caller:")
+        .take_while(|l| !l.contains(".size\tbig_caller"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !big_body.contains("call ext_leaf_mix"),
+        "expected ext_leaf_mix to be inlined into big_caller at -O2"
+    );
+    assert!(
+        big_body.contains("call noinline_leaf"),
+        "expected noinline_leaf to stay a call in big_caller"
+    );
+    let leaf_body: String = listing
+        .lines()
+        .skip_while(|l| *l != "leaf_fixed_mul:")
+        .take_while(|l| !l.contains(".size\tleaf_fixed_mul"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !leaf_body.contains("%rsp"),
+        "expected leaf_fixed_mul to be frameless under leaf_frame_o2:\n{leaf_body}"
+    );
+}
+
+/// M53: verify -O2 assembly for m53_base.c hoists run_vm's dispatch table base
+/// and lut table base out of the opcode loop.
+#[test]
+fn m53_base_hoist_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m53_base.c");
+    let dir = Scratch::new("m53_base_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+    let vm_body: String = listing
+        .lines()
+        .skip_while(|l| *l != "run_vm:")
+        .take_while(|l| !l.contains(".size\trun_vm"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let leaq_count = vm_body
+        .lines()
+        .filter(|l| l.contains("leaq") && l.contains("disptab"))
+        .count();
+    assert!(
+        leaq_count <= 2,
+        "expected run_vm dispatch table base to be hoisted out of all 9 handlers (<=2 leaq in entry), got {leaq_count}:\n{vm_body}"
+    );
+    let lut_leaq = vm_body
+        .lines()
+        .filter(|l| l.contains("leaq") && l.contains("lut(%rip)"))
+        .count();
+    assert_eq!(
+        lut_leaq, 1,
+        "expected lut table base to be hoisted to 1 leaq, got {lut_leaq}:\n{vm_body}"
+    );
+}
+
 /// M52: verify -O2 assembly for m52_fill.c emits baseline SSE2 movdqu
 /// stores and zero SSE4.1 or newer instructions.
 #[test]

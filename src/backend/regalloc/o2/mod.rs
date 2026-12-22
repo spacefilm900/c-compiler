@@ -136,6 +136,19 @@ pub fn allocate(
     est: Option<&Estimate>,
     tailcall: bool,
 ) -> Alloc {
+    allocate_with(func, thread_locals, no_fp, est, tailcall, false, false)
+}
+
+/// Entry point for the `-O2` register allocator with M53 flags.
+pub fn allocate_with(
+    func: &Function,
+    thread_locals: &HashSet<String>,
+    no_fp: bool,
+    est: Option<&Estimate>,
+    tailcall: bool,
+    base_hoist_o2: bool,
+    leaf_frame_o2: bool,
+) -> Alloc {
     let n = func.vreg_types.len();
     if func.blocks.is_empty() || calls_setjmp(func) {
         return Alloc {
@@ -153,11 +166,41 @@ pub fn allocate(
     }
 
     let remat = phase::time("regalloc-o2/remat", || remat::analyze(func, thread_locals));
+    let mut table_base = vec![0u16; n];
+    if base_hoist_o2 {
+        let depths = super::cost::loop_depths(func);
+        for (bi, block) in func.blocks.iter().enumerate() {
+            if depths.get(bi).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            for inst in &block.insts {
+                if let Op::PtrIndex {
+                    base: Val::Reg(r), ..
+                } = &inst.op
+                {
+                    let vi = r.0 as usize;
+                    if matches!(remat.get(vi), Some(Some(RematKind::Sym(..)))) {
+                        table_base[vi] = table_base[vi].saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
     let facts = phase::time("regalloc-o2/ranges", || {
-        ranges::FuncFacts::build(func, thread_locals, no_fp, est, tailcall, &remat)
+        ranges::FuncFacts::build(
+            func,
+            thread_locals,
+            no_fp,
+            est,
+            tailcall,
+            &remat,
+            &table_base,
+        )
     });
-    let (segs, occ) = phase::time("regalloc-o2/alloc", || alloc::run(func, &facts, &remat));
+    let (segs, occ) = phase::time("regalloc-o2/alloc", || {
+        alloc::run_with(func, &facts, &remat, &table_base)
+    });
     phase::time("regalloc-o2/resolve", || {
-        resolve::finish(func, &facts, segs, occ, remat, est, tailcall)
+        resolve::finish_with(func, &facts, segs, occ, remat, est, tailcall, leaf_frame_o2)
     })
 }

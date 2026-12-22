@@ -103,8 +103,51 @@ pub fn eligible(func: &Function) -> bool {
 /// caller then emits the function with a frame pointer) when the text
 /// moves `%rsp` in a way this cannot follow or names `%rbp` otherwise.
 pub fn rewrite(text: &str, size: u64) -> Result<String, String> {
+    rewrite_with_leaf(text, size, false)
+}
+
+/// Whether `text` is a true frameless leaf under `leaf_frame_o2`: no
+/// `call` instructions and no `(%rbp` frame accesses below `16(%rbp)`
+/// (stack arguments start at `16(%rbp)` and shift to `8(%rsp)` when no
+/// `subq` is emitted).
+fn is_frameless_leaf(text: &str) -> bool {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('.') || t.starts_with('#') || !line.starts_with('\t') {
+            continue;
+        }
+        let m = t.split_whitespace().next().unwrap_or("");
+        if matches!(m, "call" | "callq") {
+            return false;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("(%rbp") {
+            let head = &rest[..at];
+            let start = head
+                .rfind(|c: char| !(c.is_ascii_digit() || c == '-'))
+                .map_or(0, |i| i + 1);
+            let disp = &head[start..];
+            let n: i64 = if disp.is_empty() {
+                0
+            } else if let Ok(v) = disp.parse() {
+                v
+            } else {
+                return false;
+            };
+            if n < 16 {
+                return false;
+            }
+            rest = &rest[at + "(%rbp".len()..];
+        }
+    }
+    true
+}
+
+pub fn rewrite_with_leaf(text: &str, size: u64, leaf_frame_o2: bool) -> Result<String, String> {
     let size = i64::try_from(size).map_err(|_| "frame too large")?;
-    let whole = size + 8;
+    let frameless = leaf_frame_o2 && is_frameless_leaf(text);
+    let whole = if frameless { 0 } else { size + 8 };
+    let disp_shift = if frameless { -8 } else { size };
     if i32::try_from(whole).is_err() {
         return Err("frame too large".into());
     }
@@ -113,14 +156,18 @@ pub fn rewrite(text: &str, size: u64) -> Result<String, String> {
     for line in text.lines() {
         let t = line.trim();
         if t == ENTER {
-            out.push_str(&format!("\tsubq ${whole}, %rsp\n"));
+            if whole > 0 {
+                out.push_str(&format!("\tsubq ${whole}, %rsp\n"));
+            }
             continue;
         }
         if t == LEAVE {
             if adjust != 0 {
                 return Err("an unbalanced %rsp at a return".into());
             }
-            out.push_str(&format!("\taddq ${whole}, %rsp\n"));
+            if whole > 0 {
+                out.push_str(&format!("\taddq ${whole}, %rsp\n"));
+            }
             continue;
         }
         if t.is_empty() || t.starts_with('.') || t.starts_with('#') || !line.starts_with('\t') {
@@ -151,7 +198,7 @@ pub fn rewrite(text: &str, size: u64) -> Result<String, String> {
             // A displacement must fit a signed 32 bits; the framed
             // fallback can still address the same place from `%rbp`.
             let off = n
-                .checked_add(size)
+                .checked_add(disp_shift)
                 .and_then(|x| x.checked_add(adjust))
                 .filter(|x| i32::try_from(*x).is_ok())
                 .ok_or_else(|| format!("the frame operand in `{t}` is out of range"))?;
@@ -228,6 +275,26 @@ mod tests {
             out,
             "\tsubq $40, %rsp\n\tmovq %rbp, 24(%rsp)\n\tmovl 20(%rsp), %ebp\n.LBB0_1:\n\tsubq $16, %rsp\n\tmovq 32(%rsp,%rcx,8), %rax\n\tmovq %rax, 8(%rsp)\n\tcall f@PLT\n\taddq $16, %rsp\n\tmovzbl %bpl, %eax\n\tleaq 48(%rsp), %rax\n\tmovq 24(%rsp), %rbp\n\taddq $40, %rsp\n\tret\n"
         );
+    }
+
+    #[test]
+    fn leaf_frame_o2_omits_unused_leaf_frame_and_shifts_stack_args() {
+        let text =
+            "\t#FPO_ENTER\n\tmovq 16(%rbp), %rax\n\taddq 24(%rbp), %rax\n\t#FPO_LEAVE\n\tret\n";
+        let out = rewrite_with_leaf(text, 32, true).unwrap();
+        assert_eq!(out, "\tmovq 8(%rsp), %rax\n\taddq 16(%rsp), %rax\n\tret\n");
+        // With a call, frame adjustment stays for 16-byte stack alignment.
+        let with_call = "\t#FPO_ENTER\n\tcall foo@PLT\n\t#FPO_LEAVE\n\tret\n";
+        let out_call = rewrite_with_leaf(with_call, 0, true).unwrap();
+        assert_eq!(
+            out_call,
+            "\tsubq $8, %rsp\n\tcall foo@PLT\n\taddq $8, %rsp\n\tret\n"
+        );
+        // With a local frame slot (-8(%rbp)), frame adjustment stays.
+        let with_slot =
+            "\t#FPO_ENTER\n\tmovq %rdi, -8(%rbp)\n\tmovq -8(%rbp), %rax\n\t#FPO_LEAVE\n\tret\n";
+        let out_slot = rewrite_with_leaf(with_slot, 16, true).unwrap();
+        assert!(out_slot.contains("subq $24, %rsp"));
     }
 
     #[test]

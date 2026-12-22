@@ -108,6 +108,7 @@ impl FuncFacts {
         est: Option<&Estimate>,
         tailcall: bool,
         remat: &[Option<RematKind>],
+        table_base: &[u16],
     ) -> Self {
         let n = func.vreg_types.len();
         let nb = func.blocks.len();
@@ -290,7 +291,9 @@ impl FuncFacts {
             crosses_block[v] = bound_index.any_in(iv.start, iv.end);
 
             let set = &live[v];
-            let remat_scale = if remat.get(v).is_some_and(|r| r.is_some()) {
+            let remat_scale = if table_base.get(v).copied().unwrap_or(0) >= 8 {
+                1.0
+            } else if remat.get(v).is_some_and(|r| r.is_some()) {
                 0.25
             } else {
                 1.0

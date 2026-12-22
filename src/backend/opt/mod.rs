@@ -79,6 +79,9 @@ pub struct Passes {
     /// `-O2` branch-alignment policy (M52): suppresses the M29 assembler
     /// 32-byte branch-boundary padding at `-O2` only ([`crate::link_own`]).
     pub align_o2: bool,
+    /// Loop-invariant table-base and global-load hoisting + remat priority
+    /// (M53, `-O2`).
+    pub base_hoist_o2: bool,
     pub branch: bool,
     pub constfold: bool,
     pub dce: bool,
@@ -90,6 +93,9 @@ pub struct Passes {
     pub gvn: bool,
     /// Extended `-O2` GVN: canonical compares, reassociation, congruent phis (M51, `-O2`).
     pub gvn_o2: bool,
+    /// Small-leaf external-linkage loop inlining and scaled per-caller
+    /// small-leaf budget (M53, `-O2`, [`inline`]).
+    pub inline_leaf_o2: bool,
     /// Broader `-O2` inlining heuristics (M48, [`inline`]).
     pub inline_o2: bool,
     pub inlining: bool,
@@ -104,6 +110,9 @@ pub struct Passes {
     /// [`super::blockorder`] chooses, and only when `regalloc` is on too
     /// (`--own-passes=regalloc,layout` is the smallest explicit list).
     pub layout: bool,
+    /// Reserve `leaf_saved` slots only for caller-saved registers actually
+    /// needed and omit unused leaf frames (M53, `-O2`).
+    pub leaf_frame_o2: bool,
     pub licm: bool,
     /// Redundant load elimination (M39, [`loadelim`]).
     pub loadelim: bool,
@@ -132,6 +141,7 @@ impl Passes {
         alias_o2: false,
         align: false,
         align_o2: false,
+        base_hoist_o2: false,
         branch: false,
         constfold: false,
         dce: false,
@@ -140,12 +150,14 @@ impl Passes {
         fill_nest_o2: false,
         gvn: false,
         gvn_o2: false,
+        inline_leaf_o2: false,
         inline_o2: false,
         inlining: false,
         ivsr: false,
         jump_thread_o2: false,
         known_bits_o2: false,
         layout: false,
+        leaf_frame_o2: false,
         licm: false,
         loadelim: false,
         loop_idiom: false,
@@ -164,6 +176,7 @@ impl Passes {
         alias_o2: false,
         align: true,
         align_o2: false,
+        base_hoist_o2: false,
         branch: true,
         constfold: true,
         dce: true,
@@ -172,12 +185,14 @@ impl Passes {
         fill_nest_o2: false,
         gvn: true,
         gvn_o2: false,
+        inline_leaf_o2: false,
         inline_o2: false,
         inlining: true,
         ivsr: true,
         jump_thread_o2: false,
         known_bits_o2: false,
         layout: true,
+        leaf_frame_o2: false,
         licm: true,
         loadelim: true,
         loop_idiom: false,
@@ -195,16 +210,19 @@ impl Passes {
         addr_fold_o2: true,
         alias_o2: true,
         align_o2: true,
+        base_hoist_o2: true,
         dse: true,
         fill_nest_o2: true,
         gvn_o2: true,
+        inline_leaf_o2: true,
+        inline_o2: true,
         jump_thread_o2: false,
         known_bits_o2: true,
-        sroa_o2: true,
-        inline_o2: true,
+        leaf_frame_o2: true,
         loop_idiom: true,
         loop_unroll: true,
         regalloc_o2: true,
+        sroa_o2: true,
         tailcall: true,
         ..Passes::O1
     };
@@ -243,6 +261,7 @@ impl Passes {
                 "alias_o2" => passes.alias_o2 = true,
                 "align" => passes.align = true,
                 "align_o2" => passes.align_o2 = true,
+                "base_hoist_o2" => passes.base_hoist_o2 = true,
                 "branch" => passes.branch = true,
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
@@ -252,11 +271,13 @@ impl Passes {
                 "gvn" => passes.gvn = true,
                 "gvn_o2" => passes.gvn_o2 = true,
                 "inline" => passes.inlining = true,
+                "inline_leaf_o2" => passes.inline_leaf_o2 = true,
                 "inline_o2" => passes.inline_o2 = true,
                 "ivsr" => passes.ivsr = true,
                 "jump_thread_o2" => passes.jump_thread_o2 = true,
                 "known_bits_o2" => passes.known_bits_o2 = true,
                 "layout" => passes.layout = true,
+                "leaf_frame_o2" => passes.leaf_frame_o2 = true,
                 "licm" => passes.licm = true,
                 "loadelim" => passes.loadelim = true,
                 "loop_idiom" => passes.loop_idiom = true,
@@ -270,7 +291,7 @@ impl Passes {
                 "tailcall" => passes.tailcall = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, inline, inline_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, inline, inline_o2, inline_leaf_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, leaf_frame_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -326,10 +347,10 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             check(func, "register promotion")?;
         }
     }
-    if (passes.inlining || passes.inline_o2)
+    if (passes.inlining || passes.inline_o2 || passes.inline_leaf_o2)
         && phase::time("opt/inline", || {
-            if passes.inline_o2 {
-                inline::run_o2(module)
+            if passes.inline_o2 || passes.inline_leaf_o2 {
+                inline::run_o2_with(module, passes.inline_leaf_o2)
             } else {
                 inline::run(module)
             }
@@ -448,8 +469,8 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
             if passes.licm {
                 changed |= phase::time_func("opt/licm", &fname, Column::Opt, || {
-                    if passes.alias_o2 {
-                        licm::run_o2(func, &globals)
+                    if passes.alias_o2 || passes.base_hoist_o2 {
+                        licm::run_o2_with(func, &globals, passes.alias_o2, passes.base_hoist_o2)
                     } else {
                         licm::run(func, &globals)
                     }
@@ -553,8 +574,8 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
             if passes.licm {
                 phase::time_func("opt/licm", &fname, Column::Opt, || {
-                    if passes.alias_o2 {
-                        licm::run_o2(func, &globals)
+                    if passes.alias_o2 || passes.base_hoist_o2 {
+                        licm::run_o2_with(func, &globals, passes.alias_o2, passes.base_hoist_o2)
                     } else {
                         licm::run(func, &globals)
                     }
@@ -579,8 +600,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         }
         if passes.licm
             && phase::time_func("opt/licm", &fname, Column::Opt, || {
-                if passes.alias_o2 {
-                    licm::hoist_symbols_o2(func, &local, &tls)
+                if passes.alias_o2 || passes.base_hoist_o2 {
+                    licm::hoist_symbols_with(
+                        func,
+                        &local,
+                        &tls,
+                        passes.alias_o2,
+                        passes.base_hoist_o2,
+                    )
                 } else {
                     licm::hoist_symbols(func, &local, &tls)
                 }
