@@ -1252,6 +1252,13 @@ fn m54_unroll_addr() {
     check_units_with(&["m54_unroll_addr.c"], "gnu11", &[]);
 }
 
+/// M54 review: chain children whose emission-time fold retry fails after
+/// the parent folded (addr_chain_o2). Checked against the oracle at every level.
+#[test]
+fn m54_addr_chain_fallback() {
+    check_units_with(&["m54_addr_chain_fallback.c"], "gnu11", &[]);
+}
+
 /// M54: verify -O2 assembly for m54_mem_alu.c folds loads into ALU/PtrIndex
 /// and turns byte/word masks into movzbl/movzwl, while keeping volatile loads
 /// unfolded.

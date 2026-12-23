@@ -47,11 +47,13 @@ for each target.
   `addr_chain_o2` (multi-use same-block `PtrOff` chain folding), and
   `short_temp_hint_o2` (explicit `TEMP` physical hints for short single-block
   live ranges with no clobber). Cuts executed instructions across the 32
-  benchmark workloads by 2.006 B (−1.86%, 107.830 B → 105.824 B, 1.145x →
-  1.124x Clang `-O2`, geometric mean 1.467x → 1.455x; no hardware PMU counters
-  on this box) and shrinks `.text` size on every target (−0.10% to −1.25%), while
-  keeping `-O0` and `-O1` 100% byte-identical (739/739 files, 146/146 `-O1`
-  objects).
+  benchmark workloads by 1.677 B (−1.56%, 107.830 B → 106.153 B, 1.145x →
+  1.127x Clang `-O2`, geometric mean 1.467x → 1.457x; no hardware PMU counters
+  on this box) and shrinks `.text` size on every target (−0.10% to −1.17%), while
+  keeping `-O0` and `-O1` 100% byte-identical (742/742 files, 146/146 `-O1`
+  objects). Quiet wall-clock time is roughly neutral, with a small lean in
+  M54's favour. Two review fixes to `addr_chain_o2` keep folded address chains
+  correct when a chain child falls back to its own `lea`.
 - `-O2` small-leaf inlining, loop base hoisting, and leaf frames (M53,
   [docs/BACKEND_PROFILE_M53.md](docs/BACKEND_PROFILE_M53.md)): hcc's own native
   back-end gains `inline_leaf_o2` (small non-escaping same-module leaf inlining
