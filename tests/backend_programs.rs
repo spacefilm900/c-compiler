@@ -1265,12 +1265,26 @@ fn m55_peephole_o2_asm() {
         String::from_utf8_lossy(&built.stderr)
     );
     let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
-    let fn_body: String = listing
-        .lines()
-        .skip_while(|l| *l != "extract_prev_tag:")
+    // Accept the plain and the quoted spelling of the label, and require
+    // that the label was found so the checks below cannot pass vacuously.
+    let lines: Vec<&str> = listing.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| {
+            let t = l.trim();
+            t == "extract_prev_tag:" || t == "\"extract_prev_tag\":"
+        })
+        .expect("extract_prev_tag label not found in -O2 assembly");
+    let fn_body: String = lines[start..]
+        .iter()
         .take_while(|l| !l.contains(".size\textract_prev_tag"))
+        .copied()
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(
+        fn_body.lines().any(|l| l.starts_with('\t')),
+        "extracted extract_prev_tag body has no instructions:\n{fn_body}"
+    );
     assert!(
         !fn_body.contains("leaq"),
         "expected extract_prev_tag to fold leaq at -O2:\n{fn_body}"
