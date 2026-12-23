@@ -265,6 +265,45 @@ impl Gen<'_> {
         let Some(dest) = self.dest(def) else {
             return Ok(false);
         };
+        // M54 (mem_alu_o2): consume a single-use folded load directly as a
+        // memory operand (add/sub/and/or/xor mem, reg).
+        if self.info.mem_alu_o2 {
+            if let (Dest::R(dr), true) = (
+                dest,
+                matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor
+                ) && matches!(bytes, 4 | 8),
+            ) {
+                let folded = match (a, b) {
+                    (Val::Reg(r), other)
+                        if self.folded_load_alu.contains_key(r) && op != BinOp::Sub =>
+                    {
+                        Some((*r, other))
+                    }
+                    (other, Val::Reg(r)) if self.folded_load_alu.contains_key(r) => {
+                        Some((*r, other))
+                    }
+                    _ => None,
+                };
+                if let Some((fr, other)) = folded {
+                    if self.loc(ty, other) == Some(Loc::R(dr)) {
+                        let (mem, _) = self.folded_load_alu.remove(&fr).expect("checked");
+                        let mn = match op {
+                            BinOp::Add => "add",
+                            BinOp::Sub => "sub",
+                            BinOp::And => "and",
+                            BinOp::Or => "or",
+                            BinOp::Xor => "xor",
+                            _ => unreachable!(),
+                        };
+                        let s = suffix(bytes);
+                        self.ins(&format!("{mn}{s} {}, {}", mem.operand(), dr.name(bytes)));
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         let commutative = matches!(
             op,
             BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor
@@ -367,6 +406,21 @@ impl Gen<'_> {
                     self.ins(&format!("movq {}, {}", ra.name(8), d.name(8)));
                     self.emit_bin_op(name, bytes, lb, d);
                 }
+            }
+        } else if let (true, BinOp::And, Loc::I(mask @ (0xff | 0xffff)), Some(Loc::R(ra)), true) = (
+            self.info.mem_alu_o2,
+            op,
+            lb,
+            la,
+            matches!(bytes, 4 | 8) && la != Some(Loc::R(d)),
+        ) {
+            // M54 (mem_alu_o2): zero-extending byte/word mask into a distinct
+            // destination register is a single movzbl/movzwl (32-bit write
+            // zero-extends to 64 bits on x86-64).
+            if mask == 0xff {
+                self.ins(&format!("movzbl {}, {}", ra.name(1), d.name(4)));
+            } else {
+                self.ins(&format!("movzwl {}, {}", ra.name(2), d.name(4)));
             }
         } else if let (BinOp::Mul, Loc::I(x), Some(src @ (Loc::R(_) | Loc::M(_)))) = (op, lb, la) {
             // M39: a product by a constant is written straight into the
@@ -802,6 +856,28 @@ impl Gen<'_> {
             Some(l @ (Loc::R(_) | Loc::M(_))) => l,
             _ => return Ok(false),
         };
+        // M54 (mem_alu_o2): consume a single-use folded base pointer load
+        // directly in shlq + addq mem, dr for power-of-two scale > 8.
+        if self.info.mem_alu_o2 && scale > 8 && (scale as u64).is_power_of_two() {
+            if let (Dest::R(dr), Val::Reg(br)) = (dest, base) {
+                if let Some((mem, _)) = self.folded_load_alu.remove(br) {
+                    let shift = (scale as u64).trailing_zeros();
+                    match bytes {
+                        1 => self.ins(&format!("movsbq {}, {}", li.text(1), dr.name(8))),
+                        2 => self.ins(&format!("movswq {}, {}", li.text(2), dr.name(8))),
+                        4 => self.ins(&format!("movslq {}, {}", li.text(4), dr.name(8))),
+                        _ => {
+                            if li != Loc::R(dr) {
+                                self.ins(&format!("movq {}, {}", li.text(8), dr.name(8)));
+                            }
+                        }
+                    }
+                    self.ins(&format!("shlq ${shift}, {}", dr.name(8)));
+                    self.ins(&format!("addq {}, {}", mem.operand(), dr.name(8)));
+                    return Ok(true);
+                }
+            }
+        }
         if !self.loadable(base) {
             return Ok(false);
         }
@@ -1281,6 +1357,145 @@ impl Gen<'_> {
         }
     }
 
+    /// M54 (mem_alu_o2): fold a single-use, non-volatile 32/64-bit `Load`
+    /// from a folded address into a same-block `BinOp`
+    /// (`add`/`sub`/`and`/`or`/`xor mem, reg`) or power-of-two `PtrIndex`
+    /// (`scale > 8`), looking up to 3 pure, non-clobbering instructions ahead.
+    fn fuse_load_alu(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val, bytes: u32) -> bool {
+        let Some(d) = def else {
+            return false;
+        };
+        if self.uses.get(d.0 as usize) != Some(&1) {
+            return false;
+        }
+        let Some(mem) = self.folded_addr(ptr) else {
+            return false;
+        };
+        if mem.uses_temp() {
+            return false;
+        }
+        let mem_uses_reg = |r: Reg| -> bool {
+            let n8 = r.name(8);
+            mem.base == Some(n8) || mem.index.is_some_and(|(idx, _)| idx == n8)
+        };
+        let block = &self.func.blocks[self.block.0 as usize];
+        for step in 1..=3usize {
+            let Some(cand) = block.insts.get(self.inst_index + step) else {
+                break;
+            };
+            let cand_pos = self.pos + step as u32;
+            if self.alloc.has_pos_reload(cand_pos)
+                || self
+                    .alloc
+                    .o2
+                    .as_deref()
+                    .is_some_and(|o2| !o2.pos_moves_at(cand_pos).is_empty())
+            {
+                return false;
+            }
+            let mut uses_d = false;
+            super::verify::for_each_op_use(&cand.op, &mut |v| {
+                if *v == Val::Reg(d) {
+                    uses_d = true;
+                }
+            });
+            if uses_d {
+                if cand
+                    .def
+                    .is_some_and(|cd| self.alloc.o2_is_remat_at(cd, cand_pos))
+                {
+                    return false;
+                }
+                let saved = self.pos;
+                self.pos = cand_pos;
+                let ok = match &cand.op {
+                    Op::Bin { op, ty: bty, a, b }
+                        if bty == ty
+                            && plain_int(bty) == Some((bytes, false))
+                            && matches!(
+                                op,
+                                BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor
+                            ) =>
+                    {
+                        if let (Some(cd), Some(Dest::R(dr))) = (cand.def, self.dest(cand.def)) {
+                            let other = match (a, b) {
+                                (Val::Reg(r), o)
+                                    if *r == d && *o != Val::Reg(d) && *op != BinOp::Sub =>
+                                {
+                                    Some(o)
+                                }
+                                (o, Val::Reg(r)) if *r == d && *o != Val::Reg(d) => Some(o),
+                                _ => None,
+                            };
+                            !self.folded_ptrs.contains_key(&cd)
+                                && other.is_some_and(|o| self.loc(ty, o) == Some(Loc::R(dr)))
+                        } else {
+                            false
+                        }
+                    }
+                    Op::PtrIndex {
+                        base: Val::Reg(br),
+                        index,
+                        index_ty,
+                        scale,
+                    } if bytes == 8
+                        && *br == d
+                        && *scale > 8
+                        && (*scale as u64).is_power_of_two()
+                        && *index != Val::Reg(d)
+                        && plain_int(index_ty).is_some_and(|(_, is_b)| !is_b) =>
+                    {
+                        if let (Some(cd), Some(Dest::R(dr))) = (cand.def, self.dest(cand.def)) {
+                            !self.folded_ptrs.contains_key(&cd)
+                                && !mem_uses_reg(dr)
+                                && matches!(self.loc(index_ty, index), Some(Loc::R(_)))
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                self.pos = saved;
+                if ok && !self.reload_clobbers_folded(&mem, step as u32) {
+                    self.folded_load_alu.insert(d, (mem, bytes));
+                    return true;
+                }
+                return false;
+            }
+            // Intervening instructions must be pure, non-trapping, non-memory-writing,
+            // non-calling ops that do not clobber any register in `mem`.
+            match &cand.op {
+                Op::Bin { op, .. }
+                    if !matches!(op, BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem) => {}
+                Op::Cast { .. }
+                | Op::PtrOff { .. }
+                | Op::PtrIndex { .. }
+                | Op::ICmp { .. }
+                | Op::Select { .. } => {}
+                _ => return false,
+            }
+            if self
+                .addr
+                .clobbers
+                .iter()
+                .any(|(p, regs)| *p == cand_pos && regs.iter().any(|&r| mem_uses_reg(r)))
+            {
+                return false;
+            }
+            let saved = self.pos;
+            self.pos = cand_pos;
+            let clob = match self.dest(cand.def) {
+                Some(Dest::R(dr)) => mem_uses_reg(dr),
+                _ => true,
+            };
+            self.pos = saved;
+            if clob {
+                return false;
+            }
+        }
+        false
+    }
+
     fn fuse_load_cmp(&mut self, def: Option<VReg>, ty: &Ty, ptr: &Val, bytes: u32) -> bool {
         let Some(d) = def else {
             return false;
@@ -1599,6 +1814,14 @@ impl Gen<'_> {
             return Ok(true);
         }
         if !is_bool && self.fuse_load_ext(def, ty, ptr, bytes)? {
+            return Ok(true);
+        }
+        if self.info.mem_alu_o2
+            && !is_bool
+            && !volatile
+            && matches!(bytes, 4 | 8)
+            && self.fuse_load_alu(def, ty, ptr, bytes)
+        {
             return Ok(true);
         }
         let Some(dest) = self.dest(def) else {

@@ -66,7 +66,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,base_hoist_o2,ivsr,loop_idiom,fill_nest_o2,loop_unroll,inline,inline_o2,inline_leaf_o2,tailcall,addr_fold_o2,regalloc,regalloc_o2,leaf_frame_o2,align,align_o2,layout"
+            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,base_hoist_o2,ivsr,loop_idiom,fill_nest_o2,loop_unroll,unroll_iv_o2,inline,inline_o2,inline_leaf_o2,tailcall,addr_fold_o2,addr_chain_o2,mem_alu_o2,regalloc,regalloc_o2,short_temp_hint_o2,leaf_frame_o2,align,align_o2,layout"
         ),
         Ok(Passes::O2)
     );

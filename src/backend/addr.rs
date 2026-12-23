@@ -54,7 +54,7 @@ pub(super) struct AddrFacts {
     /// M48 review: implicit scratch-register clobbers by position
     /// ([`super::regalloc::liveness::leaf_clobbers`]), computed once per
     /// function at `-O2` so the same-block fold check stays linear.
-    clobbers: Vec<(u32, Vec<super::isel::Reg>)>,
+    pub(super) clobbers: Vec<(u32, Vec<super::isel::Reg>)>,
 }
 
 impl AddrFacts {
@@ -444,6 +444,12 @@ impl Gen<'_> {
         // Refuse the fold if any definition between the pointer and its
         // last use writes a register the operand reads.
         if addr.needs_live_reg() && self.operand_reg_redefined(def, &addr, uses) {
+            if self.info.addr_chain_o2 && self.same_block_address_uses(def) {
+                if let Some(cand) = self.fold_same_block_o2(def, base, offset, index, uses) {
+                    self.folded_ptrs.insert(def, cand);
+                    return true;
+                }
+            }
             return false;
         }
         self.folded_ptrs.insert(def, addr);
@@ -562,7 +568,7 @@ impl Gen<'_> {
             // Only exempt a single-use chain child (PtrOff/PtrIndex): if `def`
             // has only one transitive use, no later instruction reads `def`, so
             // the child either folds away or reads `mem` before writing its home.
-            let is_single_chain_child = uses.len() == 1
+            let is_single_chain_child = (uses.len() == 1
                 && matches!(
                     &inst.op,
                     Op::PtrOff {
@@ -574,7 +580,20 @@ impl Gen<'_> {
                         && inst
                             .def
                             .is_some_and(|d| self.address_only_uses(d).is_some())
-                );
+                ))
+                || (self.info.addr_chain_o2
+                    && matches!(
+                        &inst.op,
+                        Op::PtrOff {
+                            base: Val::Reg(p),
+                            offset: off2,
+                        } if *p == def
+                            && mem.plus(*off2).is_some()
+                            && inst.def.is_some_and(|d| {
+                                self.address_only_uses(d).is_some()
+                                    && self.same_block_address_uses(d)
+                            })
+                    ));
             if !is_single_chain_child {
                 if let Some(w) = inst.def {
                     if self.alloc.home_at(w, pos).is_some_and(reads) {

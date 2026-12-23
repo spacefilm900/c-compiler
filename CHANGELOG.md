@@ -37,6 +37,21 @@ for each target.
 
 ### Changed
 
+- `-O2` load-ALU folding, unrolled IV displacements, multi-use address chains,
+  and short-range `TEMP` hints (M54,
+  [docs/BACKEND_PROFILE_M54.md](docs/BACKEND_PROFILE_M54.md)): hcc's own native
+  back-end gains `mem_alu_o2` (single-use non-volatile 32/64-bit load folding
+  into same-block `BinOp` and power-of-two `PtrIndex`, plus `and $0xff/$0xffff`
+  to `movzbl`/`movzwl`), `unroll_iv_o2` (unrolled `PtrIndex` displacement
+  folding reusing `iter == 0` and direct `iv + (iter+1)*step`),
+  `addr_chain_o2` (multi-use same-block `PtrOff` chain folding), and
+  `short_temp_hint_o2` (explicit `TEMP` physical hints for short single-block
+  live ranges with no clobber). Cuts executed instructions across the 32
+  benchmark workloads by 2.006 B (−1.86%, 107.830 B → 105.824 B, 1.145x →
+  1.124x Clang `-O2`, geometric mean 1.467x → 1.455x; no hardware PMU counters
+  on this box) and shrinks `.text` size on every target (−0.10% to −1.25%), while
+  keeping `-O0` and `-O1` 100% byte-identical (739/739 files, 146/146 `-O1`
+  objects).
 - `-O2` small-leaf inlining, loop base hoisting, and leaf frames (M53,
   [docs/BACKEND_PROFILE_M53.md](docs/BACKEND_PROFILE_M53.md)): hcc's own native
   back-end gains `inline_leaf_o2` (small non-escaping same-module leaf inlining

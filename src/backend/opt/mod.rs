@@ -67,6 +67,8 @@ use super::verify::verify_function;
 /// Which passes run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Passes {
+    /// Multi-use same-block `PtrOff` chain folding (M54, `-O2`).
+    pub addr_chain_o2: bool,
     /// Addressing-mode chain folding, power-of-two shift-add, RMW memory
     /// instructions and extended load-compare fusion (M48, `-O2`).
     pub addr_fold_o2: bool,
@@ -120,10 +122,16 @@ pub struct Passes {
     pub loop_idiom: bool,
     /// Loop unrolling: full and 4x partial (M50, `-O2`, [`loop_unroll`]).
     pub loop_unroll: bool,
+    /// Single-use non-volatile load folding into `BinOp`/`PtrIndex` and
+    /// `and $0xff/$0xffff` to `movzbl`/`movzwl` (M54, `-O2`).
+    pub mem_alu_o2: bool,
     pub mem2reg: bool,
     pub regalloc: bool,
     /// General `-O2` register allocator (M49, [`super::regalloc::o2`]).
     pub regalloc_o2: bool,
+    /// Honour explicit `TEMP` physical hints for short single-block live
+    /// ranges with no clobber (M54, `-O2`).
+    pub short_temp_hint_o2: bool,
     pub simplify: bool,
     /// Scalar replacement of small aggregates (M39, [`sra`]), before
     /// register promotion.
@@ -132,11 +140,14 @@ pub struct Passes {
     pub sroa_o2: bool,
     /// Sibling tail-call optimisation (M48, `-O2`).
     pub tailcall: bool,
+    /// Unrolled `PtrIndex` displacement folding and direct IV step (M54, `-O2`).
+    pub unroll_iv_o2: bool,
 }
 
 impl Passes {
     /// No pass: the spill-everything baseline (`-O0`).
     pub const NONE: Passes = Passes {
+        addr_chain_o2: false,
         addr_fold_o2: false,
         alias_o2: false,
         align: false,
@@ -162,16 +173,20 @@ impl Passes {
         loadelim: false,
         loop_idiom: false,
         loop_unroll: false,
+        mem_alu_o2: false,
         mem2reg: false,
         regalloc: false,
         regalloc_o2: false,
+        short_temp_hint_o2: false,
         simplify: false,
         sra: false,
         sroa_o2: false,
         tailcall: false,
+        unroll_iv_o2: false,
     };
     /// Frozen `-O1` pass set (byte-identical to M47).
     pub const O1: Passes = Passes {
+        addr_chain_o2: false,
         addr_fold_o2: false,
         alias_o2: false,
         align: true,
@@ -197,16 +212,20 @@ impl Passes {
         loadelim: true,
         loop_idiom: false,
         loop_unroll: false,
+        mem_alu_o2: false,
         mem2reg: true,
         regalloc: true,
         regalloc_o2: false,
+        short_temp_hint_o2: false,
         simplify: true,
         sra: true,
         sroa_o2: false,
         tailcall: false,
+        unroll_iv_o2: false,
     };
     /// `-O2` pass set: `-O1` plus M48+ aggressive passes.
     pub const O2: Passes = Passes {
+        addr_chain_o2: true,
         addr_fold_o2: true,
         alias_o2: true,
         align_o2: true,
@@ -221,9 +240,12 @@ impl Passes {
         leaf_frame_o2: true,
         loop_idiom: true,
         loop_unroll: true,
+        mem_alu_o2: true,
         regalloc_o2: true,
+        short_temp_hint_o2: true,
         sroa_o2: true,
         tailcall: true,
+        unroll_iv_o2: true,
         ..Passes::O1
     };
     /// Every pass implemented so far (`-O2`).
@@ -257,6 +279,7 @@ impl Passes {
                         "'{name}' stands alone in --own-passes; it cannot be part of a list"
                     ))
                 }
+                "addr_chain_o2" => passes.addr_chain_o2 = true,
                 "addr_fold_o2" => passes.addr_fold_o2 = true,
                 "alias_o2" => passes.alias_o2 = true,
                 "align" => passes.align = true,
@@ -282,16 +305,19 @@ impl Passes {
                 "loadelim" => passes.loadelim = true,
                 "loop_idiom" => passes.loop_idiom = true,
                 "loop_unroll" => passes.loop_unroll = true,
+                "mem_alu_o2" => passes.mem_alu_o2 = true,
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
                 "regalloc_o2" => passes.regalloc_o2 = true,
+                "short_temp_hint_o2" => passes.short_temp_hint_o2 = true,
                 "simplify" => passes.simplify = true,
                 "sra" => passes.sra = true,
                 "sroa_o2" => passes.sroa_o2 = true,
                 "tailcall" => passes.tailcall = true,
+                "unroll_iv_o2" => passes.unroll_iv_o2 = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, inline, inline_o2, inline_leaf_o2, tailcall, addr_fold_o2, regalloc, regalloc_o2, leaf_frame_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, leaf_frame_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -511,7 +537,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         }
         if passes.loop_unroll
             && phase::time_func("opt/loop_unroll", &fname, Column::Opt, || {
-                loop_unroll::run(func, keep)
+                loop_unroll::run_with(func, keep, passes.unroll_iv_o2)
             })
         {
             check(func, "loop unrolling")?;

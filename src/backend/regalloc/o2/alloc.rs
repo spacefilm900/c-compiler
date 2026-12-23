@@ -320,7 +320,7 @@ pub fn run(
     remat: &[Option<RematKind>],
 ) -> (Vec<Segment>, RegOccupancy) {
     let empty = vec![0u16; facts.n];
-    run_with(func, facts, remat, &empty)
+    run_with(func, facts, remat, &empty, false)
 }
 
 /// Run the priority-guided allocator, optionally giving hoisted loop
@@ -331,6 +331,7 @@ pub fn run_with(
     facts: &FuncFacts,
     remat: &[Option<RematKind>],
     table_base: &[u16],
+    short_temp_hint_o2: bool,
 ) -> (Vec<Segment>, RegOccupancy) {
     let hints = Hints::build(func, facts);
     let preds = predecessors(func);
@@ -381,7 +382,15 @@ pub fn run_with(
             continue;
         }
 
-        let ordered = order_candidates(id, &segs, &vreg_segs, &hints, facts, callee_used_mask);
+        let ordered = order_candidates(
+            id,
+            &segs,
+            &vreg_segs,
+            &hints,
+            facts,
+            callee_used_mask,
+            short_temp_hint_o2,
+        );
         let my_weight = segs[id].weight;
 
         // 1. Try assigning to a completely free register.
@@ -504,6 +513,7 @@ fn order_candidates(
     hints: &Hints,
     facts: &FuncFacts,
     callee_used_mask: u16,
+    short_temp_hint_o2: bool,
 ) -> Vec<Reg> {
     let seg = &segs[id];
     let allow = &seg.allow;
@@ -567,8 +577,21 @@ fn order_candidates(
         // (3) avoided LEAF (%rdi/%rsi), (4) already-used POOL, (5) unopened
         // POOL hints + POOL, (6) TEMP (%rax/%rcx/%rdx) strictly LAST because
         // isel evicts TEMP scratches around instructions and addresses.
+        // M54 (short_temp_hint_o2): honour explicit TEMP physical hints
+        // (%rax/%rcx/%rdx) for short single-block, single-run live ranges
+        // (len <= 3) when no instruction in the range clobbers that register.
+        let short_temp_hint = short_temp_hint_o2
+            && seg.single_block
+            && seg.runs.len() == 1
+            && seg.runs[0].1.saturating_sub(seg.runs[0].0) <= 3;
         for &(r, _) in &pref {
-            if LEAF.contains(&r) || (callee_used_mask & reg_bit(r) != 0) {
+            if LEAF.contains(&r)
+                || (callee_used_mask & reg_bit(r) != 0)
+                || (short_temp_hint
+                    && super::super::TEMP.contains(&r)
+                    && (seg.clobber_mask & reg_bit(r) == 0)
+                    && hints.phys[v].iter().any(|&(hr, _)| hr == r))
+            {
                 push_uniq(r);
             }
         }
