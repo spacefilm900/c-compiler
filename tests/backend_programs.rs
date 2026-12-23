@@ -1286,8 +1286,19 @@ fn m54_mem_alu_asm() {
             .join("\n")
     };
     let alu = body("fold_alu_ops");
+    // Each ALU instruction must itself take the memory operand as its source.
+    let mem_src = |mn: &str| {
+        alu.lines().any(|l| {
+            let l = l.trim();
+            l.strip_prefix(mn)
+                .and_then(|rest| rest.split_once(','))
+                .is_some_and(|(src, _)| src.contains('('))
+        })
+    };
     assert!(
-        alu.contains("addl ") && alu.contains("(%") && alu.contains("subl "),
+        ["addl ", "andl ", "orl ", "xorl ", "subl "]
+            .iter()
+            .all(|mn| mem_src(mn)),
         "expected folded memory-operand ALU ops in fold_alu_ops:\n{alu}"
     );
     let p16 = body("ptr_index_scale16");
@@ -1335,8 +1346,21 @@ fn m54_unroll_addr_asm() {
             .join("\n")
     };
     let unr = body("unrolled_sum32");
+    // Match a complete displacement at the start of a memory operand, so
+    // that e.g. `24(%rsp)` does not satisfy `4(`.
+    let has_disp = |d: &str| {
+        let pat = format!("{d}(");
+        unr.lines().any(|l| {
+            l.match_indices(&pat).any(|(i, _)| {
+                i == 0
+                    || !(l.as_bytes()[i - 1].is_ascii_alphanumeric()
+                        || l.as_bytes()[i - 1] == b'_'
+                        || l.as_bytes()[i - 1] == b'-')
+            })
+        })
+    };
     assert!(
-        unr.contains("4(") && unr.contains("8(") && unr.contains("12("),
+        has_disp("4") && has_disp("8") && has_disp("12"),
         "expected folded 4/8/12 displacements in unrolled_sum32:\n{unr}"
     );
 }

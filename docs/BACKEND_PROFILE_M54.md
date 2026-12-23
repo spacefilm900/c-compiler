@@ -74,7 +74,35 @@ Every individual flag improves executed instructions with zero regressions on an
 | Run 3 | 9.021 s | 9.424 s (1.045x) | 9.272 s (1.028x) | 1.093x | 1.052x |
 | **Median of 3 runs** | **9.021 s** | **9.326 s (1.037x)** | **9.272 s (1.028x)** | **1.068x** | **1.052x** |
 
-As noted during scoping, the expected wall-clock shift (~0.5%–1.0%, ~0.05 s on an 8.9 s total) is right at this host's ~50 ms timer quantisation step. In two of the three 5-round runs M54 is faster on both total and geometric mean (median of the three runs: total **1.037x → 1.028x**, geometric mean **1.068x → 1.052x**), while in the pooled 15-sample median one Lua workload landed one 50 ms step higher (total **1.037x → 1.043x**, geometric mean **1.062x → 1.062x**).
+### Wall-clock conclusion
+
+**Wall-clock time is roughly neutral overall, and one workload, Lua `benchmarks`, has a small but real regression.** The executed-instruction reduction (−1.86%) does not turn into a clear wall-clock win.
+
+**Total (sum of the 32 workload times, relative to Clang `-O2`):**
+
+| Method | `92005b8` own `-O2` | M54 own `-O2` |
+| --- | ---: | ---: |
+| Pooled 15-sample medians | 1.037x | 1.043x |
+| Median of the 3 per-run medians | 1.037x | 1.028x |
+| Pooled 15-sample means | 1.036x | 1.032x |
+
+**Average per workload (32-workload geometric mean, relative to Clang `-O2`):**
+
+| Method | `92005b8` own `-O2` | M54 own `-O2` |
+| --- | ---: | ---: |
+| Pooled 15-sample medians | 1.062x | 1.062x |
+| Median of the 3 per-run medians | 1.068x | 1.052x |
+| Pooled 15-sample means | 1.080x | 1.063x |
+
+The two median-based pooling methods disagree on the total because the harness timer reports in ~50 ms steps and the changes are of about that size. Per-round paired sums (M54 minus `92005b8`, all 32 workloads) swing between about −390 ms and +280 ms, so no run-level total difference is reliable on its own.
+
+**Lua `benchmarks` regressed consistently.** Its per-run medians were 1.066 s for `92005b8` and 1.116 s for M54 in all three runs. Across the 15 paired samples, M54 was slower in 13, faster in 2, and the pooled means were 1.089 s vs 1.123 s (+33 ms, about +3%). A separate focused 12-round interleaved timing of the Lua `benchmarks` workload alone, with sub-millisecond resolution, confirmed it: medians were 1.055 s for `92005b8`, 1.092 s for M54, 1.089 s for `mem_alu_o2` alone and 1.074 s for `short_temp_hint_o2` alone, while `unroll_iv_o2` alone (1.052 s) and `addr_chain_o2` alone (1.058 s) were unchanged. So the regression comes mainly from `mem_alu_o2`, with a smaller contribution from `short_temp_hint_o2`.
+
+Other Lua workloads did not regress consistently. Lua `tables` was faster on pooled means (1.724 s to 1.694 s, M54 faster in 13 of 15 paired samples), and the other Lua workloads moved by less than 7 ms in either direction.
+
+**Investigation of the Lua `benchmarks` regression.** In `luaV_execute`, which accounts for about 72% of that workload's instructions, M54 executes 0.36% fewer instructions (Callgrind). Cachegrind showed essentially identical cache misses, and branch mispredicts were 182.8 M for `92005b8`, 181.5 M for `mem_alu_o2` alone and 187.3 M for M54 combined. The dynamic instruction mix in `luaV_execute` changes only slightly: about 23 M load+`add` pairs become `add mem, reg` (19.5 M at one site), plus `mov`+`and $0xff` to `movzbl`, and two `lea` sequences become `mov`+`shl`+`add mem`. None of these accounts for a ~3% slowdown by instruction count. Re-linking the same object files with 0–56 bytes of padding inserted before `lvm.o` moved the same `92005b8` code between about 1.05 s and 1.09 s, so this workload is sensitive to code placement, but that experiment was too noisy, and the padded layouts differ in more than alignment, to assign the regression to alignment specifically. The cause is therefore a microarchitectural effect that instruction, cache and branch counts do not capture; this computer has no hardware PMU counters, so cycles could not be measured directly. Removing the regression is left for a later milestone.
+
+Without Lua `benchmarks`, the pooled-median total is 1.049x for both `92005b8` and M54.
 
 ## 4. Code size (`.text` bytes)
 
@@ -98,3 +126,4 @@ Every target's `.text` size decreased (−0.10% to −1.25%).
 - **Fuzzing (`-O2`):**
   - YARPGen: **1,000/1,000** agreements, **0** candidate failures.
   - Csmith (seeds 1–1000): **909** agreements, **90** reference timeouts, **1** pre-existing candidate timeout on seed 139, **0** wrong outputs, **0** crashes/ICEs, **0** bad IR.
+- **Review fixes (after the first push):** CodeRabbit asked for a soundness tightening in `addr_chain_o2`: a multi-use `PtrOff` chain child is now exempt from the parent's home-write check only when that child is itself folded, so an unfolded child's `lea` cannot overwrite a register a folded operand reads. Two assembly assertions in the M54 tests were tightened. After these fixes, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, 751/751 unit tests and 77/77 back-end program tests pass, and `tools/own_identity.py` against `92005b8` reports 741/741 files identical at both `-O0` and `-O1`. The `-O2` object files of Lua, SQLite, DOOM, QuickJS, zlib and AWK rebuilt with the fixed compiler are byte-identical to those built before the fix, so the performance numbers above still apply.

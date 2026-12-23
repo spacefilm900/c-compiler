@@ -590,7 +590,12 @@ impl Gen<'_> {
                         } if *p == def
                             && mem.plus(*off2).is_some()
                             && inst.def.is_some_and(|d| {
-                                self.address_only_uses(d).is_some()
+                                // Only a child that is itself folded emits no
+                                // `lea`, so it cannot overwrite a register the
+                                // parent operand reads. An unfolded child writes
+                                // its home and must go through the check below.
+                                self.folded_ptrs.contains_key(&d)
+                                    && self.address_only_uses(d).is_some()
                                     && self.same_block_address_uses(d)
                             })
                     ));
