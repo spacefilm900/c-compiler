@@ -67,6 +67,9 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         addr_chain_o2: passes.addr_chain_o2,
         mem_alu_o2: passes.mem_alu_o2,
         known_bits_o2: passes.known_bits_o2,
+        lea_fold_labels_o2: passes.lea_fold_labels_o2,
+        ret_copy_sink_o2: passes.ret_copy_sink_o2,
+        commute_copy_o2: passes.commute_copy_o2,
         noreturn: module
             .funcs
             .iter()

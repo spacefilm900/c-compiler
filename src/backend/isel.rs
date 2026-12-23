@@ -273,6 +273,12 @@ pub struct ModuleInfo {
     pub mem_alu_o2: bool,
     /// `-O2` known-bits codegen/peephole cleanups (M51).
     pub known_bits_o2: bool,
+    /// `-O2` peephole `lea`-fold liveness across labels and `ret` (M55).
+    pub lea_fold_labels_o2: bool,
+    /// `-O2` peephole return-copy sinking into defining chain (M55).
+    pub ret_copy_sink_o2: bool,
+    /// `-O2` peephole commutative `OP s, d; movq d, s` folding (M55).
+    pub commute_copy_o2: bool,
     /// Functions declared or defined `noreturn` in this module.
     pub noreturn: HashSet<String>,
     /// M31: functions whose cold blocks may go to `.text.unlikely`
@@ -753,10 +759,15 @@ fn function_body_with(
     }
     if info.regalloc {
         Ok(phase::time("codegen/peephole", || {
-            super::peephole::run_with_options(
+            super::peephole::run_with(
                 &gen.out,
                 &gen.info.data_block_labels,
-                gen.info.known_bits_o2,
+                super::peephole::Options {
+                    known_bits_o2: gen.info.known_bits_o2,
+                    lea_fold_labels_o2: gen.info.lea_fold_labels_o2,
+                    ret_copy_sink_o2: gen.info.ret_copy_sink_o2,
+                    commute_copy_o2: gen.info.commute_copy_o2,
+                },
             )
         }))
     } else {

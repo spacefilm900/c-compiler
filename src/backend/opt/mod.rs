@@ -85,6 +85,8 @@ pub struct Passes {
     /// (M53, `-O2`).
     pub base_hoist_o2: bool,
     pub branch: bool,
+    /// Fold commutative `OP s, d; movq d, s` into `OP d, s` when `d` is dead (M55, `-O2`).
+    pub commute_copy_o2: bool,
     pub constfold: bool,
     pub dce: bool,
     pub dispatch: bool,
@@ -112,6 +114,9 @@ pub struct Passes {
     /// [`super::blockorder`] chooses, and only when `regalloc` is on too
     /// (`--own-passes=regalloc,layout` is the smallest explicit list).
     pub layout: bool,
+    /// Allow peephole `lea`-fold liveness to look through block labels and
+    /// treat non-return caller-saved registers as dead at `ret` (M55, `-O2`).
+    pub lea_fold_labels_o2: bool,
     /// Reserve `leaf_saved` slots only for caller-saved registers actually
     /// needed and omit unused leaf frames (M53, `-O2`).
     pub leaf_frame_o2: bool,
@@ -129,6 +134,8 @@ pub struct Passes {
     pub regalloc: bool,
     /// General `-O2` register allocator (M49, [`super::regalloc::o2`]).
     pub regalloc_o2: bool,
+    /// Sink `movq %rX, %rax` into the defining chain of `%rX` (M55, `-O2`).
+    pub ret_copy_sink_o2: bool,
     /// Honour explicit `TEMP` physical hints for short single-block live
     /// ranges with no clobber (M54, `-O2`).
     pub short_temp_hint_o2: bool,
@@ -154,6 +161,7 @@ impl Passes {
         align_o2: false,
         base_hoist_o2: false,
         branch: false,
+        commute_copy_o2: false,
         constfold: false,
         dce: false,
         dispatch: false,
@@ -168,6 +176,7 @@ impl Passes {
         jump_thread_o2: false,
         known_bits_o2: false,
         layout: false,
+        lea_fold_labels_o2: false,
         leaf_frame_o2: false,
         licm: false,
         loadelim: false,
@@ -177,6 +186,7 @@ impl Passes {
         mem2reg: false,
         regalloc: false,
         regalloc_o2: false,
+        ret_copy_sink_o2: false,
         short_temp_hint_o2: false,
         simplify: false,
         sra: false,
@@ -193,6 +203,7 @@ impl Passes {
         align_o2: false,
         base_hoist_o2: false,
         branch: true,
+        commute_copy_o2: false,
         constfold: true,
         dce: true,
         dispatch: true,
@@ -207,6 +218,7 @@ impl Passes {
         jump_thread_o2: false,
         known_bits_o2: false,
         layout: true,
+        lea_fold_labels_o2: false,
         leaf_frame_o2: false,
         licm: true,
         loadelim: true,
@@ -216,6 +228,7 @@ impl Passes {
         mem2reg: true,
         regalloc: true,
         regalloc_o2: false,
+        ret_copy_sink_o2: false,
         short_temp_hint_o2: false,
         simplify: true,
         sra: true,
@@ -230,6 +243,7 @@ impl Passes {
         alias_o2: true,
         align_o2: true,
         base_hoist_o2: true,
+        commute_copy_o2: true,
         dse: true,
         fill_nest_o2: true,
         gvn_o2: true,
@@ -237,11 +251,13 @@ impl Passes {
         inline_o2: true,
         jump_thread_o2: false,
         known_bits_o2: true,
+        lea_fold_labels_o2: true,
         leaf_frame_o2: true,
         loop_idiom: true,
         loop_unroll: true,
         mem_alu_o2: true,
         regalloc_o2: true,
+        ret_copy_sink_o2: true,
         short_temp_hint_o2: true,
         sroa_o2: true,
         tailcall: true,
@@ -286,6 +302,7 @@ impl Passes {
                 "align_o2" => passes.align_o2 = true,
                 "base_hoist_o2" => passes.base_hoist_o2 = true,
                 "branch" => passes.branch = true,
+                "commute_copy_o2" => passes.commute_copy_o2 = true,
                 "constfold" => passes.constfold = true,
                 "dce" => passes.dce = true,
                 "dispatch" => passes.dispatch = true,
@@ -300,6 +317,7 @@ impl Passes {
                 "jump_thread_o2" => passes.jump_thread_o2 = true,
                 "known_bits_o2" => passes.known_bits_o2 = true,
                 "layout" => passes.layout = true,
+                "lea_fold_labels_o2" => passes.lea_fold_labels_o2 = true,
                 "leaf_frame_o2" => passes.leaf_frame_o2 = true,
                 "licm" => passes.licm = true,
                 "loadelim" => passes.loadelim = true,
@@ -309,6 +327,7 @@ impl Passes {
                 "mem2reg" => passes.mem2reg = true,
                 "regalloc" => passes.regalloc = true,
                 "regalloc_o2" => passes.regalloc_o2 = true,
+                "ret_copy_sink_o2" => passes.ret_copy_sink_o2 = true,
                 "short_temp_hint_o2" => passes.short_temp_hint_o2 = true,
                 "simplify" => passes.simplify = true,
                 "sra" => passes.sra = true,
@@ -317,7 +336,7 @@ impl Passes {
                 "unroll_iv_o2" => passes.unroll_iv_o2 = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, leaf_frame_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, leaf_frame_o2, lea_fold_labels_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }

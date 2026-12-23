@@ -1748,14 +1748,19 @@ entry:
 
     #[test]
     fn offsets_near_the_displacement_limit_do_not_fold() {
-        let s = o1("define void @f(ptr %p, i64 %i, i64 %v) {
+        // Test the M33 -O1 headroom rule explicitly at Passes::O1; at -O2,
+        // lea_fold_labels_o2 legitimately folds the single 8-byte store whose
+        // i32 displacement (2147483640) fits when %r10 is dead at ret.
+        let body = "define void @f(ptr %p, i64 %i, i64 %v) {
 entry:
   %q = getelementptr [16 x i8], ptr %p, i64 %i
   %r = getelementptr i8, ptr %q, i64 2147483640
   store i64 %v, ptr %r
   ret void
 }
-");
+";
+        let s =
+            compile_with(&format!("{HEAD}{body}"), Passes::O1).unwrap_or_else(|e| panic!("{e}"));
         // The scaled fold needs 16 bytes of headroom above the offset, so
         // the address takes a lea (the offset may still fold into it).
         assert!(!s.contains("2147483640(%rdi,%r11,8)"), "{s}");

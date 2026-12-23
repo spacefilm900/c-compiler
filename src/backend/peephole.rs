@@ -6,7 +6,7 @@
 //! a register with its own contents is dropped. `-O0` does not run this
 //! pass, so its assembly stays byte-identical.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Instruction selection brackets a volatile access with these lines;
 /// the pass copies what is between them unchanged and drops the markers.
@@ -26,13 +26,35 @@ pub fn run_with_data_labels(asm: &str, data_labels: &std::collections::HashSet<S
     run_with_options(asm, data_labels, false)
 }
 
+/// `-O2` peephole switches (all `false` at `-O0` and `-O1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    /// M51: drop redundant `test %r, %r` after logic ops.
+    pub known_bits_o2: bool,
+    /// M55: allow `fold_leas` dead-register scan to look through block labels
+    /// and treat non-return caller-saved registers as dead at `ret`.
+    pub lea_fold_labels_o2: bool,
+    /// M55: sink `movq %rX, %rax` into the defining chain of `%rX`.
+    pub ret_copy_sink_o2: bool,
+    /// M55: fold commutative `OP s, d; movq d, s` into `OP d, s` when `d` is dead.
+    pub commute_copy_o2: bool,
+}
+
 /// As [`run_with_data_labels`], with `-O2` known-bits peepholes enabled when
 /// `known_bits_o2` is true.
-pub fn run_with_options(
-    asm: &str,
-    data_labels: &std::collections::HashSet<String>,
-    known_bits_o2: bool,
-) -> String {
+pub fn run_with_options(asm: &str, data_labels: &HashSet<String>, known_bits_o2: bool) -> String {
+    run_with(
+        asm,
+        data_labels,
+        Options {
+            known_bits_o2,
+            ..Options::default()
+        },
+    )
+}
+
+/// As [`run_with_data_labels`], with explicit `-O2` peephole [`Options`].
+pub fn run_with(asm: &str, data_labels: &HashSet<String>, opts: Options) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut guard: Option<&str> = None;
     for line in asm.lines() {
@@ -72,15 +94,21 @@ pub fn run_with_options(
         out.push(line.to_string());
     }
     let mut out = collapse_width_copies(forward_slots(out));
-    if known_bits_o2 {
+    if opts.known_bits_o2 {
         out = drop_redundant_tests(out);
+    }
+    if opts.ret_copy_sink_o2 {
+        out = ret_copy_sink(out, data_labels);
+    }
+    if opts.commute_copy_o2 {
+        out = commute_copy(out);
     }
     out.retain(|l| {
         let t = l.trim();
         t != VOLATILE_START && t != VOLATILE_END
     });
     let out = jumps(rotate(drop_redundant_zext32(
-        fold_leas(copies(out)),
+        fold_leas(copies(out), opts.lea_fold_labels_o2),
         data_labels,
     )));
     let mut text = out.join("\n");
@@ -485,7 +513,7 @@ fn try_fold_copy_pair(first: &str, second: &str, lines: &[String], after: usize)
     if !ok {
         return None;
     }
-    if ra != rb && !reg_dead_after(lines, after, ra) {
+    if ra != rb && !reg_dead_after(lines, after, ra, false) {
         return None;
     }
     let dst_name = name(rb, dst_width)?;
@@ -750,7 +778,7 @@ fn drop_redundant_zext32(
 /// when `%r` is provably dead after that instruction (overwritten in full by
 /// the instruction itself, or overwritten before any read in the same basic
 /// block). Handles `sym(%rip)`, SIB addresses, and scale-16 `lea` pairs.
-fn fold_leas(mut lines: Vec<String>) -> Vec<String> {
+fn fold_leas(mut lines: Vec<String>, lea_fold_labels_o2: bool) -> Vec<String> {
     for _ in 0..2 {
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut changed = false;
@@ -766,7 +794,7 @@ fn fold_leas(mut lines: Vec<String>) -> Vec<String> {
                 && is_instruction(&lines[i])
                 && is_instruction(&lines[i + 1])
             {
-                if let Some(rewritten) = try_fold_lea_pair(&lines, i) {
+                if let Some(rewritten) = try_fold_lea_pair(&lines, i, lea_fold_labels_o2) {
                     out.push(rewritten);
                     i += 2;
                     changed = true;
@@ -907,10 +935,29 @@ fn is_pure_full_write(m: &str, ops: &[String], r_idx: usize) -> bool {
     dest_is_full && !mentions_reg(&ops[0], r_idx)
 }
 
-fn reg_dead_after(lines: &[String], start: usize, r_idx: usize) -> bool {
+/// Caller-saved GPRs that are never live at `ret` under the System V AMD64
+/// psABI (3.2.1 / 3.2.3). `%rax` (0) and `%rdx` (2) are excluded because both
+/// can carry integer/pointer/struct return values.
+const CALLER_SAVED_NON_RET: [usize; 7] = [1, 4, 5, 6, 7, 8, 9];
+
+fn reg_dead_after(
+    lines: &[String],
+    start: usize,
+    r_idx: usize,
+    look_through_labels_and_ret: bool,
+) -> bool {
     for line in &lines[start..] {
         let t = line.trim();
+        if look_through_labels_and_ret
+            && matches!(t, "ret" | "retq")
+            && CALLER_SAVED_NON_RET.contains(&r_idx)
+        {
+            return true;
+        }
         if t == "#APP" || !is_instruction(line) {
+            if look_through_labels_and_ret && is_label(line) {
+                continue;
+            }
             return false;
         }
         let Some((m, ops)) = split(line) else {
@@ -930,7 +977,7 @@ fn reg_dead_after(lines: &[String], start: usize, r_idx: usize) -> bool {
     false
 }
 
-fn try_fold_lea_pair(lines: &[String], i: usize) -> Option<String> {
+fn try_fold_lea_pair(lines: &[String], i: usize, lea_fold_labels_o2: bool) -> Option<String> {
     let (m1, ops1) = split(&lines[i])?;
     if m1 != "leaq" || ops1.len() != 2 {
         return None;
@@ -1041,7 +1088,7 @@ fn try_fold_lea_pair(lines: &[String], i: usize) -> Option<String> {
         if mentions_reg(&ops2[other_idx], r_idx) {
             return None;
         }
-        if !reg_dead_after(lines, i + 2, r_idx) {
+        if !reg_dead_after(lines, i + 2, r_idx, lea_fold_labels_o2) {
             return None;
         }
     }
@@ -1497,6 +1544,237 @@ fn invert(cc: &str) -> Option<&'static str> {
 fn is_instruction(line: &str) -> bool {
     let t = line.trim_end();
     t.starts_with('\t') && !t[1..].starts_with('.') && !t.ends_with(':')
+}
+
+/// Collect all local `.L...` labels referenced anywhere in `lines` (outside
+/// label definitions) plus `data_labels`, so `ret_copy_sink` never walks back
+/// across a label that can be branched to from elsewhere.
+fn collect_referenced_labels(lines: &[String], data_labels: &HashSet<String>) -> HashSet<String> {
+    let mut refs = data_labels.clone();
+    for line in lines {
+        let t = line.trim();
+        if t.ends_with(':') {
+            continue;
+        }
+        let bytes = t.as_bytes();
+        let mut idx = 0;
+        while idx + 1 < bytes.len() {
+            if bytes[idx] == b'.' && bytes[idx + 1] == b'L' {
+                let start = idx;
+                idx += 2;
+                while idx < bytes.len()
+                    && (bytes[idx].is_ascii_alphanumeric()
+                        || bytes[idx] == b'_'
+                        || bytes[idx] == b'.'
+                        || bytes[idx] == b'$')
+                {
+                    idx += 1;
+                }
+                refs.insert(t[start..idx].to_string());
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    refs
+}
+
+/// Replace every whole-register mention of `from` in `operand` with the
+/// matching-width spelling of `to`.
+fn replace_reg_mentions(operand: &str, from: usize, to: usize) -> String {
+    let mut out = operand.to_string();
+    let mut pairs: Vec<(&str, &str)> = (0..4).map(|k| (REGS[from][k], REGS[to][k])).collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    for (old, new) in pairs {
+        let mut replaced = String::with_capacity(out.len());
+        let mut pos = 0;
+        while let Some(rel) = out[pos..].find(old) {
+            let start = pos + rel;
+            let end = start + old.len();
+            let boundary = !out[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            if boundary {
+                replaced.push_str(&out[pos..start]);
+                replaced.push_str(new);
+                pos = end;
+            } else {
+                replaced.push_str(&out[pos..end]);
+                pos = end;
+            }
+        }
+        replaced.push_str(&out[pos..]);
+        out = replaced;
+    }
+    out
+}
+
+/// M55 (`-O2`, `ret_copy_sink_o2`): sink a return copy `movq %rX, %rax`
+/// backwards into the chain of instructions computing `%rX`, rewriting every
+/// instruction in the chain to compute into `%rax` directly when `%rX` is dead
+/// after the copy, `%rax` is untouched in between, and no referenced label,
+/// jump, call, inline-asm/volatile guard, or implicit-register instruction lies
+/// in between.
+fn ret_copy_sink(mut lines: Vec<String>, data_labels: &HashSet<String>) -> Vec<String> {
+    const PURE_MOVES: [&str; 9] = [
+        "movq", "movl", "movzbl", "movzwl", "movzbq", "movzwq", "movsbl", "movswl", "movslq",
+    ];
+    const OK: [&str; 16] = [
+        "movq", "movl", "movzbl", "movzwl", "movzbq", "movzwq", "movsbl", "movswl", "movslq",
+        "andl", "orl", "xorl", "andq", "orq", "xorq", "addl",
+    ];
+    let refs = collect_referenced_labels(&lines, data_labels);
+    let mut guard: Option<&str> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+            }
+            i += 1;
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            i += 1;
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            i += 1;
+            continue;
+        }
+        if is_instruction(&lines[i]) {
+            if let Some((m, ops)) = split(&lines[i]) {
+                if m == "movq" && ops.len() == 2 && ops[1] == "%rax" {
+                    if let Some((x, 8)) = reg(&ops[0]) {
+                        if x != 0 && reg_dead_after(&lines, i + 1, x, true) {
+                            let mut chain: Vec<usize> = Vec::new();
+                            let mut j = i;
+                            let mut ok = false;
+                            while j > 0 {
+                                j -= 1;
+                                if is_label(&lines[j]) {
+                                    if refs.contains(lines[j].trim_end_matches(':')) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if !is_instruction(&lines[j]) {
+                                    break;
+                                }
+                                let Some((mj, oj)) = split(&lines[j]) else {
+                                    break;
+                                };
+                                if mj.starts_with("call")
+                                    || mj.starts_with('j')
+                                    || IMPLICIT.iter().any(|p| mj.starts_with(p))
+                                {
+                                    break;
+                                }
+                                if oj.iter().any(|o| mentions_reg(o, 0)) {
+                                    break;
+                                }
+                                let writes_x =
+                                    oj.last().and_then(|l| reg(l)).is_some_and(|(r, _)| r == x)
+                                        && !mj.starts_with("cmp")
+                                        && !mj.starts_with("test");
+                                if writes_x {
+                                    if oj.len() != 2
+                                        || !OK.contains(&mj)
+                                        || !matches!(reg(&oj[1]), Some((r, 4 | 8)) if r == x)
+                                    {
+                                        break;
+                                    }
+                                    chain.push(j);
+                                    let is_zero_idiom = mj == "xorl"
+                                        && oj[0] == oj[1]
+                                        && reg(&oj[0]) == Some((x, 4));
+                                    let is_pure_move =
+                                        PURE_MOVES.contains(&mj) && !mentions_reg(&oj[0], x);
+                                    if is_zero_idiom || is_pure_move {
+                                        ok = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if oj.iter().any(|o| mentions_reg(o, x)) {
+                                    break;
+                                }
+                            }
+                            if ok && !chain.is_empty() {
+                                for &c in &chain {
+                                    let (mc, oc) = split(&lines[c]).unwrap();
+                                    let oc2: Vec<String> = oc
+                                        .iter()
+                                        .map(|op| replace_reg_mentions(op, x, 0))
+                                        .collect();
+                                    lines[c] = format!("\t{mc} {}", oc2.join(", "));
+                                }
+                                lines[i].clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    lines.retain(|l| !l.is_empty());
+    lines
+}
+
+/// M55 (`-O2`, `commute_copy_o2`): fold a commutative 64-bit register ALU
+/// instruction followed by a copy back to the source register
+/// (`OP %s, %d; movq %d, %s`) into `OP %d, %s` when `%d` is dead afterwards.
+fn commute_copy(lines: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut guard: Option<&str> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        }
+        let mut done = false;
+        if i + 1 < lines.len() && is_instruction(&lines[i]) && is_instruction(&lines[i + 1]) {
+            if let (Some((m1, o1)), Some((m2, o2))) = (split(&lines[i]), split(&lines[i + 1])) {
+                let commutative = matches!(m1, "xorq" | "addq" | "andq" | "orq" | "imulq");
+                if commutative && o1.len() == 2 && m2 == "movq" && o2.len() == 2 {
+                    if let (Some((s, 8)), Some((d, 8)), Some((a, 8)), Some((b, 8))) =
+                        (reg(&o1[0]), reg(&o1[1]), reg(&o2[0]), reg(&o2[1]))
+                    {
+                        if s != d && a == d && b == s && reg_dead_after(&lines, i + 2, d, true) {
+                            out.push(format!("\t{m1} {}, {}", o1[1], o1[0]));
+                            i += 2;
+                            done = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !done {
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    out
 }
 
 fn is_identity(line: &str) -> bool {
@@ -2091,6 +2369,155 @@ mod tests {
         assert!(
             out2.contains("movzbl (%r14), %eax"),
             "expected dead-temp chain to collapse to movzbl (%r14), %eax:\n{out2}"
+        );
+    }
+
+    #[test]
+    fn m55_lea_fold_labels_looks_through_labels_and_non_ret_caller_saved_at_ret() {
+        let empty = HashSet::new();
+        let o1 = Options::default();
+        let o2 = Options {
+            lea_fold_labels_o2: true,
+            ..Options::default()
+        };
+
+        // Across a block label where %r9 is overwritten after the label.
+        let asm_label =
+            "\tleaq -16(%rdi), %r9\n\tmovzbl (%r9), %eax\n.LBB0_1:\n\tmovq $0, %r9\n\tret\n";
+        assert!(run_with(asm_label, &empty, o1).contains("leaq -16(%rdi), %r9"));
+        let folded_label = run_with(asm_label, &empty, o2);
+        assert!(
+            !folded_label.contains("leaq") && folded_label.contains("movzbl -16(%rdi), %eax"),
+            "expected lea to fold across label:\n{folded_label}"
+        );
+
+        // Non-return caller-saved %r9 dead at ret.
+        let asm_ret = "\tleaq -16(%rdi), %r9\n\tmovzbl (%r9), %eax\n\tret\n";
+        assert!(run_with(asm_ret, &empty, o1).contains("leaq -16(%rdi), %r9"));
+        let folded_ret = run_with(asm_ret, &empty, o2);
+        assert!(
+            !folded_ret.contains("leaq") && folded_ret.contains("movzbl -16(%rdi), %eax"),
+            "expected lea to fold when %r9 is dead at ret:\n{folded_ret}"
+        );
+
+        // Return registers %rax and %rdx MUST NOT be treated as dead at ret.
+        let asm_rax = "\tleaq 16(%rdi), %rax\n\tmovl (%rax), %ecx\n\tret\n";
+        assert!(
+            run_with(asm_rax, &empty, o2).contains("leaq 16(%rdi), %rax"),
+            "%rax is a return register and must not be folded away at ret"
+        );
+        let asm_rdx = "\tleaq 16(%rdi), %rdx\n\tmovl (%rdx), %ecx\n\tret\n";
+        assert!(
+            run_with(asm_rdx, &empty, o2).contains("leaq 16(%rdi), %rdx"),
+            "%rdx is a return register and must not be folded away at ret"
+        );
+
+        // Callee-saved %rbx MUST NOT be treated as dead at ret.
+        let asm_rbx = "\tleaq 16(%rdi), %rbx\n\tmovl (%rbx), %eax\n\tret\n";
+        assert!(
+            run_with(asm_rbx, &empty, o2).contains("leaq 16(%rdi), %rbx"),
+            "callee-saved %rbx must not be folded away at ret"
+        );
+    }
+
+    #[test]
+    fn m55_ret_copy_sink_handles_chains_and_soundness_guards() {
+        let empty = HashSet::new();
+        let o2 = Options {
+            ret_copy_sink_o2: true,
+            ..Options::default()
+        };
+
+        // 1. Two-operand ALU chain: movzbl + andl + movq %r9, %rax.
+        let asm1 = "\tmovzbl (%rdi), %r9d\n\tandl $15, %r9d\n\tmovq %r9, %rax\n\tret\n";
+        let out1 = run_with(asm1, &empty, o2);
+        assert!(
+            out1.contains("movzbl (%rdi), %eax")
+                && out1.contains("andl $15, %eax")
+                && !out1.contains("movq %r9, %rax"),
+            "expected ALU chain to sink into %eax:\n{out1}"
+        );
+
+        // 2. Two-operand ALU with NO pure producer (live-in %r9): must NOT rewrite.
+        let asm2 = ".LBB0_1:\n\tandl $15, %r9d\n\tmovq %r9, %rax\n\tret\n";
+        let mut refs = HashSet::new();
+        refs.insert(".LBB0_1".to_string());
+        let out2 = run_with(asm2, &refs, o2);
+        assert!(
+            out2.contains("andl $15, %r9d") && out2.contains("movq %r9, %rax"),
+            "must not retarget two-operand ALU without its producer:\n{out2}"
+        );
+
+        // 3. Chain where intermediate instruction reads %r9 in its source operand.
+        let asm3 =
+            "\tmovq (%rdi), %r9\n\tmovq 8(%r9), %r9\n\taddl %r9d, %r9d\n\tmovq %r9, %rax\n\tret\n";
+        let out3 = run_with(asm3, &empty, o2);
+        assert!(
+            out3.contains("movq (%rdi), %rax")
+                && out3.contains("movq 8(%rax), %rax")
+                && out3.contains("addl %eax, %eax")
+                && !out3.contains("%r9"),
+            "expected source mentions of %r9 in chain to rewrite to %rax:\n{out3}"
+        );
+
+        // 4. Partial-width write in chain (movb): must NOT rewrite.
+        let asm4 = "\tmovl (%rdi), %r9d\n\tmovb $1, %r9b\n\tmovq %r9, %rax\n\tret\n";
+        let out4 = run_with(asm4, &empty, o2);
+        assert!(
+            out4.contains("movq %r9, %rax"),
+            "must not sink past partial-width write movb:\n{out4}"
+        );
+
+        // 5. Return register %rdx at ret: must NOT rewrite.
+        let asm5 = "\tmovq (%rdi), %rdx\n\tmovq %rdx, %rax\n\tret\n";
+        let out5 = run_with(asm5, &empty, o2);
+        assert!(
+            out5.contains("movq %rdx, %rax"),
+            "must not sink %rdx at ret (second SysV return register):\n{out5}"
+        );
+
+        // 6. Referenced label via (%rip) in between: must NOT cross it.
+        let asm6 =
+            "\tleaq .LBB0_2(%rip), %rcx\n\tmovq (%rdi), %r9\n.LBB0_2:\n\tmovq %r9, %rax\n\tret\n";
+        let out6 = run_with(asm6, &empty, o2);
+        assert!(
+            out6.contains("movq %r9, %rax"),
+            "must not sink across label referenced via (%rip):\n{out6}"
+        );
+    }
+
+    #[test]
+    fn m55_commute_copy_folds_when_dest_dead_and_respects_abi() {
+        let empty = HashSet::new();
+        let o1 = Options::default();
+        let o2 = Options {
+            commute_copy_o2: true,
+            ..Options::default()
+        };
+
+        // Commutative xorq + movq with dead %r8.
+        let asm1 = "\txorq %rcx, %r8\n\tmovq %r8, %rcx\n\tret\n";
+        assert!(run_with(asm1, &empty, o1).contains("movq %r8, %rcx"));
+        let out1 = run_with(asm1, &empty, o2);
+        assert!(
+            out1.contains("xorq %r8, %rcx") && !out1.contains("movq %r8, %rcx"),
+            "expected commutative xorq+movq fold:\n{out1}"
+        );
+
+        // Non-commutative subq must NOT fold.
+        let asm2 = "\tsubq %rcx, %r8\n\tmovq %r8, %rcx\n\tret\n";
+        let out2 = run_with(asm2, &empty, o2);
+        assert!(
+            out2.contains("subq %rcx, %r8") && out2.contains("movq %r8, %rcx"),
+            "non-commutative subq must not fold:\n{out2}"
+        );
+
+        // Return register %rax as d at ret must NOT fold.
+        let asm3 = "\taddq %rcx, %rax\n\tmovq %rax, %rcx\n\tret\n";
+        let out3 = run_with(asm3, &empty, o2);
+        assert!(
+            out3.contains("addq %rcx, %rax") && out3.contains("movq %rax, %rcx"),
+            "must not treat %rax as dead at ret:\n{out3}"
         );
     }
 }
