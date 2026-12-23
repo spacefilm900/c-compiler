@@ -37,6 +37,21 @@ for each target.
 
 ### Changed
 
+- `-O2` peephole cleanups (M55,
+  [docs/BACKEND_PROFILE_M55.md](docs/BACKEND_PROFILE_M55.md)): hcc's own native
+  back-end gains `lea_fold_labels_o2` (`fold_leas` liveness looks through
+  block labels and treats non-return caller-saved registers as dead at `ret`),
+  `ret_copy_sink_o2` (sinks `movq %rX, %rax` backwards into the defining
+  chain of `%rX`, rewriting every instruction in the chain to target `%rax`),
+  and `commute_copy_o2` (folds commutative 64-bit `OP %s, %d; movq %d, %s`
+  into `OP %d, %s` when `%d` is dead afterwards). Cuts executed instructions
+  across the 32 benchmark workloads by 691.3 M (−0.65%, 106.127 B → 105.436 B,
+  1.128x → 1.121x Clang `-O2`, geometric mean 1.456x → 1.455x; no hardware PMU
+  counters on this box), shrinks `.text` size on every target (−0.03% to
+  −0.59%), and reduces quiet CPU 7 wall-clock pooled 15-sample total from
+  9.352 s (1.041x Clang) to 9.172 s (1.020x Clang, −1.93%; geometric mean
+  1.105x → 1.076x), while keeping `-O0` and `-O1` 100% byte-identical
+  (742/742 files, 146/146 `-O1` objects).
 - `-O2` load-ALU folding, unrolled IV displacements, multi-use address chains,
   and short-range `TEMP` hints (M54,
   [docs/BACKEND_PROFILE_M54.md](docs/BACKEND_PROFILE_M54.md)): hcc's own native

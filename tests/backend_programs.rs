@@ -1237,6 +1237,64 @@ fn m53_base() {
     check_units_with(&["m53_base.c"], "gnu11", &[]);
 }
 
+/// M55: -O2 peephole cleanups (lea_fold_labels_o2, ret_copy_sink_o2, commute_copy_o2).
+#[test]
+fn m55_peephole_o2() {
+    check_units_with(&["m55_peephole_o2.c"], "gnu11", &[]);
+}
+
+/// M55: verify -O2 assembly for m55_peephole_o2.c folds the negative-offset
+/// lea and sinks the return copy in extract_prev_tag.
+#[test]
+fn m55_peephole_o2_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m55_peephole_o2.c");
+    let dir = Scratch::new("m55_peephole_o2_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+    // Accept the plain and the quoted spelling of the label, and require
+    // that the label was found so the checks below cannot pass vacuously.
+    let lines: Vec<&str> = listing.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| {
+            let t = l.trim();
+            t == "extract_prev_tag:" || t == "\"extract_prev_tag\":"
+        })
+        .expect("extract_prev_tag label not found in -O2 assembly");
+    let fn_body: String = lines[start..]
+        .iter()
+        .take_while(|l| !l.contains(".size\textract_prev_tag"))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        fn_body.lines().any(|l| l.starts_with('\t')),
+        "extracted extract_prev_tag body has no instructions:\n{fn_body}"
+    );
+    assert!(
+        !fn_body.contains("leaq"),
+        "expected extract_prev_tag to fold leaq at -O2:\n{fn_body}"
+    );
+    assert!(
+        !fn_body.contains(", %rax"),
+        "expected extract_prev_tag to sink return copy into %eax at -O2:\n{fn_body}"
+    );
+}
+
 /// M54: load-ALU / load-PtrIndex folding, volatile/store guards, and
 /// byte/word mask zero-extension (mem_alu_o2).
 #[test]
