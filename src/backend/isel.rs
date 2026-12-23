@@ -257,12 +257,20 @@ pub struct ModuleInfo {
     /// Reserve `leaf_saved` slots only when needed and omit unused leaf
     /// frames (M53, `-O2`).
     pub leaf_frame_o2: bool,
+    /// Honour explicit `TEMP` physical hints for short single-block live
+    /// ranges with no clobber (M54, `-O2`).
+    pub short_temp_hint_o2: bool,
     /// Emit blocks in [`super::blockorder`]'s order (M30, `-O1`).
     pub layout: bool,
     /// Sibling tail-call optimisation (M48, `-O2`).
     pub tailcall: bool,
     /// Extended addressing-mode and RMW codegen (M48, `-O2`).
     pub addr_fold_o2: bool,
+    /// Multi-use same-block `PtrOff` chain folding (M54, `-O2`).
+    pub addr_chain_o2: bool,
+    /// Single-use non-volatile load folding into `BinOp`/`PtrIndex` and
+    /// `and $0xff/$0xffff` to `movzbl`/`movzwl` (M54, `-O2`).
+    pub mem_alu_o2: bool,
     /// `-O2` known-bits codegen/peephole cleanups (M51).
     pub known_bits_o2: bool,
     /// Functions declared or defined `noreturn` in this module.
@@ -339,6 +347,9 @@ pub(super) struct Gen<'a> {
     /// Single-use loads (optionally masked by `and`) folded into an
     /// adjacent `icmp` as a memory-operand `cmp`/`test` (M46, `-O1` only).
     pub(super) folded_load_cmp: HashMap<VReg, (super::addr::Mem, Option<i64>, Option<u32>)>,
+    /// Single-use non-volatile loads folded into a same-block `BinOp` or
+    /// power-of-two `PtrIndex` (M54, `-O2` only).
+    pub(super) folded_load_alu: HashMap<VReg, (super::addr::Mem, u32)>,
     /// Single-use pointer load folded into `jmp *MEM` at block end (M46, `-O1` only).
     pub(super) folded_indirectbr: Option<(VReg, super::addr::Mem)>,
     /// Number of uses of each value (M14, `-O1` only; empty at `-O0`).
@@ -440,6 +451,7 @@ fn function_body_with(
                 info.tailcall,
                 info.base_hoist_o2,
                 info.leaf_frame_o2,
+                info.short_temp_hint_o2,
             )
         })
     } else if info.regalloc {
@@ -496,6 +508,7 @@ fn function_body_with(
         block: BlockId(0),
         folded_ptrs: HashMap::new(),
         folded_load_cmp: HashMap::new(),
+        folded_load_alu: HashMap::new(),
         folded_indirectbr: None,
         uses: Vec::new(),
         o0_uses: Vec::new(),
@@ -521,7 +534,12 @@ fn function_body_with(
     let (tops, bottoms) = number_positions(func);
     if info.regalloc {
         gen.uses = super::direct::use_counts(func);
-        gen.addr = super::addr::AddrFacts::new(func, &tops, info.addr_fold_o2, &info.thread_locals);
+        gen.addr = super::addr::AddrFacts::new(
+            func,
+            &tops,
+            info.addr_fold_o2 || info.mem_alu_o2,
+            &info.thread_locals,
+        );
         gen.homes = super::regalloc::stab::HomeIndex::new(&gen.alloc);
     } else {
         gen.o0_uses = super::direct::use_counts(func);
@@ -625,6 +643,7 @@ fn function_body_with(
             }
         }
         gen.folded_load_cmp.clear();
+        gen.folded_load_alu.clear();
         gen.folded_indirectbr = None;
         gen.store_defs(tops[b])?;
         for (i, inst) in block.insts.iter().enumerate() {

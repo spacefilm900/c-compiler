@@ -60,9 +60,12 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         regalloc_o2: passes.regalloc_o2,
         base_hoist_o2: passes.base_hoist_o2,
         leaf_frame_o2: passes.leaf_frame_o2,
+        short_temp_hint_o2: passes.short_temp_hint_o2,
         layout: passes.layout,
         tailcall: passes.tailcall,
         addr_fold_o2: passes.addr_fold_o2,
+        addr_chain_o2: passes.addr_chain_o2,
+        mem_alu_o2: passes.mem_alu_o2,
         known_bits_o2: passes.known_bits_o2,
         noreturn: module
             .funcs

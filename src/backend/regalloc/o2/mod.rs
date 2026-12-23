@@ -136,10 +136,20 @@ pub fn allocate(
     est: Option<&Estimate>,
     tailcall: bool,
 ) -> Alloc {
-    allocate_with(func, thread_locals, no_fp, est, tailcall, false, false)
+    allocate_with(
+        func,
+        thread_locals,
+        no_fp,
+        est,
+        tailcall,
+        false,
+        false,
+        false,
+    )
 }
 
-/// Entry point for the `-O2` register allocator with M53 flags.
+/// Entry point for the `-O2` register allocator with M53/M54 flags.
+#[allow(clippy::too_many_arguments)]
 pub fn allocate_with(
     func: &Function,
     thread_locals: &HashSet<String>,
@@ -148,6 +158,7 @@ pub fn allocate_with(
     tailcall: bool,
     base_hoist_o2: bool,
     leaf_frame_o2: bool,
+    short_temp_hint_o2: bool,
 ) -> Alloc {
     let n = func.vreg_types.len();
     if func.blocks.is_empty() || calls_setjmp(func) {
@@ -198,7 +209,7 @@ pub fn allocate_with(
         )
     });
     let (segs, occ) = phase::time("regalloc-o2/alloc", || {
-        alloc::run_with(func, &facts, &remat, &table_base)
+        alloc::run_with(func, &facts, &remat, &table_base, short_temp_hint_o2)
     });
     phase::time("regalloc-o2/resolve", || {
         resolve::finish_with(func, &facts, segs, occ, remat, est, tailcall, leaf_frame_o2)

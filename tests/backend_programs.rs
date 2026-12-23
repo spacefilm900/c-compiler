@@ -1237,6 +1237,141 @@ fn m53_base() {
     check_units_with(&["m53_base.c"], "gnu11", &[]);
 }
 
+/// M54: load-ALU / load-PtrIndex folding, volatile/store guards, and
+/// byte/word mask zero-extension (mem_alu_o2).
+#[test]
+fn m54_mem_alu() {
+    check_units_with(&["m54_mem_alu.c"], "gnu11", &[]);
+}
+
+/// M54: unrolled indexed loop displacements (unroll_iv_o2), multi-use
+/// same-block PtrOff chains (addr_chain_o2), and short-range TEMP hints
+/// (short_temp_hint_o2).
+#[test]
+fn m54_unroll_addr() {
+    check_units_with(&["m54_unroll_addr.c"], "gnu11", &[]);
+}
+
+/// M54 review: chain children whose emission-time fold retry fails after
+/// the parent folded (addr_chain_o2). Checked against the oracle at every level.
+#[test]
+fn m54_addr_chain_fallback() {
+    check_units_with(&["m54_addr_chain_fallback.c"], "gnu11", &[]);
+}
+
+/// M54: verify -O2 assembly for m54_mem_alu.c folds loads into ALU/PtrIndex
+/// and turns byte/word masks into movzbl/movzwl, while keeping volatile loads
+/// unfolded.
+#[test]
+fn m54_mem_alu_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m54_mem_alu.c");
+    let dir = Scratch::new("m54_mem_alu_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+    let body = |name: &str| -> String {
+        let start = format!("{name}:");
+        let end = format!(".size\t{name},");
+        listing
+            .lines()
+            .skip_while(|l| *l != start)
+            .take_while(|l| !l.trim_start().starts_with(&end[..]))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let alu = body("fold_alu_ops");
+    // Each ALU instruction must itself take the memory operand as its source.
+    let mem_src = |mn: &str| {
+        alu.lines().any(|l| {
+            let l = l.trim();
+            l.strip_prefix(mn)
+                .and_then(|rest| rest.split_once(','))
+                .is_some_and(|(src, _)| src.contains('('))
+        })
+    };
+    assert!(
+        ["addl ", "andl ", "orl ", "xorl ", "subl "]
+            .iter()
+            .all(|mn| mem_src(mn)),
+        "expected folded memory-operand ALU ops in fold_alu_ops:\n{alu}"
+    );
+    let p16 = body("ptr_index_scale16");
+    assert!(
+        p16.contains("shlq $4,") && p16.contains("addq ("),
+        "expected folded load into PtrIndex(*16) in ptr_index_scale16:\n{p16}"
+    );
+    let mask = body("mask_byte_word");
+    assert!(
+        mask.contains("movzbl ") && mask.contains("movzwl "),
+        "expected movzbl/movzwl in mask_byte_word:\n{mask}"
+    );
+}
+
+/// M54: verify -O2 assembly for m54_unroll_addr.c emits folded 4/8/12
+/// displacements in the 4x-unrolled loop.
+#[test]
+fn m54_unroll_addr_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m54_unroll_addr.c");
+    let dir = Scratch::new("m54_unroll_addr_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+    let body = |name: &str| -> String {
+        let start = format!("{name}:");
+        let end = format!(".size\t{name},");
+        listing
+            .lines()
+            .skip_while(|l| *l != start)
+            .take_while(|l| !l.trim_start().starts_with(&end[..]))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let unr = body("unrolled_sum32");
+    // Match a complete displacement at the start of a memory operand, so
+    // that e.g. `24(%rsp)` does not satisfy `4(`.
+    let has_disp = |d: &str| {
+        let pat = format!("{d}(");
+        unr.lines().any(|l| {
+            l.match_indices(&pat).any(|(i, _)| {
+                i == 0
+                    || !(l.as_bytes()[i - 1].is_ascii_alphanumeric()
+                        || l.as_bytes()[i - 1] == b'_'
+                        || l.as_bytes()[i - 1] == b'-')
+            })
+        })
+    };
+    assert!(
+        has_disp("4") && has_disp("8") && has_disp("12"),
+        "expected folded 4/8/12 displacements in unrolled_sum32:\n{unr}"
+    );
+}
+
 /// M53: verify -O2 assembly for m53_inline.c inlines ext_leaf_mix into
 /// big_caller, keeps noinline_leaf as a call, and makes leaf_fixed_mul
 /// frameless (no subq/addq %rsp).

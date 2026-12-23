@@ -54,7 +54,7 @@ pub(super) struct AddrFacts {
     /// M48 review: implicit scratch-register clobbers by position
     /// ([`super::regalloc::liveness::leaf_clobbers`]), computed once per
     /// function at `-O2` so the same-block fold check stays linear.
-    clobbers: Vec<(u32, Vec<super::isel::Reg>)>,
+    pub(super) clobbers: Vec<(u32, Vec<super::isel::Reg>)>,
 }
 
 impl AddrFacts {
@@ -369,6 +369,26 @@ impl Gen<'_> {
         if !self.info.regalloc {
             return false;
         }
+        let was_folded = self.folded_ptrs.contains_key(&def);
+        let r = self.fold_away_ptr_inner(def, base, offset, index);
+        if was_folded && !r {
+            // A pointer folded earlier (by `prefold_ptrs`) keeps its cached
+            // operand only if this retry confirms the fold. Otherwise it is
+            // lowered normally, and its address uses must read its home, not
+            // a cached operand that may name the home of a base pointer whose
+            // own `lea` was skipped (M54 review).
+            self.folded_ptrs.remove(&def);
+        }
+        r
+    }
+
+    fn fold_away_ptr_inner(
+        &mut self,
+        def: VReg,
+        base: &Val,
+        offset: i64,
+        index: Option<(&Val, &Ty, i64)>,
+    ) -> bool {
         let Some(uses) = self.address_only_uses(def) else {
             return false;
         };
@@ -444,6 +464,12 @@ impl Gen<'_> {
         // Refuse the fold if any definition between the pointer and its
         // last use writes a register the operand reads.
         if addr.needs_live_reg() && self.operand_reg_redefined(def, &addr, uses) {
+            if self.info.addr_chain_o2 && self.same_block_address_uses(def) {
+                if let Some(cand) = self.fold_same_block_o2(def, base, offset, index, uses) {
+                    self.folded_ptrs.insert(def, cand);
+                    return true;
+                }
+            }
             return false;
         }
         self.folded_ptrs.insert(def, addr);
@@ -562,7 +588,7 @@ impl Gen<'_> {
             // Only exempt a single-use chain child (PtrOff/PtrIndex): if `def`
             // has only one transitive use, no later instruction reads `def`, so
             // the child either folds away or reads `mem` before writing its home.
-            let is_single_chain_child = uses.len() == 1
+            let is_single_chain_child = (uses.len() == 1
                 && matches!(
                     &inst.op,
                     Op::PtrOff {
@@ -574,11 +600,56 @@ impl Gen<'_> {
                         && inst
                             .def
                             .is_some_and(|d| self.address_only_uses(d).is_some())
-                );
+                ))
+                || (self.info.addr_chain_o2
+                    && matches!(
+                        &inst.op,
+                        Op::PtrOff {
+                            base: Val::Reg(p),
+                            offset: off2,
+                        } if *p == def
+                            && mem.plus(*off2).is_some()
+                            && inst.def.is_some_and(|d| {
+                                // Only a child that is itself folded emits no
+                                // `lea`, so it cannot overwrite a register the
+                                // parent operand reads. An unfolded child writes
+                                // its home and must go through the check below.
+                                self.folded_ptrs.contains_key(&d)
+                                    && self.address_only_uses(d).is_some()
+                                    && self.same_block_address_uses(d)
+                            })
+                    ));
             if !is_single_chain_child {
                 if let Some(w) = inst.def {
                     if self.alloc.home_at(w, pos).is_some_and(reads) {
                         return None;
+                    }
+                }
+            }
+        }
+        // M54 review: a chain child that was folded earlier from this
+        // pointer's home keeps a cached operand naming that home until its
+        // own emission. If that child cannot be folded again once this
+        // pointer is folded, it is lowered normally, and a cached operand
+        // naming this pointer's home (never written, since this pointer's
+        // `lea` is skipped) or a fallback `lea` into the child's home could
+        // be wrong. Keep this pointer materialised while any folded `PtrOff`
+        // child of it still has a cached operand that reads its home.
+        if self.info.addr_chain_o2 {
+            if let Some(h) = self.alloc.home_at(def, def_pos) {
+                let hn = h.name(8);
+                for inst in &self.func.blocks[block as usize].insts[inst_idx as usize + 1..] {
+                    if let Op::PtrOff {
+                        base: Val::Reg(p), ..
+                    } = &inst.op
+                    {
+                        if *p == def {
+                            if let Some(cm) = inst.def.and_then(|d| self.folded_ptrs.get(&d)) {
+                                if cm.base == Some(hn) || cm.index.is_some_and(|(i, _)| i == hn) {
+                                    return None;
+                                }
+                            }
+                        }
                     }
                 }
             }

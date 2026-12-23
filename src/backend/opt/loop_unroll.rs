@@ -31,7 +31,14 @@ const UNROLL_FACTOR: usize = 4;
 
 /// Run loop unrolling on func. keep holds address-taken block names.
 /// Returns whether anything changed.
+#[allow(dead_code)]
 pub fn run(func: &mut Function, keep: &HashSet<String>) -> bool {
+    run_with(func, keep, false)
+}
+
+/// Run loop unrolling with optional M54 `unroll_iv_o2` indexed displacement
+/// folding and direct IV step emission.
+pub fn run_with(func: &mut Function, keep: &HashSet<String>, unroll_iv_o2: bool) -> bool {
     let orig_insts: usize = func.blocks.iter().map(|b| b.insts.len()).sum();
     let max_added = (orig_insts / 2).clamp(256, 1024);
     let mut added_insts = 0usize;
@@ -101,7 +108,7 @@ pub fn run(func: &mut Function, keep: &HashSet<String>) -> bool {
                 if added_insts + delta <= max_added {
                     match cl.trips {
                         TripCount::Const(n) if n >= 8 && n % (UNROLL_FACTOR as u64) == 0 => {
-                            if partial_unroll_exact(func, lp, &cl) {
+                            if partial_unroll_exact(func, lp, &cl, unroll_iv_o2) {
                                 added_insts += delta;
                                 done_headers.insert(lp.header);
                                 changed = true;
@@ -328,9 +335,38 @@ fn full_unroll(func: &mut Function, lp: &Loop, cl: &CountedLoop, n: usize) -> bo
     true
 }
 
+/// Whether `sext(iv + iter * step) == sext(iv) + iter * step` holds for all
+/// unrolled iterations of `cl`. Always true for 64-bit IVs and for signed
+/// counted loops (whose trip count is provably non-wrapping); for unsigned
+/// narrow IVs with constant init and constant trip count, check that the
+/// signed range does not cross the sign boundary.
+fn iv_ptr_index_safe(cl: &CountedLoop) -> bool {
+    if cl.iv_bits >= 64 || matches!(cl.pred, "slt" | "sle" | "sgt" | "sge") {
+        return true;
+    }
+    if let (TripCount::Const(n), Val::Int(init_bits)) = (&cl.trips, &cl.init) {
+        if *n == 0 || cl.iv_bits == 0 || cl.iv_bits > 64 {
+            return false;
+        }
+        let shift = 64 - cl.iv_bits;
+        let init_s = ((*init_bits as u64) << shift) as i64 >> shift;
+        let span = ((*n - 1) as i128) * (cl.step as i128);
+        let end_s = (init_s as i128) + span;
+        let min_s = -(1i128 << (cl.iv_bits - 1));
+        let max_s = (1i128 << (cl.iv_bits - 1)) - 1;
+        return end_s >= min_s && end_s <= max_s;
+    }
+    false
+}
+
 /// 4x partial unrolling when constant trip count is an exact multiple of 4.
 /// Zero epilogue needed; preserves live-out values (including reductions).
-fn partial_unroll_exact(func: &mut Function, lp: &Loop, cl: &CountedLoop) -> bool {
+fn partial_unroll_exact(
+    func: &mut Function,
+    lp: &Loop,
+    cl: &CountedLoop,
+    unroll_iv_o2: bool,
+) -> bool {
     let Some((pre, _)) = ensure_preheader(func, lp) else {
         return false;
     };
@@ -348,6 +384,15 @@ fn partial_unroll_exact(func: &mut Function, lp: &Loop, cl: &CountedLoop) -> boo
 
     let mut unrolled: Vec<Inst> = Vec::with_capacity(UNROLL_FACTOR * body_insts.len());
     let mut last_iter_map: FastMap<VReg, Val> = FastMap::default();
+    let iv_back_reg = phis
+        .iter()
+        .find(|p| p.def == cl.iv)
+        .and_then(|p| match p.back {
+            Val::Reg(r) => Some(r),
+            _ => None,
+        });
+    let ptr_idx_safe = unroll_iv_o2 && iv_ptr_index_safe(cl);
+    let mut iter0_ptr_idx: FastMap<(Val, Ty, i64), VReg> = FastMap::default();
 
     for iter in 0..UNROLL_FACTOR {
         let mut iter_map = cur_phi.clone();
@@ -368,7 +413,125 @@ fn partial_unroll_exact(func: &mut Function, lp: &Loop, cl: &CountedLoop) -> boo
         } else {
             body_insts.clone()
         };
-        clone_body_iter(func, &slice, &mut iter_map, &mut unrolled);
+        if !unroll_iv_o2 {
+            clone_body_iter(func, &slice, &mut iter_map, &mut unrolled);
+        } else {
+            let iv_mask = if cl.iv_bits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << cl.iv_bits) - 1
+            };
+            for inst in &slice {
+                // M54 (unroll_iv_o2): fold PtrIndex(base, iv + iter*step, scale)
+                // into PtrOff(PtrIndex(base, iv, scale), iter*step*scale), reusing
+                // the iter == 0 PtrIndex when the mapped base matches.
+                if iter > 0 && ptr_idx_safe {
+                    if let Op::PtrIndex {
+                        base,
+                        index_ty,
+                        index: Val::Reg(ir),
+                        scale,
+                    } = &inst.op
+                    {
+                        if *ir == cl.iv && *index_ty == cl.iv_ty {
+                            if let Some(disp) = (iter as i64)
+                                .checked_mul(cl.step)
+                                .and_then(|k| k.checked_mul(*scale))
+                                .filter(|d| i32::try_from(*d).is_ok())
+                            {
+                                let base_mapped = map_val(base, &iter_map);
+                                let key = (base_mapped.clone(), index_ty.clone(), *scale);
+                                let p_reg = if let Some(&existing) = iter0_ptr_idx.get(&key) {
+                                    existing
+                                } else {
+                                    let pr = VReg(func.vreg_types.len() as u32);
+                                    func.vreg_types.push(Ty::Ptr);
+                                    unrolled.push(Inst {
+                                        def: Some(pr),
+                                        op: Op::PtrIndex {
+                                            base: base_mapped,
+                                            index_ty: index_ty.clone(),
+                                            index: Val::Reg(cl.iv),
+                                            scale: *scale,
+                                        },
+                                    });
+                                    iter0_ptr_idx.insert(key, pr);
+                                    pr
+                                };
+                                if let Some(d) = inst.def {
+                                    let ty = func.vreg_types[d.0 as usize].clone();
+                                    let nr = VReg(func.vreg_types.len() as u32);
+                                    func.vreg_types.push(ty);
+                                    iter_map.insert(d, Val::Reg(nr));
+                                    unrolled.push(Inst {
+                                        def: Some(nr),
+                                        op: Op::PtrOff {
+                                            base: Val::Reg(p_reg),
+                                            offset: disp,
+                                        },
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Direct iv + (iter+1)*step instead of chained iv_{iter} + step.
+                if iter > 0 && inst.def.is_some() && inst.def == iv_back_reg {
+                    if let Op::Bin {
+                        op: BinOp::Add, ty, ..
+                    } = &inst.op
+                    {
+                        if *ty == cl.iv_ty {
+                            let d = inst.def.expect("checked");
+                            let nr = VReg(func.vreg_types.len() as u32);
+                            func.vreg_types.push(ty.clone());
+                            iter_map.insert(d, Val::Reg(nr));
+                            let total_step =
+                                (((iter as i64 + 1) * cl.step) as i128 as u128) & iv_mask;
+                            unrolled.push(Inst {
+                                def: Some(nr),
+                                op: Op::Bin {
+                                    op: BinOp::Add,
+                                    ty: ty.clone(),
+                                    a: Val::Reg(cl.iv),
+                                    b: Val::Int(total_step),
+                                },
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let mut op = inst.op.clone();
+                rewrite_op_once(&mut op, &iter_map);
+                let new_def = inst.def.map(|d| {
+                    let ty = func.vreg_types[d.0 as usize].clone();
+                    let nr = VReg(func.vreg_types.len() as u32);
+                    func.vreg_types.push(ty);
+                    iter_map.insert(d, Val::Reg(nr));
+                    nr
+                });
+                if iter == 0 && ptr_idx_safe {
+                    if let (
+                        Some(nr),
+                        Op::PtrIndex {
+                            base,
+                            index_ty,
+                            index: Val::Reg(ir),
+                            scale,
+                        },
+                    ) = (new_def, &op)
+                    {
+                        if *ir == cl.iv && *index_ty == cl.iv_ty {
+                            iter0_ptr_idx
+                                .entry((base.clone(), index_ty.clone(), *scale))
+                                .or_insert(nr);
+                        }
+                    }
+                }
+                unrolled.push(Inst { def: new_def, op });
+            }
+        }
         for p in &phis {
             let next_v = map_val(&p.back, &iter_map);
             cur_phi.insert(p.def, next_v);
