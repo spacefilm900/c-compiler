@@ -5,7 +5,10 @@
  * Before the fix, chain_fallback_b and chain_fallback_c gave wrong results
  * at -O2 and chain_fallback_a crashed. All byte offsets are multiples of 8,
  * so every long access is aligned and the program has defined behaviour. nodes
- * is an array of struct N, so the struct pointer arithmetic stays in that array. */
+ * is a union of a struct N array and a long array: the functions do their
+ * pointer arithmetic within the struct N array, main initialises the storage
+ * through the long array, and each load uses char pointer arithmetic and
+ * reads the one long at the resulting address. */
 extern int printf(const char *, ...);
 struct N { long f0; long f1; long f2; long f3; long f4; long f5; };
 __attribute__((noinline)) long chain_fallback_a(struct N *nodes, long idx, long k0, long k1, long k2) {
@@ -21,14 +24,14 @@ __attribute__((noinline)) long chain_fallback_a(struct N *nodes, long idx, long 
   long v5 = idx * 9 + k2;
   long v6 = idx * 8 + k0;
   long s = 0;
-  s += ((long *)q4)[1] * v2;
-  s += ((long *)q4)[0] * v5;
-  s += ((long *)q3)[6];
-  s += ((long *)q2)[5];
-  s += ((long *)q2)[2];
-  s += ((long *)q1)[6] * v1;
-  s += ((long *)q0)[5];
-  s += ((long *)q0)[0];
+  s += *(long *)((char *)q4 + 8) * v2;
+  s += *(long *)q4 * v5;
+  s += *(long *)((char *)q3 + 48);
+  s += *(long *)((char *)q2 + 40);
+  s += *(long *)((char *)q2 + 16);
+  s += *(long *)((char *)q1 + 48) * v1;
+  s += *(long *)((char *)q0 + 40);
+  s += *(long *)q0;
   return s + v1 + v3 + v6;
 }
 __attribute__((noinline)) long chain_fallback_b(struct N *nodes, long idx, long k0, long k1, long k2) {
@@ -43,12 +46,12 @@ __attribute__((noinline)) long chain_fallback_b(struct N *nodes, long idx, long 
   long v6 = idx * 2 + k0;
   long v7 = idx * 4 + k1;
   long s = 0;
-  s += ((long *)q2)[5];
-  s += ((long *)q2)[0];
-  s += ((long *)q1)[2];
-  s += ((long *)q1)[2];
-  s += ((long *)q0)[5];
-  s += ((long *)q0)[4] * v1;
+  s += *(long *)((char *)q2 + 40);
+  s += *(long *)q2;
+  s += *(long *)((char *)q1 + 16);
+  s += *(long *)((char *)q1 + 16);
+  s += *(long *)((char *)q0 + 40);
+  s += *(long *)((char *)q0 + 32) * v1;
   return s + v1 + v2 + v4 + v5 + v6 + v7;
 }
 __attribute__((noinline)) long chain_fallback_c(struct N *nodes, long idx, long k0, long k1, long k2) {
@@ -59,22 +62,22 @@ __attribute__((noinline)) long chain_fallback_c(struct N *nodes, long idx, long 
   char *q3 = (char *)q0 + 32;
   long v0 = idx * 7 + k0;
   long s = 0;
-  s += ((long *)q3)[8];
-  s += ((long *)q2)[4];
-  s += ((long *)q1)[4] * v0;
-  s += ((long *)q0)[4];
-  s += ((long *)q0)[2];
-  s += ((long *)p)[1];
+  s += *(long *)((char *)q3 + 64);
+  s += *(long *)((char *)q2 + 32);
+  s += *(long *)((char *)q1 + 32) * v0;
+  s += *(long *)((char *)q0 + 32);
+  s += *(long *)((char *)q0 + 16);
+  s += *(long *)((char *)p + 8);
   return s + v0;
 }
 int main(void) {
-  struct N nodes[64 * 10];
-  for (int i = 0; i < 64 * 10; i++) ((long *)nodes)[i] = i * 7 + 3;
+  union { struct N n[64 * 10]; long l[64 * 10 * 6]; } nodes;
+  for (int i = 0; i < 64 * 10; i++) nodes.l[i] = i * 7 + 3;
   long r = 0;
   for (int i = 0; i < 8; i++) {
-    r += chain_fallback_a((struct N *)nodes, i, i + 1, i * 3, 5 - i);
-    r += chain_fallback_b((struct N *)nodes, i, i + 1, i * 3, 5 - i);
-    r += chain_fallback_c((struct N *)nodes, i, i + 1, i * 3, 5 - i);
+    r += chain_fallback_a(nodes.n, i, i + 1, i * 3, 5 - i);
+    r += chain_fallback_b(nodes.n, i, i + 1, i * 3, 5 - i);
+    r += chain_fallback_c(nodes.n, i, i + 1, i * 3, 5 - i);
   }
   printf("%ld\n", r);
   return 0;
