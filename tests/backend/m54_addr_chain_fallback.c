@@ -4,7 +4,8 @@
  * and a child whose retry fails must not leave a stale cached operand.
  * Before the fix, chain_fallback_b and chain_fallback_c gave wrong results
  * at -O2 and chain_fallback_a crashed. All byte offsets are multiples of 8,
- * so every long access is aligned and the program has defined behaviour. */
+ * so every long access is aligned and the program has defined behaviour. nodes
+ * is an array of struct N, so the struct pointer arithmetic stays in that array. */
 extern int printf(const char *, ...);
 struct N { long f0; long f1; long f2; long f3; long f4; long f5; };
 __attribute__((noinline)) long chain_fallback_a(struct N *nodes, long idx, long k0, long k1, long k2) {
@@ -67,7 +68,7 @@ __attribute__((noinline)) long chain_fallback_c(struct N *nodes, long idx, long 
   return s + v0;
 }
 int main(void) {
-  long nodes[64 * 10];
+  struct N nodes[64 * 10];
   for (int i = 0; i < 64 * 10; i++) ((long *)nodes)[i] = i * 7 + 3;
   long r = 0;
   for (int i = 0; i < 8; i++) {
