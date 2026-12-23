@@ -66,6 +66,8 @@ pub struct Globals {
     private: FastSet<String>,
     /// Guaranteed mapped byte size of non-weak, non-TLS globals (M46).
     sizes: FastMap<String, u64>,
+    /// Non-TLS, non-extern-weak constant globals (M53).
+    constant: FastSet<String>,
 }
 
 impl Globals {
@@ -80,6 +82,10 @@ impl Globals {
     pub(super) fn safe_size(&self, name: &str) -> Option<u64> {
         self.sizes.get(name).copied()
     }
+
+    pub(super) fn is_const(&self, name: &str) -> bool {
+        self.constant.contains(name)
+    }
 }
 
 /// Collect [`Globals`] for `module`.
@@ -92,9 +98,15 @@ pub fn globals(module: &Module) -> Globals {
     let mut distinct = FastSet::default();
     let mut private = FastSet::default();
     let mut sizes = FastMap::default();
+    let mut constant = FastSet::default();
     for g in &module.globals {
-        if !g.thread_local && !matches!(g.linkage, Linkage::ExternWeak) && g.size > 0 {
-            sizes.insert(g.name.clone(), g.size);
+        if !g.thread_local && !matches!(g.linkage, Linkage::ExternWeak) {
+            if g.size > 0 {
+                sizes.insert(g.name.clone(), g.size);
+            }
+            if g.constant {
+                constant.insert(g.name.clone());
+            }
         }
         if aliased.contains(g.name.as_str()) {
             continue;
@@ -139,6 +151,7 @@ pub fn globals(module: &Module) -> Globals {
         distinct,
         private,
         sizes,
+        constant,
     }
 }
 
@@ -182,9 +195,15 @@ pub fn globals_o2(module: &Module) -> Globals {
     let mut distinct = FastSet::default();
     let mut private = FastSet::default();
     let mut sizes = FastMap::default();
+    let mut constant = FastSet::default();
     for g in &module.globals {
-        if !g.thread_local && !matches!(g.linkage, Linkage::ExternWeak) && g.size > 0 {
-            sizes.insert(g.name.clone(), g.size);
+        if !g.thread_local && !matches!(g.linkage, Linkage::ExternWeak) {
+            if g.size > 0 {
+                sizes.insert(g.name.clone(), g.size);
+            }
+            if g.constant {
+                constant.insert(g.name.clone());
+            }
         }
         if aliased.contains(g.name.as_str()) {
             continue;
@@ -274,6 +293,7 @@ pub fn globals_o2(module: &Module) -> Globals {
         distinct,
         private,
         sizes,
+        constant,
     }
 }
 

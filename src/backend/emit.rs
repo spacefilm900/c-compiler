@@ -58,6 +58,8 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         fall_through,
         regalloc: passes.regalloc,
         regalloc_o2: passes.regalloc_o2,
+        base_hoist_o2: passes.base_hoist_o2,
+        leaf_frame_o2: passes.leaf_frame_o2,
         layout: passes.layout,
         tailcall: passes.tailcall,
         addr_fold_o2: passes.addr_fold_o2,

@@ -16,7 +16,21 @@ use super::{MoveLoc, O2Plan, RematKind, SplitMove};
 
 /// Build the final `Alloc` from the M49 segments, rematerialisation table,
 /// and XMM allocation.
+#[allow(dead_code)]
 pub fn finish(
+    func: &Function,
+    facts: &FuncFacts,
+    segs: Vec<Segment>,
+    occ: RegOccupancy,
+    remat: Vec<Option<RematKind>>,
+    est: Option<&Estimate>,
+    tailcall: bool,
+) -> Alloc {
+    finish_with(func, facts, segs, occ, remat, est, tailcall, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finish_with(
     func: &Function,
     facts: &FuncFacts,
     segs: Vec<Segment>,
@@ -24,6 +38,7 @@ pub fn finish(
     remat: Vec<Option<RematKind>>,
     est: Option<&Estimate>,
     tailcall: bool,
+    leaf_frame_o2: bool,
 ) -> Alloc {
     let n = facts.n;
 
@@ -305,10 +320,18 @@ pub fn finish(
         .copied()
         .filter(|&r| used_mask & reg_bit(r) != 0)
         .collect();
+    let is_true_leaf = leaf_frame_o2
+        && !func.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i.op, Op::Call { .. } | Op::MemZero { .. }))
+        });
     a.leaf_saved = CALLER
         .iter()
         .copied()
-        .filter(|&r| used_mask & reg_bit(r) != 0)
+        .filter(|&r| {
+            used_mask & reg_bit(r) != 0 && (!is_true_leaf || super::super::TEMP.contains(&r))
+        })
         .collect();
 
     // 6. Mark exact_live for registers shared by exact liveness (hole-aware).

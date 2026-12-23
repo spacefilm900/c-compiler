@@ -251,6 +251,12 @@ pub struct ModuleInfo {
     pub regalloc: bool,
     /// General `-O2` register allocator (M49, `-O2`).
     pub regalloc_o2: bool,
+    /// Loop-invariant table-base and global-load hoisting + remat priority
+    /// (M53, `-O2`).
+    pub base_hoist_o2: bool,
+    /// Reserve `leaf_saved` slots only when needed and omit unused leaf
+    /// frames (M53, `-O2`).
+    pub leaf_frame_o2: bool,
     /// Emit blocks in [`super::blockorder`]'s order (M30, `-O1`).
     pub layout: bool,
     /// Sibling tail-call optimisation (M48, `-O2`).
@@ -426,12 +432,14 @@ fn function_body_with(
     });
     let alloc = if info.regalloc && info.regalloc_o2 {
         phase::time("codegen/regalloc", || {
-            super::regalloc::o2::allocate(
+            super::regalloc::o2::allocate_with(
                 func,
                 &info.thread_locals,
                 no_fp,
                 est.as_ref(),
                 info.tailcall,
+                info.base_hoist_o2,
+                info.leaf_frame_o2,
             )
         })
     } else if info.regalloc {
@@ -719,7 +727,7 @@ fn function_body_with(
         // framed text, and the rewrite leaves them as they are.
         let framed_far = super::fpo::far_frame_refs(&gen.out, "%rbp")
             + super::fpo::far_frame_refs(&gen.out, "%rsp");
-        gen.out = super::fpo::rewrite(&gen.out, gen.frame.size)?;
+        gen.out = super::fpo::rewrite_with_leaf(&gen.out, gen.frame.size, info.leaf_frame_o2)?;
         if !bp_home && super::fpo::far_frame_refs(&gen.out, "%rsp") > framed_far {
             return Err("the frame pointer stays: wider displacements".into());
         }

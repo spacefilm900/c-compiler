@@ -40,16 +40,27 @@ const MAX_HOISTED_LOADS_O2: usize = 16;
 const WIDE_CONSTS_PER_LOOP: usize = 4;
 
 pub fn run(func: &mut Function, globals: &Globals) -> bool {
-    run_inner(func, globals, false)
+    run_inner(func, globals, false, false)
 }
 
 /// `-O2` loop-invariant code motion (M50): uses non-escaping `MemZero` /
 /// `llvm.mem*` local tracking and raises the per-loop hoisted-load cap.
 pub fn run_o2(func: &mut Function, globals: &Globals) -> bool {
-    run_inner(func, globals, true)
+    run_inner(func, globals, true, false)
 }
 
-fn run_inner(func: &mut Function, globals: &Globals, o2: bool) -> bool {
+/// `-O2` LICM with optional M53 `base_hoist_o2` invariant global-load
+/// refinements (constant globals and non-clobbering LLVM intrinsics).
+pub fn run_o2_with(
+    func: &mut Function,
+    globals: &Globals,
+    alias_o2: bool,
+    base_hoist_o2: bool,
+) -> bool {
+    run_inner(func, globals, alias_o2, base_hoist_o2)
+}
+
+fn run_inner(func: &mut Function, globals: &Globals, o2: bool, base_hoist_o2: bool) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut loops = natural_loops(func, &preds, &idom);
@@ -85,6 +96,7 @@ fn run_inner(func: &mut Function, globals: &Globals, o2: bool) -> bool {
             &func_mem,
             max_loads,
             o2,
+            base_hoist_o2,
         ) {
             changed = true;
         }
@@ -336,8 +348,52 @@ struct LoopWrites {
     stores: Vec<(MemAddr, Option<u64>)>,
 }
 
+fn is_pure_intrinsic(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("llvm.") else {
+        return false;
+    };
+    let base = rest.split('.').next().unwrap_or("");
+    matches!(
+        base,
+        "lifetime"
+            | "dbg"
+            | "assume"
+            | "expect"
+            | "ctlz"
+            | "cttz"
+            | "ctpop"
+            | "bswap"
+            | "bitreverse"
+            | "fshl"
+            | "fshr"
+            | "smax"
+            | "smin"
+            | "umax"
+            | "umin"
+            | "abs"
+            | "fabs"
+            | "sqrt"
+            | "fma"
+            | "minnum"
+            | "maxnum"
+            | "copysign"
+            | "ceil"
+            | "floor"
+            | "trunc"
+            | "round"
+            | "rint"
+            | "nearbyint"
+    )
+}
+
 impl LoopWrites {
-    fn analyze(func: &Function, blocks: &FastSet<BlockId>, fm: &FuncMem, o2: bool) -> Self {
+    fn analyze(
+        func: &Function,
+        blocks: &FastSet<BlockId>,
+        fm: &FuncMem,
+        o2: bool,
+        base_hoist_o2: bool,
+    ) -> Self {
         let mut has_call = false;
         let mut has_sync = false;
         let mut stores = Vec::new();
@@ -345,6 +401,21 @@ impl LoopWrites {
             for inst in &func.blocks[b.0 as usize].insts {
                 match &inst.op {
                     Op::Call { callee, args, .. } => {
+                        if base_hoist_o2 {
+                            if let Callee::Direct(cname) = callee {
+                                if is_pure_intrinsic(cname) {
+                                    continue;
+                                }
+                                if is_mem_intrinsic(cname) && !args.is_empty() {
+                                    let len = args.get(2).and_then(|(_, _, v)| match v {
+                                        Val::Int(n) => u64::try_from(*n).ok(),
+                                        _ => None,
+                                    });
+                                    stores.push((fm.addr_of(&args[0].2), len));
+                                    continue;
+                                }
+                            }
+                        }
                         has_call = true;
                         if o2 {
                             if let Callee::Direct(cname) = callee {
@@ -395,7 +466,15 @@ impl LoopWrites {
         load_bytes: u64,
         globals: &Globals,
         fm: &FuncMem,
+        base_hoist_o2: bool,
     ) -> bool {
+        if base_hoist_o2 {
+            if let MemBase::Global(g) = &load_addr.base {
+                if globals.is_const(g) {
+                    return false;
+                }
+            }
+        }
         let is_unaliased_local = matches!(
             load_addr.base,
             MemBase::Local(l) if !fm.escaped_locals.contains(&l)
@@ -459,6 +538,7 @@ fn hoist_one(
     fm: &FuncMem,
     max_loads: usize,
     o2: bool,
+    base_hoist_o2: bool,
 ) -> bool {
     let header = loops[i].header;
     if loops[i].blocks.len() == 1 && !has_self_loop(func, header) {
@@ -466,7 +546,7 @@ fn hoist_one(
     }
     let lp = &loops[i];
     let exiting = exiting_blocks(func, lp);
-    let writes = LoopWrites::analyze(func, &lp.blocks, fm, o2);
+    let writes = LoopWrites::analyze(func, &lp.blocks, fm, o2, base_hoist_o2);
     let mut hoisted_loads = 0usize;
     let mut hoist: Vec<(BlockId, usize)> = Vec::new();
     let mut moving: FastSet<VReg> = FastSet::default();
@@ -508,7 +588,9 @@ fn hoist_one(
                             _ => false,
                         };
                         let exec_safe = deref_safe || header_safe_prefix;
-                        if exec_safe && !writes.may_clobber(&addr, bytes, globals, fm) {
+                        if exec_safe
+                            && !writes.may_clobber(&addr, bytes, globals, fm, base_hoist_o2)
+                        {
                             if let Some(d) = inst.def {
                                 moving.insert(d);
                             }
@@ -867,7 +949,7 @@ pub const SYMBOLS_PER_LOOP: usize = 8;
 /// thread and is computed per use). Inline `asm` keeps its operands.
 /// Returns whether anything changed.
 pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet<String>) -> bool {
-    hoist_symbols_inner(func, local, tls, false)
+    hoist_symbols_inner(func, local, tls, false, false)
 }
 
 /// `-O2` symbol hoisting (M50): in addition to GOT symbols, also hoists
@@ -878,7 +960,22 @@ pub fn hoist_symbols_o2(
     local: &HashSet<String>,
     tls: &HashSet<String>,
 ) -> bool {
-    hoist_symbols_inner(func, local, tls, true)
+    hoist_symbols_inner(func, local, tls, true, false)
+}
+
+/// `-O2` symbol hoisting with optional M53 `base_hoist_o2`: hoists local
+/// `PtrIndex` table bases out of loops even when the loop contains calls
+/// (relying on `regalloc_o2` rematerialisation if register pressure is too
+/// high), and falls back to the entry block when an `IndirectBr` prevents
+/// inserting a preheader.
+pub fn hoist_symbols_with(
+    func: &mut Function,
+    local: &HashSet<String>,
+    tls: &HashSet<String>,
+    alias_o2: bool,
+    base_hoist_o2: bool,
+) -> bool {
+    hoist_symbols_inner(func, local, tls, alias_o2 || base_hoist_o2, base_hoist_o2)
 }
 
 fn hoist_symbols_inner(
@@ -886,6 +983,7 @@ fn hoist_symbols_inner(
     local: &HashSet<String>,
     tls: &HashSet<String>,
     hoist_local_ptrindex: bool,
+    base_hoist_o2: bool,
 ) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
@@ -958,7 +1056,9 @@ fn hoist_symbols_inner(
                 }
             }
         }
-        counts.retain(|_, w| *w > call_freq);
+        counts.retain(|(name, _), w| {
+            *w > call_freq || (base_hoist_o2 && local.contains(name) && !tls.contains(name))
+        });
         if counts.is_empty() {
             continue;
         }
@@ -966,8 +1066,18 @@ fn hoist_symbols_inner(
         chosen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         chosen.truncate(SYMBOLS_PER_LOOP);
         let header = loops[i].header;
-        let Some((pre, fresh)) = ensure_preheader(func, &loops[i]) else {
-            continue;
+        let (pre, fresh) = match ensure_preheader(func, &loops[i]) {
+            Some(pair) => pair,
+            None if base_hoist_o2 => {
+                // Only local PtrIndex bases fall back to the entry block when
+                // an IndirectBr prevents inserting a loop preheader.
+                chosen.retain(|((name, _), _)| local.contains(name) && !tls.contains(name));
+                if chosen.is_empty() || func.blocks.is_empty() {
+                    continue;
+                }
+                (BlockId(0), false)
+            }
+            None => continue,
         };
         if fresh {
             for loop_j in loops.iter_mut() {

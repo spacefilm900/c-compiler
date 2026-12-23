@@ -37,6 +37,20 @@ for each target.
 
 ### Changed
 
+- `-O2` small-leaf inlining, loop base hoisting, and leaf frames (M53,
+  [docs/BACKEND_PROFILE_M53.md](docs/BACKEND_PROFILE_M53.md)): hcc's own native
+  back-end gains `inline_leaf_o2` (small non-escaping same-module leaf inlining
+  at loop sites regardless of external linkage, with caller-scaled budget capped
+  at 12,288), `base_hoist_o2` (invariant constant/non-clobbered global-load
+  hoisting, local `PtrIndex` table-base hoisting with entry-block fallback for
+  computed-`goto` loops, and dispatch-table register priority in `regalloc_o2`),
+  and `leaf_frame_o2` (trimmed `leaf_saved` slots and frameless FPO leaves),
+  all strictly `-O2`-only while keeping `-O0`/`-O1` assembly and objects
+  byte-identical. Across the 32 workloads at `-O2`, Callgrind executed
+  instructions drop 3.19% (1.183x to 1.145x Clang `-O2`; geometric mean 1.833x
+  to 1.467x) and quiet CPU 7 wall-clock time drops 2.92% (1.078x to 1.046x Clang
+  `-O2`; geometric mean 1.177x to 1.095x; medians of 15 samples across three
+  5-round runs).
 - `-O2` branch-alignment policy and nested/conditional fill idiom (M52,
   [docs/BACKEND_PROFILE_M52.md](docs/BACKEND_PROFILE_M52.md)): hcc's own native
   back-end gains `align_o2` (disables `-mbranches-within-32B-boundaries` at

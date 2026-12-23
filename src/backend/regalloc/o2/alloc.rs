@@ -210,6 +210,7 @@ fn make_segment(
     block_indices: Vec<usize>,
     facts: &FuncFacts,
     remat: &[Option<RematKind>],
+    table_base: &[u16],
     split_depth: u8,
 ) -> Option<Segment> {
     if block_indices.is_empty() {
@@ -262,7 +263,10 @@ fn make_segment(
 
     let single_block = block_indices.len() == 1 && !facts.crosses_block[v] && split_depth == 0;
 
-    let remat_scale = if remat.get(v).is_some_and(|r| r.is_some()) {
+    let tb_uses = table_base.get(v).copied().unwrap_or(0);
+    let remat_scale = if tb_uses >= 8 {
+        3.0
+    } else if remat.get(v).is_some_and(|r| r.is_some()) {
         0.25
     } else {
         1.0
@@ -309,10 +313,24 @@ fn make_segment(
 }
 
 /// Run the priority-guided allocator with eviction and exact-cost splitting.
+#[allow(dead_code)]
 pub fn run(
     func: &Function,
     facts: &FuncFacts,
     remat: &[Option<RematKind>],
+) -> (Vec<Segment>, RegOccupancy) {
+    let empty = vec![0u16; facts.n];
+    run_with(func, facts, remat, &empty)
+}
+
+/// Run the priority-guided allocator, optionally giving hoisted loop
+/// `PtrIndex` table-base symbols (`RematKind::Sym`) full priority
+/// under M53 `base_hoist_o2`.
+pub fn run_with(
+    func: &Function,
+    facts: &FuncFacts,
+    remat: &[Option<RematKind>],
+    table_base: &[u16],
 ) -> (Vec<Segment>, RegOccupancy) {
     let hints = Hints::build(func, facts);
     let preds = predecessors(func);
@@ -326,7 +344,7 @@ pub fn run(
             continue;
         }
         let all_idx: Vec<usize> = (0..facts.block_uses[v].len()).collect();
-        if let Some(seg) = make_segment(v, all_idx, facts, remat, 0) {
+        if let Some(seg) = make_segment(v, all_idx, facts, remat, table_base, 0) {
             let id = segs.len();
             let prio = seg.priority;
             segs.push(seg);
@@ -445,7 +463,7 @@ pub fn run(
                 segs[id].retired = true;
                 total_splits += 1;
 
-                if let Some(h_seg) = make_segment(v, hot_part, facts, remat, depth) {
+                if let Some(h_seg) = make_segment(v, hot_part, facts, remat, table_base, depth) {
                     let hid = segs.len();
                     let hp = h_seg.priority;
                     segs.push(h_seg);
@@ -456,7 +474,8 @@ pub fn run(
                     });
                 }
                 if !cold_part.is_empty() {
-                    if let Some(c_seg) = make_segment(v, cold_part, facts, remat, depth) {
+                    if let Some(c_seg) = make_segment(v, cold_part, facts, remat, table_base, depth)
+                    {
                         if c_seg.weight > 0.0 {
                             let cid = segs.len();
                             let cp = c_seg.priority;

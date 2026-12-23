@@ -75,6 +75,10 @@ pub const SINGLE_COST_O2: usize = 2000;
 /// `-O2` per-caller growth cap for small leaf callees exempted from the
 /// 50% caller-growth cap (M48).
 const SMALL_LEAF_BUDGET_O2: usize = 2048;
+/// `-O2` scaled small-leaf per-caller growth cap under `inline_leaf_o2`
+/// (M53): allows large callers with hundreds of small-leaf sites to inline
+/// them while bounding worst-case code growth.
+const SMALL_LEAF_BUDGET_MAX_O2: usize = 12288;
 /// `-O2` minimum module growth budget (M48).
 const MODULE_MIN_O2: usize = 8192;
 /// Cap for `alwaysinline`, which ignores the growth budgets.
@@ -120,13 +124,20 @@ enum Mode {
 /// Inline legal call sites in every function of `module` (`-O1`).
 /// Returns whether anything changed.
 pub fn run(module: &mut Module) -> bool {
-    run_mode(module, Mode::O1)
+    run_mode(module, Mode::O1, false)
 }
 
 /// Inline legal call sites with broader `-O2` thresholds (M48).
 /// Returns whether anything changed.
 pub fn run_o2(module: &mut Module) -> bool {
-    run_mode(module, Mode::O2)
+    run_mode(module, Mode::O2, false)
+}
+
+/// Inline legal call sites at `-O2`, optionally enabling M53
+/// `inline_leaf_o2` (small external-linkage leaf inlining at loop sites
+/// and caller-scaled small-leaf budget).
+pub fn run_o2_with(module: &mut Module, inline_leaf_o2: bool) -> bool {
+    run_mode(module, Mode::O2, inline_leaf_o2)
 }
 
 /// Inline only `alwaysinline` callees in `module` (M45, `-O0`).
@@ -139,10 +150,10 @@ pub fn run_always_inline(module: &mut Module) -> bool {
     {
         return false;
     }
-    run_mode(module, Mode::AlwaysOnly)
+    run_mode(module, Mode::AlwaysOnly, false)
 }
 
-fn run_mode(module: &mut Module, mode: Mode) -> bool {
+fn run_mode(module: &mut Module, mode: Mode, inline_leaf_o2: bool) -> bool {
     let always_only = mode == Mode::AlwaysOnly;
     let taken = taken_labels(module);
     let index: HashMap<String, usize> = module
@@ -173,6 +184,11 @@ fn run_mode(module: &mut Module, mode: Mode) -> bool {
         } else {
             site_counts(module)
         };
+        let addr_taken = if inline_leaf_o2 {
+            referenced_otherwise(module)
+        } else {
+            HashSet::new()
+        };
         let mut costs: Vec<usize> = module.funcs.iter().map(cost).collect();
         let module_cost: usize = costs.iter().sum();
         let mut module_left = if mode == Mode::O2 {
@@ -188,9 +204,11 @@ fn run_mode(module: &mut Module, mode: Mode) -> bool {
                 &scc,
                 &callees,
                 &sites,
+                &addr_taken,
                 &mut costs,
                 &mut module_left,
                 mode,
+                inline_leaf_o2,
             );
             // The finished body (allocas hoisted, calls added) is what
             // later callers copy: judge it again.
@@ -224,9 +242,11 @@ fn inline_into(
     scc: &[usize],
     callees: &HashMap<String, CalleeInfo>,
     sites: &HashMap<String, usize>,
+    addr_taken: &HashSet<String>,
     costs: &mut [usize],
     module_left: &mut usize,
     mode: Mode,
+    inline_leaf_o2: bool,
 ) -> bool {
     let always_only = mode == Mode::AlwaysOnly;
     let o2 = mode == Mode::O2;
@@ -293,10 +313,14 @@ fn inline_into(
             let hot = freq >= ENTRY_FREQ || in_loop;
             let many = sites.get(name).copied().unwrap_or(0) > MANY_SITES;
             let internal = matches!(callee_fn.linkage, Linkage::Internal | Linkage::Private);
+            // M53 (`inline_leaf_o2`): at `-O2` only, allow small leaf callees
+            // defined in the same module whose address never escapes to be
+            // treated as warm at loop call sites regardless of external linkage.
+            let leaf_o2_ok = inline_leaf_o2 && small_leaf && !addr_taken.contains(name);
             // A call inside a loop counts as warm, but only for a callee
-            // that cannot be preempted: inlining an external definition
-            // would bypass a replacement supplied at link time.
-            let warm = freq * COLD_DIV >= ENTRY_FREQ || (in_loop && internal);
+            // that cannot be preempted (or a narrow same-module small leaf
+            // under `inline_leaf_o2`).
+            let warm = freq * COLD_DIV >= ENTRY_FREQ || (in_loop && (internal || leaf_o2_ok));
             let single_internal = internal && sites.get(name) == Some(&1);
             let small_agg = internal
                 && !c.cold
@@ -359,7 +383,13 @@ fn inline_into(
             .then((a.block, a.inst).cmp(&(b.block, b.inst)))
     });
     let mut caller_left = (caller_cost / 2).max(CALLER_MIN);
-    let mut small_leaf_left = SMALL_LEAF_BUDGET_O2;
+    let mut small_leaf_left = if inline_leaf_o2 {
+        SMALL_LEAF_BUDGET_O2
+            .max(caller_cost)
+            .min(SMALL_LEAF_BUDGET_MAX_O2)
+    } else {
+        SMALL_LEAF_BUDGET_O2
+    };
     let mut alloca_left = CALLER_ALLOCA_MAX;
     let mut chosen: Vec<&Cand> = Vec::new();
     for c in &cands {
