@@ -1299,6 +1299,39 @@ fn m56_o2_asm() {
         "expected leaq lut(%rip) to be hoisted before loop labels:\n{}",
         fn_body.join("\n")
     );
+    // The hoisted address must be pinned in a callee-saved register ...
+    let lea_line = fn_body[lea_pos].trim();
+    let dest = lea_line
+        .rsplit_once(", ")
+        .map(|(_, d)| d.trim().to_string())
+        .expect("leaq lut(%rip) has a destination register");
+    let callee_saved = ["%rbx", "%rbp", "%r12", "%r13", "%r14", "%r15"];
+    assert!(
+        callee_saved.contains(&dest.as_str()),
+        "expected lut(%rip) to be pinned in a callee-saved register, found {dest}:\n{}",
+        fn_body.join("\n")
+    );
+    // ... loaded exactly once, and the loop must read lut through that register
+    // instead of rematerializing the address.
+    let lea_count = fn_body
+        .iter()
+        .filter(|l| l.contains("leaq lut(%rip)"))
+        .count();
+    assert!(
+        lea_count == 1,
+        "expected exactly one leaq lut(%rip), found {lea_count}:\n{}",
+        fn_body.join("\n")
+    );
+    let pinned_use = format!("({dest},");
+    let pinned_use_only = format!("({dest})");
+    assert!(
+        fn_body[first_loop_label..].iter().any(|l| {
+            let t = l.trim();
+            t.contains(&pinned_use) || t.contains(&pinned_use_only)
+        }),
+        "expected the loop to read lut through the pinned register {dest}:\n{}",
+        fn_body.join("\n")
+    );
 }
 
 /// M55: -O2 peephole cleanups (lea_fold_labels_o2, ret_copy_sink_o2, commute_copy_o2).

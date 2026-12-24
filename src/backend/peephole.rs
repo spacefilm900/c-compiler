@@ -1532,8 +1532,20 @@ fn analyze_multi_lea(
         }
 
         let Some((m, ops)) = split(&lines[k]) else {
+            // Operand-less instruction (`mfence`, `nop`, `cqto`, ...).
+            // If `r` still holds the `leaq` value on a path reaching it, reject
+            // the candidate: `cqto`/`cltd` overwrite `%rdx`, and rejecting is
+            // always safe. Otherwise only `REDEF` (or nothing) reached it, and
+            // that state must still flow on to the successors so that a later
+            // join sees the redefined path.
             if has_live {
                 return None;
+            }
+            for &sx in &cfg.succ[k] {
+                if (in_state[sx] & st) != st {
+                    in_state[sx] |= st;
+                    worklist.push(sx);
+                }
             }
             continue;
         };
@@ -3231,6 +3243,38 @@ mod tests {
         assert!(
             out3.contains("addq %rcx, %rax") && out3.contains("movq %rax, %rcx"),
             "must not treat %rax as dead at ret:\n{out3}"
+        );
+    }
+
+    #[test]
+    fn m56_lea_fold_multi_keeps_redef_across_operandless_instructions() {
+        let opts = Options {
+            lea_fold_multi_o2: true,
+            ..Options::default()
+        };
+        let empty = HashSet::new();
+
+        // Review finding (PR #154): the path that redefines %r8 passes through
+        // an operand-less instruction before the join. That redefined path must
+        // still reach `.Ljoin`, so the load there must not be rewritten.
+        for op in ["mfence", "nop", "cqto"] {
+            let src = format!(
+                "\tleaq 8(%rbx), %r8\n\ttestl %edx, %edx\n\tje .Ljoin\n\tmovq %rdi, %r8\n\t{op}\n.Ljoin:\n\tmovq (%r8), %rax\n\tret\n"
+            );
+            let got = run_with(&src, &empty, opts);
+            assert!(
+                got.contains("leaq 8(%rbx), %r8") && got.contains("movq (%r8), %rax"),
+                "must not fold a use reached by a redefinition through {op}:\n{got}"
+            );
+        }
+
+        // Operand-less instructions that overwrite registers (`cqto` writes
+        // %rdx) reached while the `leaq` value is live reject the candidate.
+        let src = "\tleaq 8(%rbx), %rdx\n\tcqto\n\tmovq (%rdx), %rax\n\tret\n";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("movq (%rdx), %rax"),
+            "must not fold a use of %rdx after cqto:\n{got}"
         );
     }
 

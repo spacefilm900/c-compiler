@@ -46,11 +46,12 @@ for each target.
   (general post-allocation pass after `free_callee_saved` that pins unassigned
   hoisted loop-invariant `RematKind::Sym` addresses into unused callee-saved
   registers without evicting any existing assignment). Cuts executed
-  instructions by ~964–998 M reliably (~−0.95%, 1.120x → ~1.110x Clang `-O2`;
+  instructions by ~936–964 M reliably (~−0.9%, 1.120x → ~1.110x Clang `-O2`;
   `lea_fold_multi_o2` −572.5 M, `hoist_addr_pin_o2` −391.5 M in DOOM with 11
   functions changed across DOOM/SQLite/QuickJS and 0 regressions across all 34
-  programs; raw Callgrind including Lua `tables` variation 105.439 B → 103.314 B,
-  1.097x, geomean 1.443x; no hardware PMU counters on this box), shrinks
+  programs; corrected Callgrind total 105.439 B → 104.393 B, 1.109x, geomean
+  1.445x, after replacing two stale `lua:tables` profiles; no hardware PMU
+  counters on this box), shrinks
   `.text` on every target (−0.08% to −0.38%), and keeps `-O0` and `-O1` 100%
   byte-identical (743/743 files, 146/146 `-O1` objects).
 - `-O2` peephole cleanups (M55,

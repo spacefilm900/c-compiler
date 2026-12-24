@@ -89,6 +89,11 @@ int main(void) {
     acc += multi_branch_sum(items, 3, 2);
     acc += walk_list_redef(&items[0]);
     acc += across_call_store(items, 1, 9);
+    /* Read back every stored field, plus the neighbouring items, so a store
+     * through a wrong address changes the checksum. */
+    for (int i = 0; i < 4; i++) {
+        acc += items[i].a * 3 + items[i].b * 5 + items[i].c * 7;
+    }
 
     unsigned char in[16];
     unsigned int out[32];
