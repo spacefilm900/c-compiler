@@ -147,7 +147,7 @@ class VerdictAndSummary(unittest.TestCase):
 
     def test_own_back_end_has_levels_o0_and_o1_only(self) -> None:
         saved = sys.argv
-        sys.argv = ["run_quickjs.py", "--backend", "own", "--opt", "O2"]
+        sys.argv = ["run_quickjs.py", "--backend", "own", "--opt", "O3"]
         try:
             with self.assertRaises(SystemExit) as cm, open(os.devnull, "w") as null:
                 stderr, sys.stderr = sys.stderr, null

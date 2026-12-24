@@ -424,8 +424,8 @@ def main() -> int:
     args.out = args.out.resolve()
     global OWN_BACKEND
     OWN_BACKEND = args.backend == "own"
-    if OWN_BACKEND and any(opt not in ("O0", "O1") for opt in args.opt or []):
-        ap.error("--backend own has levels O0 and O1 only; use --opt O0, --opt O1 or no --opt")
+    if OWN_BACKEND and any(opt not in ("O0", "O1", "O2") for opt in args.opt or []):
+        ap.error("--backend own has levels O0, O1 and O2 only; use --opt O0, --opt O1, --opt O2 or no --opt")
     opts = args.opt or (["O0"] if OWN_BACKEND else ["O0", "O2"])
     missing = sorted(set(args.test262) - set(opts))
     if missing:

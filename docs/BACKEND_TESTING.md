@@ -8,7 +8,7 @@ milestone, and replaces the gate list that lived in the M39 working notes.
 
 The oracle is always the same: a program built by hcc must print exactly
 what the same program built by Clang (and, for Csmith, GCC) prints, at
-own `-O0` and at own `-O1`. Clang and GCC are used only as black boxes;
+own `-O0`, own `-O1` and, since the `-O2` pull-request job below, own `-O2`. Clang and GCC are used only as black boxes;
 their source is never read. The random-program generators (Csmith,
 YARPGen) are fetched at pinned commits and run as black boxes too.
 
@@ -17,6 +17,7 @@ YARPGen) are fetched at pinned commits and run as black boxes too.
 | Layer | Where | When | Typical time |
 | --- | --- | --- | --- |
 | Back-end unit tests, harness, GCC torture, fixed Csmith and YARPGen seeds | `ci.yml`, job "own back end (step 18)" | every pull request into `own-backend` | about 11 minutes |
+| The same harness, GCC torture, fixed Csmith and YARPGen seeds at own `-O2`, plus Lua, SQLite, DOOM, QuickJS with test262, zlib and One True AWK at own `-O2` against Clang `-O2` | `ci.yml`, job "own back end -O2 (step 18)" | every pull request into `own-backend`, in parallel with the job above | 7 minutes 25 seconds on GitHub (commit 5807948); about 6 minutes of test steps locally |
 | Lua, SQLite, DOOM, QuickJS against Clang, fresh Csmith and YARPGen seeds | `.github/workflows/own-backend-nightly.yml` | nightly (through the dispatcher on main, below), by hand, or on a PR that changes it | 15 to 45 minutes, jobs in parallel |
 | The 18 local gates | `scripts/backend_gates.py` | before a milestone is offered for review, and after any `src/` change | about 65 minutes with 4 jobs |
 | Long campaigns | `tools/csmith_campaign.py`, `tools/yarpgen_campaign.py` | by hand, for a milestone or a new generator | hours |
@@ -41,6 +42,52 @@ without running it). In order:
    build is cached by the hash of the fetch script. A failing seed is
    uploaded as the `own-backend-yarpgen-failures` artifact with its sources and a
    `repro.sh`.
+
+## Every pull request: the own-backend-o2 CI job
+
+Until this job was added, pull-request CI tested hcc's own native back end
+only at `-O0` and `-O1`; the `-O2` jobs for DOOM, Lua, QuickJS, SQLite and
+zlib test hcc's LLVM path. The `-O2` checks of hcc's own native back end
+ran only locally, before each milestone was offered for review.
+
+The `own-backend-o2` job in `.github/workflows/ci.yml` now runs those
+checks on every pull request into `own-backend`, in parallel with the
+required "own back end (step 18)" job, whose `-O0` and `-O1` steps are
+unchanged. Like that job, it always reports on pull requests into
+`own-backend`, and a documentation-only change reports success without
+running it. It is not a required status check. In order, after the
+release build:
+
+1. The differential harness (231 programs) and the GCC torture execute
+   tests at own `-O2`: `harness/run_tests.py --backend own --own-opt O2`
+   and `harness/run_gcc_torture.py --backend own --own-opt O2`. At `-O2`
+   the torture runner applies the same known-failure lists as at `-O1`.
+2. The 40 fixed Csmith CI seeds at own `-O2`:
+   `harness/run_csmith.py --backend own --own-opt O2`.
+3. YARPGen seeds 1 to 50 at own `-O2`:
+   `tools/yarpgen_campaign.py --backend own-O2 --seed-start 1 --count 50`.
+   A failing seed is uploaded as the `own-backend-o2-yarpgen-failures`
+   artifact.
+4. Whole programs built by hcc's own native back end at `-O2`, each
+   compared with the same program built by Clang at `-O2`: Lua with its
+   test suite (`harness/run_lua.py --backend own --opt O2`), SQLite
+   (`harness/run_sqlite.py --backend own --opt O2`), DOOM frame hashes
+   (`harness/run_doom.py --backend own --opt O2`), QuickJS with test262
+   (`harness/run_quickjs.py --backend own --opt O2 --test262 O2`), zlib
+   (`harness/run_zlib.py --backend own --opt O2`) and One True AWK
+   (`harness/run_onetrueawk.py --backend own --own-opt O2`).
+
+For this job, the harnesses that refused own `-O2` now accept it:
+`--own-opt O2` in `run_tests.py`, `run_gcc_torture.py` and
+`run_csmith.py`, and `--backend own --opt O2` in `run_lua.py`,
+`run_sqlite.py`, `run_doom.py` and `run_quickjs.py`. `run_zlib.py` gained
+`--backend own`, and `run_onetrueawk.py` gained `--backend own` with
+`--own-opt`; `scripts/build_onetrueawk.sh` gained the modes `clang-O1`, `clang-O2`
+and `own-O0`, `own-O1` and `own-O2`. Without these options every harness
+behaves as before. The nightly workflow still runs `-O0` and `-O1` only.
+
+The same commands can be run locally on x86-64 Linux after `make` and the
+`scripts/fetch_*.sh` scripts for the inputs.
 
 ## Every night: own-backend-nightly
 

@@ -51,6 +51,8 @@ VERSION = "1.3.1"
 ZLIB_ROOT = Path(os.environ.get("ZLIB_ROOT", ROOT / "tests" / "external" / "zlib"))
 SRC = ZLIB_ROOT / f"zlib-{VERSION}"
 STD = "gnu11"
+# `--backend own`: hcc's own native back end writes each object (`--backend=own -c`).
+OWN_BACKEND = False
 FLAGS = ["-D_LARGEFILE64_SOURCE=1", "-DHAVE_HIDDEN"]
 LIB = ["adler32", "crc32", "deflate", "infback", "inffast", "inflate", "inftrees", "trees", "zutil",
        "compress", "uncompr", "gzclose", "gzlib", "gzread", "gzwrite"]
@@ -85,7 +87,11 @@ def clang_obj(src: Path, obj: Path, opt: str) -> dict:
 
 def ours_obj(src: Path, obj: Path, opt: str) -> dict:
     ll = obj.with_suffix(".ll")
-    res = run([str(COMPILER), f"-std={STD}", *FLAGS, "-I", str(SRC), str(src), "-o", str(ll)], 300)
+    if OWN_BACKEND:
+        res = run([str(COMPILER), f"-std={STD}", "--backend=own", f"-{opt}", "-c", *FLAGS, "-I", str(SRC),
+                   str(src), "-o", str(obj)], 300)
+    else:
+        res = run([str(COMPILER), f"-std={STD}", *FLAGS, "-I", str(SRC), str(src), "-o", str(ll)], 300)
     out = {"file": src.name, "frontend_seconds": res["seconds"], "backend_seconds": 0.0}
     if res["rc"] != 0:
         err = text(res)
@@ -96,6 +102,10 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
         else:
             status = "reject"
         out.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
+        return out
+    if OWN_BACKEND:
+        # The whole compile is hcc's; frontend_seconds covers it.
+        out.update(status="ok", stderr="")
         return out
     back = run([CLANG, f"-{opt}", "-w", "-c", str(ll), "-o", str(obj)], 300)
     out["backend_seconds"] = back["seconds"]
@@ -245,10 +255,14 @@ def verdict(levels: list[dict]) -> tuple[bool, str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--opt", action="append", choices=["O0", "O1", "O2", "O3"], help="levels (default O0 and O2)")
+    ap.add_argument("--backend", choices=["llvm", "own"], default="llvm",
+                    help="own: build this compiler's objects with hcc's own native back end")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "zlib")
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
+    global OWN_BACKEND
+    OWN_BACKEND = args.backend == "own"
     if not (SRC / "zlib.h").is_file():
         print(f"zlib sources not found under {SRC}; run scripts/fetch_zlib.sh", file=sys.stderr)
         return 2
@@ -263,7 +277,10 @@ def main() -> int:
         levels.append(res)
     ok, line = verdict(levels)
     if args.json:
-        args.json.write_text(json.dumps({"version": VERSION, "levels": levels}, indent=2, default=str))
+        meta = {"version": VERSION, "levels": levels}
+        if OWN_BACKEND:
+            meta["backend"] = "own"
+        args.json.write_text(json.dumps(meta, indent=2, default=str))
     print(line)
     return 0 if ok else 1
 

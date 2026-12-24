@@ -613,9 +613,9 @@ def main() -> int:
     global OWN_BACKEND
     OWN_BACKEND = args.backend == "own"
     if OWN_BACKEND and any(
-        (spec.partition(":")[0] not in ("O0", "O1")) for spec in (args.opt or [])
+        (spec.partition(":")[0] not in ("O0", "O1", "O2")) for spec in (args.opt or [])
     ):
-        ap.error("--backend own has levels O0 and O1 only; use --opt O0, --opt O1 or no --opt")
+        ap.error("--backend own has levels O0, O1 and O2 only; use --opt O0, --opt O1, --opt O2 or no --opt")
 
     files = sources()
     results = []
