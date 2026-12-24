@@ -11,25 +11,25 @@
 # that macro. Clang -std=c11 defines it too, so both builds pass the
 # same -D.
 #
-# Usage: scripts/build_onetrueawk.sh clang|ccomp|clang-O2|own-O0|own-O1|own-O2 DEST
+# Usage: scripts/build_onetrueawk.sh clang|ccomp|clang-O1|clang-O2|own-O0|own-O1|own-O2 DEST
 #
-# clang-O2 builds the Clang reference at -O2. own-O0, own-O1 and own-O2
+# clang-O1 and clang-O2 build the Clang reference at -O1 and -O2. own-O0, own-O1 and own-O2
 # compile each awk source with hcc's own native back end
 # (`--backend=own -c`) at that level and link the objects with Clang.
 # DEST is the directory that receives the awk binary.
 set -eu
 
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 clang|ccomp|clang-O2|own-O0|own-O1|own-O2 DEST" >&2
+    echo "usage: $0 clang|ccomp|clang-O1|clang-O2|own-O0|own-O1|own-O2 DEST" >&2
     exit 2
 fi
 
 MODE=$1
 DEST=$2
 case "$MODE" in
-    clang | ccomp | clang-O2 | own-O0 | own-O1 | own-O2) ;;
+    clang | ccomp | clang-O1 | clang-O2 | own-O0 | own-O1 | own-O2) ;;
     *)
-        echo "mode must be clang, ccomp, clang-O2, own-O0, own-O1 or own-O2, not $MODE" >&2
+        echo "mode must be clang, ccomp, clang-O1, clang-O2, own-O0, own-O1 or own-O2, not $MODE" >&2
         exit 2
         ;;
 esac
@@ -66,8 +66,9 @@ for src in $sources; do
             failed=1
         fi
         ;;
-    clang | clang-O2)
+    clang | clang-O1 | clang-O2)
         refopt=-O0
+        [ "$MODE" = "clang-O1" ] && refopt=-O1
         [ "$MODE" = "clang-O2" ] && refopt=-O2
         if ! "$CLANG" -std=c11 "$refopt" -D_DEFAULT_SOURCE -I "$SRC" -w -c \
             "$SRC/$src" -o "$DEST/$base.o"; then
@@ -100,6 +101,7 @@ for src in $sources; do
 done
 # shellcheck disable=SC2086
 linkopt=-O0
+[ "$MODE" = "clang-O1" ] && linkopt=-O1
 [ "$MODE" = "clang-O2" ] && linkopt=-O2
 # shellcheck disable=SC2086
 "$CLANG" "$linkopt" -o "$DEST/awk" $objects -lm

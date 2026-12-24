@@ -17,7 +17,7 @@ YARPGen) are fetched at pinned commits and run as black boxes too.
 | Layer | Where | When | Typical time |
 | --- | --- | --- | --- |
 | Back-end unit tests, harness, GCC torture, fixed Csmith and YARPGen seeds | `ci.yml`, job "own back end (step 18)" | every pull request into `own-backend` | about 11 minutes |
-| The same harness, GCC torture, fixed Csmith and YARPGen seeds at own `-O2`, plus Lua, SQLite, DOOM, QuickJS with test262, zlib and One True AWK at own `-O2` against Clang `-O2` | `ci.yml`, job "own back end -O2 (step 18)" | every pull request into `own-backend`, in parallel with the job above | about 7 minutes locally (8 cores); GitHub time recorded on the pull request |
+| The same harness, GCC torture, fixed Csmith and YARPGen seeds at own `-O2`, plus Lua, SQLite, DOOM, QuickJS with test262, zlib and One True AWK at own `-O2` against Clang `-O2` | `ci.yml`, job "own back end -O2 (step 18)" | every pull request into `own-backend`, in parallel with the job above | 7 minutes 25 seconds on GitHub (commit 5807948); about 6 minutes of test steps locally |
 | Lua, SQLite, DOOM, QuickJS against Clang, fresh Csmith and YARPGen seeds | `.github/workflows/own-backend-nightly.yml` | nightly (through the dispatcher on main, below), by hand, or on a PR that changes it | 15 to 45 minutes, jobs in parallel |
 | The 18 local gates | `scripts/backend_gates.py` | before a milestone is offered for review, and after any `src/` change | about 65 minutes with 4 jobs |
 | Long campaigns | `tools/csmith_campaign.py`, `tools/yarpgen_campaign.py` | by hand, for a milestone or a new generator | hours |
@@ -82,7 +82,7 @@ For this job, the harnesses that refused own `-O2` now accept it:
 `run_csmith.py`, and `--backend own --opt O2` in `run_lua.py`,
 `run_sqlite.py`, `run_doom.py` and `run_quickjs.py`. `run_zlib.py` gained
 `--backend own`, and `run_onetrueawk.py` gained `--backend own` with
-`--own-opt`; `scripts/build_onetrueawk.sh` gained the modes `clang-O2`
+`--own-opt`; `scripts/build_onetrueawk.sh` gained the modes `clang-O1`, `clang-O2`
 and `own-O0`, `own-O1` and `own-O2`. Without these options every harness
 behaves as before. The nightly workflow still runs `-O0` and `-O1` only.
 

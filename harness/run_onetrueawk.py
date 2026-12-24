@@ -116,7 +116,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.own_opt and args.backend != "own":
         parser.error("--own-opt needs --backend own")
-    clang_mode = "clang-O2" if args.backend == "own" and args.own_opt == "O2" else "clang"
+    if args.backend == "own" and args.own_opt in ("O1", "O2"):
+        clang_mode = f"clang-{args.own_opt}"
+    else:
+        clang_mode = "clang"
     our_mode = f"own-{args.own_opt or 'O0'}" if args.backend == "own" else "ccomp"
     if not SRC.is_dir():
         sys.exit(f"One True AWK not found: {SRC}. Run scripts/fetch_onetrueawk.sh first.")
