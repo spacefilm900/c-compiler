@@ -26,7 +26,10 @@ pub fn finish(
     est: Option<&Estimate>,
     tailcall: bool,
 ) -> Alloc {
-    finish_with(func, facts, segs, occ, remat, est, tailcall, false)
+    let empty = vec![0u16; facts.n];
+    finish_with(
+        func, facts, segs, occ, remat, &empty, est, tailcall, false, false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -36,9 +39,11 @@ pub fn finish_with(
     segs: Vec<Segment>,
     mut occ: RegOccupancy,
     remat: Vec<Option<RematKind>>,
+    table_base: &[u16],
     est: Option<&Estimate>,
     tailcall: bool,
     leaf_frame_o2: bool,
+    hoist_addr_pin_o2: bool,
 ) -> Alloc {
     let n = facts.n;
 
@@ -315,6 +320,9 @@ pub fn finish_with(
     for g in &a.regions {
         used_mask |= reg_bit(g.home);
     }
+    if hoist_addr_pin_o2 {
+        pin_hoisted_addresses(func, facts, table_base, &allow_of, &mut a, &mut used_mask);
+    }
     a.used = POOL
         .iter()
         .copied()
@@ -367,6 +375,90 @@ pub fn finish_with(
 
     let _ = est;
     a
+}
+
+/// M56 (`-O2`, `hoist_addr_pin_o2`): post-allocation pass that pins
+/// unassigned hoisted loop-invariant `RematKind::Sym` addresses into
+/// callee-saved registers the function did not otherwise use (after
+/// coalescing, region assignment, and `free_callee_saved`). Never evicts
+/// or perturbs any existing register assignment.
+fn pin_hoisted_addresses(
+    func: &Function,
+    facts: &FuncFacts,
+    table_base: &[u16],
+    allow_of: &[Vec<Reg>],
+    a: &mut Alloc,
+    used_mask: &mut u16,
+) {
+    let mut free_callee: Vec<Reg> = facts
+        .pool
+        .iter()
+        .copied()
+        .filter(|&r| *used_mask & reg_bit(r) == 0)
+        .collect();
+    if free_callee.is_empty() {
+        return;
+    }
+    let depths = cost::loop_depths(func);
+    let entry_freq = facts.block_freq.first().copied().unwrap_or(1.0);
+    let entry_cost = entry_freq * 2.0;
+    let mut candidates: Vec<(usize, f64)> = Vec::new();
+    for iv in &facts.intervals {
+        let v = iv.reg.0 as usize;
+        if v >= facts.n || facts.block_uses[v].is_empty() {
+            continue;
+        }
+        if a.home[v].is_some() || a.o2.as_deref().is_some_and(|p| !p.segments[v].is_empty()) {
+            continue;
+        }
+        let is_sym =
+            a.o2.as_deref()
+                .and_then(|p| p.remat.get(v))
+                .and_then(|r| r.as_ref())
+                .is_some_and(|r| matches!(r, RematKind::Sym(..)));
+        if !is_sym {
+            continue;
+        }
+        let def_b = facts.def_block[v];
+        let def_depth = depths.get(def_b).copied().unwrap_or(0);
+        let inv_scale = if table_base.get(v).copied().unwrap_or(0) >= 8 {
+            1.0
+        } else {
+            4.0
+        };
+        let mut loop_weight = 0.0f64;
+        for bu in &facts.block_uses[v] {
+            if depths.get(bu.block).copied().unwrap_or(0) > def_depth {
+                loop_weight += bu.weight * inv_scale;
+            }
+        }
+        if loop_weight <= 0.0 {
+            continue;
+        }
+        let def_freq = facts.block_freq.get(def_b).copied().unwrap_or(1.0);
+        let min_benefit = if *used_mask & 0xFC48 == 0 {
+            // No callee-saved register used yet (may open a new stack frame).
+            entry_cost * 2.0 + def_freq
+        } else {
+            entry_cost + def_freq
+        };
+        if loop_weight > min_benefit {
+            candidates.push((v, loop_weight));
+        }
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (v, _) in candidates {
+        if free_callee.is_empty() {
+            break;
+        }
+        let Some(pos) = free_callee.iter().position(|&r| allow_of[v].contains(&r)) else {
+            continue;
+        };
+        let r = free_callee.remove(pos);
+        a.home[v] = Some(r);
+        *used_mask |= reg_bit(r);
+    }
 }
 
 /// Record `Alloc::exact_live` for every value in a register whose bounding

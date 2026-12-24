@@ -59,6 +59,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         regalloc: passes.regalloc,
         regalloc_o2: passes.regalloc_o2,
         base_hoist_o2: passes.base_hoist_o2,
+        hoist_addr_pin_o2: passes.hoist_addr_pin_o2,
         leaf_frame_o2: passes.leaf_frame_o2,
         short_temp_hint_o2: passes.short_temp_hint_o2,
         layout: passes.layout,
@@ -68,6 +69,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         mem_alu_o2: passes.mem_alu_o2,
         known_bits_o2: passes.known_bits_o2,
         lea_fold_labels_o2: passes.lea_fold_labels_o2,
+        lea_fold_multi_o2: passes.lea_fold_multi_o2,
         ret_copy_sink_o2: passes.ret_copy_sink_o2,
         commute_copy_o2: passes.commute_copy_o2,
         noreturn: module

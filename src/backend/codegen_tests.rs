@@ -1950,7 +1950,9 @@ b:
     fn a_loop_invariant_offset_stays_outside_the_loop() {
         // The block inside the loop runs more often than the definition,
         // so no copy goes there (it would undo loop-invariant motion).
-        let s = o1("declare void @g(ptr)
+        // Test the M34 -O1 rule at Passes::O1; at -O2, lea_fold_multi_o2
+        // folds the constant offset directly into the loop memory operands.
+        let body = "declare void @g(ptr)
 define i64 @f(ptr %p, i64 %n) {
 entry:
   %q = getelementptr i8, ptr %p, i64 40
@@ -1968,7 +1970,9 @@ loop:
 done:
   ret i64 %acc2
 }
-");
+";
+        let s =
+            compile_with(&format!("{HEAD}{body}"), Passes::O1).unwrap_or_else(|e| panic!("{e}"));
         assert!(s.contains("leaq 40("), "{s}");
     }
 
@@ -2011,7 +2015,9 @@ b:
 
     #[test]
     fn an_atomic_load_in_a_later_block_keeps_its_pointer() {
-        let s = o1("define i64 @f(ptr %p, i1 %c) {
+        // Test the M34 -O1 rule at Passes::O1; at -O2, lea_fold_multi_o2
+        // folds the constant offset into the aligned 8-byte load.
+        let body = "define i64 @f(ptr %p, i1 %c) {
 entry:
   %q = getelementptr i8, ptr %p, i64 8
   %x = load i64, ptr %q
@@ -2023,7 +2029,9 @@ a:
 b:
   ret i64 %x
 }
-");
+";
+        let s =
+            compile_with(&format!("{HEAD}{body}"), Passes::O1).unwrap_or_else(|e| panic!("{e}"));
         assert!(s.contains("leaq 8("), "{s}");
     }
 
@@ -2352,7 +2360,9 @@ done:
     fn a_loop_invariant_address_stays_out_of_a_loop_that_ignores_the_base() {
         // The loop does not read %p, so the copy would move a loop-invariant
         // address into it: rule 1 (frequency) refuses, as in M34.
-        let s = o1("define i64 @f(ptr %p, ptr %a, i64 %n) {
+        // Test the M35 -O1 rule at Passes::O1; at -O2, lea_fold_multi_o2
+        // folds the constant offset directly into the loop load.
+        let body = "define i64 @f(ptr %p, ptr %a, i64 %n) {
 entry:
   %q = getelementptr i8, ptr %p, i64 8
   %x = load i64, ptr %q
@@ -2370,7 +2380,9 @@ loop:
 done:
   ret i64 %acc2
 }
-");
+";
+        let s =
+            compile_with(&format!("{HEAD}{body}"), Passes::O1).unwrap_or_else(|e| panic!("{e}"));
         assert!(s.contains("leaq 8("), "{s}");
     }
 }

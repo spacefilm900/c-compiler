@@ -84,6 +84,9 @@ pub struct Passes {
     /// Loop-invariant table-base and global-load hoisting + remat priority
     /// (M53, `-O2`).
     pub base_hoist_o2: bool,
+    /// Pin hoisted loop-invariant rematerialised addresses in unused
+    /// callee-saved registers (M56, `-O2`).
+    pub hoist_addr_pin_o2: bool,
     pub branch: bool,
     /// Fold commutative `OP s, d; movq d, s` into `OP d, s` when `d` is dead (M55, `-O2`).
     pub commute_copy_o2: bool,
@@ -117,6 +120,8 @@ pub struct Passes {
     /// Allow peephole `lea`-fold liveness to look through block labels and
     /// treat non-return caller-saved registers as dead at `ret` (M55, `-O2`).
     pub lea_fold_labels_o2: bool,
+    /// Multi-use `leaq` folding across labels and conditional jumps (M56, `-O2`).
+    pub lea_fold_multi_o2: bool,
     /// Reserve `leaf_saved` slots only for caller-saved registers actually
     /// needed and omit unused leaf frames (M53, `-O2`).
     pub leaf_frame_o2: bool,
@@ -160,6 +165,7 @@ impl Passes {
         align: false,
         align_o2: false,
         base_hoist_o2: false,
+        hoist_addr_pin_o2: false,
         branch: false,
         commute_copy_o2: false,
         constfold: false,
@@ -177,6 +183,7 @@ impl Passes {
         known_bits_o2: false,
         layout: false,
         lea_fold_labels_o2: false,
+        lea_fold_multi_o2: false,
         leaf_frame_o2: false,
         licm: false,
         loadelim: false,
@@ -202,6 +209,7 @@ impl Passes {
         align: true,
         align_o2: false,
         base_hoist_o2: false,
+        hoist_addr_pin_o2: false,
         branch: true,
         commute_copy_o2: false,
         constfold: true,
@@ -219,6 +227,7 @@ impl Passes {
         known_bits_o2: false,
         layout: true,
         lea_fold_labels_o2: false,
+        lea_fold_multi_o2: false,
         leaf_frame_o2: false,
         licm: true,
         loadelim: true,
@@ -243,6 +252,7 @@ impl Passes {
         alias_o2: true,
         align_o2: true,
         base_hoist_o2: true,
+        hoist_addr_pin_o2: true,
         commute_copy_o2: true,
         dse: true,
         fill_nest_o2: true,
@@ -252,6 +262,7 @@ impl Passes {
         jump_thread_o2: false,
         known_bits_o2: true,
         lea_fold_labels_o2: true,
+        lea_fold_multi_o2: true,
         leaf_frame_o2: true,
         loop_idiom: true,
         loop_unroll: true,
@@ -301,6 +312,7 @@ impl Passes {
                 "align" => passes.align = true,
                 "align_o2" => passes.align_o2 = true,
                 "base_hoist_o2" => passes.base_hoist_o2 = true,
+                "hoist_addr_pin_o2" => passes.hoist_addr_pin_o2 = true,
                 "branch" => passes.branch = true,
                 "commute_copy_o2" => passes.commute_copy_o2 = true,
                 "constfold" => passes.constfold = true,
@@ -318,6 +330,7 @@ impl Passes {
                 "known_bits_o2" => passes.known_bits_o2 = true,
                 "layout" => passes.layout = true,
                 "lea_fold_labels_o2" => passes.lea_fold_labels_o2 = true,
+                "lea_fold_multi_o2" => passes.lea_fold_multi_o2 = true,
                 "leaf_frame_o2" => passes.leaf_frame_o2 = true,
                 "licm" => passes.licm = true,
                 "loadelim" => passes.loadelim = true,
@@ -336,7 +349,7 @@ impl Passes {
                 "unroll_iv_o2" => passes.unroll_iv_o2 = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, leaf_frame_o2, lea_fold_labels_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, hoist_addr_pin_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, leaf_frame_o2, lea_fold_labels_o2, lea_fold_multi_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }

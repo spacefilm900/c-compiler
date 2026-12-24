@@ -1237,6 +1237,70 @@ fn m53_base() {
     check_units_with(&["m53_base.c"], "gnu11", &[]);
 }
 
+/// M56: -O2 multi-use lea folding (lea_fold_multi_o2) and hoisted
+/// loop-invariant symbol address pinning (hoist_addr_pin_o2).
+#[test]
+fn m56_o2() {
+    check_units_with(&["m56_o2.c"], "gnu11", &[]);
+}
+
+/// M56: verify -O2 assembly for m56_o2.c pins the hoisted lut(%rip) base
+/// outside the loop in transform_with_lut.
+#[test]
+fn m56_o2_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m56_o2.c");
+    let dir = Scratch::new("m56_o2_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+    let lines: Vec<&str> = listing.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| {
+            let t = l.trim();
+            t == "transform_with_lut:" || t == "\"transform_with_lut\":"
+        })
+        .expect("transform_with_lut label not found in -O2 assembly");
+    let fn_body: Vec<&str> = lines[start..]
+        .iter()
+        .take_while(|l| !l.contains(".size\ttransform_with_lut"))
+        .copied()
+        .collect();
+    assert!(
+        fn_body.iter().any(|l| l.starts_with('\t')),
+        "extracted transform_with_lut body has no instructions"
+    );
+    // lut(%rip) should be loaded into a callee-saved register once, before the loop.
+    let lea_pos = fn_body
+        .iter()
+        .position(|l| l.contains("leaq lut(%rip)"))
+        .expect("expected hoisted leaq lut(%rip) in transform_with_lut");
+    let first_loop_label = fn_body
+        .iter()
+        .skip(1)
+        .position(|l| l.starts_with(".LBB") && !l.ends_with("_0:"))
+        .map(|p| p + 1)
+        .expect("expected loop label in transform_with_lut");
+    assert!(
+        lea_pos < first_loop_label,
+        "expected leaq lut(%rip) to be hoisted before loop labels:\n{}",
+        fn_body.join("\n")
+    );
+}
+
 /// M55: -O2 peephole cleanups (lea_fold_labels_o2, ret_copy_sink_o2, commute_copy_o2).
 #[test]
 fn m55_peephole_o2() {
