@@ -297,7 +297,7 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("TORTURE_JOBS", "8")))
     parser.add_argument("--backend", choices=["llvm", "own"], default="llvm",
                         help="own: build with the experimental own back end")
-    parser.add_argument("--own-opt", choices=["O0", "O1"], default=None,
+    parser.add_argument("--own-opt", choices=["O0", "O1", "O2"], default=None,
                         help="with --backend own: the -O level (default O0; O1 runs its optimisations)")
     args = parser.parse_args()
     own = args.backend == "own"
@@ -324,7 +324,7 @@ def main() -> int:
             apply_target_overlay(known, overlay)
         if own:
             apply_target_overlay(known, "own")
-            if own_opt == "O1":
+            if own_opt in ("O1", "O2"):
                 apply_target_overlay(known, "own_O1")
     if arch != "x86_64":
         print(f"target {triple}")

@@ -304,7 +304,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--own-opt",
-        choices=["O0", "O1"],
+        choices=["O0", "O1", "O2"],
         default=None,
         help="with --backend own: the -O level (default O0; O1 runs its optimisations)",
     )

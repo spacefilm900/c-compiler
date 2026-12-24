@@ -366,9 +366,9 @@ def test_ucn_constraints(tmp):
 
 def main():
     global OWN_BACKEND, OWN_OPT
-    ap = argparse.ArgumentParser(usage=f"{sys.argv[0]} [--backend llvm|own [--own-opt O0|O1]]")
+    ap = argparse.ArgumentParser(usage=f"{sys.argv[0]} [--backend llvm|own [--own-opt O0|O1|O2]]")
     ap.add_argument("--backend", choices=["llvm", "own"], default="llvm")
-    ap.add_argument("--own-opt", choices=["O0", "O1"], default=None)
+    ap.add_argument("--own-opt", choices=["O0", "O1", "O2"], default=None)
     args = ap.parse_args()
     OWN_BACKEND = args.backend == "own"
     if args.own_opt and not OWN_BACKEND:

@@ -13,6 +13,7 @@ one testdir run, default 180; raise it under an emulator such as qemu).
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -107,6 +108,16 @@ def testdir_compare(clang_awk: Path, our_awk: Path) -> tuple[int, str]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Build One True AWK with this compiler and with Clang, then compare.")
+    parser.add_argument("--backend", choices=["llvm", "own"], default="llvm",
+                        help="own: build this compiler's awk with hcc's own native back end")
+    parser.add_argument("--own-opt", choices=["O0", "O1", "O2"], default=None,
+                        help="with --backend own: the -O level (default O0); the Clang reference uses the same level")
+    args = parser.parse_args()
+    if args.own_opt and args.backend != "own":
+        parser.error("--own-opt needs --backend own")
+    clang_mode = "clang-O2" if args.backend == "own" and args.own_opt == "O2" else "clang"
+    our_mode = f"own-{args.own_opt or 'O0'}" if args.backend == "own" else "ccomp"
     if not SRC.is_dir():
         sys.exit(f"One True AWK not found: {SRC}. Run scripts/fetch_onetrueawk.sh first.")
     if not (ROOT / "build" / "hcc").is_file() and not os.environ.get("CC_UNDER_TEST"):
@@ -116,12 +127,12 @@ def main() -> int:
         work = Path(tmp)
         clang_dir = work / "clang"
         our_dir = work / "ccomp"
-        clang = build("clang", clang_dir)
+        clang = build(clang_mode, clang_dir)
         if clang.returncode != 0:
             sys.stdout.write(clang.stdout)
             sys.stderr.write(clang.stderr)
             sys.exit("clang failed to build One True AWK")
-        ours = build("ccomp", our_dir)
+        ours = build(our_mode, our_dir)
         sys.stdout.write(ours.stdout)
         sys.stderr.write(ours.stderr)
         if ours.returncode != 0:

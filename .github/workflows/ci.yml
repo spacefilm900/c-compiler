@@ -538,6 +538,169 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  own-backend-o2:
+    # hcc's own native back end at -O2, on every pull request into
+    # own-backend. A separate job so it runs in parallel with the required
+    # "own back end (step 18)" job, which keeps testing -O0 and -O1
+    # unchanged. Like that job, it always reports on pull requests into
+    # own-backend, and a documentation-only change takes the short path.
+    name: own back end -O2 (step 18)
+    needs: changes
+    if: always() && (needs.changes.result != 'success' || github.base_ref == 'own-backend' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Fail if change detection failed
+        if: needs.changes.result != 'success'
+        run: |
+          echo "Change detection did not succeed (result=${{ needs.changes.result }})."
+          exit 1
+
+      - name: Documentation-only change
+        if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.docs_only == 'true'
+        run: echo "Documentation-only change; this check reports success without running the -O2 back-end suite."
+
+      - name: Checkout
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Install Clang, LLVM, make, Python, a C++ compiler, CMake, bison, unzip, xz and patch
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/ci-apt-install.sh clang llvm make python3 g++ cmake bison unzip xz-utils patch
+          major="$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          if [ -z "${major}" ] || [ "${major}" -lt 18 ]; then
+            echo "Clang/LLVM >= 18 is required. Got: $(clang --version | head -n 1)" >&2
+            exit 1
+          fi
+
+      - name: Cache the pinned execute tests
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/external/gcc-torture
+          key: gcc-torture-5115c7e447fc07457443df874bf57840e8316d5f-${{ runner.os }}
+
+      - name: Cache the pinned Csmith build
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/external/csmith
+          key: csmith-30dccd73b78652c4719f36572994778a5b233a4e-${{ runner.os }}
+
+      - name: Cache the pinned YARPGen build
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tests/external/yarpgen
+          key: yarpgen-${{ hashFiles('scripts/fetch_yarpgen.sh') }}-${{ runner.os }}
+
+      - name: Cache the pinned program sources (Lua, SQLite, DOOM, QuickJS, zlib, One True AWK)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tests/external/lua
+            tests/external/sqlite
+            tests/external/doomgeneric
+            tests/external/freedoom
+            tests/external/quickjs
+            tests/external/zlib
+            tests/external/onetrueawk
+          key: own-o2-programs-${{ hashFiles('scripts/fetch_lua.sh', 'scripts/fetch_sqlite.sh', 'scripts/fetch_doomgeneric.sh', 'scripts/fetch_freedoom.sh', 'scripts/fetch_quickjs.sh', 'scripts/fetch_zlib.sh', 'scripts/fetch_onetrueawk.sh') }}-${{ runner.os }}
+
+      - name: Release build
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: make
+
+      # The harness, torture and Csmith steps mirror the -O0 and -O1 steps
+      # of the "own back end (step 18)" job, at own -O2.
+      - name: The harness and gcc torture at own -O2
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_gcc_torture.sh
+          python3 harness/run_tests.py --backend own --own-opt O2
+          python3 harness/run_gcc_torture.py --backend own --own-opt O2
+
+      - name: Fixed Csmith seeds at own -O2
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_csmith.sh
+          python3 harness/run_csmith.py --backend own --own-opt O2
+
+      - name: Fixed YARPGen seeds at own -O2
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_yarpgen.sh
+          python3 tools/yarpgen_campaign.py --backend own-O2 --seed-start 1 --count 50 \
+            --jobs "$(nproc)" --out "$RUNNER_TEMP/yarpgen-own-O2"
+
+      - name: Upload failing YARPGen seeds
+        if: failure() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: own-backend-o2-yarpgen-failures
+          path: ${{ runner.temp }}/yarpgen-own-O2/fail
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # Whole programs built by hcc's own native back end at -O2, each
+      # compared with the same program built by Clang at -O2.
+      - name: Lua at own -O2 against Clang
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_lua.sh
+          python3 harness/run_lua.py --backend own --opt O2 --run-jobs "$(nproc)" --jobs "$(nproc)"
+
+      - name: SQLite at own -O2 against Clang
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_sqlite.sh
+          python3 harness/run_sqlite.py --backend own --opt O2 --jobs "$(nproc)"
+
+      - name: DOOM at own -O2 against Clang
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_doomgeneric.sh
+          scripts/fetch_freedoom.sh
+          python3 harness/run_doom.py --backend own --opt O2 --play-jobs "$(nproc)" --jobs "$(nproc)"
+
+      - name: QuickJS and test262 at own -O2 against Clang
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_quickjs.sh
+          python3 harness/run_quickjs.py --backend own --opt O2 --test262 O2 --jobs "$(nproc)" --threads "$(nproc)"
+
+      - name: zlib at own -O2 against Clang
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_zlib.sh
+          python3 harness/run_zlib.py --backend own --opt O2 --jobs "$(nproc)"
+
+      - name: One True AWK at own -O2 against Clang
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          scripts/fetch_onetrueawk.sh
+          python3 harness/run_onetrueawk.py --backend own --own-opt O2
+
   perf:
     name: performance numbers
     needs: changes

@@ -11,6 +11,18 @@ for each target.
 
 ### Added
 
+- Pull-request CI for hcc's own native back end at `-O2`: a new job,
+  "own back end -O2 (step 18)", in `.github/workflows/ci.yml` runs on every
+  pull request into `own-backend`, in parallel with the required
+  "own back end (step 18)" job. It runs the differential harness, the GCC
+  torture execute tests, the 40 fixed Csmith seeds and YARPGen seeds 1 to
+  50 at own `-O2`, then builds Lua, SQLite, DOOM, QuickJS (with test262),
+  zlib and One True AWK with hcc's own native back end at `-O2` and checks
+  that each gives the same results as Clang `-O2`. The `-O0` and `-O1`
+  checks are unchanged. The harnesses now accept own `-O2`
+  (`--own-opt O2`, or `--backend own --opt O2`); `harness/run_zlib.py` and
+  `harness/run_onetrueawk.py` gained `--backend own`. No compiler source
+  changed. See [docs/BACKEND_TESTING.md](docs/BACKEND_TESTING.md).
 - Profile of the own back end at `-O0` (M41), measurement only, in
   [docs/BACKEND_PROFILE_M41.md](docs/BACKEND_PROFILE_M41.md): timing of Lua,
   SQLite, DOOM, QuickJS and 20 random programs at own `-O0`, hcc via LLVM
