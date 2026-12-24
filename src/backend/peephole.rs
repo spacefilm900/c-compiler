@@ -34,6 +34,9 @@ pub struct Options {
     /// M55: allow `fold_leas` dead-register scan to look through block labels
     /// and treat non-return caller-saved registers as dead at `ret`.
     pub lea_fold_labels_o2: bool,
+    /// M56: fold `leaq A, %d` into multiple later `disp(%d)` uses across
+    /// labels and conditional jumps when dominance and all-paths checks hold.
+    pub lea_fold_multi_o2: bool,
     /// M55: sink `movq %rX, %rax` into the defining chain of `%rX`.
     pub ret_copy_sink_o2: bool,
     /// M55: fold commutative `OP s, d; movq d, s` into `OP d, s` when `d` is dead.
@@ -102,6 +105,9 @@ pub fn run_with(asm: &str, data_labels: &HashSet<String>, opts: Options) -> Stri
     }
     if opts.commute_copy_o2 {
         out = commute_copy(out);
+    }
+    if opts.lea_fold_multi_o2 {
+        out = fold_leas_multi(out, data_labels);
     }
     out.retain(|l| {
         let t = l.trim();
@@ -975,6 +981,725 @@ fn reg_dead_after(
         }
     }
     false
+}
+
+/// M56 (`-O2`, `lea_fold_multi_o2`): fold `leaq A, %d` into one or more
+/// later uses of `%d` as a plain memory base (`disp(%d)`), across labels and
+/// conditional jumps, when:
+/// 1. The `leaq` dominates every rewritten use (from function entry and any
+///    address-taken label).
+/// 2. On every CFG path from the `leaq` to each rewritten use, neither `%d`
+///    nor any base/index register of `A` is modified (tracked with a 3-bit
+///    forward dataflow lattice: `VALID`, `STALE`, `REDEF`).
+/// 3. No path from the `leaq` reaches a non-foldable use of `%d`, an
+///    implicit/protected (`#APP..#NO_APP`, `#VOLATILE..#NO_VOLATILE`)
+///    region, an indirect/tail jump, a `call` (for caller-saved `%d`), or
+///    `ret` (for return/callee-saved `%d`) while `%d` still holds the
+///    `leaq`'s value.
+fn fold_leas_multi(mut lines: Vec<String>, data_labels: &HashSet<String>) -> Vec<String> {
+    if lines.len() > 12_000 {
+        return lines;
+    }
+    for _ in 0..8 {
+        let cfg = MultiLeaCfg::build(&lines, data_labels);
+        let mut changed = false;
+        let mut i = 0;
+        while i < lines.len() {
+            if !cfg.bad[i] && is_instruction(&lines[i]) {
+                if let Some((m, ops)) = split(&lines[i]) {
+                    if m == "leaq" && ops.len() == 2 {
+                        if let Some((r, 8)) = reg16(&ops[1]) {
+                            // Never fold writes to %rsp (14).
+                            if r != 14 {
+                                if let Some((addr, addr_mask)) = parse_multi_lea_addr(&ops[0]) {
+                                    let self_in_addr = (addr_mask & (1u16 << r)) != 0;
+                                    let other_addr_mask = addr_mask & !(1u16 << r);
+                                    if let Some(rewrites) = analyze_multi_lea(
+                                        &lines,
+                                        &cfg,
+                                        i,
+                                        r,
+                                        self_in_addr,
+                                        other_addr_mask,
+                                        &addr,
+                                    ) {
+                                        for (j, mem_idx, disp2) in rewrites {
+                                            if let Some((mj, mut oj)) = split(&lines[j]) {
+                                                if let Some(new_mem) = format_lea_addr(&addr, disp2)
+                                                {
+                                                    oj[mem_idx] = new_mem;
+                                                    lines[j] = format!("\t{mj} {}", oj.join(", "));
+                                                }
+                                            }
+                                        }
+                                        lines[i].clear();
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !changed {
+            break;
+        }
+        lines.retain(|l| !l.is_empty());
+    }
+    lines
+}
+
+/// All 16 GP registers (including %rsp=14, %rbp=15) plus high-8-bit %ah..%bh.
+fn reg16(op: &str) -> Option<(usize, u32)> {
+    match op {
+        "%ah" => return Some((0, 1)),
+        "%ch" => return Some((1, 1)),
+        "%dh" => return Some((2, 1)),
+        "%bh" => return Some((3, 1)),
+        _ => {}
+    }
+    for (i, names) in REGS.iter().enumerate() {
+        for (k, n) in names.iter().enumerate() {
+            if *n == op {
+                return Some((i, [1, 2, 4, 8][k]));
+            }
+        }
+    }
+    None
+}
+
+fn mentions_reg16(text: &str, r_idx: usize) -> bool {
+    let high = match r_idx {
+        0 => Some("%ah"),
+        1 => Some("%ch"),
+        2 => Some("%dh"),
+        3 => Some("%bh"),
+        _ => None,
+    };
+    let matches_name = |n: &str| {
+        text.match_indices(n).any(|(pos, _)| {
+            text.as_bytes()
+                .get(pos + n.len())
+                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        })
+    };
+    REGS[r_idx].iter().any(|n| matches_name(n)) || high.is_some_and(matches_name)
+}
+
+fn parse_base_mem16(op: &str, r_idx: usize) -> Option<i64> {
+    let r64 = REGS[r_idx][3];
+    let suffix = format!("({r64})");
+    let prefix = op.strip_suffix(&suffix)?;
+    if prefix.is_empty() {
+        Some(0)
+    } else {
+        prefix.parse::<i64>().ok()
+    }
+}
+
+/// Parse a `leaq` address operand and return `(LeaAddr, mask_of_gp_regs)`.
+fn parse_multi_lea_addr(op: &str) -> Option<(LeaAddr, u16)> {
+    let addr = parse_lea_addr(op)?;
+    match &addr {
+        LeaAddr::Rip { .. } => Some((addr, 0)),
+        LeaAddr::Sib { inside, .. } => {
+            let parts: Vec<&str> = inside.split(',').map(|s| s.trim()).collect();
+            if parts.is_empty() || parts.len() > 3 {
+                return None;
+            }
+            let mut mask = 0u16;
+            if !parts[0].is_empty() {
+                let (b, 8) = reg16(parts[0])? else {
+                    return None;
+                };
+                mask |= 1u16 << b;
+            }
+            if parts.len() >= 2 && !parts[1].is_empty() {
+                let (idx, 8) = reg16(parts[1])? else {
+                    return None;
+                };
+                mask |= 1u16 << idx;
+            }
+            if parts.len() == 3 && !matches!(parts[2], "1" | "2" | "4" | "8") {
+                return None;
+            }
+            Some((addr, mask))
+        }
+    }
+}
+
+/// System V AMD64 caller-saved GPRs in `REGS` indexing:
+/// %rax(0), %rcx(1), %rdx(2), %rsi(4), %rdi(5), %r8(6), %r9(7), %r10(8), %r11(9).
+/// Note: %rbx(3), %r12..%r15(10..13), %rsp(14), %rbp(15) are callee-saved.
+const CALLER_SAVED_MASK16: u16 = (1 << 0)
+    | (1 << 1)
+    | (1 << 2)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 9);
+
+/// Caller-saved GPRs dead at `ret` (excludes %rax(0) and %rdx(2)).
+const CALLER_SAVED_NON_RET_MASK16: u16 =
+    (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9);
+
+struct MultiLeaCfg {
+    succ: Vec<Vec<usize>>,
+    bad: Vec<bool>,
+    is_ret: Vec<bool>,
+    is_unknown_exit: Vec<bool>,
+    entry_succ: Vec<usize>,
+}
+
+impl MultiLeaCfg {
+    fn build(lines: &[String], data_labels: &HashSet<String>) -> Self {
+        let n = lines.len();
+        let mut labels: HashMap<&str, usize> = HashMap::new();
+        for (i, l) in lines.iter().enumerate() {
+            if is_label(l) {
+                if let Some(name) = l.trim().strip_suffix(':') {
+                    labels.insert(name, i);
+                }
+            }
+        }
+        let mut bad = vec![false; n];
+        let mut guard: Option<&str> = None;
+        for (i, l) in lines.iter().enumerate() {
+            let t = l.trim();
+            if let Some(end) = guard {
+                bad[i] = true;
+                if t == end {
+                    guard = None;
+                }
+                continue;
+            }
+            if t == "#APP" {
+                guard = Some("#NO_APP");
+                bad[i] = true;
+            } else if t == VOLATILE_START {
+                guard = Some(VOLATILE_END);
+                bad[i] = true;
+            }
+        }
+        // Labels that may be entered indirectly: those in data_labels or
+        // referenced on any non-label line other than a direct jmp/jcc.
+        let mut addr_taken: HashSet<usize> = HashSet::new();
+        for (&name, &idx) in &labels {
+            if data_labels.contains(name) {
+                addr_taken.insert(idx);
+            }
+        }
+        for (i, l) in lines.iter().enumerate() {
+            if is_label(l) {
+                continue;
+            }
+            let direct_target = if !bad[i] && is_instruction(l) {
+                jmp(l).or_else(|| jcc(l).map(|(_, t)| t))
+            } else {
+                None
+            };
+            if direct_target.is_some() {
+                continue;
+            }
+            if l.contains(".L") {
+                for (&name, &idx) in &labels {
+                    if l.contains(name) {
+                        addr_taken.insert(idx);
+                    }
+                }
+            }
+        }
+        let mut entry_succ = Vec::new();
+        if n > 0 {
+            entry_succ.push(0);
+        }
+        for idx in addr_taken {
+            if idx != 0 {
+                entry_succ.push(idx);
+            }
+        }
+        entry_succ.sort_unstable();
+
+        let mut succ = vec![Vec::new(); n];
+        let mut is_ret = vec![false; n];
+        let mut is_unknown_exit = vec![false; n];
+
+        for (i, l) in lines.iter().enumerate() {
+            if bad[i] || !is_instruction(l) {
+                if i + 1 < n {
+                    succ[i].push(i + 1);
+                }
+                continue;
+            }
+            let t = l.trim();
+            if matches!(t, "ret" | "retq") {
+                is_ret[i] = true;
+                continue;
+            }
+            if matches!(t, "ud2" | "hlt") {
+                continue;
+            }
+            if let Some(target) = jmp(l) {
+                if let Some(&ti) = labels.get(target) {
+                    succ[i].push(ti);
+                } else {
+                    // Tailcall to external symbol.
+                    is_unknown_exit[i] = true;
+                }
+                continue;
+            }
+            if t.starts_with("jmp ") || t.starts_with("jmp\t") || t.starts_with("jmpq ") {
+                // Indirect jump.
+                is_unknown_exit[i] = true;
+                continue;
+            }
+            if let Some((_, target)) = jcc(l) {
+                if i + 1 < n {
+                    succ[i].push(i + 1);
+                }
+                if let Some(&ti) = labels.get(target) {
+                    succ[i].push(ti);
+                } else {
+                    is_unknown_exit[i] = true;
+                }
+                continue;
+            }
+            if i + 1 < n {
+                succ[i].push(i + 1);
+            }
+        }
+
+        MultiLeaCfg {
+            succ,
+            bad,
+            is_ret,
+            is_unknown_exit,
+            entry_succ,
+        }
+    }
+
+    /// True iff `dom` dominates `target` from function entry and all
+    /// address-taken labels.
+    fn dominates(&self, dom: usize, target: usize) -> bool {
+        if dom == target {
+            return true;
+        }
+        let mut seen = vec![false; self.succ.len()];
+        let mut stack = Vec::new();
+        for &s in &self.entry_succ {
+            if s != dom && !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == target {
+                return false;
+            }
+            for &v in &self.succ[u] {
+                if v != dom && !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        true
+    }
+}
+
+fn is_pure_full_write16(m: &str, ops: &[String], r: usize) -> bool {
+    if ops.len() != 2 {
+        return false;
+    }
+    let writes_full = matches!(
+        m,
+        "movq"
+            | "movl"
+            | "leaq"
+            | "leal"
+            | "movzbl"
+            | "movzbq"
+            | "movzwl"
+            | "movzwq"
+            | "movsbl"
+            | "movsbq"
+            | "movswl"
+            | "movswq"
+            | "movslq"
+            | "movabsq"
+    );
+    if !writes_full {
+        return m == "xorl" && ops[0] == ops[1] && reg16(&ops[0]) == Some((r, 4));
+    }
+    matches!(reg16(&ops[1]), Some((d, 4 | 8)) if d == r) && !mentions_reg16(&ops[0], r)
+}
+
+fn is_implicit_for_multi_lea(m: &str, ops: &[String]) -> bool {
+    IMPLICIT.iter().any(|p| m.starts_with(p))
+        || (m.starts_with("movs") && ops.is_empty())
+        || (m.starts_with("imul") && ops.len() < 2)
+        || matches!(m, "cdq" | "cqo" | "cwd" | "cdqe" | "cwde" | "cbw")
+}
+
+fn inst_clobbers_mask(m: &str, ops: &[String], mask: u16) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    if m.starts_with("call") {
+        return (mask & CALLER_SAVED_MASK16) != 0;
+    }
+    if m.starts_with("push") || m.starts_with("pop") {
+        if (mask & (1u16 << 14)) != 0 {
+            return true;
+        }
+        if m.starts_with("pop") {
+            if let Some(op0) = ops.first() {
+                if let Some((d, _)) = reg16(op0) {
+                    if (mask & (1u16 << d)) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if is_implicit_for_multi_lea(m, ops) {
+        return true;
+    }
+    if m.starts_with("cmp")
+        || m.starts_with("test")
+        || m.starts_with("ucomis")
+        || m.starts_with("comis")
+        || m.starts_with('j')
+        || m == "nop"
+        || m.starts_with("prefetch")
+    {
+        return false;
+    }
+    if let Some(last) = ops.last() {
+        if let Some((d, _)) = reg16(last) {
+            return (mask & (1u16 << d)) != 0;
+        }
+    }
+    false
+}
+
+fn is_foldable_multi_lea_op(m: &str) -> bool {
+    matches!(
+        m,
+        "movb"
+            | "movw"
+            | "movl"
+            | "movq"
+            | "movzbl"
+            | "movzbq"
+            | "movzbw"
+            | "movzwl"
+            | "movzwq"
+            | "movsbl"
+            | "movsbq"
+            | "movsbw"
+            | "movswl"
+            | "movswq"
+            | "movslq"
+            | "cmpb"
+            | "cmpw"
+            | "cmpl"
+            | "cmpq"
+            | "testb"
+            | "testw"
+            | "testl"
+            | "testq"
+            | "addb"
+            | "addw"
+            | "addl"
+            | "addq"
+            | "subb"
+            | "subw"
+            | "subl"
+            | "subq"
+            | "andb"
+            | "andw"
+            | "andl"
+            | "andq"
+            | "orb"
+            | "orw"
+            | "orl"
+            | "orq"
+            | "xorb"
+            | "xorw"
+            | "xorl"
+            | "xorq"
+            | "movss"
+            | "movsd"
+            | "addss"
+            | "addsd"
+            | "subss"
+            | "subsd"
+            | "mulss"
+            | "mulsd"
+            | "divss"
+            | "divsd"
+            | "ucomiss"
+            | "ucomisd"
+            | "leaq"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_multi_lea(
+    lines: &[String],
+    cfg: &MultiLeaCfg,
+    lea_idx: usize,
+    r: usize,
+    self_in_addr: bool,
+    addr_mask: u16,
+    addr: &LeaAddr,
+) -> Option<Vec<(usize, usize, i64)>> {
+    const VALID: u8 = 1;
+    const STALE: u8 = 2;
+    const REDEF: u8 = 4;
+
+    let n = lines.len();
+    let mut in_state = vec![0u8; n];
+    let mut worklist = Vec::new();
+    for &s in &cfg.succ[lea_idx] {
+        if (in_state[s] & VALID) == 0 {
+            in_state[s] |= VALID;
+            worklist.push(s);
+        }
+    }
+
+    let r_bit = 1u16 << r;
+    let r_is_caller_saved = (CALLER_SAVED_MASK16 & r_bit) != 0;
+    let r_dead_at_ret = (CALLER_SAVED_NON_RET_MASK16 & r_bit) != 0;
+
+    // Candidate rewrites collected during fixed-point: line -> (mem_idx, disp2).
+    let mut rewrites: HashMap<usize, (usize, i64)> = HashMap::new();
+
+    while let Some(k) = worklist.pop() {
+        let st = in_state[k];
+        if k == lea_idx {
+            // Returning to the lea itself: if r is in its own address operand,
+            // any live VALID/STALE value of r reaching lea_idx is a self-loop use.
+            if self_in_addr && (st & (VALID | STALE)) != 0 {
+                return None;
+            }
+            continue;
+        }
+        let has_live = (st & (VALID | STALE)) != 0;
+
+        if cfg.bad[k] {
+            if has_live {
+                return None;
+            }
+            let out = st;
+            for &s in &cfg.succ[k] {
+                if (in_state[s] & out) != out {
+                    in_state[s] |= out;
+                    worklist.push(s);
+                }
+            }
+            continue;
+        }
+
+        if cfg.is_ret[k] {
+            if has_live && !r_dead_at_ret {
+                return None;
+            }
+            continue;
+        }
+        if cfg.is_unknown_exit[k] {
+            if has_live {
+                return None;
+            }
+            continue;
+        }
+
+        if !is_instruction(&lines[k]) {
+            let out = st;
+            for &s in &cfg.succ[k] {
+                if (in_state[s] & out) != out {
+                    in_state[s] |= out;
+                    worklist.push(s);
+                }
+            }
+            continue;
+        }
+
+        let Some((m, ops)) = split(&lines[k]) else {
+            // Operand-less instruction (`mfence`, `nop`, `cqto`, ...).
+            // If `r` still holds the `leaq` value on a path reaching it, reject
+            // the candidate: `cqto`/`cltd` overwrite `%rdx`, and rejecting is
+            // always safe. Otherwise only `REDEF` (or nothing) reached it, and
+            // that state must still flow on to the successors so that a later
+            // join sees the redefined path.
+            if has_live {
+                return None;
+            }
+            for &sx in &cfg.succ[k] {
+                if (in_state[sx] & st) != st {
+                    in_state[sx] |= st;
+                    worklist.push(sx);
+                }
+            }
+            continue;
+        };
+
+        // Direct branches (jmp / jcc) do not read or write GP registers.
+        if jmp(&lines[k]).is_some() || jcc(&lines[k]).is_some() {
+            let out = st;
+            for &s in &cfg.succ[k] {
+                if (in_state[s] & out) != out {
+                    in_state[s] |= out;
+                    worklist.push(s);
+                }
+            }
+            continue;
+        }
+
+        if m.starts_with("call") {
+            let reads_r = ops.iter().any(|op| mentions_reg16(op, r));
+            if has_live && (reads_r || r_is_caller_saved) {
+                return None;
+            }
+            let mut out = st;
+            if r_is_caller_saved {
+                out = REDEF;
+            } else if (addr_mask & CALLER_SAVED_MASK16) != 0 && (out & VALID) != 0 {
+                out = (out & !VALID) | STALE;
+            }
+            for &s in &cfg.succ[k] {
+                if (in_state[s] & out) != out {
+                    in_state[s] |= out;
+                    worklist.push(s);
+                }
+            }
+            continue;
+        }
+
+        if is_implicit_for_multi_lea(m, &ops) {
+            if has_live {
+                return None;
+            }
+            let out = REDEF;
+            for &s in &cfg.succ[k] {
+                if (in_state[s] & out) != out {
+                    in_state[s] |= out;
+                    worklist.push(s);
+                }
+            }
+            continue;
+        }
+
+        // Pure full overwrite of r (without reading r).
+        if is_pure_full_write16(m, &ops, r) {
+            let out = REDEF;
+            for &s in &cfg.succ[k] {
+                if (in_state[s] & out) != out {
+                    in_state[s] |= out;
+                    worklist.push(s);
+                }
+            }
+            continue;
+        }
+
+        let mentions_r = ops.iter().any(|op| mentions_reg16(op, r));
+        if mentions_r {
+            if !has_live {
+                // Only REDEF reached here; r holds a different value.
+                let out = REDEF;
+                for &s in &cfg.succ[k] {
+                    if (in_state[s] & out) != out {
+                        in_state[s] |= out;
+                        worklist.push(s);
+                    }
+                }
+                continue;
+            }
+            // Live value from the lea reaches an instruction that mentions r.
+            // It is foldable iff state is strictly VALID (neither STALE nor REDEF).
+            if st != VALID || ops.len() != 2 || !is_foldable_multi_lea_op(m) {
+                return None;
+            }
+            let m0 = parse_base_mem16(&ops[0], r);
+            let m1 = parse_base_mem16(&ops[1], r);
+            let (mem_idx, disp2) = match (m0, m1) {
+                (Some(d), None) => (0usize, d),
+                (None, Some(d)) => (1usize, d),
+                _ => return None,
+            };
+            format_lea_addr(addr, disp2)?;
+            let other_idx = 1 - mem_idx;
+            let pure_load_overwrites_r = mem_idx == 0
+                && matches!(
+                    m,
+                    "movq"
+                        | "movl"
+                        | "leaq"
+                        | "movzbl"
+                        | "movzbq"
+                        | "movzwl"
+                        | "movzwq"
+                        | "movsbl"
+                        | "movsbq"
+                        | "movswl"
+                        | "movswq"
+                        | "movslq"
+                )
+                && matches!(reg16(&ops[1]), Some((d, 4 | 8)) if d == r);
+            if !pure_load_overwrites_r && mentions_reg16(&ops[other_idx], r) {
+                return None;
+            }
+            rewrites.insert(k, (mem_idx, disp2));
+            let out = if pure_load_overwrites_r {
+                REDEF
+            } else if inst_clobbers_mask(m, &ops, addr_mask) {
+                STALE
+            } else {
+                VALID
+            };
+            for &s in &cfg.succ[k] {
+                if (in_state[s] & out) != out {
+                    in_state[s] |= out;
+                    worklist.push(s);
+                }
+            }
+            continue;
+        }
+
+        // Instruction does not mention r.
+        let mut out = st;
+        if (out & VALID) != 0 && inst_clobbers_mask(m, &ops, addr_mask) {
+            out = (out & !VALID) | STALE;
+        }
+        for &s in &cfg.succ[k] {
+            if (in_state[s] & out) != out {
+                in_state[s] |= out;
+                worklist.push(s);
+            }
+        }
+    }
+
+    if rewrites.is_empty() {
+        return None;
+    }
+
+    // Final check: every rewritten use must still have in_state == VALID
+    // (no STALE or REDEF arrived later in fixed-point) AND be dominated by lea_idx.
+    let mut out_list: Vec<(usize, usize, i64)> = Vec::with_capacity(rewrites.len());
+    for (k, (mem_idx, disp2)) in rewrites {
+        if in_state[k] != VALID || !cfg.dominates(lea_idx, k) {
+            return None;
+        }
+        out_list.push((k, mem_idx, disp2));
+    }
+    out_list.sort_unstable_by_key(|&(k, _, _)| k);
+    Some(out_list)
 }
 
 fn try_fold_lea_pair(lines: &[String], i: usize, lea_fold_labels_o2: bool) -> Option<String> {
@@ -2518,6 +3243,231 @@ mod tests {
         assert!(
             out3.contains("addq %rcx, %rax") && out3.contains("movq %rax, %rcx"),
             "must not treat %rax as dead at ret:\n{out3}"
+        );
+    }
+
+    #[test]
+    fn m56_lea_fold_multi_keeps_redef_across_operandless_instructions() {
+        let opts = Options {
+            lea_fold_multi_o2: true,
+            ..Options::default()
+        };
+        let empty = HashSet::new();
+
+        // Review finding (PR #154): the path that redefines %r8 passes through
+        // an operand-less instruction before the join. That redefined path must
+        // still reach `.Ljoin`, so the load there must not be rewritten.
+        for op in ["mfence", "nop", "cqto"] {
+            let src = format!(
+                "\tleaq 8(%rbx), %r8\n\ttestl %edx, %edx\n\tje .Ljoin\n\tmovq %rdi, %r8\n\t{op}\n.Ljoin:\n\tmovq (%r8), %rax\n\tret\n"
+            );
+            let got = run_with(&src, &empty, opts);
+            assert!(
+                got.contains("leaq 8(%rbx), %r8") && got.contains("movq (%r8), %rax"),
+                "must not fold a use reached by a redefinition through {op}:\n{got}"
+            );
+        }
+
+        // Operand-less instructions that overwrite registers (`cqto` writes
+        // %rdx) reached while the `leaq` value is live reject the candidate.
+        let src = "\tleaq 8(%rbx), %rdx\n\tcqto\n\tmovq (%rdx), %rax\n\tret\n";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("movq (%rdx), %rax"),
+            "must not fold a use of %rdx after cqto:\n{got}"
+        );
+    }
+
+    #[test]
+    fn m56_lea_fold_multi_folds_across_branches_and_respects_soundness_guards() {
+        let opts = Options {
+            lea_fold_multi_o2: true,
+            ..Options::default()
+        };
+        let empty = HashSet::new();
+
+        // 1. Multi-use SIB lea across labels and conditional jumps folds all uses.
+        let src = "	leaq 16(%rbx,%rcx,8), %r8
+	testl %edx, %edx
+	je .L1
+	movq (%r8), %rax
+	addq 8(%r8), %rax
+	ret
+.L1:
+	movq 24(%r8), %rax
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            !got.contains("leaq"),
+            "expected lea to fold:
+{got}"
+        );
+        assert!(
+            got.contains("16(%rbx,%rcx,8)"),
+            "got:
+{got}"
+        );
+        assert!(
+            got.contains("24(%rbx,%rcx,8)"),
+            "got:
+{got}"
+        );
+        assert!(
+            got.contains("40(%rbx,%rcx,8)"),
+            "got:
+{got}"
+        );
+
+        // 2. Prototype bug #3 (sqlite3VdbeSorterWrite): %rbp is callee-saved,
+        // so a call does NOT clobber %rbp or %rbx; the post-call store folds.
+        let src = "	leaq 56(%rbx), %rbp
+	call flush
+	movq %rax, 16(%rbp)
+	movq $0, %rbp
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            !got.contains("leaq"),
+            "expected callee-saved %rbp lea to fold:
+{got}"
+        );
+        assert!(
+            got.contains("movq %rax, 72(%rbx)"),
+            "got:
+{got}"
+        );
+
+        // 2b. Callee-saved %rbp across call with CALLER-saved base %rsi must NOT fold.
+        let src = "	leaq 56(%rsi), %rbp
+	call flush
+	movq %rax, 16(%rbp)
+	movq $0, %rbp
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("leaq 56(%rsi), %rbp"),
+            "must not fold across call clobbering base:
+{got}"
+        );
+
+        // 3. Prototype bug #1 (luaS_remove): loop backedge redefines %r8 before
+        // reaching the use at .L1 -> must NOT fold.
+        let src = "	leaq 8(%rbx), %r8
+.L1:
+	movq (%r8), %rax
+	movq (%rax), %r8
+	testq %r8, %r8
+	jne .L1
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("leaq 8(%rbx), %r8"),
+            "must not fold when loop redefines %r8:
+{got}"
+        );
+
+        // 4. Prototype bug #2 (lua_pushvalue): non-dominating lea on one branch
+        // into a join .Ljoin -> must NOT fold.
+        let src = "	testl %edx, %edx
+	je .Ljoin
+	leaq (%rsi,%r11,8), %rsi
+.Ljoin:
+	movq 16(%rsi), %rax
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("leaq (%rsi,%r11,8), %rsi"),
+            "must not fold non-dominating lea:
+{got}"
+        );
+
+        // 5. Partial-width write to %r8 reads upper bits -> must NOT fold.
+        let src = "	leaq 8(%rbx), %r8
+	movq (%r8), %rax
+	movb $1, %r8b
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("leaq 8(%rbx), %r8"),
+            "must not fold with partial-width write:
+{got}"
+        );
+
+        // 6. Inline asm (#APP..#NO_APP) and volatile (#VOLATILE..#NO_VOLATILE) block folding.
+        let src = "	leaq 8(%rbx), %r8
+#APP
+	nop
+#NO_APP
+	movq (%r8), %rax
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("leaq 8(%rbx), %r8"),
+            "must not fold across #APP:
+{got}"
+        );
+
+        let src = "	leaq 8(%rbx), %r8
+#VOLATILE
+	movq (%r8), %rax
+#NO_VOLATILE
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("leaq 8(%rbx), %r8"),
+            "must not fold inside #VOLATILE:
+{got}"
+        );
+
+        // 7. Address-taken label in data_labels breaks dominance -> must NOT fold.
+        let mut dlabels = HashSet::new();
+        dlabels.insert(".Ltarget".to_string());
+        let src = "	leaq 8(%rbx), %r8
+.Ltarget:
+	movq (%r8), %rax
+	ret
+";
+        let got = run_with(src, &dlabels, opts);
+        assert!(
+            got.contains("leaq 8(%rbx), %r8"),
+            "must not fold across address-taken label:
+{got}"
+        );
+
+        // 8. Caller-saved %rdi live into a call -> must NOT fold.
+        let src = "	leaq 8(%rbx), %rdi
+	movq (%rdi), %rax
+	call sink
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("leaq 8(%rbx), %rdi"),
+            "must not fold when caller-saved %rdi reaches call:
+{got}"
+        );
+
+        // 9. Self-referencing leaq in a loop -> must NOT fold.
+        let src = ".Lloop:
+	leaq 8(%rsi), %rsi
+	addl (%rsi), %eax
+	subl $1, %edx
+	jne .Lloop
+	ret
+";
+        let got = run_with(src, &empty, opts);
+        assert!(
+            got.contains("leaq 8(%rsi), %rsi"),
+            "must not fold self-referencing loop lea:
+{got}"
         );
     }
 }

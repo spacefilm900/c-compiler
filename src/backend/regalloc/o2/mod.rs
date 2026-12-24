@@ -145,6 +145,7 @@ pub fn allocate(
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -157,6 +158,7 @@ pub fn allocate_with(
     est: Option<&Estimate>,
     tailcall: bool,
     base_hoist_o2: bool,
+    hoist_addr_pin_o2: bool,
     leaf_frame_o2: bool,
     short_temp_hint_o2: bool,
 ) -> Alloc {
@@ -212,6 +214,17 @@ pub fn allocate_with(
         alloc::run_with(func, &facts, &remat, &table_base, short_temp_hint_o2)
     });
     phase::time("regalloc-o2/resolve", || {
-        resolve::finish_with(func, &facts, segs, occ, remat, est, tailcall, leaf_frame_o2)
+        resolve::finish_with(
+            func,
+            &facts,
+            segs,
+            occ,
+            remat,
+            &table_base,
+            est,
+            tailcall,
+            leaf_frame_o2,
+            hoist_addr_pin_o2,
+        )
     })
 }

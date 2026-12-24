@@ -254,6 +254,9 @@ pub struct ModuleInfo {
     /// Loop-invariant table-base and global-load hoisting + remat priority
     /// (M53, `-O2`).
     pub base_hoist_o2: bool,
+    /// Pin hoisted loop-invariant rematerialised addresses in unused
+    /// callee-saved registers (M56, `-O2`).
+    pub hoist_addr_pin_o2: bool,
     /// Reserve `leaf_saved` slots only when needed and omit unused leaf
     /// frames (M53, `-O2`).
     pub leaf_frame_o2: bool,
@@ -275,6 +278,8 @@ pub struct ModuleInfo {
     pub known_bits_o2: bool,
     /// `-O2` peephole `lea`-fold liveness across labels and `ret` (M55).
     pub lea_fold_labels_o2: bool,
+    /// `-O2` peephole multi-use `leaq` folding across labels/jumps (M56).
+    pub lea_fold_multi_o2: bool,
     /// `-O2` peephole return-copy sinking into defining chain (M55).
     pub ret_copy_sink_o2: bool,
     /// `-O2` peephole commutative `OP s, d; movq d, s` folding (M55).
@@ -456,6 +461,7 @@ fn function_body_with(
                 est.as_ref(),
                 info.tailcall,
                 info.base_hoist_o2,
+                info.hoist_addr_pin_o2,
                 info.leaf_frame_o2,
                 info.short_temp_hint_o2,
             )
@@ -765,6 +771,7 @@ fn function_body_with(
                 super::peephole::Options {
                     known_bits_o2: gen.info.known_bits_o2,
                     lea_fold_labels_o2: gen.info.lea_fold_labels_o2,
+                    lea_fold_multi_o2: gen.info.lea_fold_multi_o2,
                     ret_copy_sink_o2: gen.info.ret_copy_sink_o2,
                     commute_copy_o2: gen.info.commute_copy_o2,
                 },
