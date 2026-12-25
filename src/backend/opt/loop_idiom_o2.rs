@@ -98,6 +98,7 @@ pub(super) fn try_lower_idiom_o2(
     globals: &Globals,
     fm: &FuncMem,
     done_headers: &mut FastSet<BlockId>,
+    memfill64_loop_o2: bool,
 ) -> bool {
     if has_outside_uses(func, lp) || exit_has_loop_phi(func, lp, cl.exit) {
         return false;
@@ -254,6 +255,7 @@ pub(super) fn try_lower_idiom_o2(
                             preds,
                             fm,
                             done_headers,
+                            memfill64_loop_o2,
                         );
                     }
                     let mut cond_chain = Vec::new();
@@ -282,6 +284,7 @@ pub(super) fn try_lower_idiom_o2(
                             preds,
                             fm,
                             done_headers,
+                            memfill64_loop_o2,
                         );
                     }
                 }
@@ -313,6 +316,7 @@ pub(super) fn try_lower_idiom_o2(
         preds,
         fm,
         done_headers,
+        memfill64_loop_o2,
     )
 }
 
@@ -672,6 +676,7 @@ fn fold_const_cast(op: CastOp, from: &Ty, to: &Ty, v: &Val) -> Option<Val> {
 ///     -> merge -> [post_chain] -> latch (Br(header))
 /// and unswitch/collapse it into fills when the stored value is chosen by an
 /// invariant condition (or both arms produce the same value).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_lower_diamond_fill(
     func: &mut Function,
     lp: &Loop,
@@ -679,6 +684,7 @@ pub(super) fn try_lower_diamond_fill(
     preds: &[Vec<BlockId>],
     fm: &FuncMem,
     done_headers: &mut FastSet<BlockId>,
+    memfill64_loop_o2: bool,
 ) -> bool {
     if lp.blocks.len() < 5 || lp.blocks.len() > 12 {
         return false;
@@ -956,6 +962,7 @@ pub(super) fn try_lower_diamond_fill(
             preds,
             fm,
             done_headers,
+            memfill64_loop_o2,
         );
     }
 
@@ -990,6 +997,7 @@ pub(super) fn try_lower_diamond_fill(
         preds,
         fm,
         done_headers,
+        memfill64_loop_o2,
     )
 }
 
@@ -1395,6 +1403,7 @@ fn collapse_and_lower_fill(
     preds: &[Vec<BlockId>],
     fm: &FuncMem,
     done_headers: &mut FastSet<BlockId>,
+    memfill64_loop_o2: bool,
 ) -> bool {
     let (top_lp, top_cl, top_dst, trips) =
         climb_fill_nest(func, lp, cl, dst, elem_size, &[&val], loops, preds, fm);
@@ -1430,6 +1439,7 @@ fn collapse_and_lower_fill(
         &ty,
         &val,
         align,
+        memfill64_loop_o2,
     );
     if ok {
         clear_loop_blocks(func, top_lp);
@@ -1516,6 +1526,7 @@ fn collapse_and_lower_cond_fill(
     preds: &[Vec<BlockId>],
     fm: &FuncMem,
     done_headers: &mut FastSet<BlockId>,
+    memfill64_loop_o2: bool,
 ) -> bool {
     let leaves = cond_chain_leaves(&cond, &cond_chain);
     let mut invs: Vec<&Val> = leaves.iter().collect();
@@ -1579,6 +1590,7 @@ fn collapse_and_lower_cond_fill(
         &ty,
         &v_then,
         align,
+        memfill64_loop_o2,
     );
     let ok_e = emit_fill_into_block(
         func,
@@ -1592,6 +1604,7 @@ fn collapse_and_lower_cond_fill(
         &ty,
         &v_else,
         align,
+        memfill64_loop_o2,
     );
     if ok_t && ok_e {
         clear_loop_blocks(func, top_lp);
@@ -1652,6 +1665,7 @@ fn emit_fill_into_block(
     ty: &Ty,
     val: &Val,
     align: u64,
+    memfill64_loop_o2: bool,
 ) -> bool {
     // 1. Constant uniform-byte fill -> MemZero / llvm.memset.
     if let Some(bits) = fill_bits(ty, val) {
@@ -1720,7 +1734,7 @@ fn emit_fill_into_block(
         FillTrips::Const(0) => true,
         FillTrips::Const(n) => {
             let total_bytes = n * elem_size;
-            if total_bytes <= MEMFILL64_MAX {
+            if total_bytes <= MEMFILL64_MAX || memfill64_loop_o2 {
                 let wide_bytes = total_bytes & !7;
                 if wide_bytes > 0 {
                     emit_memfill64_call(func, blk, base_ptr.clone(), pat64, wide_bytes);

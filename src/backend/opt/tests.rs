@@ -66,7 +66,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,base_hoist_o2,hoist_addr_pin_o2,ivsr,loop_idiom,fill_nest_o2,loop_unroll,unroll_iv_o2,inline,inline_o2,inline_leaf_o2,tailcall,addr_fold_o2,addr_chain_o2,mem_alu_o2,regalloc,regalloc_o2,short_temp_hint_o2,leaf_frame_o2,lea_fold_labels_o2,lea_fold_multi_o2,ret_copy_sink_o2,commute_copy_o2,align,align_o2,layout"
+            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,base_hoist_o2,hoist_addr_pin_o2,ivsr,loop_idiom,fill_nest_o2,memfill64_loop_o2,loop_unroll,unroll_iv_o2,inline,inline_o2,inline_leaf_o2,inline_o2_ext,scalar_prom_o2,tailcall,addr_fold_o2,addr_chain_o2,mem_alu_o2,regalloc,regalloc_o2,short_temp_hint_o2,leaf_frame_o2,lea_fold_labels_o2,lea_fold_multi_o2,ret_copy_sink_o2,commute_copy_o2,align,align_o2,layout"
         ),
         Ok(Passes::O2)
     );
@@ -3595,4 +3595,401 @@ done:
             "nested fill with runtime outer count should collapse:\n{text}"
         );
     }
+}
+
+#[test]
+fn m57_scalar_prom_top_tested_global() {
+    let body = r#"
+@seed = global i64 1, align 8
+
+define void @acc() {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %body, label %exit
+body:
+  %v = load i64, ptr @seed, align 8
+  %v2 = add i64 %v, %i
+  store i64 %v2, ptr @seed, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"#;
+    let out = after(
+        body,
+        Passes {
+            scalar_prom_o2: true,
+            ..Passes::NONE
+        },
+    );
+    // @seed must be loaded once in preheader and stored once in exit, not in body.
+    assert_eq!(out.matches("load i64, ptr @seed").count(), 1, "{out}");
+    assert_eq!(out.matches("store i64 ").count(), 1, "{out}");
+    let body_block = out
+        .split("body:")
+        .nth(1)
+        .and_then(|s| s.split("exit:").next())
+        .unwrap_or("");
+    assert!(
+        !body_block.contains("@seed"),
+        "expected @seed promoted out of loop body:
+{out}"
+    );
+}
+
+#[test]
+fn m57_scalar_prom_rejects_zero_trip_loop() {
+    let body = r#"
+@seed = global i64 1, align 8
+
+define void @acc(i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp slt i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %v = load i64, ptr @seed, align 8
+  %v2 = add i64 %v, %i
+  store i64 %v2, ptr @seed, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"#;
+    let out = after(
+        body,
+        Passes {
+            scalar_prom_o2: true,
+            ..Passes::NONE
+        },
+    );
+    let body_block = out
+        .split("body:")
+        .nth(1)
+        .and_then(|s| s.split("exit:").next())
+        .unwrap_or("");
+    assert!(
+        body_block.contains("store i64") && body_block.contains("@seed"),
+        "0-trip possible loop must NOT promote @seed:
+{out}"
+    );
+}
+
+#[test]
+fn m57_scalar_prom_rejects_aliasing_store() {
+    let body = r#"
+@seed = global i64 1, align 8
+
+define void @acc(ptr %p) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %body, label %exit
+body:
+  %v = load i64, ptr @seed, align 8
+  store i64 99, ptr %p, align 8
+  %v2 = add i64 %v, %i
+  store i64 %v2, ptr @seed, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"#;
+    let out = after(
+        body,
+        Passes {
+            scalar_prom_o2: true,
+            ..Passes::NONE
+        },
+    );
+    let body_block = out
+        .split("body:")
+        .nth(1)
+        .and_then(|s| s.split("exit:").next())
+        .unwrap_or("");
+    assert!(
+        body_block.contains("load i64, ptr @seed"),
+        "loop with aliasing store must NOT promote @seed:
+{out}"
+    );
+}
+
+#[test]
+fn m57_scalar_prom_rejects_volatile_and_call() {
+    let body_vol = r#"
+@seed = global i64 1, align 8
+@flag = global i32 0, align 4
+
+define void @acc_vol() {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %body, label %exit
+body:
+  %f = load volatile i32, ptr @flag, align 4
+  %v = load i64, ptr @seed, align 8
+  %v2 = add i64 %v, %i
+  store i64 %v2, ptr @seed, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"#;
+    let out_vol = after(
+        body_vol,
+        Passes {
+            scalar_prom_o2: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(
+        out_vol
+            .split("body:")
+            .nth(1)
+            .unwrap_or("")
+            .contains("load i64, ptr @seed"),
+        "loop with volatile op must NOT promote @seed:
+{out_vol}"
+    );
+
+    let body_call = r#"
+@seed = global i64 1, align 8
+declare void @ext()
+
+define void @acc_call() {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %body, label %exit
+body:
+  call void @ext()
+  %v = load i64, ptr @seed, align 8
+  %v2 = add i64 %v, %i
+  store i64 %v2, ptr @seed, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"#;
+    let out_call = after(
+        body_call,
+        Passes {
+            scalar_prom_o2: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(
+        out_call
+            .split("body:")
+            .nth(1)
+            .unwrap_or("")
+            .contains("load i64, ptr @seed"),
+        "loop with call must NOT promote @seed:
+{out_call}"
+    );
+}
+
+#[test]
+fn m57_scalar_prom_rejects_partial_exit_store() {
+    let body = r#"
+@seed = global i64 1, align 8
+
+define void @acc_partial(i32 %cond) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %body, label %exit
+body:
+  %k = icmp eq i32 %cond, 0
+  br i1 %k, label %early, label %do_store
+do_store:
+  %v = load i64, ptr @seed, align 8
+  %v2 = add i64 %v, %i
+  store i64 %v2, ptr @seed, align 8
+  br label %latch
+latch:
+  %next = add i64 %i, 1
+  br label %hdr
+early:
+  ret void
+exit:
+  ret void
+}
+"#;
+    let out = after(
+        body,
+        Passes {
+            scalar_prom_o2: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(
+        out.contains("do_store:")
+            && out
+                .split("do_store:")
+                .nth(1)
+                .unwrap_or("")
+                .contains("load i64, ptr @seed"),
+        "loop with non-storing early exit must NOT promote @seed:
+{out}"
+    );
+}
+
+#[test]
+fn m57_inline_o2_ext_single_site_with_alloca_and_small_nonleaf() {
+    let body = r#"
+declare void @cold_slow(i64)
+
+define internal i64 @single_with_alloca(i64 %x) {
+entry:
+  %tmp = alloca i64, align 8
+  store i64 %x, ptr %tmp, align 8
+  %v = load i64, ptr %tmp, align 8
+  %r = add i64 %v, 7
+  ret i64 %r
+}
+
+define internal i64 @small_fast_path(i64 %x) {
+entry:
+  %c = icmp eq i64 %x, 0
+  br i1 %c, label %slow, label %fast
+slow:
+  call void @cold_slow(i64 %x)
+  ret i64 0
+fast:
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+
+define i64 @caller(i64 %a, i64 %b) {
+entry:
+  %c = icmp eq i64 %a, 0
+  br i1 %c, label %cold_branch, label %hot_branch
+cold_branch:
+  %s = call i64 @single_with_alloca(i64 %b)
+  ret i64 %s
+hot_branch:
+  %f1 = call i64 @small_fast_path(i64 %a)
+  %f2 = call i64 @small_fast_path(i64 %b)
+  %sum = add i64 %f1, %f2
+  ret i64 %sum
+}
+"#;
+    let out = after(
+        body,
+        Passes {
+            inline_o2: true,
+            inline_leaf_o2: true,
+            inline_o2_ext: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(
+        !out.contains("call i64 @single_with_alloca"),
+        "single-site internal callee with small alloca should be inlined under inline_o2_ext:
+{out}"
+    );
+    assert!(
+        !out.contains("call i64 @small_fast_path"),
+        "small non-leaf fast-path helper should be inlined under inline_o2_ext:
+{out}"
+    );
+}
+
+#[test]
+fn m57_inline_o2_ext_setjmp_still_blocks_nonleaf() {
+    let body = r#"
+declare i32 @setjmp(ptr)
+declare void @may_longjmp(i64)
+
+define internal i64 @small_nonleaf(i64 %x) {
+entry:
+  call void @may_longjmp(i64 %x)
+  ret i64 %x
+}
+
+define i64 @caller_setjmp(ptr %env, i64 %x) {
+entry:
+  %s = call i32 @setjmp(ptr %env)
+  %r = call i64 @small_nonleaf(i64 %x)
+  ret i64 %r
+}
+"#;
+    let out = after(
+        body,
+        Passes {
+            inline_o2: true,
+            inline_leaf_o2: true,
+            inline_o2_ext: true,
+            ..Passes::NONE
+        },
+    );
+    assert!(
+        out.contains("call i64 @small_nonleaf"),
+        "setjmp caller must NOT inline non-leaf callee under inline_o2_ext:
+{out}"
+    );
+}
+
+#[test]
+fn m57_memfill64_loop_o2_emits_single_large_call() {
+    let body = r#"
+@buf = global [67 x i64] zeroinitializer, align 16
+
+define void @fill_large() {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp slt i64 %i, 67
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr [8 x i8], ptr @buf, i64 %i
+  store i64 305419896, ptr %p, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"#;
+    let out = after(
+        body,
+        Passes {
+            constfold: true,
+            simplify: true,
+            loop_idiom: true,
+            fill_nest_o2: true,
+            memfill64_loop_o2: true,
+            ..Passes::NONE
+        },
+    );
+    // 67 * 8 = 536 bytes -> single llvm.hcc.memfill64.p0.i64 call with length 536, no BIR vfill loop!
+    assert!(
+        out.contains("llvm.hcc.memfill64.p0.i64") && out.contains("i64 536"),
+        "expected single 536-byte memfill64 call under memfill64_loop_o2:
+{out}"
+    );
+    assert!(
+        !out.contains(".vfill"),
+        "expected no BIR .vfill loop under memfill64_loop_o2:
+{out}"
+    );
 }
