@@ -49,6 +49,25 @@ for each target.
 
 ### Changed
 
+- `-O2` extended inlining, loop-carried scalar promotion, and hoisted-pattern
+  64-byte SSE2 `memfill64` loops (M57,
+  [docs/BACKEND_PROFILE_M57.md](docs/BACKEND_PROFILE_M57.md)): hcc's own native
+  back-end gains `inline_o2_ext` (raises single-site internal callee inlining
+  to cost 4,000 with 0 net module growth, up to cost 600 into `big` callers,
+  and exempts small non-leaf fast-path helpers from the strict caller-growth
+  cap while keeping `setjmp` callers leaf-only), `scalar_prom_o2` (loop-carried
+  scalar register promotion for writable globals and non-escaping entry
+  `alloca`s under strict C11 data-race-free must-store soundness), and
+  `memfill64_loop_o2` (hoists `%xmm0` pattern splat out of large constant
+  `memfill64` fills into a 64-byte SSE2 `movdqu` loop with exact 16/8-byte
+  tails). Strictly `-O2`-only (`-O0` and `-O1` 100% byte-identical: 745/745
+  corpus files, 146/146 `-O1` objects). Fresh Callgrind saves 1,398.6 M
+  instructions (−1.32%) across 32 workloads (1.119x to 1.104x Clang, geomean
+  1.474x to 1.368x; 31 workloads excl. `csmith-20802273`: −764.3 M, 1.110x to
+  1.101x, geomean 1.449x to 1.364x), and shrinks `.text` by 143,383 B (−2.25%)
+  across all 7 targets. All 34 real programs give the same results as Clang
+  `-O2`, with YARPGen 1,000/1,000 and Csmith 1,000 seeds (909 agreement, 0
+  candidate failures) at `--backend=own -O2`.
 - `-O2` multi-use `lea` folding and hoisted-address register pinning (M56,
   [docs/BACKEND_PROFILE_M56.md](docs/BACKEND_PROFILE_M56.md)): hcc's own native
   back-end gains `lea_fold_multi_o2` (folds `leaq A, %d` into multiple later

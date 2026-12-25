@@ -66,7 +66,7 @@ pub fn inline_len(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> Option<(&'static 
     };
     let n = u64::try_from(n).ok()?;
     if base == "memfill64" {
-        return (n % 8 == 0 && n <= MEMFILL64_MAX).then_some((base, n));
+        return (n > 0 && n % 8 == 0).then_some((base, n));
     }
     let max = if base == "memmove" {
         MEMMOVE_MAX
@@ -161,6 +161,9 @@ impl Gen<'_> {
     ) -> Result<(), String> {
         if n == 0 {
             return Ok(());
+        }
+        if base == "memfill64" && n > MEMFILL64_MAX {
+            return self.inline_memfill64_loop(n, args);
         }
         let src = if base == "memset" || base == "memfill64" {
             None
@@ -282,6 +285,88 @@ impl Gen<'_> {
                 }
             }
             _ => return Err("internal error: an inline memory operation".into()),
+        }
+        Ok(())
+    }
+
+    /// M57 (`memfill64_loop_o2`): emit a tight 64-byte-per-iteration SSE2
+    /// fill loop with `%xmm0` loaded/splatted once before the loop and
+    /// exact 16/8-byte tails. Uses `%rax`, `%rcx`, `%r11`, and `%xmm0`.
+    fn inline_memfill64_loop(
+        &mut self,
+        n: u64,
+        args: &[(Ty, ArgAttrs, Val)],
+    ) -> Result<(), String> {
+        let (ty, _, val) = &args[1];
+        match val {
+            Val::Int(0) => {
+                self.ins("xorl %eax, %eax");
+                self.ins("pxor %xmm0, %xmm0");
+            }
+            Val::Int(pat) => {
+                let signed = *pat as u64 as i64;
+                if i32::try_from(signed).is_ok() {
+                    self.ins(&format!("movq ${signed}, %rax"));
+                } else {
+                    self.ins(&format!("movabsq ${signed}, %rax"));
+                }
+                self.ins("movq %rax, %xmm0");
+                self.ins("punpcklqdq %xmm0, %xmm0");
+            }
+            _ => {
+                self.load(ty, val, Reg::Ax)?;
+                self.ins("movq %rax, %xmm0");
+                self.ins("punpcklqdq %xmm0, %xmm0");
+            }
+        }
+        match &args[0].2 {
+            // `load` adds an offset outside the signed 32-bit range through
+            // %r11, which would overwrite the symbol address already in
+            // %r11. Add it through %rdx instead (%rax still holds the
+            // 8-byte tail pattern).
+            Val::Sym(name, offset) if i32::try_from(*offset).is_err() => {
+                self.load(&Ty::Ptr, &Val::Sym(name.clone(), 0), Reg::R11)?;
+                self.ins(&format!("movabsq ${offset}, %rdx"));
+                self.ins("addq %rdx, %r11");
+            }
+            dst => self.load(&Ty::Ptr, dst, Reg::R11)?,
+        }
+        let chunks64 = n / 64;
+        let rem = n % 64;
+        if chunks64 > 0 {
+            let lbl = self.label();
+            if i32::try_from(chunks64).is_ok() {
+                self.ins(&format!("movq ${chunks64}, %rcx"));
+            } else {
+                self.ins(&format!("movabsq ${chunks64}, %rcx"));
+            }
+            self.out.push_str(&format!("{lbl}:\n"));
+            for off in (0..64).step_by(16) {
+                if off == 0 {
+                    self.ins("movdqu %xmm0, (%r11)");
+                } else {
+                    self.ins(&format!("movdqu %xmm0, {off}(%r11)"));
+                }
+            }
+            self.ins("addq $64, %r11");
+            self.ins("subq $1, %rcx");
+            self.ins(&format!("jne {lbl}"));
+        }
+        let mut off = 0u64;
+        while off + 16 <= rem {
+            if off == 0 {
+                self.ins("movdqu %xmm0, (%r11)");
+            } else {
+                self.ins(&format!("movdqu %xmm0, {off}(%r11)"));
+            }
+            off += 16;
+        }
+        if off + 8 <= rem {
+            if off == 0 {
+                self.ins("movq %rax, (%r11)");
+            } else {
+                self.ins(&format!("movq %rax, {off}(%r11)"));
+            }
         }
         Ok(())
     }

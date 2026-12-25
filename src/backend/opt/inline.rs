@@ -72,6 +72,12 @@ pub const MEDIUM_COST_O2: usize = 80;
 pub const HOT_COST_O2: usize = 160;
 /// `-O2` single-site internal callee cost threshold (M48).
 pub const SINGLE_COST_O2: usize = 2000;
+/// M57 (`inline_o2_ext`): raised single-site internal callee cap (body is
+/// deleted after inlining, so net module growth is 0).
+const SINGLE_COST_O2_EXT: usize = 4000;
+/// M57 (`inline_o2_ext`): max single-site internal callee cost allowed into
+/// a `big` caller.
+const SINGLE_BIG_MAX_O2_EXT: usize = 600;
 /// `-O2` per-caller growth cap for small leaf callees exempted from the
 /// 50% caller-growth cap (M48).
 const SMALL_LEAF_BUDGET_O2: usize = 2048;
@@ -124,20 +130,28 @@ enum Mode {
 /// Inline legal call sites in every function of `module` (`-O1`).
 /// Returns whether anything changed.
 pub fn run(module: &mut Module) -> bool {
-    run_mode(module, Mode::O1, false)
+    run_mode(module, Mode::O1, false, false)
 }
 
 /// Inline legal call sites with broader `-O2` thresholds (M48).
 /// Returns whether anything changed.
 pub fn run_o2(module: &mut Module) -> bool {
-    run_mode(module, Mode::O2, false)
+    run_mode(module, Mode::O2, false, false)
 }
 
 /// Inline legal call sites at `-O2`, optionally enabling M53
 /// `inline_leaf_o2` (small external-linkage leaf inlining at loop sites
 /// and caller-scaled small-leaf budget).
 pub fn run_o2_with(module: &mut Module, inline_leaf_o2: bool) -> bool {
-    run_mode(module, Mode::O2, inline_leaf_o2)
+    run_mode(module, Mode::O2, inline_leaf_o2, false)
+}
+
+/// Inline legal call sites at `-O2`, optionally enabling M53
+/// `inline_leaf_o2` and M57 `inline_o2_ext` (single-site internal callees
+/// up to 4000 cost / 600 into big callers, and small non-leaf fast-path
+/// helper budget exemption).
+pub fn run_o2_ext(module: &mut Module, inline_leaf_o2: bool, inline_o2_ext: bool) -> bool {
+    run_mode(module, Mode::O2, inline_leaf_o2, inline_o2_ext)
 }
 
 /// Inline only `alwaysinline` callees in `module` (M45, `-O0`).
@@ -150,10 +164,10 @@ pub fn run_always_inline(module: &mut Module) -> bool {
     {
         return false;
     }
-    run_mode(module, Mode::AlwaysOnly, false)
+    run_mode(module, Mode::AlwaysOnly, false, false)
 }
 
-fn run_mode(module: &mut Module, mode: Mode, inline_leaf_o2: bool) -> bool {
+fn run_mode(module: &mut Module, mode: Mode, inline_leaf_o2: bool, inline_o2_ext: bool) -> bool {
     let always_only = mode == Mode::AlwaysOnly;
     let taken = taken_labels(module);
     let index: HashMap<String, usize> = module
@@ -165,7 +179,11 @@ fn run_mode(module: &mut Module, mode: Mode, inline_leaf_o2: bool) -> bool {
         .collect();
     let (order, scc) = bottom_up(module, &index);
     let max_cost = if mode == Mode::O2 {
-        SINGLE_COST_O2
+        if inline_o2_ext {
+            SINGLE_COST_O2_EXT
+        } else {
+            SINGLE_COST_O2
+        }
     } else {
         SINGLE_COST
     };
@@ -209,6 +227,7 @@ fn run_mode(module: &mut Module, mode: Mode, inline_leaf_o2: bool) -> bool {
                 &mut module_left,
                 mode,
                 inline_leaf_o2,
+                inline_o2_ext,
             );
             // The finished body (allocas hoisted, calls added) is what
             // later callers copy: judge it again.
@@ -247,12 +266,21 @@ fn inline_into(
     module_left: &mut usize,
     mode: Mode,
     inline_leaf_o2: bool,
+    inline_o2_ext: bool,
 ) -> bool {
     let always_only = mode == Mode::AlwaysOnly;
     let o2 = mode == Mode::O2;
     let medium_cost = if o2 { MEDIUM_COST_O2 } else { MEDIUM_COST };
     let hot_cost = if o2 { HOT_COST_O2 } else { HOT_COST };
-    let single_cost = if o2 { SINGLE_COST_O2 } else { SINGLE_COST };
+    let single_cost = if o2 {
+        if inline_o2_ext {
+            SINGLE_COST_O2_EXT
+        } else {
+            SINGLE_COST_O2
+        }
+    } else {
+        SINGLE_COST
+    };
     let caller = &module.funcs[i];
     let setjmp = calls_setjmp(caller);
     let caller_cost = costs[i];
@@ -264,7 +292,7 @@ fn inline_into(
         callee: usize,
         always: bool,
         single_internal: bool,
-        small_leaf: bool,
+        small_helper: bool,
         freq: u64,
         cost: usize,
         growth: usize,
@@ -300,6 +328,8 @@ fn inline_into(
             }
             let cost = costs[ci];
             let small_leaf = c.leaf && c.alloca_bytes == 0 && cost <= SMALL_COST;
+            let small_helper =
+                small_leaf || (inline_o2_ext && c.alloca_bytes == 0 && cost <= SMALL_COST);
             if setjmp && !small_leaf {
                 continue;
             }
@@ -331,7 +361,12 @@ fn inline_into(
                 c.always && cost <= ALWAYS_MAX
             } else if c.always {
                 cost <= ALWAYS_MAX
-            } else if small_agg && (hot && (!big || in_loop)) {
+            } else if (small_agg && hot && (!big || in_loop))
+                || (inline_o2_ext
+                    && single_internal
+                    && cost <= single_cost
+                    && (!big || cost <= SINGLE_BIG_MAX_O2_EXT))
+            {
                 true
             } else if c.alloca_bytes > 0 && !hot {
                 // The callee's locals stay in memory in the caller too;
@@ -361,7 +396,7 @@ fn inline_into(
                     callee: ci,
                     always: c.always,
                     single_internal,
-                    small_leaf,
+                    small_helper,
                     freq,
                     cost,
                     growth: growth(inst, callee_fn, cost, c.rets),
@@ -404,7 +439,7 @@ fn inline_into(
                     continue;
                 }
                 caller_left = caller_left.saturating_sub(growth);
-            } else if o2 && c.small_leaf {
+            } else if o2 && c.small_helper {
                 // At -O2, exempt small leaf helpers (<= SMALL_COST, no
                 // allocas) from the strict 50% caller-growth cap, bounded
                 // by SMALL_LEAF_BUDGET_O2 and the module budget.

@@ -3659,3 +3659,51 @@ fn m51_review_folded_load_cmp_is_not_read_after_terminator_tls_lookup() {
         );
     }
 }
+
+#[test]
+fn m57_memfill64_loop_large_symbol_offset_keeps_the_symbol_address() {
+    // A destination more than 2 GiB past a symbol: `load` would add the
+    // offset through %r11, which already holds the symbol address, so the
+    // 64-byte fill loop must add it through %rdx instead.
+    let ir = "@buf = global [600000000 x i64] zeroinitializer, align 16\n\
+        declare void @llvm.hcc.memfill64.p0.i64(ptr, i64, i64, i1)\n\
+        define void @far() {\nentry:\n  call void @llvm.hcc.memfill64.p0.i64(ptr getelementptr (i64, ptr @buf, i64 300000000), i64 1234605616436508552, i64 568, i1 false)\n  ret void\n}\n\
+        define void @far_neg() {\nentry:\n  call void @llvm.hcc.memfill64.p0.i64(ptr getelementptr (i64, ptr @buf, i64 -300000000), i64 0, i64 568, i1 false)\n  ret void\n}\n\
+        define void @near() {\nentry:\n  call void @llvm.hcc.memfill64.p0.i64(ptr getelementptr (i64, ptr @buf, i64 1000), i64 7, i64 568, i1 false)\n  ret void\n}\n\
+        @tb = thread_local global [600000000 x i64] zeroinitializer, align 16\n\
+        define void @far_tls() {\nentry:\n  call void @llvm.hcc.memfill64.p0.i64(ptr getelementptr (i64, ptr @tb, i64 300000000), i64 9, i64 568, i1 false)\n  ret void\n}\n";
+    let text = super::compile_with(&format!("{HEAD}{ir}"), super::opt::Passes::O2).expect("O2");
+    let body = |name: &str| -> String {
+        text.lines()
+            .skip_while(|l| *l != format!("{name}:"))
+            .take_while(|l| !l.contains(&format!(".size\t{name}")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let far = body("far");
+    assert!(
+        far.contains(
+            "movq buf@GOTPCREL(%rip), %r11\n\tmovabsq $2400000000, %rdx\n\taddq %rdx, %r11"
+        ),
+        "{far}"
+    );
+    assert!(!far.contains("movabsq $2400000000, %r11"), "{far}");
+    assert!(far.contains("addq $64, %r11"), "{far}");
+    let neg = body("far_neg");
+    assert!(
+        neg.contains("movabsq $-2400000000, %rdx\n\taddq %rdx, %r11"),
+        "{neg}"
+    );
+    assert!(!neg.contains("movabsq $-2400000000, %r11"), "{neg}");
+    // The 8-byte tail still stores the pattern from %rax.
+    assert!(far.contains("movq %rax, 48(%r11)"), "{far}");
+    let near = body("near");
+    assert!(near.contains("leaq 8000(%r11), %r11"), "{near}");
+    assert!(!near.contains("%rdx"), "{near}");
+    let tls = body("far_tls");
+    assert!(
+        tls.contains("movabsq $2400000000, %rdx\n\taddq %rdx, %r11"),
+        "{tls}"
+    );
+    assert!(!tls.contains("movabsq $2400000000, %r11"), "{tls}");
+}

@@ -688,6 +688,17 @@ pub fn run(func: &mut Function, globals: &Globals) -> bool {
 
 /// Run loop-idiom recognition on func, optionally enabling M52 `fill_nest_o2`.
 pub fn run_with(func: &mut Function, globals: &Globals, fill_nest_o2: bool) -> bool {
+    run_with_opts(func, globals, fill_nest_o2, false)
+}
+
+/// Run loop-idiom recognition on func, optionally enabling M52 `fill_nest_o2`
+/// and M57 `memfill64_loop_o2`.
+pub fn run_with_opts(
+    func: &mut Function,
+    globals: &Globals,
+    fill_nest_o2: bool,
+    memfill64_loop_o2: bool,
+) -> bool {
     let mut changed = false;
     let mut done_headers: FastSet<BlockId> = FastSet::default();
     loop {
@@ -718,6 +729,7 @@ pub fn run_with(func: &mut Function, globals: &Globals, fill_nest_o2: bool) -> b
                             globals,
                             &fm,
                             &mut done_headers,
+                            memfill64_loop_o2,
                         )
                     } else {
                         false
@@ -730,6 +742,7 @@ pub fn run_with(func: &mut Function, globals: &Globals, fill_nest_o2: bool) -> b
                         &preds,
                         &fm,
                         &mut done_headers,
+                        memfill64_loop_o2,
                     )
                 }
             } else if let Some(cl) = analyze_counted_loop(func, lp, &preds) {

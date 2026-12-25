@@ -55,6 +55,7 @@ pub mod loop_idiom;
 mod loop_idiom_o2;
 pub mod loop_unroll;
 pub mod mem2reg;
+pub mod scalar_prom;
 pub mod simplify;
 pub mod sra;
 
@@ -154,6 +155,13 @@ pub struct Passes {
     pub tailcall: bool,
     /// Unrolled `PtrIndex` displacement folding and direct IV step (M54, `-O2`).
     pub unroll_iv_o2: bool,
+    /// Extended `-O2` inlining: single-site internal callees and small
+    /// non-leaf fast-path helpers (M57, `-O2`).
+    pub inline_o2_ext: bool,
+    /// Loop-carried scalar register promotion with must-store soundness (M57, `-O2`).
+    pub scalar_prom_o2: bool,
+    /// Hoisted-pattern 64-byte SSE2 `memfill64` assembly loop (M57, `-O2`).
+    pub memfill64_loop_o2: bool,
 }
 
 impl Passes {
@@ -200,6 +208,9 @@ impl Passes {
         sroa_o2: false,
         tailcall: false,
         unroll_iv_o2: false,
+        inline_o2_ext: false,
+        scalar_prom_o2: false,
+        memfill64_loop_o2: false,
     };
     /// Frozen `-O1` pass set (byte-identical to M47).
     pub const O1: Passes = Passes {
@@ -244,6 +255,9 @@ impl Passes {
         sroa_o2: false,
         tailcall: false,
         unroll_iv_o2: false,
+        inline_o2_ext: false,
+        scalar_prom_o2: false,
+        memfill64_loop_o2: false,
     };
     /// `-O2` pass set: `-O1` plus M48+ aggressive passes.
     pub const O2: Passes = Passes {
@@ -259,6 +273,7 @@ impl Passes {
         gvn_o2: true,
         inline_leaf_o2: true,
         inline_o2: true,
+        inline_o2_ext: true,
         jump_thread_o2: false,
         known_bits_o2: true,
         lea_fold_labels_o2: true,
@@ -267,8 +282,10 @@ impl Passes {
         loop_idiom: true,
         loop_unroll: true,
         mem_alu_o2: true,
+        memfill64_loop_o2: true,
         regalloc_o2: true,
         ret_copy_sink_o2: true,
+        scalar_prom_o2: true,
         short_temp_hint_o2: true,
         sroa_o2: true,
         tailcall: true,
@@ -347,9 +364,12 @@ impl Passes {
                 "sroa_o2" => passes.sroa_o2 = true,
                 "tailcall" => passes.tailcall = true,
                 "unroll_iv_o2" => passes.unroll_iv_o2 = true,
+                "inline_o2_ext" => passes.inline_o2_ext = true,
+                "scalar_prom_o2" => passes.scalar_prom_o2 = true,
+                "memfill64_loop_o2" => passes.memfill64_loop_o2 = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, hoist_addr_pin_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, leaf_frame_o2, lea_fold_labels_o2, lea_fold_multi_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, hoist_addr_pin_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, inline_o2_ext, scalar_prom_o2, memfill64_loop_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, leaf_frame_o2, lea_fold_labels_o2, lea_fold_multi_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -405,10 +425,10 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             check(func, "register promotion")?;
         }
     }
-    if (passes.inlining || passes.inline_o2 || passes.inline_leaf_o2)
+    if (passes.inlining || passes.inline_o2 || passes.inline_leaf_o2 || passes.inline_o2_ext)
         && phase::time("opt/inline", || {
-            if passes.inline_o2 || passes.inline_leaf_o2 {
-                inline::run_o2_with(module, passes.inline_leaf_o2)
+            if passes.inline_o2 || passes.inline_leaf_o2 || passes.inline_o2_ext {
+                inline::run_o2_ext(module, passes.inline_leaf_o2, passes.inline_o2_ext)
             } else {
                 inline::run(module)
             }
@@ -440,17 +460,22 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
     }
     let local = super::emit::local_symbols(module);
     let tls = super::emit::thread_local_symbols(module);
-    let globals =
-        if passes.loadelim || passes.licm || passes.dse || passes.loop_idiom || passes.fill_nest_o2
-        {
-            if passes.alias_o2 {
-                loadelim::globals_o2(module)
-            } else {
-                loadelim::globals(module)
-            }
+    let globals = if passes.loadelim
+        || passes.licm
+        || passes.dse
+        || passes.scalar_prom_o2
+        || passes.loop_idiom
+        || passes.fill_nest_o2
+        || passes.memfill64_loop_o2
+    {
+        if passes.alias_o2 || passes.scalar_prom_o2 {
+            loadelim::globals_o2(module)
         } else {
-            loadelim::Globals::default()
-        };
+            loadelim::globals(module)
+        }
+    } else {
+        loadelim::Globals::default()
+    };
     let mut any_loop_idiom = false;
     for func in &mut module.funcs {
         if func.is_declaration() {
@@ -535,6 +560,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 });
                 check(func, "loop-invariant motion")?;
             }
+            if passes.scalar_prom_o2
+                && phase::time_func("opt/scalar_prom", &fname, Column::Opt, || {
+                    scalar_prom::run(func, &globals)
+                })
+            {
+                check(func, "scalar promotion")?;
+                changed = true;
+            }
             if passes.ivsr && phase::time_func("opt/ivsr", &fname, Column::Opt, || ivsr::run(func))
             {
                 check(func, "induction-variable strength reduction")?;
@@ -558,9 +591,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
         }
         let mut loop_changed = false;
-        if (passes.loop_idiom || passes.fill_nest_o2)
+        if (passes.loop_idiom || passes.fill_nest_o2 || passes.memfill64_loop_o2)
             && phase::time_func("opt/loop_idiom", &fname, Column::Opt, || {
-                loop_idiom::run_with(func, &globals, passes.fill_nest_o2)
+                loop_idiom::run_with_opts(
+                    func,
+                    &globals,
+                    passes.fill_nest_o2,
+                    passes.memfill64_loop_o2,
+                )
             })
         {
             check(func, "loop-idiom recognition")?;

@@ -1690,3 +1690,81 @@ fn m52_sse2_only_opcodes() {
         }
     }
 }
+
+/// M57: -O2 extended inlining (inline_o2_ext), loop-carried scalar promotion
+/// (scalar_prom_o2), and hoisted-pattern 64-byte SSE2 memfill64 loop
+/// (memfill64_loop_o2).
+#[test]
+fn m57_o2() {
+    check_units_with(&["m57_o2.c"], "gnu11", &[]);
+}
+
+/// M57: verify -O2 assembly for m57_o2.c hoists %xmm0 splat out of the
+/// 64-byte memfill64 loop in fill_large_u64 and promotes g_seed out of the
+/// inner loop in accum_seed_fixed.
+#[test]
+fn m57_o2_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m57_o2.c");
+    let dir = Scratch::new("m57_o2_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+
+    // 1. fill_large_u64: punpcklqdq once before loop, 64-byte loop with addq $64, %r11.
+    let fill_body: String = listing
+        .lines()
+        .skip_while(|l| *l != "fill_large_u64:")
+        .take_while(|l| !l.contains(".size\tfill_large_u64"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        fill_body.matches("punpcklqdq %xmm0, %xmm0").count(),
+        1,
+        "expected %xmm0 splat once before loop in fill_large_u64:\n{fill_body}"
+    );
+    assert!(
+        fill_body.contains("addq $64, %r11"),
+        "expected 64-byte pointer-induction loop in fill_large_u64:\n{fill_body}"
+    );
+
+    // 2. accum_seed_fixed: g_seed loaded once before loop and stored once after loop.
+    let acc_body: String = listing
+        .lines()
+        .skip_while(|l| *l != "accum_seed_fixed:")
+        .take_while(|l| !l.contains(".size\taccum_seed_fixed"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let seed_refs = acc_body.matches("g_seed(%rip)").count();
+    assert_eq!(
+        seed_refs, 2,
+        "expected g_seed(%rip) referenced exactly twice (preheader load + exit store) in accum_seed_fixed, got {seed_refs}:\n{acc_body}"
+    );
+
+    // 3. run_inline_cases: single_site_with_alloca and small_fast_helper inlined.
+    let inl_body: String = listing
+        .lines()
+        .skip_while(|l| *l != "run_inline_cases:")
+        .take_while(|l| !l.contains(".size\trun_inline_cases"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !inl_body.contains("call single_site_with_alloca")
+            && !inl_body.contains("call small_fast_helper")
+            && !inl_body.contains("callq single_site_with_alloca")
+            && !inl_body.contains("callq small_fast_helper"),
+        "expected single_site_with_alloca and small_fast_helper inlined in run_inline_cases:\n{inl_body}"
+    );
+}
