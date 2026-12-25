@@ -1761,7 +1761,9 @@ fn m57_o2_asm() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !inl_body.contains("callq single_site_with_alloca")
+        !inl_body.contains("call single_site_with_alloca")
+            && !inl_body.contains("call small_fast_helper")
+            && !inl_body.contains("callq single_site_with_alloca")
             && !inl_body.contains("callq small_fast_helper"),
         "expected single_site_with_alloca and small_fast_helper inlined in run_inline_cases:\n{inl_body}"
     );

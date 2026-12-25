@@ -25,9 +25,9 @@ Written 2026-12-25 (Europe/London). Branch `backend-m57`, based on `own-backend`
 
 ## 2. Correctness, identity, tests, and fuzzing
 
-- **`-O0` and `-O1` byte-identity (`tools/own_identity.py` vs `72513c4`):** 744/744 identical at `-O0` and 744/744 identical at `-O1` (0 differ, 0 accept-mismatch).
+- **`-O0` and `-O1` byte-identity (`tools/own_identity.py` vs `72513c4`):** 745/745 identical at `-O0` and 745/745 identical at `-O1` (0 differ, 0 accept-mismatch).
 - **`-O1` real-program object identity:** 146/146 object files byte-identical across Lua, SQLite, DOOM, QuickJS, zlib, and One True AWK.
-- **Unit & program tests:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, all 764 unit tests (including 8 new M57 unit tests covering `scalar_prom_o2` positive and negative soundness cases, `inline_o2_ext` including `setjmp` protection, and `memfill64_loop_o2`), and all 84 `backend_programs` tests (including header-free `tests/backend/m57_o2.c` and `m57_o2_asm`) pass.
+- **Unit & program tests:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, all 765 unit tests (including 8 new M57 unit tests covering `scalar_prom_o2` positive and negative soundness cases, `inline_o2_ext` including `setjmp` protection, and `memfill64_loop_o2`), and all 84 `backend_programs` tests (including header-free `tests/backend/m57_o2.c` and `m57_o2_asm`) pass.
 - **Real-program differential checks (34/34):** Lua (9), SQLite, DOOM, QuickJS, zlib, One True AWK, and 20 random programs give the same results as Clang `-O2` for combined `m57-O2` and for each flag enabled alone (`m57-fill`, `m57-inl`, `m57-sprom`).
 - **Fuzzing at `--backend=own -O2`:**
   - YARPGen seeds 1–1,000: **1,000/1,000 agreement** (0 failures).
@@ -74,9 +74,9 @@ All runs were pinned to CPU 7 (`taskset -c 7`) on an otherwise idle box. Because
 | DOOM | 2.067 s | 2.168 s (1.049x) | 2.168 s | 1.049x | +0.1 ms |
 | QuickJS | 0.314 s | 0.364 s (1.159x) | 0.364 s | 1.159x | −0.0 ms |
 | Random 20 | 1.622 s | 1.736 s (1.070x) | 1.636 s | 1.009x | −99.6 ms |
-| **Total (sum of 32)** | **9.151 s** | **9.466 s (1.034x)** | **9.416 s** | **1.029x** | **−50.0 ms** |
+| **Total (sum of 32)** | **9.151 s** | **9.466 s (1.034x)** | **9.416 s** | **1.029x** | **−49.2 ms** |
 | **Average per workload (32 geomean)** | **1.000x** | **1.091x** | **1.058x** | **1.058x** | **−0.033x** |
-| **Total (31, excl. csmith)** | **8.987 s** | **9.351 s (1.041x)** | **9.302 s** | **1.035x** | **−49.0 ms** |
+| **Total (31, excl. csmith)** | **8.987 s** | **9.351 s (1.041x)** | **9.302 s** | **1.035x** | **−49.3 ms** |
 | **Average per workload (31 geomean)** | **1.000x** | **1.107x** | **1.072x** | **1.072x** | **−0.035x** |
 
 Per-run 5-round medians (total / 32-workload geomean):
@@ -98,3 +98,12 @@ Every target shrinks or stays identical — zero growth anywhere:
 | AWK | 167,448 | +0 | +0 | +0 | 167,448 | 0 (0.00%) |
 | Random 20 | 1,945,065 | −49,424 | −135 | −78,320 | 1,817,186 | −127,879 (−6.57%) |
 | **Total (7 targets)** | **6,364,336** | **−49,472** | **−15,511** | **−78,400** | **6,220,953** | **−143,383 (−2.25%)** |
+
+## 6. Review follow-up
+
+CodeRabbit found two valid issues on PR #156, both fixed on this branch:
+
+- **Large symbol offsets in the 64-byte fill loop.** When the fill destination was a symbol plus an offset outside the signed 32-bit range, `inline_memfill64_loop` loaded it into `%r11` with `Gen::load`, and `add_offset` then wrote the offset into `%r11`, overwriting the symbol address. The emitted sequence was `movq buf@GOTPCREL(%rip), %r11`, `movabsq $2400000000, %r11`, `addq %r11, %r11`, so the fill wrote to `2 * offset`. Reproduced on a minimal IR case: the pre-fix program exited 1 (wrong contents), and the fixed program exits 0. The fix loads the symbol with offset 0 and adds a large offset through `%rdx`, which the loop does not otherwise use; `%rax` still holds the 8-byte tail pattern. The same path covers thread-local symbols. Regression test: `m57_memfill64_loop_large_symbol_offset_keeps_the_symbol_address` (positive and negative large offsets, a small offset unchanged, and a thread-local destination).
+- **Inlining assembly check.** `m57_o2_asm` looked for `callq single_site_with_alloca` and `callq small_fast_helper`, but hcc's own native back-end emits `call`, so the check could not fail. It now rejects both `call` and `callq` forms.
+
+After the fix, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, 765 unit tests and 84 `backend_programs` tests pass; `-O0` and `-O1` are 745/745 byte-identical to `72513c4`, and 146/146 `-O1` objects are identical. All 185 `-O2` object files of the six real programs and the 20 random programs are byte-identical to the pre-fix M57 objects, so the Callgrind, wall-clock and code-size figures above still apply.

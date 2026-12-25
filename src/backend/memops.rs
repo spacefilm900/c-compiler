@@ -319,7 +319,18 @@ impl Gen<'_> {
                 self.ins("punpcklqdq %xmm0, %xmm0");
             }
         }
-        self.load(&Ty::Ptr, &args[0].2, Reg::R11)?;
+        match &args[0].2 {
+            // `load` adds an offset outside the signed 32-bit range through
+            // %r11, which would overwrite the symbol address already in
+            // %r11. Add it through %rdx instead (%rax still holds the
+            // 8-byte tail pattern).
+            Val::Sym(name, offset) if i32::try_from(*offset).is_err() => {
+                self.load(&Ty::Ptr, &Val::Sym(name.clone(), 0), Reg::R11)?;
+                self.ins(&format!("movabsq ${offset}, %rdx"));
+                self.ins("addq %rdx, %r11");
+            }
+            dst => self.load(&Ty::Ptr, dst, Reg::R11)?,
+        }
         let chunks64 = n / 64;
         let rem = n % 64;
         if chunks64 > 0 {

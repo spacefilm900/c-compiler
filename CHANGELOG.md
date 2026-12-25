@@ -60,7 +60,7 @@ for each target.
   `alloca`s under strict C11 data-race-free must-store soundness), and
   `memfill64_loop_o2` (hoists `%xmm0` pattern splat out of large constant
   `memfill64` fills into a 64-byte SSE2 `movdqu` loop with exact 16/8-byte
-  tails). Strictly `-O2`-only (`-O0` and `-O1` 100% byte-identical: 744/744
+  tails). Strictly `-O2`-only (`-O0` and `-O1` 100% byte-identical: 745/745
   corpus files, 146/146 `-O1` objects). Fresh Callgrind saves 1,398.6 M
   instructions (−1.32%) across 32 workloads (1.119x to 1.104x Clang, geomean
   1.474x to 1.368x; 31 workloads excl. `csmith-20802273`: −764.3 M, 1.110x to
