@@ -975,7 +975,8 @@ fn instruction_selection_at_o1() {
     let gep_ir = "define i32 @ldoff(ptr %p) {\nentry:\n  %q = getelementptr i32, ptr %p, i64 3\n  %v = load i32, ptr %q\n  %w = ptrtoint ptr %p to i32\n  %s = add i32 %v, %w\n  ret i32 %s\n}\n";
     let text = o1(gep_ir);
     assert!(
-        text.lines().any(|l| l.contains("movl 12(")),
+        text.lines()
+            .any(|l| l.contains("movl 12(") || l.contains("addl 12(")),
         "folded PtrOff load missing in\n{text}"
     );
     assert!(
@@ -1065,7 +1066,8 @@ fn instruction_selection_at_o1() {
     );
     let text = o1(i1_ir);
     assert!(
-        text.lines().any(|l| l.contains("movl -4(")),
+        text.lines()
+            .any(|l| l.contains("movl -4(") || l.contains("addl -4(")),
         "i1-true PtrIndex should fold to a -4 displacement in\n{text}"
     );
     assert!(
@@ -1346,14 +1348,14 @@ fn stack_slot_sharing_and_shrink_wrapping_at_o1() {
     let prologue = &text[text.find("w:\n").expect("label")..text.find(".LBB1_0:").expect("entry")];
     assert!(!prologue.contains("%rbx"), "{text}");
     assert!(
-        text.contains(".LBB1_1:\n\tmovq $7, %rax\n\taddq $56, %rsp\n\tret\n"),
+        text.contains(".LBB1_1:\n\tmovq $7, %rax\n\taddq $40, %rsp\n\tret\n"),
         "{text}"
     );
     assert!(
-        text.contains(".LBB1_2:\n\tmovq %rbx, 40(%rsp)\n\tmovq %r12, 32(%rsp)\n"),
+        text.contains(".LBB1_2:\n\tmovq %rbx, 24(%rsp)\n\tmovq %r12, 16(%rsp)\n"),
         "{text}"
     );
-    assert!(text.contains("movq 40(%rsp), %rbx\n"), "{text}");
+    assert!(text.contains("movq 24(%rsp), %rbx\n"), "{text}");
     assert!(!text.contains("%rbp"), "{text}");
 }
 

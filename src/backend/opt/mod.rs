@@ -162,6 +162,10 @@ pub struct Passes {
     pub scalar_prom_o2: bool,
     /// Hoisted-pattern 64-byte SSE2 `memfill64` assembly loop (M57, `-O2`).
     pub memfill64_loop_o2: bool,
+    /// Separate read/write liveness sub-slots in `-O2` register allocation and coalescing (M58, `-O2`).
+    pub use_def_slots_o2: bool,
+    /// Frequency-guarded speculative LICM for expensive trap-free loop-invariant ops (M58, `-O2`).
+    pub spec_licm_o2: bool,
 }
 
 impl Passes {
@@ -211,6 +215,8 @@ impl Passes {
         inline_o2_ext: false,
         scalar_prom_o2: false,
         memfill64_loop_o2: false,
+        use_def_slots_o2: false,
+        spec_licm_o2: false,
     };
     /// Frozen `-O1` pass set (byte-identical to M47).
     pub const O1: Passes = Passes {
@@ -258,6 +264,8 @@ impl Passes {
         inline_o2_ext: false,
         scalar_prom_o2: false,
         memfill64_loop_o2: false,
+        use_def_slots_o2: false,
+        spec_licm_o2: false,
     };
     /// `-O2` pass set: `-O1` plus M48+ aggressive passes.
     pub const O2: Passes = Passes {
@@ -287,7 +295,9 @@ impl Passes {
         ret_copy_sink_o2: true,
         scalar_prom_o2: true,
         short_temp_hint_o2: true,
+        spec_licm_o2: true,
         sroa_o2: true,
+        use_def_slots_o2: true,
         tailcall: true,
         unroll_iv_o2: true,
         ..Passes::O1
@@ -367,9 +377,11 @@ impl Passes {
                 "inline_o2_ext" => passes.inline_o2_ext = true,
                 "scalar_prom_o2" => passes.scalar_prom_o2 = true,
                 "memfill64_loop_o2" => passes.memfill64_loop_o2 = true,
+                "use_def_slots_o2" => passes.use_def_slots_o2 = true,
+                "spec_licm_o2" => passes.spec_licm_o2 = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, hoist_addr_pin_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, inline_o2_ext, scalar_prom_o2, memfill64_loop_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, leaf_frame_o2, lea_fold_labels_o2, lea_fold_multi_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, spec_licm_o2, hoist_addr_pin_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, inline_o2_ext, scalar_prom_o2, memfill64_loop_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, use_def_slots_o2, leaf_frame_o2, lea_fold_labels_o2, lea_fold_multi_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -552,8 +564,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
             if passes.licm {
                 changed |= phase::time_func("opt/licm", &fname, Column::Opt, || {
-                    if passes.alias_o2 || passes.base_hoist_o2 {
-                        licm::run_o2_with(func, &globals, passes.alias_o2, passes.base_hoist_o2)
+                    if passes.alias_o2 || passes.base_hoist_o2 || passes.spec_licm_o2 {
+                        licm::run_o2_spec(
+                            func,
+                            &globals,
+                            passes.alias_o2,
+                            passes.base_hoist_o2,
+                            passes.spec_licm_o2,
+                        )
                     } else {
                         licm::run(func, &globals)
                     }
@@ -670,8 +688,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
             if passes.licm {
                 phase::time_func("opt/licm", &fname, Column::Opt, || {
-                    if passes.alias_o2 || passes.base_hoist_o2 {
-                        licm::run_o2_with(func, &globals, passes.alias_o2, passes.base_hoist_o2)
+                    if passes.alias_o2 || passes.base_hoist_o2 || passes.spec_licm_o2 {
+                        licm::run_o2_spec(
+                            func,
+                            &globals,
+                            passes.alias_o2,
+                            passes.base_hoist_o2,
+                            passes.spec_licm_o2,
+                        )
                     } else {
                         licm::run(func, &globals)
                     }

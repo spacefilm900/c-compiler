@@ -1185,6 +1185,193 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<PosSet> {
     live
 }
 
+/// Exact liveness with separate read (`2*p`) and write (`2*p + 1`) sub-slots
+/// per instruction position `p` (`use_def_slots_o2`, M58), so an operand whose
+/// last use is at `p` does not artificially interfere with the instruction's
+/// definition at `p`.
+pub(super) fn live_for_coalesce_2x(func: &Function, n: usize) -> Vec<PosSet> {
+    let mut live = vec![PosSet::default(); n];
+    if n == 0 || func.blocks.is_empty() {
+        return live;
+    }
+    let mark = |live: &mut [PosSet], r: VReg, pos: u32| {
+        if (r.0 as usize) < live.len() {
+            live[r.0 as usize].push(pos);
+        }
+    };
+    let index = |val: &Val| match val {
+        Val::Reg(r) if (r.0 as usize) < n => Some(*r),
+        _ => None,
+    };
+    let nb = func.blocks.len();
+    let (top, bottom) = super::liveness::number_positions(func);
+    let mut gen = vec![Bits::new(n); nb];
+    let mut kill = vec![Bits::new(n); nb];
+    let mut phi_out = vec![Bits::new(n); nb];
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, from) in incoming {
+                        if let Some(r) = index(val) {
+                            let p = from.0 as usize;
+                            if p < nb {
+                                phi_out[p].set(r.0 as usize);
+                            }
+                        }
+                    }
+                    if let Some(d) = inst.def {
+                        if (d.0 as usize) < n {
+                            kill[b].set(d.0 as usize);
+                        }
+                    }
+                }
+                op => {
+                    for_each_op_use(op, &mut |val| {
+                        if let Some(r) = index(val) {
+                            if !kill[b].get(r.0 as usize) {
+                                gen[b].set(r.0 as usize);
+                            }
+                        }
+                    });
+                    if let Some(d) = inst.def {
+                        if (d.0 as usize) < n {
+                            kill[b].set(d.0 as usize);
+                        }
+                    }
+                }
+            }
+        }
+        for_each_term_use(&block.term, &mut |val| {
+            if let Some(r) = index(val) {
+                if !kill[b].get(r.0 as usize) {
+                    gen[b].set(r.0 as usize);
+                }
+            }
+        });
+        if matches!(block.term, Term::Ret(None)) {
+            if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
+                if (param.reg.0 as usize) < n && !kill[b].get(param.reg.0 as usize) {
+                    gen[b].set(param.reg.0 as usize);
+                }
+            }
+        }
+    }
+    let succs: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|b| b.term.successors().iter().map(|s| s.0 as usize).collect())
+        .collect();
+    let mut live_in = gen.clone();
+    let mut live_out = phi_out;
+    let order: Vec<usize> = super::liveness::program_order(func)
+        .iter()
+        .rev()
+        .map(|b| b.0 as usize)
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            let mut out = live_out[b].clone();
+            for &s in &succs[b] {
+                out.union(&live_in[s]);
+            }
+            let mut inn = out.clone();
+            for (w, k) in inn.0.iter_mut().zip(&kill[b].0) {
+                *w &= !k;
+            }
+            changed |= live_in[b].union(&inn);
+            live_out[b] = out;
+        }
+    }
+    let mut current = Current::new(n);
+    for (b, block) in func.blocks.iter().enumerate() {
+        current.clear();
+        let bot2 = bottom[b] * 2;
+        for r in live_out[b].ones() {
+            current.insert(r as u32);
+            mark(&mut live, VReg(r as u32), bot2);
+            mark(&mut live, VReg(r as u32), bot2 + 1);
+        }
+        for &s in &succs[b] {
+            for inst in &func.blocks[s].insts {
+                if let (Op::Phi { incoming, .. }, Some(_)) = (&inst.op, inst.def) {
+                    for (val, from) in incoming {
+                        if *from == BlockId(b as u32) {
+                            if let Some(r) = index(val) {
+                                mark(&mut live, r, bot2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for_each_term_use(&block.term, &mut |val| {
+            if let Some(r) = index(val) {
+                mark(&mut live, r, bot2);
+                current.insert(r.0);
+            }
+        });
+        if matches!(block.term, Term::Ret(None)) {
+            if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
+                mark(&mut live, param.reg, bot2);
+                current.insert(param.reg.0);
+            }
+        }
+        let mut inst_pos = Vec::new();
+        let mut p = top[b];
+        for inst in &block.insts {
+            if !matches!(inst.op, Op::Phi { .. }) {
+                p += 1;
+                inst_pos.push((p, inst));
+            }
+        }
+        for (p, inst) in inst_pos.into_iter().rev() {
+            let p_read = p * 2;
+            let p_write = p_read + 1;
+            // Values live AFTER inst occupy the write slot p_write.
+            for &r in current.items() {
+                mark(&mut live, VReg(r), p_write);
+            }
+            if let Some(d) = inst.def {
+                mark(&mut live, d, p_write);
+                current.remove(d.0);
+            }
+            for_each_op_use(&inst.op, &mut |val| {
+                if let Some(r) = index(val) {
+                    current.insert(r.0);
+                }
+            });
+            // Values live BEFORE inst (operands + live-through) occupy p_read.
+            for &r in current.items() {
+                mark(&mut live, VReg(r), p_read);
+            }
+        }
+        let top2 = top[b] * 2;
+        for inst in &block.insts {
+            if let (Op::Phi { .. }, Some(d)) = (&inst.op, inst.def) {
+                mark(&mut live, d, top2);
+                mark(&mut live, d, top2 + 1);
+            }
+        }
+        for r in live_in[b].ones() {
+            mark(&mut live, VReg(r as u32), top2);
+            mark(&mut live, VReg(r as u32), top2 + 1);
+        }
+    }
+    for param in &func.params {
+        if (param.reg.0 as usize) < n {
+            live[param.reg.0 as usize].push(0);
+            live[param.reg.0 as usize].push(1);
+        }
+    }
+    for set in &mut live {
+        set.normalize();
+    }
+    live
+}
+
 /// The values live at the instruction being scanned: a set with cheap
 /// insert, remove and iteration (hashing each one made the scan slow).
 struct Current {

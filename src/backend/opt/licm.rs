@@ -40,13 +40,13 @@ const MAX_HOISTED_LOADS_O2: usize = 16;
 const WIDE_CONSTS_PER_LOOP: usize = 4;
 
 pub fn run(func: &mut Function, globals: &Globals) -> bool {
-    run_inner(func, globals, false, false)
+    run_inner(func, globals, false, false, false)
 }
 
 /// `-O2` loop-invariant code motion (M50): uses non-escaping `MemZero` /
 /// `llvm.mem*` local tracking and raises the per-loop hoisted-load cap.
 pub fn run_o2(func: &mut Function, globals: &Globals) -> bool {
-    run_inner(func, globals, true, false)
+    run_inner(func, globals, true, false, false)
 }
 
 /// `-O2` LICM with optional M53 `base_hoist_o2` invariant global-load
@@ -57,10 +57,42 @@ pub fn run_o2_with(
     alias_o2: bool,
     base_hoist_o2: bool,
 ) -> bool {
-    run_inner(func, globals, alias_o2, base_hoist_o2)
+    run_inner(func, globals, alias_o2, base_hoist_o2, false)
 }
 
-fn run_inner(func: &mut Function, globals: &Globals, o2: bool, base_hoist_o2: bool) -> bool {
+/// `-O2` LICM with optional M58 `spec_licm_o2` frequency-guarded
+/// speculative hoisting of expensive trap-free loop-invariant ops.
+pub fn run_o2_spec(
+    func: &mut Function,
+    globals: &Globals,
+    alias_o2: bool,
+    base_hoist_o2: bool,
+    spec_licm_o2: bool,
+) -> bool {
+    run_inner(func, globals, alias_o2, base_hoist_o2, spec_licm_o2)
+}
+
+/// Expensive trap-free arithmetic eligible for frequency-guarded speculative
+/// hoisting out of non-must-execute loop blocks (`spec_licm_o2`, M58):
+/// integer multiplies and `PtrIndex` address computations whose scale cannot
+/// fold directly into an x86-64 SIB addressing mode.
+fn is_expensive_spec_op(op: &Op) -> bool {
+    match op {
+        Op::PtrIndex { scale, .. } => {
+            !(*scale > 0 && (*scale as u64).is_power_of_two() && *scale <= 8)
+        }
+        Op::Bin { op: BinOp::Mul, .. } => true,
+        _ => false,
+    }
+}
+
+fn run_inner(
+    func: &mut Function,
+    globals: &Globals,
+    o2: bool,
+    base_hoist_o2: bool,
+    spec_licm_o2: bool,
+) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
     let mut loops = natural_loops(func, &preds, &idom);
@@ -84,6 +116,11 @@ fn run_inner(func: &mut Function, globals: &Globals, o2: bool, base_hoist_o2: bo
     } else {
         MAX_HOISTED_LOADS
     };
+    let freqs = if spec_licm_o2 {
+        block_freqs(func, &loop_depths(func))
+    } else {
+        Vec::new()
+    };
     let mut changed = false;
     for i in 0..loops.len() {
         if hoist_one(
@@ -97,6 +134,8 @@ fn run_inner(func: &mut Function, globals: &Globals, o2: bool, base_hoist_o2: bo
             max_loads,
             o2,
             base_hoist_o2,
+            spec_licm_o2,
+            &freqs,
         ) {
             changed = true;
         }
@@ -539,6 +578,8 @@ fn hoist_one(
     max_loads: usize,
     o2: bool,
     base_hoist_o2: bool,
+    spec_licm_o2: bool,
+    freqs: &[u64],
 ) -> bool {
     let header = loops[i].header;
     if loops[i].blocks.len() == 1 && !has_self_loop(func, header) {
@@ -620,7 +661,42 @@ fn hoist_one(
             {
                 header_safe_prefix = false;
             }
-            if !is_must || !movable(&inst.op) {
+            let can_move = if is_must {
+                movable(&inst.op)
+            } else if spec_licm_o2
+                && movable(&inst.op)
+                && (is_expensive_spec_op(&inst.op)
+                    || matches!(
+                        inst.op,
+                        Op::Cast {
+                            op: CastOp::ZExt | CastOp::SExt,
+                            ..
+                        }
+                    ) && inst.def.is_some_and(|d| {
+                        // Only hoist ZExt/SExt speculatively when it feeds an
+                        // expensive trap-free op in this loop.
+                        lp.blocks.iter().any(|&lb| {
+                            func.blocks[lb.0 as usize].insts.iter().any(|li| {
+                                is_expensive_spec_op(&li.op) && {
+                                    let mut hit = false;
+                                    for_each_op_use(&li.op, &mut |v| {
+                                        if matches!(v, Val::Reg(r) if *r == d) {
+                                            hit = true;
+                                        }
+                                    });
+                                    hit
+                                }
+                            })
+                        })
+                    }))
+            {
+                let hf = freqs.get(lp.header.0 as usize).copied().unwrap_or(1);
+                let bf = freqs.get(b.0 as usize).copied().unwrap_or(0);
+                bf.saturating_mul(2) >= hf
+            } else {
+                false
+            };
+            if !can_move {
                 continue;
             }
             if !operands_invariant(&inst.op, def_of, &lp.blocks, &moving) {

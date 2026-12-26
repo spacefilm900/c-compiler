@@ -146,6 +146,7 @@ pub fn allocate(
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -161,6 +162,7 @@ pub fn allocate_with(
     hoist_addr_pin_o2: bool,
     leaf_frame_o2: bool,
     short_temp_hint_o2: bool,
+    use_def_slots_o2: bool,
 ) -> Alloc {
     let n = func.vreg_types.len();
     if func.blocks.is_empty() || calls_setjmp(func) {
@@ -208,6 +210,7 @@ pub fn allocate_with(
             tailcall,
             &remat,
             &table_base,
+            use_def_slots_o2,
         )
     });
     let (segs, occ) = phase::time("regalloc-o2/alloc", || {
