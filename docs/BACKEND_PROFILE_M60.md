@@ -1,6 +1,6 @@
 # Back-end profile: M60 (`-O2` separate-file GOT global-variable access)
 
-*Date: 2026-12-27. Base: `12b9998` (`backend-m59`, PR #158). Branch: `backend-m60`.*
+*Date: 2026-12-27. Base: M59 (`12b9998`, merged into `own-backend` as `6a62766`). Branch: `backend-m60`.*
 
 ## 1. Scope and design
 
@@ -80,7 +80,18 @@ Note: Python's `subprocess.run(..., timeout=300)` polls child exit in 50 ms step
 | **Lua total (9)** | **4.7632 s** | **4.8227 s** | **+59.4 ms (+1.25%)** | **CPU +61.8 ms (+1.30%)** |
 | `doom:freedoom2-demo1` | 2.0958 s (10.5 ms) | 2.0967 s (13.8 ms) | +2.2 ms | −1.5 ± 24.4 ms |
 
-**Root cause of the +59 ms Lua wall-clock shift:** comparing every compiled `.o` file in Lua by SHA-256 shows that all hot VM, table, math, GC, and runtime objects (`lvm.o`, `ltable.o`, `lmathlib.o`, `lgc.o`, `ldo.o`, `lcorolib.o`, `lstrlib.o`, `ltablib.o`) are **100% byte-identical** between M59 and M60. Only six cold driver/library/lexer objects changed (`lauxlib.o`, `lbaselib.o`, `ldblib.o`, `liolib.o`, `llex.o`, `lua.o`), shrinking `.text` by 173 bytes total. Shrinking `llex.o` (which links before `ltable.o` and `lvm.o`) shifted the link-time virtual addresses of the unchanged `luaH_get` (`0x42b8d0` → `0x42b8c0`) and `luaV_execute` (`0x4303f0` → `0x4303e0`) by −16 bytes, changing branch/cache-line alignment inside the unchanged Lua VM loop (the paired differences on `lua:benchmarks` and `lua:math` are also within ~1 standard deviation of zero). DOOM is tied within noise (mean CPU diff −1.5 ± 24.4 ms).
+**The Lua wall-clock increase is real, and it is a link-layout effect, not extra instructions and not timer noise.** `lua:benchmarks` was slower in 14 of 15 paired repetitions, `lua:math` in 12 of 15, and `lua:tables` in 12 of 15. Comparing every compiled Lua `.o` by SHA-256 shows that the hot VM, table, math, GC and runtime objects (`lvm.o`, `ltable.o`, `lmathlib.o`, `lgc.o`, `ldo.o`, `lcorolib.o`, `lstrlib.o`, `ltablib.o`) are byte-identical between M59 and M60. Six other objects changed (`lauxlib.o`, `lbaselib.o`, `ldblib.o`, `liolib.o`, `llex.o`, `lua.o`). `llex.o`, which is linked before `ltable.o` and `lvm.o`, lost 16 bytes of `.text`. That moved the unchanged `luaH_get` from `0x42b8d0` to `0x42b8c0` and the unchanged `luaV_execute` from `0x4303f0` to `0x4303e0`. `luaV_execute` is 48 mod 64 in the M59 executable and 32 mod 64 in the M60 executable.
+
+Two relinks confirm the cause. Linking the M60 objects but substituting the M59 `llex.o` restores both addresses. Inserting a 16-byte NOP pad immediately after the M60 `llex.o` does the same. On CPU 7, with `os.wait4` and `time.perf_counter()`, 12 rotated repetitions gave these CPU-time medians:
+
+| Workload | M59 | M60 | M60 objects + M59 `llex.o` | M60 objects + 16-byte pad after `llex.o` |
+|---|---:|---:|---:|---:|
+| `lua:benchmarks` | 1027.6 ms | 1062.4 ms (+34.8 ms) | 1029.0 ms (+1.4 ms) | 1033.0 ms (+5.4 ms) |
+| `lua:math` | 1030.1 ms | 1055.2 ms (+25.1 ms) | 1033.3 ms (+3.2 ms) | 1032.2 ms (+2.1 ms) |
+| `lua:strings` | 62.7 ms | 60.8 ms (−1.9 ms) | 62.0 ms (−0.7 ms) | 61.6 ms (−1.1 ms) |
+| `lua:closures` | 150.6 ms | 151.0 ms (+0.3 ms) | 149.6 ms (−1.0 ms) | 151.0 ms (+0.4 ms) |
+
+Restoring the M59 placement restores the M59 time, so the slower Lua runs execute the same hot machine code at a different address. Functions are emitted with `.p2align 4`, so a 16-byte shift changes placement within a 64-byte cache line. Changing that alignment for every function would be a separate layout change affecting every program, and aligning to 32 bytes would not restore the M59 placement (`luaV_execute` is 16 mod 32 in M59 and 0 mod 32 in M60). No compiler change was made for this layout effect. DOOM is tied: paired wall median +2.2 ms, paired CPU mean −1.5 ± 24.4 ms.
 
 ## 6. Correctness and verification
 
