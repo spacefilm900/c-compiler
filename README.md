@@ -26,7 +26,7 @@ input at process level.
 
 ```sh
 make                                   # builds build/hcc (Rust 1.85+, no dependencies)
-build/hcc --link hello.c -o hello      # compile and link (needs Clang 18+)
+build/hcc --link hello.c -o hello      # compile and link (libLLVM 18+ on x86-64 Linux, else Clang 18+)
 ./hello
 
 build/hcc hello.c -o hello.ll          # or just emit LLVM IR
@@ -96,8 +96,10 @@ Clang and GCC were used only as black boxes, to see what a program
 compiles to and what it prints. No compiler's or C library's source code was
 read, copied or adapted while hcc was written, and none is in this
 repository.
-Clang is also the back end that turns hcc's LLVM IR into programs; hcc
-does not call Clang's or GCC's front end. The test programs and suites
+LLVM turns hcc's IR into programs: on x86-64 Linux hcc calls the LLVM
+library through its documented C API ([docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)),
+and elsewhere Clang is the back end. hcc does not call Clang's or GCC's
+front end. The test programs and suites
 (Csmith, YARPGen, the GCC torture tests, the Writing a C Compiler suite,
 the adversarial kits, and the big programs) are test inputs, and nothing
 from them is in the compiler.

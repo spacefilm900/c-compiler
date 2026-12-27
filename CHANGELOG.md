@@ -11,6 +11,14 @@ for each target.
 
 ### Added
 
+- Step 21, first milestone: on x86-64 Linux, `hcc --link` builds programs
+  through the LLVM library (`libLLVM` 18 or newer, loaded at run time) and
+  the system linker `ld`, without Clang. `hcc -c` writes an object file and
+  `hcc -S` writes assembly the same way. `--llvm-driver=clang` or `HCC_CLANG`
+  keeps the Clang driver, which remains the fallback and the path on other
+  targets. `harness/run_tests.py --backend llvm-library` tests it. See
+  [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md).
+
 - Pull-request CI for hcc's own native back end at `-O2`: a new job,
   "own back end -O2 (step 18)", in `.github/workflows/ci.yml` runs on every
   pull request into `own-backend`, in parallel with the required

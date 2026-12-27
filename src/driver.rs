@@ -37,14 +37,15 @@ hcc {VERSION}: the Haviland C Compiler, C11 to LLVM IR
 {SHORT_USAGE}
 
 hcc compiles one C translation unit to textual LLVM IR. LLVM 18 or newer
-(clang, or llc and opt) turns the IR into machine code; --link does that
-step for you.
+turns the IR into machine code; --link, -c and -S do that step for you.
 
 Output:
   -o FILE         write the result to FILE
   --link          compile each .c input to IR, then link the IR and any
-                  other inputs (.ll, .o, .a, ...) into an executable with
-                  clang ($HCC_CLANG, else clang on PATH); when the program
+                  other inputs (.ll, .o, .a, ...) into an executable. On
+                  x86-64 Linux hcc uses the LLVM library (libLLVM) and the
+                  system linker ld; elsewhere, or when libLLVM is missing,
+                  clang ($HCC_CLANG, else clang on PATH). When the program
                   uses <threads.h>, adds -pthread on POSIX targets and
                   compiles and links lib/threads.c where the C library has
                   no <threads.h> (macOS, Windows, older Linux)
@@ -55,7 +56,17 @@ Output:
                   (types, conversions, constants, record layouts)
   --dump-ir       print the LLVM IR (to standard output unless -o is given)
 
-Linking (with --link only; passed to clang):
+LLVM library (x86_64-linux-gnu on x86-64 Linux; docs/LLVM_LIBRARY.md):
+  -c              write an object file
+  -S              write assembly
+  --llvm-driver=library
+                  --link uses the LLVM library, or fails if it is missing
+  --llvm-driver=clang
+                  --link uses clang
+                  HCC_LLVM names libLLVM, HCC_LD the linker (default ld)
+                  and HCC_AS the assembler for .s inputs (default as)
+
+Linking (with --link only, except -O with -c or -S):
   -O0, -O1, -O2, -O3, -Os, -Oz
                   optimisation level for the IR and the program
   -l NAME, -L DIR, -Wl,ARGS, -pthread, -static
@@ -137,7 +148,7 @@ fn version_text() -> String {
          Haviland C Compiler: C11 (and -std=gnu11) to textual LLVM IR\n\
          default target: {}\n\
          targets: {TARGET_LIST}\n\
-         backend: LLVM 18 or newer (opaque pointers); --link uses clang\n\
+         backend: LLVM 18 or newer (opaque pointers); --link uses libLLVM or clang\n\
          license: MIT",
         crate::target::Target::host().name()
     )
@@ -170,8 +181,10 @@ pub(crate) struct Options {
     roundtrip_ir: bool,
     /// `--backend=own`: generate x86-64 assembly without LLVM.
     pub(crate) own_backend: bool,
-    /// With `--backend=own`: `-S` (assembly) or `-c` (an object file).
+    /// `-S` (assembly) or `-c` (an object file), with either back end.
     own_output: OwnOutput,
+    /// `--llvm-driver=`: what finishes a `--link` on the LLVM path.
+    pub(crate) llvm_driver: crate::link_llvm::LlvmDriver,
     /// With `--backend=own`: the optimisations to run, from the `-O`
     /// level or `--own-passes=LIST`.
     pub(crate) own_passes: crate::backend::opt::Passes,
@@ -197,6 +210,11 @@ pub(crate) enum LinkArg {
 impl Options {
     fn input(&self) -> &str {
         &self.inputs[0]
+    }
+
+    /// Whether `-S` was given.
+    pub(crate) fn wants_assembly(&self) -> bool {
+        self.own_output == OwnOutput::Assembly
     }
 }
 
@@ -252,6 +270,8 @@ pub fn run(args: &[String]) -> i32 {
             let start = std::time::Instant::now();
             let status = if options.own_backend {
                 write_own(&options, &compiled.ir, output)
+            } else if options.own_output != OwnOutput::None {
+                crate::link_llvm::write_output(&options, options.input(), &compiled.ir, output)
             } else {
                 write_to(Some(output), &compiled.ir)
             };
@@ -669,6 +689,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut own_output = OwnOutput::None;
     let mut opt_level = 0u8;
     let mut own_passes = None;
+    let mut llvm_driver = crate::link_llvm::LlvmDriver::Auto;
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
@@ -685,6 +706,14 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--backend=llvm" => own_backend = false,
             "--backend=own" => own_backend = true,
             "--roundtrip-ir" => roundtrip_ir = true,
+            "--llvm-driver=library" => llvm_driver = crate::link_llvm::LlvmDriver::Library,
+            "--llvm-driver=clang" => llvm_driver = crate::link_llvm::LlvmDriver::Clang,
+            _ if arg.starts_with("--llvm-driver=") => {
+                return Err(format!(
+                    "unknown LLVM driver '{}'; use --llvm-driver=library or --llvm-driver=clang",
+                    &arg["--llvm-driver=".len()..]
+                ));
+            }
             _ if arg.starts_with("--own-passes=") => {
                 own_passes = Some(crate::backend::opt::Passes::parse(
                     &arg["--own-passes=".len()..],
@@ -775,10 +804,31 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
         index += 1;
     }
+    if llvm_driver != crate::link_llvm::LlvmDriver::Auto {
+        if own_backend {
+            return Err("--llvm-driver cannot be combined with --backend=own".to_string());
+        }
+        if !link {
+            return Err("--llvm-driver needs --link".to_string());
+        }
+    }
     if own_output != OwnOutput::None && !own_backend {
-        return Err(
-            "-S and -c need --backend=own; the LLVM path writes IR with -o FILE.ll".to_string(),
-        );
+        if target != crate::target::Target::X86_64Linux {
+            return Err(
+                "-S and -c need --backend=own or the x86_64-linux-gnu target; the LLVM path                  writes IR with -o FILE.ll"
+                    .to_string(),
+            );
+        }
+        if preprocess_only || dump.is_some() {
+            return Err("-S and -c cannot be combined with -E or a --dump option".to_string());
+        }
+        if link {
+            return Err("--link cannot be combined with -S or -c".to_string());
+        }
+        if own_output == OwnOutput::Object && output.as_deref() == Some("-") {
+            return Err("-c cannot write an object file to standard output".to_string());
+        }
+        link_args.retain(|arg: &String| !is_opt_level(arg));
     }
     if own_passes.is_some() && !own_backend {
         return Err("--own-passes needs --backend=own".to_string());
@@ -875,6 +925,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         roundtrip_ir,
         own_backend,
         own_output,
+        llvm_driver,
         own_passes: {
             let mut passes =
                 own_passes.unwrap_or_else(|| crate::backend::opt::Passes::for_level(opt_level));
@@ -1392,6 +1443,44 @@ mod tests {
             .contains("x86_64-pc-windows-msvc"));
         // A bare run prints the short usage.
         assert_eq!(run(&argv(&[])), 2);
+    }
+
+    #[test]
+    fn llvm_library_options() {
+        use crate::link_llvm::LlvmDriver;
+        let err = |list: &[&str]| parse_args(&argv(list)).err().expect("rejected");
+        let options = parse_args(&argv(&["-c", "-O2", "a.c", "-o", "a.o"])).expect("parsed");
+        assert_eq!(options.own_output, OwnOutput::Object);
+        assert!(!options.wants_assembly());
+        let options = parse_args(&argv(&["-S", "a.c", "-o", "-"])).expect("parsed");
+        assert!(options.wants_assembly());
+        assert!(err(&["-c", "a.c", "-o", "-"]).contains("standard output"));
+        assert!(err(&["-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined"));
+        assert!(err(&["-S", "-E", "a.c"]).contains("-E or a --dump"));
+        assert!(err(&["-c", "-lm", "a.c", "-o", "a.o"]).contains("needs --link"));
+        let options = parse_args(&argv(&["--llvm-driver=clang", "--link", "a.c", "-o", "a"]))
+            .expect("parsed");
+        assert_eq!(options.llvm_driver, LlvmDriver::Clang);
+        let options = parse_args(&argv(&[
+            "--llvm-driver=library",
+            "--link",
+            "a.c",
+            "-o",
+            "a",
+        ]))
+        .expect("parsed");
+        assert_eq!(options.llvm_driver, LlvmDriver::Library);
+        assert!(err(&["--llvm-driver=gcc", "a.c"]).contains("unknown LLVM driver"));
+        assert!(err(&["--llvm-driver=clang", "a.c", "-o", "a.ll"]).contains("needs --link"));
+        assert!(err(&[
+            "--llvm-driver=clang",
+            "--backend=own",
+            "--link",
+            "a.c",
+            "-o",
+            "a"
+        ])
+        .contains("--backend=own"));
     }
 
     #[test]

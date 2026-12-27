@@ -44,7 +44,9 @@ It describes version 1.0.1; `hcc --version` prints the version you have.
 ## 1. Install
 
 hcc needs **Clang/LLVM 18 or newer** to turn its IR into programs. Emitting
-IR alone needs nothing else.
+IR alone needs nothing else. On x86-64 Linux, the LLVM shared library
+(`libLLVM`) and the system linker are enough; see
+[LLVM_LIBRARY.md](LLVM_LIBRARY.md).
 
 | Platform | Clang |
 | --- | --- |
@@ -160,11 +162,17 @@ input (`.ll`, `.o`, `.a`, `.so`, `.obj`, `.lib`) goes to Clang as it is, so a
 program can mix hcc's code with objects from another compiler. Sources in
 other languages that Clang would compile itself (C++ such as `.cpp`,
 Objective-C, headers) are refused. hcc checks and compiles only the C
-sources; IR, objects and libraries go to Clang unchecked. hcc runs
+sources; IR, objects and libraries go to the back end unchecked.
+
+On x86-64 Linux, hcc compiles the IR with the LLVM library (`libLLVM` 18
+or newer) and links with the system linker `ld`, without Clang
+([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). There, `hcc -c FILE.c -o FILE.o`
+writes an object file and `hcc -S FILE.c -o FILE.s` writes assembly.
+Elsewhere, when libLLVM is missing, or with `--llvm-driver=clang`, hcc runs
 `$HCC_CLANG` if it is set, else `clang` from `PATH`, with the target's LLVM
 triple. Clang never sees the C sources.
 
-**Optimisation.** hcc's IR is unoptimised; Clang optimises it. Pass `-O2`
+**Optimisation.** hcc's IR is unoptimised; LLVM optimises it. Pass `-O2`
 (or `-O1`, `-O3`, `-Os`, `-Oz`) to `--link`, or to `clang` when you link the
 `.ll` yourself.
 
@@ -178,7 +186,9 @@ standard output (or `-o FILE.i`).
 | Option | Meaning |
 | --- | --- |
 | `-o FILE` | Output file: IR, preprocessed text, a dump, or with `--link` the program |
-| `--link` | Compile, then link a program with Clang (section 3) |
+| `--link` | Compile, then link a program (section 3) |
+| `-c`, `-S` | Write an object file or assembly through the LLVM library (x86-64 Linux) |
+| `--llvm-driver=library`, `--llvm-driver=clang` | Choose what `--link` uses (section 3) |
 | `-E`, `--dump-pp` | Preprocess only |
 | `--dump-tokens`, `--dump-ast`, `--dump-sema`, `--dump-ir` | Stop after that stage and print it (see [DEBUGGING.md](DEBUGGING.md)) |
 | `-I DIR`, `-IDIR` | Add an include directory, searched before the system headers |
@@ -195,10 +205,11 @@ standard output (or `-o FILE.i`).
 | `--version` | Version, commit, default target and supported targets |
 | `-h`, `--help` | Help |
 
-With `--link` only, these go to Clang: `-O0`, `-O1`, `-O2`, `-O3`, `-Os`,
-`-Oz`, `-l NAME`, `-lNAME`, `-L DIR`, `-LDIR`, `-Wl,ARGS`, `-pthread` and
-`-static`. Without `--link` they are an error, because there is nothing to
-pass them to. Inputs and these options reach Clang in the order you wrote
+With `--link` only, these go to the back end and linker: `-O0`, `-O1`,
+`-O2`, `-O3`, `-Os`, `-Oz`, `-l NAME`, `-lNAME`, `-L DIR`, `-LDIR`,
+`-Wl,ARGS`, `-pthread` and `-static`. The `-O` levels also work with `-c`
+and `-S`. Otherwise they are an error, because there is nothing to pass
+them to. Inputs and these options reach the linker in the order you wrote
 them, so `-Wl,--whole-archive lib.a -Wl,--no-whole-archive` works.
 
 hcc defines the usual predefined macros for the target: `__STDC__`,
@@ -380,11 +391,12 @@ file is not created.
 | Problem | What to do |
 | --- | --- |
 | `'stdio.h' file not found` | hcc uses the target's C library headers. Linux: install `libc6-dev` (`build-essential`). macOS: `xcode-select --install`, or pass `-isysroot "$(xcrun --show-sdk-path)"`. Windows (MSVC): run from a Visual Studio developer prompt. Cross targets: install that target's headers or pass `-isysroot`. |
+| `cannot find libLLVM 18 or newer` | Install the LLVM shared library (Debian/Ubuntu: `libllvm18` or newer), or set `HCC_LLVM` to its path. |
 | `cannot run 'clang' to link` | Install Clang 18 or newer, or set `HCC_CLANG` to its full path. |
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
 | A GNU extension is rejected in strict mode | Add `-std=gnu11`. |
-| `'-O2' is a link option; it needs --link` | hcc's own output is unoptimised IR; optimise when linking (`--link -O2`, or `clang -O2 x.ll`). |
+| `'-O2' is a link option; it needs --link` | hcc's own output is unoptimised IR; optimise when linking or writing an object (`--link -O2`, `-c -O2`, or `clang -O2 x.ll`). |
 | Undefined `thrd_*` or `mtx_*` symbols when linking by hand | Compile and link `lib/threads.c` (section 7), or use `--link`. |
 | `internal compiler error` (exit status 3) | A bug in hcc. Please report it (see [CONTRIBUTING.md](../CONTRIBUTING.md)) with the source, the command line and `hcc --version`. `tools/reduce/reduce.py` in the source tree can shrink the source first. |
 | A program behaves differently from a Clang build | Build it with `clang -std=c11` (or `-std=gnu11`) too and compare; if hcc is wrong, that is a bug worth reporting with the smallest program that shows it. |

@@ -113,6 +113,10 @@ Six targets are supported: x86-64 Linux (System V AMD64), arm64 Linux (AAPCS64),
 
 The plan is in `PLAN.md`: the C11 work, the GNU-compatibility layer, the big programs (DOOM, Lua, SQLite, QuickJS, zlib), the platforms, hardening, Release 1.0 (step 15), the rebuild specification (step 16) and further performance tuning (step 17) are done, and the experimental own back end (step 18, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md)) follows, and then the remaining GNU extensions (step 20). C23, WebAssembly and RISC-V may come later.
 
+## LLVM library driver
+
+On x86-64 Linux, `--link`, `-c` and `-S` call the LLVM library through its documented C API, loaded at run time so that building hcc needs no LLVM (PLAN.md step 21, [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)). Linking runs the system ELF linker with a command line hcc builds. The IR hcc writes is unchanged.
+
 ## After 1.0
 
 Two pieces of restructuring are planned after the 1.0 release. They are not part of it:

@@ -1,5 +1,9 @@
 //! `--link`: compile each C source to LLVM IR, then link the IR and the
-//! other inputs into an executable with Clang.
+//! other inputs into an executable.
+//!
+//! On x86-64 Linux with libLLVM installed, `link_llvm` does this through
+//! the LLVM library (PLAN.md step 21). Otherwise, or with
+//! `--llvm-driver=clang` or `$HCC_CLANG`, Clang does it, as follows.
 //!
 //! Clang is only the LLVM backend and the linker driver here: it reads the
 //! `.ll` files this compiler wrote, and never sees the C sources. It is
@@ -28,6 +32,11 @@ use crate::target::Target;
 pub(crate) fn link(options: &Options) -> i32 {
     if options.own_backend {
         return crate::link_own::link_own(options);
+    }
+    match crate::link_llvm::choose(options) {
+        Ok(Some((llvm, toolchain))) => return crate::link_llvm::link(options, llvm, &toolchain),
+        Ok(None) => {}
+        Err(status) => return status,
     }
     let output = options.output.as_deref().expect("checked by parse_args");
     let scratch = match Scratch::new() {

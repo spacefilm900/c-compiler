@@ -1,0 +1,835 @@
+//! `--link`, `-c` and `-S` through the LLVM library on x86-64 Linux
+//! (PLAN.md step 21, docs/LLVM_LIBRARY.md).
+//!
+//! hcc compiles each C source to IR, the LLVM library (`llvm_lib`) turns
+//! the IR into an object file, and hcc then runs the system ELF linker
+//! (`$HCC_LD`, else `ld`) itself, with the C library's start-up files and
+//! the compiler runtime (libgcc, else compiler-rt). Assembly inputs are
+//! assembled by `$HCC_AS`, else `as`. Clang is not run.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::driver::{compile_source, read_source, LinkArg, Options};
+use crate::link::{
+    declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, runtime_ir,
+    threads_runtime, Scratch,
+};
+use crate::llvm_lib::{llvm, FileType, Level, Llvm};
+use crate::pp::{preprocess, CliMacro};
+use crate::target::Target;
+
+/// Which driver finishes a build on the LLVM path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum LlvmDriver {
+    /// The LLVM library when it is installed and usable, else Clang.
+    #[default]
+    Auto,
+    /// `--llvm-driver=library`: the LLVM library, or an error.
+    Library,
+    /// `--llvm-driver=clang`: Clang, as before step 21.
+    Clang,
+}
+
+/// Whether this host and `target` have the LLVM library path.
+pub(crate) fn supported(target: Target) -> bool {
+    target == Target::X86_64Linux && Target::host() == Target::X86_64Linux
+}
+
+/// The library and the link tools for `--link`, when the LLVM library
+/// path is to be used. `Ok(None)` means Clang; `Err` is an exit status.
+pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolchain)>, i32> {
+    let target = options.pp.target;
+    let forced = match options.llvm_driver {
+        LlvmDriver::Clang => return Ok(None),
+        LlvmDriver::Library => true,
+        LlvmDriver::Auto => {
+            if !supported(target) || std::env::var_os("HCC_CLANG").is_some() {
+                return Ok(None);
+            }
+            // A library the user named is used or reported, never skipped.
+            std::env::var_os("HCC_LLVM").is_some_and(|path| !path.is_empty())
+        }
+    };
+    if !supported(target) {
+        return Err(fail(&format!(
+            "the LLVM library path supports only x86_64-linux-gnu on an x86-64 Linux host, \
+             not {} on {}",
+            target.name(),
+            Target::host().name()
+        )));
+    }
+    let found = llvm()
+        .map_err(str::to_string)
+        .and_then(|llvm| Ok((llvm, Toolchain::find(llvm)?)));
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(message) if forced => Err(fail(&message)),
+        Err(message) => {
+            // Without Clang either, the library's reason is the useful one.
+            if on_path("clang").is_none() {
+                Err(fail(&message))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn fail(message: &str) -> i32 {
+    let _ = writeln!(io::stderr(), "hcc: error: {message}");
+    1
+}
+
+fn fail_at(path: &str, message: &str) -> i32 {
+    let _ = writeln!(io::stderr(), "{path}: error: {message}");
+    1
+}
+
+/// The executable `tool` names: a path, or a name found on `PATH`.
+fn on_path(tool: &str) -> Option<PathBuf> {
+    if tool.contains('/') {
+        let path = PathBuf::from(tool);
+        return path.is_file().then_some(path);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(tool))
+        .find(|path| path.is_file())
+}
+
+fn tool(variable: &str, default: &str) -> String {
+    std::env::var(variable)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// The last `-O` level on the command line.
+pub(crate) fn level_of(link_line: &[LinkArg]) -> Level {
+    link_line
+        .iter()
+        .filter_map(|item| match item {
+            LinkArg::Option(option) => Level::parse(option.first()?),
+            LinkArg::File(_) => None,
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
+/// `-c` or `-S`: writes the object file or assembly for one module's IR.
+pub(crate) fn write_output(options: &Options, input: &str, ir: &str, output: &str) -> i32 {
+    let target = options.pp.target;
+    if !supported(target) {
+        return fail(&format!(
+            "-c and -S through the LLVM library need an x86-64 Linux host, not {}",
+            Target::host().name()
+        ));
+    }
+    let llvm = match llvm() {
+        Ok(llvm) => llvm,
+        Err(message) => return fail(message),
+    };
+    let file_type = if options.wants_assembly() {
+        FileType::Assembly
+    } else {
+        FileType::Object
+    };
+    let level = level_of(&options.link_line);
+    let bytes = match llvm.compile(ir.as_bytes(), input, &target.triple(), level, file_type) {
+        Ok(bytes) => bytes,
+        Err(message) => return fail_at(input, &message),
+    };
+    let written = if output == "-" {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&bytes).and_then(|()| stdout.flush())
+    } else {
+        std::fs::write(output, &bytes)
+    };
+    match written {
+        Ok(()) => 0,
+        Err(err) => fail_at(
+            if output == "-" { "<stdout>" } else { output },
+            &err.to_string(),
+        ),
+    }
+}
+
+/// What a non-C `--link` input is, by its extension.
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    Ir,
+    Assembly,
+    PreprocessedAssembly,
+    Object,
+}
+
+fn input_kind(path: &str) -> Input {
+    match Path::new(path).extension().and_then(|ext| ext.to_str()) {
+        Some("ll" | "bc") => Input::Ir,
+        Some("s") => Input::Assembly,
+        Some("S" | "sx") => Input::PreprocessedAssembly,
+        _ => Input::Object,
+    }
+}
+
+/// A relative name starting with `@` or `-` would be read by the linker
+/// as a response file or an option.
+fn literal_path(path: &str) -> OsString {
+    if path.starts_with('@') || path.starts_with('-') {
+        format!("./{path}").into()
+    } else {
+        path.into()
+    }
+}
+
+/// The user's part of the link line.
+#[derive(Default, Debug)]
+struct UserLink {
+    /// `-L` directories, searched before the system's.
+    dirs: Vec<OsString>,
+    /// Objects, `-l` libraries and `-Wl,` options, in command-line order.
+    items: Vec<OsString>,
+    pthread: bool,
+    static_link: bool,
+}
+
+impl UserLink {
+    fn option(&mut self, option: &[String]) {
+        let first = option[0].as_str();
+        let value = || option.get(1).map(String::as_str).unwrap_or("");
+        if first == "-L" {
+            self.dirs.push(format!("-L{}", value()).into());
+        } else if first.starts_with("-L") {
+            self.dirs.push(first.into());
+        } else if first == "-l" {
+            self.items.push(format!("-l{}", value()).into());
+        } else if first.starts_with("-l") {
+            self.items.push(first.into());
+        } else if let Some(rest) = first.strip_prefix("-Wl,") {
+            self.items.extend(rest.split(',').map(OsString::from));
+        } else if first == "-pthread" {
+            self.pthread = true;
+        } else if first == "-static" {
+            self.static_link = true;
+        }
+        // -O levels were read by level_of.
+    }
+}
+
+/// Compiles modules into objects in a scratch directory.
+struct Builder<'a> {
+    llvm: &'a Llvm,
+    triple: String,
+    level: Level,
+    scratch: Scratch,
+}
+
+impl Builder<'_> {
+    fn object(&self, index: usize, name: &str, ir: &[u8]) -> Result<PathBuf, i32> {
+        let bytes = self
+            .llvm
+            .compile(ir, name, &self.triple, self.level, FileType::Object)
+            .map_err(|message| fail_at(name, &message))?;
+        let path = self.scratch.path_with(index, name, "o");
+        std::fs::write(&path, bytes)
+            .map_err(|err| fail_at(&path.to_string_lossy(), &err.to_string()))?;
+        Ok(path)
+    }
+
+    fn assemble(&self, index: usize, name: &str, source: &Path) -> Result<PathBuf, i32> {
+        let path = self.scratch.path_with(index, name, "o");
+        let assembler = tool("HCC_AS", "as");
+        let status = Command::new(&assembler)
+            .arg("--64")
+            .arg(source)
+            .arg("-o")
+            .arg(&path)
+            .status();
+        match status {
+            Ok(status) if status.success() => Ok(path),
+            Ok(status) => Err(fail_at(
+                name,
+                &format!("{assembler} failed to assemble ({status})"),
+            )),
+            Err(err) => Err(fail(&format!(
+                "cannot run '{assembler}' to assemble {name}: {err}; install GNU binutils or set \
+                 HCC_AS to an assembler's path"
+            ))),
+        }
+    }
+}
+
+/// `--link` through the LLVM library. Returns the exit status.
+pub(crate) fn link(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> i32 {
+    match link_inner(options, llvm, toolchain) {
+        Ok(()) => 0,
+        Err(status) => status,
+    }
+}
+
+fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(), i32> {
+    let output = options.output.as_deref().expect("checked by parse_args");
+    let target = options.pp.target;
+    let scratch = Scratch::new().map_err(|err| {
+        fail(&format!(
+            "cannot create a temporary directory for the objects: {err}"
+        ))
+    })?;
+    let builder = Builder {
+        llvm,
+        triple: target.triple(),
+        level: level_of(&options.link_line),
+        scratch,
+    };
+    let mut user = UserLink::default();
+    let mut uses_threads = false;
+    for (index, item) in options.link_line.iter().enumerate() {
+        let input = match item {
+            LinkArg::Option(option) => {
+                user.option(option);
+                continue;
+            }
+            LinkArg::File(input) => input,
+        };
+        if is_foreign_source(input) {
+            return Err(fail_at(
+                input,
+                "hcc --link takes C sources (.c, .i), LLVM IR, objects and libraries; \
+                 this file is not one of them",
+            ));
+        }
+        if is_c_source(input) {
+            let source = read_source(input)?;
+            let compiled = compile_source(options, input, &source)?;
+            uses_threads |= declares_c11_threads(&compiled.ir);
+            user.items
+                .push(builder.object(index, input, compiled.ir.as_bytes())?.into());
+            continue;
+        }
+        match input_kind(input) {
+            Input::Ir => {
+                let ir = std::fs::read(input).map_err(|err| fail_at(input, &err.to_string()))?;
+                uses_threads |= std::str::from_utf8(&ir).is_ok_and(declares_c11_threads);
+                user.items.push(builder.object(index, input, &ir)?.into());
+            }
+            Input::Assembly => {
+                let source = PathBuf::from(literal_path(input));
+                user.items
+                    .push(builder.assemble(index, input, &source)?.into());
+            }
+            Input::PreprocessedAssembly => {
+                let source = read_source(input)?;
+                let mut pp = options.pp.clone();
+                pp.gnu = true;
+                pp.definitions.insert(
+                    0,
+                    CliMacro::Define {
+                        name: "__ASSEMBLER__".to_string(),
+                        replacement: Some("1".to_string()),
+                    },
+                );
+                let text = preprocess(&source, input, &pp).map_err(|diag| {
+                    let _ = writeln!(io::stderr(), "{diag}");
+                    1
+                })?;
+                let path = builder.scratch.path_with(index, input, "s");
+                std::fs::write(&path, text)
+                    .map_err(|err| fail_at(&path.to_string_lossy(), &err.to_string()))?;
+                user.items
+                    .push(builder.assemble(index, input, &path)?.into());
+            }
+            Input::Object => user.items.push(literal_path(input)),
+        }
+    }
+    if uses_threads {
+        if needs_threads_runtime(target, &options.pp.system_dirs) {
+            let runtime = threads_runtime().ok_or_else(|| {
+                fail(&format!(
+                    "the program uses <threads.h>, which needs lib/threads.c on {}, \
+                     but it was not found next to hcc (expected ../lib/threads.c)",
+                    target.name()
+                ))
+            })?;
+            let ir = runtime_ir(options, &runtime)?;
+            let name = runtime.to_string_lossy();
+            user.items
+                .push(builder.object(usize::MAX, &name, ir.as_bytes())?.into());
+        }
+        user.pthread = true;
+    }
+    let args = toolchain.link_args(&user, output);
+    let linker = &toolchain.linker;
+    match Command::new(linker).args(&args).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(fail(&format!(
+            "{linker} failed to link '{output}' ({status})"
+        ))),
+        Err(err) => Err(fail(&format!("cannot run '{linker}' to link: {err}"))),
+    }
+}
+
+/// The compiler runtime linked after the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Runtime {
+    /// GCC's runtime directory (`crtbegin*.o`, `crtend*.o`, `libgcc`).
+    Libgcc(PathBuf),
+    /// compiler-rt's start-up objects and builtins archive.
+    CompilerRt {
+        begin: PathBuf,
+        end: PathBuf,
+        builtins: PathBuf,
+    },
+}
+
+/// The linker, start-up files and libraries of this Linux system.
+#[derive(Debug, Clone)]
+pub(crate) struct Toolchain {
+    linker: String,
+    /// The directory with `Scrt1.o`, `crti.o` and `crtn.o`.
+    crt: PathBuf,
+    lib_dirs: Vec<PathBuf>,
+    runtime: Runtime,
+}
+
+const LIB_DIRS: [&str; 6] = [
+    "/lib/x86_64-linux-gnu",
+    "/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib64",
+    "/lib",
+    "/usr/lib",
+];
+
+const DYNAMIC_LINKER: &str = "/lib64/ld-linux-x86-64.so.2";
+
+impl Toolchain {
+    fn find(llvm: &Llvm) -> Result<Toolchain, String> {
+        let linker = tool("HCC_LD", "ld");
+        if on_path(&linker).is_none() {
+            return Err(format!(
+                "cannot find the linker '{linker}'; install GNU binutils or LLD, or set HCC_LD \
+                 to a linker's path"
+            ));
+        }
+        let lib_dirs: Vec<PathBuf> = LIB_DIRS
+            .iter()
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .collect();
+        let crt = lib_dirs
+            .iter()
+            .find(|dir| {
+                ["Scrt1.o", "crt1.o", "crti.o", "crtn.o"]
+                    .iter()
+                    .all(|file| dir.join(file).is_file())
+            })
+            .cloned()
+            .ok_or_else(|| {
+                "cannot find the C library's start-up files (Scrt1.o, crti.o, crtn.o); \
+                 install the C library's development files (libc6-dev or glibc-devel)"
+                    .to_string()
+            })?;
+        let roots = ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"].map(PathBuf::from);
+        let runtime = find_libgcc(&roots)
+            .or_else(|| find_compiler_rt(llvm))
+            .ok_or_else(|| {
+                "cannot find a compiler runtime (libgcc with crtbeginS.o, or compiler-rt); \
+                 install libgcc-dev or libclang-rt"
+                    .to_string()
+            })?;
+        Ok(Toolchain {
+            linker,
+            crt,
+            lib_dirs,
+            runtime,
+        })
+    }
+
+    /// The linker's command line for an x86-64 Linux executable.
+    fn link_args(&self, user: &UserLink, output: &str) -> Vec<OsString> {
+        let mut args: Vec<OsString> = Vec::new();
+        let mut push = |arg: &str| args.push(arg.into());
+        push("--hash-style=gnu");
+        push("--build-id");
+        push("--eh-frame-hdr");
+        push("-m");
+        push("elf_x86_64");
+        if user.static_link {
+            push("-static");
+        } else {
+            push("-pie");
+            push("-dynamic-linker");
+            push(DYNAMIC_LINKER);
+        }
+        push("-o");
+        push(output);
+
+        let start = if user.static_link {
+            "crt1.o"
+        } else {
+            "Scrt1.o"
+        };
+        args.push(self.crt.join(start).into());
+        args.push(self.crt.join("crti.o").into());
+        let (begin, end) = match &self.runtime {
+            Runtime::Libgcc(dir) if user.static_link => {
+                let begin = if dir.join("crtbeginT.o").is_file() {
+                    "crtbeginT.o"
+                } else {
+                    "crtbegin.o"
+                };
+                (dir.join(begin), dir.join("crtend.o"))
+            }
+            Runtime::Libgcc(dir) => (dir.join("crtbeginS.o"), dir.join("crtendS.o")),
+            Runtime::CompilerRt { begin, end, .. } => (begin.clone(), end.clone()),
+        };
+        args.push(begin.into());
+
+        args.extend(user.dirs.iter().cloned());
+        let runtime_dir = match &self.runtime {
+            Runtime::Libgcc(dir) => Some(dir.as_path()),
+            Runtime::CompilerRt { .. } => None,
+        };
+        for dir in runtime_dir
+            .into_iter()
+            .chain(self.lib_dirs.iter().map(PathBuf::as_path))
+        {
+            let mut arg = OsString::from("-L");
+            arg.push(dir);
+            args.push(arg);
+        }
+        args.extend(user.items.iter().cloned());
+
+        let mut tail: Vec<OsString> = Vec::new();
+        match &self.runtime {
+            Runtime::Libgcc(_) if user.static_link => {
+                tail.extend(["--start-group", "-lgcc", "-lgcc_eh"].map(OsString::from));
+                if user.pthread {
+                    tail.push("-lpthread".into());
+                }
+                tail.extend(["-lc", "--end-group"].map(OsString::from));
+            }
+            Runtime::Libgcc(_) => {
+                let gcc = ["-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed"];
+                tail.extend(gcc.map(OsString::from));
+                if user.pthread {
+                    tail.push("-lpthread".into());
+                }
+                tail.push("-lc".into());
+                tail.extend(gcc.map(OsString::from));
+            }
+            Runtime::CompilerRt { builtins, .. } => {
+                // compiler-rt has no unwinder, which the C library needs.
+                let unwind = self.unwinder(user.static_link);
+                if user.static_link {
+                    tail.push("--start-group".into());
+                }
+                tail.push(builtins.into());
+                if user.pthread {
+                    tail.push("-lpthread".into());
+                }
+                tail.push("-lc".into());
+                if user.static_link {
+                    if let Some(unwind) = unwind {
+                        tail.push(unwind.into());
+                    }
+                    tail.push("--end-group".into());
+                } else {
+                    tail.push(builtins.into());
+                    if let Some(unwind) = unwind {
+                        tail.extend(["--as-needed", unwind, "--no-as-needed"].map(OsString::from));
+                    }
+                }
+            }
+        }
+        args.extend(tail);
+        args.push(end.into());
+        args.push(self.crt.join("crtn.o").into());
+        args
+    }
+
+    /// The unwinder to link beside compiler-rt, if one is installed.
+    fn unwinder(&self, static_link: bool) -> Option<&'static str> {
+        let has = |file: &str| self.lib_dirs.iter().any(|dir| dir.join(file).exists());
+        if static_link {
+            return has("libunwind.a").then_some("-lunwind");
+        }
+        if has("libgcc_s.so.1") {
+            Some("-l:libgcc_s.so.1")
+        } else if has("libunwind.so") {
+            Some("-lunwind")
+        } else {
+            None
+        }
+    }
+}
+
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// The numeric parts of a version directory name (`14.2.0`).
+fn version_key(dir: &Path) -> Vec<u32> {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .split(['.', '-'])
+        .map_while(|part| part.parse().ok())
+        .collect()
+}
+
+/// The newest GCC runtime for x86-64 Linux under `roots`
+/// (`ROOT/x86_64-*-linux*/VERSION`).
+fn find_libgcc(roots: &[PathBuf]) -> Option<Runtime> {
+    let mut best: Option<(Vec<u32>, PathBuf)> = None;
+    for root in roots {
+        for triple in subdirs(root) {
+            let name = triple.file_name()?.to_str()?;
+            if !name.starts_with("x86_64-") || !name.contains("linux") || name.contains("x32") {
+                continue;
+            }
+            for dir in subdirs(&triple) {
+                let complete = [
+                    "crtbeginS.o",
+                    "crtendS.o",
+                    "crtbegin.o",
+                    "crtend.o",
+                    "libgcc.a",
+                ]
+                .iter()
+                .all(|file| dir.join(file).is_file());
+                let key = version_key(&dir);
+                if complete && best.as_ref().is_none_or(|(seen, _)| key > *seen) {
+                    best = Some((key, dir));
+                }
+            }
+        }
+    }
+    best.map(|(_, dir)| Runtime::Libgcc(dir))
+}
+
+/// compiler-rt installed beside the LLVM library in use.
+fn find_compiler_rt(llvm: &Llvm) -> Option<Runtime> {
+    let major = llvm.version.0;
+    let mut clang_dirs = Vec::new();
+    if let Some(lib) = llvm.path.parent() {
+        clang_dirs.push(lib.join("clang"));
+        clang_dirs.push(lib.join(format!("llvm-{major}/lib/clang")));
+        if let Some(prefix) = lib.parent() {
+            clang_dirs.push(prefix.join(format!("llvm-{major}/lib/clang")));
+            clang_dirs.push(prefix.join(format!("lib64/llvm{major}/lib/clang")));
+        }
+    }
+    clang_dirs.push(format!("/usr/lib/llvm-{major}/lib/clang").into());
+    clang_dirs.push(format!("/usr/lib64/llvm{major}/lib/clang").into());
+    for clang in clang_dirs {
+        let mut versions = subdirs(&clang);
+        versions.sort_by_key(|dir| std::cmp::Reverse(version_key(dir)));
+        for version in versions {
+            if let Some(runtime) = compiler_rt_in(&version.join("lib")) {
+                return Some(runtime);
+            }
+        }
+    }
+    None
+}
+
+/// compiler-rt's files in `lib`, in either of its two layouts.
+fn compiler_rt_in(lib: &Path) -> Option<Runtime> {
+    let mut layouts = vec![(lib.join("linux"), "-x86_64")];
+    for dir in subdirs(lib) {
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("x86_64-") && name.contains("linux") {
+            layouts.push((dir, ""));
+        }
+    }
+    layouts.into_iter().find_map(|(dir, suffix)| {
+        let begin = dir.join(format!("clang_rt.crtbegin{suffix}.o"));
+        let end = dir.join(format!("clang_rt.crtend{suffix}.o"));
+        let builtins = dir.join(format!("libclang_rt.builtins{suffix}.a"));
+        (begin.is_file() && end.is_file() && builtins.is_file()).then_some(Runtime::CompilerRt {
+            begin,
+            end,
+            builtins,
+        })
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn toolchain(runtime: Runtime) -> Toolchain {
+        Toolchain {
+            linker: "ld".into(),
+            crt: "/crt".into(),
+            lib_dirs: vec!["/usr/lib".into()],
+            runtime,
+        }
+    }
+
+    fn strings(args: Vec<OsString>) -> Vec<String> {
+        args.into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect()
+    }
+
+    fn option(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn dynamic_link_line() {
+        let mut user = UserLink::default();
+        user.items.push("a.o".into());
+        for parts in [
+            &["-O2"][..],
+            &["-L", "/opt/lib"],
+            &["-l", "m"],
+            &["-Wl,-z,now"],
+            &["-pthread"],
+        ] {
+            user.option(&option(parts));
+        }
+        let args = strings(toolchain(Runtime::Libgcc("/gcc".into())).link_args(&user, "prog"));
+        assert_eq!(
+            args,
+            [
+                "--hash-style=gnu",
+                "--build-id",
+                "--eh-frame-hdr",
+                "-m",
+                "elf_x86_64",
+                "-pie",
+                "-dynamic-linker",
+                DYNAMIC_LINKER,
+                "-o",
+                "prog",
+                "/crt/Scrt1.o",
+                "/crt/crti.o",
+                "/gcc/crtbeginS.o",
+                "-L/opt/lib",
+                "-L/gcc",
+                "-L/usr/lib",
+                "a.o",
+                "-lm",
+                "-z",
+                "now",
+                "-lgcc",
+                "--as-needed",
+                "-lgcc_s",
+                "--no-as-needed",
+                "-lpthread",
+                "-lc",
+                "-lgcc",
+                "--as-needed",
+                "-lgcc_s",
+                "--no-as-needed",
+                "/gcc/crtendS.o",
+                "/crt/crtn.o",
+            ]
+        );
+    }
+
+    #[test]
+    fn static_link_line() {
+        let mut user = UserLink::default();
+        user.option(&option(&["-static"]));
+        user.items.push("a.o".into());
+        let args = strings(toolchain(Runtime::Libgcc("/gcc".into())).link_args(&user, "prog"));
+        assert!(args.contains(&"-static".to_string()));
+        assert!(!args.contains(&"-pie".to_string()));
+        assert!(args.contains(&"/crt/crt1.o".to_string()));
+        let tail = &args[args.len() - 7..];
+        assert_eq!(
+            tail,
+            [
+                "--start-group",
+                "-lgcc",
+                "-lgcc_eh",
+                "-lc",
+                "--end-group",
+                "/gcc/crtend.o",
+                "/crt/crtn.o"
+            ]
+        );
+    }
+
+    #[test]
+    fn compiler_rt_link_line() {
+        let runtime = Runtime::CompilerRt {
+            begin: "/rt/b.o".into(),
+            end: "/rt/e.o".into(),
+            builtins: "/rt/lib.a".into(),
+        };
+        let user = UserLink {
+            items: vec!["a.o".into()],
+            ..UserLink::default()
+        };
+        let args = strings(toolchain(runtime).link_args(&user, "prog"));
+        assert_eq!(
+            &args[args.len() - 7..],
+            [
+                "-L/usr/lib",
+                "a.o",
+                "/rt/lib.a",
+                "-lc",
+                "/rt/lib.a",
+                "/rt/e.o",
+                "/crt/crtn.o"
+            ]
+        );
+    }
+
+    #[test]
+    fn inputs_and_levels() {
+        assert_eq!(input_kind("a.ll"), Input::Ir);
+        assert_eq!(input_kind("a.bc"), Input::Ir);
+        assert_eq!(input_kind("a.s"), Input::Assembly);
+        assert_eq!(input_kind("a.S"), Input::PreprocessedAssembly);
+        assert_eq!(input_kind("libz.a"), Input::Object);
+        assert_eq!(literal_path("@x.o"), OsString::from("./@x.o"));
+        let line = [
+            LinkArg::Option(option(&["-O2"])),
+            LinkArg::File("a.c".into()),
+            LinkArg::Option(option(&["-Os"])),
+        ];
+        assert_eq!(level_of(&line), Level::Os);
+        assert_eq!(level_of(&[]), Level::O0);
+    }
+
+    #[test]
+    fn newest_libgcc_wins() {
+        let root = std::env::temp_dir().join(format!("hcc-libgcc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for version in ["9", "14", "13.2"] {
+            let dir = root.join("x86_64-linux-gnu").join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            for file in [
+                "crtbeginS.o",
+                "crtendS.o",
+                "crtbegin.o",
+                "crtend.o",
+                "libgcc.a",
+            ] {
+                std::fs::write(dir.join(file), b"").unwrap();
+            }
+        }
+        let found = find_libgcc(std::slice::from_ref(&root));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            found,
+            Some(Runtime::Libgcc(root.join("x86_64-linux-gnu/14")))
+        );
+    }
+}
