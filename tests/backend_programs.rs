@@ -1933,6 +1933,14 @@ fn m59_o2_object_links_shared() {
         "-O2 object failed to link with -shared: {}",
         String::from_utf8_lossy(&linked.stderr)
     );
+    let has_objdump = Command::new("objdump")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_objdump {
+        eprintln!("skipped relocation inspection: needs objdump");
+        return;
+    }
     let reloc = Command::new("objdump")
         .args(["-dr"])
         .arg(&obj)
@@ -1947,4 +1955,147 @@ fn m59_o2_object_links_shared() {
         !text.contains("R_X86_64_PC32"),
         "external data must not use PC32 in a separately compiled -O2 object:\n{text}"
     );
+}
+
+/// M59: `--link` builds that produce a shared library, under any spelling of
+/// the option, keep GOT access to external data and link.
+#[test]
+fn m59_o2_link_shared_spellings() {
+    if !supported() {
+        return;
+    }
+    let dir = Scratch::new("m59_o2_shared_spellings");
+    let src = dir.join("ext.c");
+    std::fs::write(
+        &src,
+        "extern int extv;\nint getv(void) { return extv; }\nint *addrv(void) { return &extv; }\n",
+    )
+    .unwrap();
+    for spelling in ["-Wl,-shared", "-Wl,--shared", "-Wl,-Bshareable"] {
+        let out = dir.join("ext.so");
+        let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .args(["--backend=own", "-O2", "--link"])
+            .arg(&src)
+            .args([spelling, "-o"])
+            .arg(&out)
+            .output()
+            .expect("run hcc");
+        assert!(
+            linked.status.success(),
+            "-O2 --link {spelling} failed: {}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+    }
+}
+
+/// M59: an executable linked with `-z nocopyreloc` against a shared library
+/// that defines the data must still link, as a PIE and as a non-PIE.
+#[test]
+fn m59_o2_link_nocopyreloc() {
+    if !supported() {
+        return;
+    }
+    let dir = Scratch::new("m59_o2_nocopyreloc");
+    let lib = dir.join("lib.c");
+    std::fs::write(&lib, "int extv = 41;\n").unwrap();
+    let so = Command::new(cc())
+        .args(["-shared", "-fPIC"])
+        .arg(&lib)
+        .arg("-o")
+        .arg(dir.join("libext.so"))
+        .output()
+        .expect("build shared library");
+    assert!(
+        so.status.success(),
+        "{}",
+        String::from_utf8_lossy(&so.stderr)
+    );
+    let src = dir.join("main.c");
+    std::fs::write(
+        &src,
+        "extern int extv;\nint getv(void) { return extv; }\nint main(void) { return getv() != 41; }\n",
+    )
+    .unwrap();
+    for extra in [&[][..], &["-Wl,-no-pie"][..]] {
+        let prog = dir.join("prog");
+        let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .args(["--backend=own", "-O2", "--link"])
+            .arg(&src)
+            .arg("-L")
+            .arg(&dir.0)
+            .args(["-lext", "-Wl,-z,nocopyreloc"])
+            .args(extra)
+            .arg("-o")
+            .arg(&prog)
+            .output()
+            .expect("run hcc");
+        assert!(
+            linked.status.success(),
+            "-O2 --link -Wl,-z,nocopyreloc {extra:?} failed: {}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        let ran = Command::new(&prog)
+            .env("LD_LIBRARY_PATH", &dir.0)
+            .output()
+            .expect("run program");
+        assert_eq!(ran.status.code(), Some(0));
+    }
+}
+
+/// M59: `-O0 --link` keeps the `-O0` always-inline pass, so a linked `-O0`
+/// executable matches the one built from `-O0 -c` objects.
+#[test]
+fn m59_o0_link_keeps_always_inline() {
+    if !supported() {
+        return;
+    }
+    let dir = Scratch::new("m59_o0_link_inline");
+    let src = dir.join("ai.c");
+    std::fs::write(
+        &src,
+        "static inline __attribute__((always_inline)) int add1(int x) { return x + 1; }\n\
+         int f(int x) { return add1(x); }\nint main(void) { return f(1) != 2; }\n",
+    )
+    .unwrap();
+    for level in ["-O0", "-O1"] {
+        let obj = dir.join("ai.o");
+        let compiled = Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .args(["--backend=own", level, "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .expect("run hcc");
+        assert!(compiled.status.success());
+        let from_obj = dir.join("from_obj");
+        let linked = Command::new(cc())
+            .arg(&obj)
+            .arg("-o")
+            .arg(&from_obj)
+            .output()
+            .expect("link object");
+        assert!(
+            linked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        let direct = dir.join("direct");
+        let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
+            .args(["--backend=own", level, "--link"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&direct)
+            .output()
+            .expect("run hcc");
+        assert!(
+            linked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        assert_eq!(
+            std::fs::read(&from_obj).unwrap(),
+            std::fs::read(&direct).unwrap(),
+            "{level} --link executable differs from the {level} -c object linked by cc"
+        );
+    }
 }

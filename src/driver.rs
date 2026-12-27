@@ -576,19 +576,74 @@ fn link_option(arg: &str) -> Option<bool> {
     (attached || is_opt_level(arg) || matches!(arg, "-pthread" | "-static")).then_some(false)
 }
 
-/// True when the `--link` command line asks for a shared library.
-fn links_shared_library(link_line: &[LinkArg]) -> bool {
-    link_line.iter().any(|item| match item {
-        LinkArg::Option(option) => option.iter().any(|arg| {
-            arg == "-shared"
-                || arg == "-dynamiclib"
-                || arg.strip_prefix("-Wl,").is_some_and(|rest| {
-                    rest.split(',')
-                        .any(|part| part == "-shared" || part == "-dynamiclib")
-                })
-        }),
-        LinkArg::File(_) => false,
-    })
+/// Linker options named on a `--link` command line, including those passed
+/// through to the linker with `-Wl,` (comma-separated). `-l` and `-L` values
+/// are library names and directories, not options, so they are skipped.
+fn linker_options(link_line: &[LinkArg]) -> Vec<&str> {
+    let mut out = Vec::new();
+    for item in link_line {
+        let LinkArg::Option(option) = item else {
+            continue;
+        };
+        let Some(first) = option.first() else {
+            continue;
+        };
+        if matches!(first.as_str(), "-l" | "-L") {
+            continue;
+        }
+        for arg in option {
+            match arg.strip_prefix("-Wl,") {
+                Some(rest) => out.extend(rest.split(',')),
+                None => out.push(arg.as_str()),
+            }
+        }
+    }
+    out
+}
+
+/// True when the `--link` output is not a fully linked executable in which a
+/// PC-relative reference to external data is safe:
+/// - a shared library (`-shared`, `--shared`, `-Bshareable`, `-dynamiclib`),
+///   where such a reference cannot be relocated;
+/// - a relocatable link (`-r`, `-relocatable`, `--relocatable`), whose output
+///   is an object that may later be linked into a shared library;
+/// - a link that disables copy relocations (`-z nocopyreloc`), where a
+///   PC-relative reference to data defined in a shared library fails (non-PIE)
+///   or needs a text relocation (PIE).
+///
+/// `-z copyreloc` after `-z nocopyreloc` re-enables copy relocations.
+fn links_without_direct_external_data(link_line: &[LinkArg]) -> bool {
+    let options = linker_options(link_line);
+    let mut nocopyreloc = false;
+    for (i, opt) in options.iter().enumerate() {
+        if matches!(
+            *opt,
+            "-shared"
+                | "--shared"
+                | "-Bshareable"
+                | "-dynamiclib"
+                | "-r"
+                | "-relocatable"
+                | "--relocatable"
+                | "-Ur"
+        ) {
+            return true;
+        }
+        if *opt == "-znocopyreloc" {
+            nocopyreloc = true;
+        }
+        if *opt == "-zcopyreloc" {
+            nocopyreloc = false;
+        }
+        if *opt == "-z" {
+            match options.get(i + 1).copied() {
+                Some("nocopyreloc") => nocopyreloc = true,
+                Some("copyreloc") => nocopyreloc = false,
+                _ => {}
+            }
+        }
+    }
+    nocopyreloc
 }
 
 /// `-O`, `-O0` to `-O3`, `-Os` or `-Oz`.
@@ -805,7 +860,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     pp.target = target;
     pp.gnu = dialect.gnu();
     pp.system_dirs = crate::pp::system_dirs_for(target, sysroot.as_deref());
-    let executable_link = link && own_backend && !links_shared_library(&link_line);
+    let executable_link = link && own_backend && !links_without_direct_external_data(&link_line);
     Ok(Options {
         inputs,
         output,
@@ -827,7 +882,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             // Direct `%rip` access to external data is valid in an executable,
             // including PIE, but a separately compiled object must still link
             // into a shared library. `--link -Wl,-shared` builds a shared library.
-            if executable_link {
+            // The flag is set only when `rip_global_o2` is enabled, so `-O0`
+            // and `-O1` pass sets are unchanged by `--link`.
+            if executable_link && passes.rip_global_o2 {
                 passes.rip_global_executable = true;
             }
             passes
@@ -1583,5 +1640,66 @@ mod tests {
             assert!(!dash.exists());
         }
         let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn m59_direct_external_data_only_for_plain_executable_links_at_o2() {
+        use crate::backend::opt::Passes;
+        let passes = |args: &[&str]| parse_args(&argv(args)).expect("parsed").own_passes;
+        let base = ["--backend=own", "-O2", "--link", "a.c", "-o", "a"];
+        let with = |extra: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            passes(&args)
+        };
+        assert!(with(&[]).rip_global_executable);
+        assert!(with(&["-l", "m", "-Wl,-z,relro"]).rip_global_executable);
+        // Objects and assembly keep GOT access for external data.
+        assert!(!passes(&["--backend=own", "-O2", "-c", "a.c", "-o", "a.o"]).rip_global_executable);
+        assert!(!passes(&["--backend=own", "-O2", "-S", "a.c", "-o", "a.s"]).rip_global_executable);
+        // Shared-library spellings, including those passed with -Wl,.
+        for shared in [
+            "-Wl,-shared",
+            "-Wl,--shared",
+            "-Wl,-Bshareable",
+            "-Wl,-dynamiclib",
+            "-Wl,-soname,liba.so,--shared",
+        ] {
+            assert!(!with(&[shared]).rip_global_executable, "{shared}");
+        }
+        // Links that disable copy relocations, and relocatable links.
+        for opt in [
+            "-Wl,-z,nocopyreloc",
+            "-Wl,-znocopyreloc",
+            "-Wl,-z,nocopyreloc,-z,relro",
+        ] {
+            assert!(!with(&[opt]).rip_global_executable, "{opt}");
+        }
+        assert!(with(&["-Wl,-z,nocopyreloc,-z,copyreloc"]).rip_global_executable);
+        assert!(!with(&["-Wl,-no-pie,-r"]).rip_global_executable);
+        // A library named like an option is not an option.
+        assert!(with(&["-l", "-r"]).rip_global_executable);
+        // -O0 and -O1 keep exactly the pass set they had without --link.
+        for level in ["-O0", "-O1"] {
+            let linked = passes(&["--backend=own", level, "--link", "a.c", "-o", "a"]);
+            let object = passes(&["--backend=own", level, "-c", "a.c", "-o", "a.o"]);
+            assert_eq!(linked, object, "{level}");
+        }
+        assert_eq!(
+            passes(&["--backend=own", "-O0", "--link", "a.c", "-o", "a"]),
+            Passes::NONE
+        );
+        assert_eq!(
+            passes(&[
+                "--backend=own",
+                "-O2",
+                "--own-passes=none",
+                "--link",
+                "a.c",
+                "-o",
+                "a"
+            ]),
+            Passes::NONE
+        );
     }
 }

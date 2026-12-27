@@ -2745,7 +2745,14 @@ fn byte_dead_after(
         if m == "jmp" || m == "jmpq" || m.starts_with("call") {
             // An unconditional jump: follow one local target.
             if m.starts_with("call") {
-                return CALLER_SAVED_NON_RET.contains(&r_idx)
+                // A call reads the System V integer argument registers and
+                // any register named by the call operand, so those are not
+                // dead at the call even when they are caller-saved.
+                const SYSV_INT_ARG_REGS: [usize; 6] = [5, 4, 2, 1, 6, 7];
+                let read_by_call = SYSV_INT_ARG_REGS.contains(&r_idx)
+                    || ops.iter().any(|op| mentions_reg(op, r_idx));
+                return !read_by_call
+                    && CALLER_SAVED_NON_RET.contains(&r_idx)
                     && byte_dead_after_call(lines, idx + 1, r_idx);
             }
             let Some(target) = ops.first().map(|o| o.trim()) else {
@@ -3939,5 +3946,33 @@ mod tests {
             "must not fold self-referencing loop lea:
 {got}"
         );
+    }
+
+    #[test]
+    fn m59_setcc_cmov_fusion_keeps_boolean_read_by_call() {
+        let opts = Options {
+            cmov_o2: true,
+            ..Options::default()
+        };
+        let empty = HashSet::new();
+        // The zero-extended boolean is the first argument of `sink`.
+        let arg = "\tcmpl %esi, %edi\n\tsetl %al\n\tmovzbl %al, %edi\n\ttestb $1, %al\n\tcmovel %ecx, %ebx\n\tcall sink\n\tret\n";
+        let out = run_with(arg, &empty, opts);
+        assert!(out.contains("movzbl %al, %edi"), "{out}");
+        assert!(out.contains("setl %al"), "{out}");
+        // The boolean itself is in an argument register.
+        let direct = "\tcmpl %esi, %edi\n\tsetl %sil\n\ttestb $1, %sil\n\tcmovel %ecx, %ebx\n\tcall sink\n\tret\n";
+        let out = run_with(direct, &empty, opts);
+        assert!(out.contains("setl %sil"), "{out}");
+        // An indirect call reads the register it jumps through.
+        let indirect = "\tcmpl %esi, %edi\n\tsetl %al\n\tmovzbl %al, %r10d\n\ttestb $1, %al\n\tcmovel %ecx, %ebx\n\tcall *%r10\n\tret\n";
+        let out = run_with(indirect, &empty, opts);
+        assert!(out.contains("movzbl %al, %r10d"), "{out}");
+        // A boolean in a caller-saved register that is not an argument is
+        // still dead at the call, so the fusion still applies.
+        let dead = "\tcmpl %esi, %edi\n\tsetl %r10b\n\ttestb $1, %r10b\n\tcmovel %ecx, %ebx\n\tcall sink\n\tret\n";
+        let out = run_with(dead, &empty, opts);
+        assert!(!out.contains("setl %r10b"), "{out}");
+        assert!(!out.contains("testb"), "{out}");
     }
 }

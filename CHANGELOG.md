@@ -63,14 +63,17 @@ for each target.
   separately compiled `-O2` objects keep GOT access so they still link into a
   shared library). All three are strictly `-O2`-only (`-O0` and
   `-O1` stay 100% byte-identical across all 747 corpus files and 146 objects at
-  each of `-O0` and `-O1`). Fresh Callgrind (32 workloads): −1,244.7 M
-  instructions (−1.20%), total ratio 1.096x → 1.083x Clang (geometric mean
-  1.326x → 1.228x); the random 20 programs fall 10.26%. Quiet CPU 7 wall-clock
-  (15 pooled rounds) improved from 9.678 s (1.047x) to 9.528 s (1.030x,
-  geometric mean 1.089x → 1.051x), but DOOM takes about 2.3% longer, traced to
-  `rip_global_o2`. `.text` shrank by 97,855 bytes (−1.59%) across 7 targets.
-  Verified 34/34 workloads give the same results as Clang `-O2`, YARPGen
-  1,000/1,000, and Csmith 1,000 seeds (909 agreement, 0 candidate failures).
+  each of `-O0` and `-O1`, and 453 direct `--link` executables at each level).
+  A general `-O2` rule keeps a global address held in a register inside loops.
+  On the `-c` benchmark builds, which keep GOT access for external data, fresh
+  Callgrind (32 workloads) falls by 495.1 M instructions (−0.48%): total ratio
+  1.096x → 1.091x Clang, geometric mean 1.326x → 1.244x; the random 20 programs
+  fall 8.54%. Quiet CPU 7 wall-clock (10 pooled rounds) improved from 9.532 s
+  (1.023x) to 9.349 s (1.004x, geometric mean 1.052x → 1.034x), and DOOM is not
+  slower than the baseline. `.text` of the linked programs shrank by 23,331
+  bytes (−0.41%) across 7 targets. Verified 34/34 workloads give the same
+  results as Clang `-O2`, YARPGen 1,000/1,000, and Csmith 1,000 seeds (909
+  agreement, 0 candidate failures).
 - `-O2` register-allocation read/write sub-slots and frequency-guarded
   speculative LICM (M58,
   [docs/BACKEND_PROFILE_M58.md](docs/BACKEND_PROFILE_M58.md)): hcc's own native

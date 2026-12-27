@@ -23,7 +23,7 @@
    - Profitability limits, added after the first implementation made the geometric mean worse (1.327x → 1.512x with `cmov_o2` alone): only arms that compute nothing (no non-phi instructions) are converted, so the select form does no work that the branch form would have skipped; and a diamond or triangle whose merge would choose between two different constants is left as branches, because a `select` must materialise both constants.
    - The peephole pass fuses `setcc`/`testb`/`cmov` sequences produced by lowered selects, following flag-preserving copies of the `setcc` byte and dropping copies of the boolean that become dead.
 3. **`rip_global_o2`** (`src/backend/emit.rs`):
-   - At `-O2`, non-weak, non-TLS external data globals (and external aliases of such symbols) are addressed directly as `sym(%rip)` instead of loading the address from the GOT (`sym@GOTPCREL(%rip)`) first. hcc's own native back-end emits non-PIC x86-64 Linux code linked with `-no-pie`, where a PC-relative reference to a global defined in the program or in another object of the same link resolves directly. Weak, `extern_weak` and thread-local symbols keep their GOT or TLS access, because their address may be zero or must use TLS relocations.
+   - At `-O2`, non-weak, non-TLS external data globals (and external aliases of such symbols) are addressed directly as `sym(%rip)` instead of loading the address from the GOT (`sym@GOTPCREL(%rip)`) first. hcc's own native back-end emits non-PIC x86-64 Linux code linked with `-no-pie`, where a PC-relative reference to a global defined in the program or in another object of the same link resolves directly. Weak, `extern_weak` and thread-local symbols keep their GOT or TLS access, because their address may be zero or must use TLS relocations. Later review changes limit this direct access to executable links and keep separately compiled objects linkable into shared libraries; see "Follow-up in the same milestone" and "Final version" below.
 
 ## 2. Correctness and invariants
 
@@ -127,30 +127,83 @@ This is a real but limited regression: DOOM executes 2.54% fewer instructions an
 
 ### Follow-up in the same milestone
 
-Two later changes are part of this pull request.
+Later changes are part of this pull request.
 
-1. **Shared libraries.** Direct `sym(%rip)` access to a global with external linkage produces `R_X86_64_PC32`, which the linker rejects when a separately compiled object is linked with `-shared`. `-c` and `-S` therefore keep GOT access for external data, including external definitions in the same file. Internal and private definitions stay `%rip`-relative. When `hcc --backend=own -O2 --link` builds an executable, and the link line does not request a shared library (`-shared`, `-dynamiclib`, or `-Wl,-shared`), external non-weak non-TLS data may still be addressed directly. `tests/backend_programs.rs` has `m59_o2_object_links_shared`, which compiles an `-O2` object that reads an external global and links it with `cc -shared`.
+1. **Shared libraries.** Direct `sym(%rip)` access to a global with external linkage produces `R_X86_64_PC32`, which the linker rejects when a separately compiled object is linked with `-shared`. `-c` and `-S` therefore keep GOT access for external data, including external definitions in the same file. Internal and private definitions stay `%rip`-relative. When `hcc --backend=own -O2 --link` builds an executable, external non-weak non-TLS data may still be addressed directly, unless the link line asks for something that is not a plain executable. The driver scans the link line, including options passed with `-Wl,`, and keeps external data on the GOT for a shared library (`-shared`, `--shared`, `-Bshareable`, `-dynamiclib`), a relocatable link (`-r`, `-relocatable`, `--relocatable`, `-Ur`), or a link that disables copy relocations (`-z nocopyreloc`, until a later `-z copyreloc`). `-l` and `-L` values are not treated as options. `tests/backend_programs.rs` checks that an `-O2` object that reads an external global links with `cc -shared` (`m59_o2_object_links_shared`; the relocation inspection is skipped when `objdump` is not installed, while the link check still runs), that `--link` with `-Wl,-shared`, `-Wl,--shared` and `-Wl,-Bshareable` links (`m59_o2_link_shared_spellings`), and that `-Wl,-z,nocopyreloc` links against a shared library both as a PIE and with `-Wl,-no-pie` (`m59_o2_link_nocopyreloc`).
 2. **Register-held global addresses in loops.** At `-O2`, the address of a global that `rip_global_o2` would address directly is still hoisted out of a loop when it is used inside the loop. Later folding is refused when that would replace the hoisted address with `sym(%rip)` at uses outside the defining block, if there are several such uses or a use is in a deeper loop. The assembly peephole likewise keeps `leaq sym(%rip), %r` when a use it would rewrite is in a loop that does not contain the `leaq`. This is a general rule, not specific to one program. On the benchmark harness, programs are compiled with `-c`, so external globals stay on the GOT and this rule mainly matters for executable links.
+3. **Review fixes that keep `-O0` unchanged and keep call arguments.** Setting the executable-link flag had made the `-O0` pass set differ from `Passes::NONE`, and `opt::run` then skipped the `-O0` always-inline step for `--link` builds. The flag is now set only when `rip_global_o2` is enabled, and `opt::run` ignores it when deciding whether no pass is selected. `m59_o0_link_keeps_always_inline` checks that a `-O0` and a `-O1` `--link` executable equals the corresponding `-c` object linked by `cc`. Separately, the `setcc`/`cmov` fusion treated a caller-saved register as dead at a `call`, even when the register was an integer argument register or was named by an indirect call. It now keeps such registers live, so a boolean passed to a call is not removed.
 
-The benchmark objects below are `-c` objects, so they keep GOT access for external data.
+## 6. Final version
 
-Fresh Callgrind of those `-c` builds, 32 workloads: total 103,414,026,925 instructions, 505.6 M fewer than the baseline 103,919,648,167 (−0.49%), total ratio 1.091x Clang, geometric mean 1.244x (baseline 1.096x and 1.326x). Random 20: 5,942,594,831 versus baseline 6,497,726,016 (−8.54%, 1.529x → 1.399x). DOOM is within 0.14% of the baseline instruction count.
+The benchmark builds are `-c` objects linked by `cc -no-pie`, so they keep GOT access for external data. The measurements in this section are for the final compiler, including the review fixes. This computer has no hardware PMU counters.
 
-Quiet CPU 7 wall-clock, two 5-round runs pooled into 10 samples: DOOM baseline 2.144 s, current 2.143 s, so the earlier DOOM slowdown is gone. Random 20: baseline 1.738 s, current 1.713 s. Total: baseline 9.622 s, current 9.497 s. Geometric mean: baseline 1.056x, current 1.050x.
+### Fresh Callgrind instruction counts (32 workloads)
 
-`.text` of the `-c` builds, 7 targets: baseline 6,156,619 B, current 6,133,144 B (−23,475 B, −0.38%).
+| Suite | Clang `-O2` | Baseline `own-O2` (`9918225`) | Final `m59-O2` | Delta | Ratio vs Clang |
+|---|---:|---:|---:|---:|---:|
+| Lua (9 workloads) | 64,678,240,359 | 66,938,934,292 | 66,958,238,078 | +19.3 M (+0.03%) | 1.035x → 1.035x |
+| SQLite (1 workload) | 2,856,374,768 | 3,595,398,449 | 3,601,218,279 | +5.8 M (+0.16%) | 1.259x → 1.261x |
+| DOOM (1 workload) | 19,458,802,668 | 22,061,373,403 | 22,092,038,316 | +30.7 M (+0.14%) | 1.134x → 1.135x |
+| QuickJS (1 workload) | 3,572,836,262 | 4,826,216,007 | 4,830,465,060 | +4.2 M (+0.09%) | 1.351x → 1.352x |
+| Random 20 (20 workloads) | 4,248,367,425 | 6,497,726,016 | 5,942,547,763 | −555.2 M (−8.54%) | 1.529x → 1.399x |
+| **All 32 workloads** | **94,814,621,482** | **103,919,648,167** | **103,424,507,496** | **−495.1 M (−0.48%)** | **1.096x → 1.091x** |
 
-Correctness of this compiler: `-O0` and `-O1` remain byte-identical (747/747 corpus files, 146/146 real-program objects at each level); 776 unit tests and 89 back-end program tests pass; 34/34 workloads give the same results as Clang `-O2`; YARPGen 1,000/1,000 agreement; Csmith 909 agreement, 91 reference timeouts, 0 candidate failures; `-O2` determinism 185/185.
+Total ratio: 1.096x → 1.091x Clang (1.0960x → 1.0908x). Geometric mean of the 32 per-workload ratios: 1.326x → 1.244x (1.3264x → 1.2437x). Excluding `rand:csmith-20802273`, the total ratio is 1.093x → 1.088x and the geometric mean is 1.321x → 1.236x. The gain is mostly in the random programs and in the geometric mean, which `periodic_fill_o2` improves. Because the benchmark objects are compiled with `-c`, the earlier direct access to external globals is not used here, and DOOM's instruction count is within 0.14% of the baseline.
 
-## 6. Summary
+Small instruction-count increases remain: SQLite +0.16%, DOOM +0.14%, QuickJS +0.09%, and Lua +0.03% (within Lua's run-to-run variation). `rand:yarpgen-22` increases by 0.7 M (+0.50%).
 
-| Measure | Baseline `own-O2` (`9918225`) | `m59-O2` |
+### Quiet wall-clock timing (CPU 7, 10 pooled rounds)
+
+Two independent 5-round runs, interleaved across Clang `-O2`, the baseline, the first combined `m59-O2` and the final compiler, pooled into 10 samples per workload. Times are medians of the pooled samples. Samples cluster in steps of about 50 ms.
+
+| Suite | Clang `-O2` | Baseline `own-O2` | Final `m59-O2` | Final vs baseline |
+|---|---:|---:|---:|---:|
+| Lua (9 workloads) | 4.936 s | 4.911 s (0.995x) | 4.811 s (0.975x) | −100 ms |
+| SQLite | 0.315 s | 0.365 s (1.159x) | 0.365 s (1.159x) | 0 ms |
+| DOOM | 2.118 s | 2.168 s (1.023x) | 2.119 s (1.001x) | −49 ms (−2.2%) |
+| QuickJS | 0.315 s | 0.365 s (1.159x) | 0.365 s (1.159x) | 0 ms |
+| Random 20 | 1.632 s | 1.723 s (1.056x) | 1.689 s (1.035x) | −34 ms (−2.0%) |
+| **Total (32 workloads)** | **9.316 s** | **9.532 s (1.023x)** | **9.349 s (1.004x)** | **−183 ms (−1.9%)** |
+| **Geometric mean** | **1.000x** | **1.052x** | **1.034x** | — |
+
+In each separate run the final total was lower than the baseline: 9.541 s → 9.341 s and 9.473 s → 9.325 s. DOOM was 2.168 s → 2.119 s and 2.168 s → 2.120 s, while the first combined `m59-O2` was 2.220 s in both runs, so the earlier DOOM slowdown is gone. The Lua difference is mostly `lua:objects` and `lua:benchmarks`, where medians fall on different sides of a 50 ms step; it is not a reliable speed-up. `rand:yarpgen-22` has a median of 0.064 s for the final compiler and 0.048 s for the baseline, but its samples split between about 32 ms and about 64 ms for every variant (final: 4 samples near 32 ms and 6 near 64 ms; baseline: 5 and 5), so this is timer-step noise.
+
+### Code size (`.text` of the linked `-c` builds, 7 targets)
+
+| Target | Baseline `own-O2` | Final `m59-O2` | Delta |
+|---|---:|---:|---:|
+| Lua | 297,971 B | 298,133 B | +162 B (+0.05%) |
+| SQLite | 1,880,542 B | 1,883,438 B | +2,896 B (+0.15%) |
+| DOOM | 346,526 B | 346,718 B | +192 B (+0.06%) |
+| QuickJS | 1,176,174 B | 1,175,102 B | −1,072 B (−0.09%) |
+| zlib | 69,526 B | 69,462 B | −64 B (−0.09%) |
+| One True AWK | 130,013 B | 129,501 B | −512 B (−0.39%) |
+| Random 20 | 1,762,668 B | 1,737,735 B | −24,933 B (−1.41%) |
+| **Total (7 targets)** | **5,663,420 B** | **5,640,089 B** | **−23,331 B (−0.41%)** |
+
+These sizes are the `.text` section of the linked programs. Section 4 reports the `text` column of `size`, which also counts other read-only code sections, so the two tables use different totals.
+
+### Correctness of the final compiler
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. 778/778 unit tests and 92/92 back-end program tests pass.
+- `-O0` and `-O1` assembly is byte-identical to `9918225` for 747/747 corpus files at each level. Real-program objects are byte-identical for 146/146 at `-O0` and 146/146 at `-O1`.
+- Executables built directly with `--link` are byte-identical to `9918225` for 453/453 test programs that link at `-O0` and 453/453 at `-O1`. Before the review fix, the committed `4cfc653` differed on one `-O0` `--link` executable.
+- 34/34 workloads give the same results as Clang `-O2`.
+- YARPGen, 1,000 seeds: 1,000/1,000 agreement, 0 candidate failures.
+- Csmith, 1,000 seeds: 909 agreement, 91 reference-compiler timeouts, 0 candidate failures.
+- `-O2` output is reproducible: 185 benchmark objects compiled 5 times each were identical across repetitions.
+
+## 7. Summary
+
+Sections 3 to 5 describe the first combined `-O2`, before separately compiled objects kept GOT access for external data. The final version is section 6.
+
+| Measure | Baseline `own-O2` (`9918225`) | Final `m59-O2` |
 |---|---:|---:|
-| Instructions, 32-wl total | 1.096x Clang | 1.083x Clang |
-| Instructions, 32-wl geometric mean | 1.326x Clang | 1.228x Clang |
-| Instructions, random 20 total | 1.529x Clang | 1.373x Clang |
-| Wall-clock, 32-wl total (15 pooled rounds) | 1.047x Clang | 1.030x Clang |
-| Wall-clock, 32-wl geometric mean | 1.089x Clang | 1.051x Clang |
-| `.text`, 7 targets | 6,156,619 B | 6,058,764 B (−1.59%) |
+| Instructions, 32-wl total | 1.096x Clang | 1.091x Clang |
+| Instructions, 32-wl geometric mean | 1.326x Clang | 1.244x Clang |
+| Instructions, random 20 total | 1.529x Clang | 1.399x Clang |
+| Wall-clock, 32-wl total (10 pooled rounds) | 1.023x Clang | 1.004x Clang |
+| Wall-clock, 32-wl geometric mean | 1.052x Clang | 1.034x Clang |
+| `.text`, 7 targets (linked programs) | 5,663,420 B | 5,640,089 B (−0.41%) |
 
-Regressions: DOOM wall-clock about +2.3% (see above); small instruction-count increases on SQLite (+0.16%) and QuickJS (+0.09%); SQLite `.text` +0.08%.
+Remaining regressions are small: instruction counts on SQLite (+0.16%), DOOM (+0.14%) and QuickJS (+0.09%), and `.text` on SQLite (+0.15%), Lua (+0.05%) and DOOM (+0.06%). The earlier DOOM wall-clock regression is gone.

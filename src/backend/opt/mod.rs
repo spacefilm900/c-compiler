@@ -420,7 +420,13 @@ impl Passes {
 
 /// Run the selected passes on every function of `module`.
 pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
-    if passes == Passes::NONE {
+    // `rip_global_executable` describes the link, not an optimisation, so it
+    // does not take a `-O0` compilation out of the no-pass path.
+    if (Passes {
+        rip_global_executable: false,
+        ..passes
+    }) == Passes::NONE
+    {
         if phase::time("opt/alwaysinline", || inline::run_always_inline(module)) {
             for func in &module.funcs {
                 if !func.is_declaration() {
