@@ -62,6 +62,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         hoist_addr_pin_o2: passes.hoist_addr_pin_o2,
         leaf_frame_o2: passes.leaf_frame_o2,
         short_temp_hint_o2: passes.short_temp_hint_o2,
+        use_def_slots_o2: passes.use_def_slots_o2,
         layout: passes.layout,
         tailcall: passes.tailcall,
         addr_fold_o2: passes.addr_fold_o2,

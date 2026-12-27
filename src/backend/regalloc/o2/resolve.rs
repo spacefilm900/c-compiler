@@ -211,7 +211,11 @@ pub fn finish_with(
     let mut split_occ = RegOccupancy::new();
     for (v, segs_v) in o2_segments.iter().enumerate() {
         for &(lo, hi, r) in segs_v {
-            split_occ.insert(r, &[(lo, hi)], v);
+            if facts.use_def_slots_o2 {
+                split_occ.insert(r, &[(lo * 2, hi * 2 + 1)], v);
+            } else {
+                split_occ.insert(r, &[(lo, hi)], v);
+            }
         }
     }
     let mut allow_of: Vec<Vec<Reg>> = vec![Vec::new(); n];
@@ -247,7 +251,12 @@ pub fn finish_with(
             single,
             clob,
         );
-        al.retain(|&r| split_occ.is_free(r, runs));
+        let occ_r = if facts.use_def_slots_o2 {
+            facts.occ_live[v].runs()
+        } else {
+            runs
+        };
+        al.retain(|&r| split_occ.is_free(r, occ_r));
         allow_of[v] = al;
     }
     for v in 0..n {
@@ -288,9 +297,28 @@ pub fn finish_with(
     // Union-find group coalescing (Phis, identity casts, two-address ops),
     // second-chance exact-liveness promotion, single-block hot-stretch splitting,
     // and freeing unused callee-saved regs.
-    super::super::coalesce::coalesce(func, &mut a, &allow_of, &facts.live, est);
+    let coal_live = if facts.use_def_slots_o2 {
+        &facts.occ_live
+    } else {
+        &facts.live
+    };
+    super::super::coalesce::coalesce_slots(
+        func,
+        &mut a,
+        &allow_of,
+        coal_live,
+        est,
+        facts.use_def_slots_o2,
+    );
     let costs = cost::costs(func);
-    super::super::coalesce::second_chance(func, &mut a, &allow_of, &facts.live, &costs.spill);
+    super::super::coalesce::second_chance_slots(
+        func,
+        &mut a,
+        &allow_of,
+        coal_live,
+        &costs.spill,
+        facts.use_def_slots_o2,
+    );
     super::super::region::assign(
         func,
         &mut a,
@@ -303,7 +331,14 @@ pub fn finish_with(
         &facts.call_index,
         facts.no_fp,
     );
-    super::super::coalesce::free_callee_saved(func, &mut a, &allow_of, &facts.live, &crossing);
+    super::super::coalesce::free_callee_saved_slots(
+        func,
+        &mut a,
+        &allow_of,
+        coal_live,
+        &crossing,
+        facts.use_def_slots_o2,
+    );
 
     // Refresh `used` and `leaf_saved` from BOTH `a.home` and `o2.segments`.
     let mut used_mask: u16 = 0;

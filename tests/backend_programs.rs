@@ -1470,8 +1470,8 @@ fn m54_mem_alu_asm() {
     );
     let mask = body("mask_byte_word");
     assert!(
-        mask.contains("movzbl ") && mask.contains("movzwl "),
-        "expected movzbl/movzwl in mask_byte_word:\n{mask}"
+        mask.contains("movzbl ") && (mask.contains("movzwl ") || mask.contains("andl $65535,")),
+        "expected movzbl and word mask in mask_byte_word:\n{mask}"
     );
 }
 
@@ -1767,4 +1767,77 @@ fn m57_o2_asm() {
             && !inl_body.contains("callq small_fast_helper"),
         "expected single_site_with_alloca and small_fast_helper inlined in run_inline_cases:\n{inl_body}"
     );
+}
+
+/// M58: verify -O2 use_def_slots_o2 and spec_licm_o2 end-to-end execution.
+#[test]
+fn m58_o2() {
+    check_units_with(&["m58_o2.c"], "gnu11", &[]);
+}
+
+/// M58: verify -O2 assembly for m58_o2.c hoists the guarded loop-invariant
+/// multiply and stride-24 address computation out of the inner loop in
+/// guarded_stride24.
+#[test]
+fn m58_o2_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m58_o2.c");
+    let dir = Scratch::new("m58_o2_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let listing = std::fs::read_to_string(dir.join("o2.s")).unwrap();
+    let fn_body: String = listing
+        .lines()
+        .skip_while(|l| *l != "guarded_stride24:")
+        .take_while(|l| !l.contains(".size\tguarded_stride24"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        fn_body.contains("imulq"),
+        "expected imulq in guarded_stride24:\n{fn_body}"
+    );
+    let lines: Vec<&str> = fn_body.lines().collect();
+    let mut label_line = std::collections::HashMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(lbl) = line.strip_suffix(':') {
+            if lbl.starts_with(".LBB") {
+                label_line.insert(lbl, idx);
+            }
+        }
+    }
+    let mut loop_start = usize::MAX;
+    let mut loop_end = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(target) = trimmed.split_whitespace().nth(1) {
+            if let Some(&t_idx) = label_line.get(target) {
+                if t_idx < idx {
+                    loop_start = loop_start.min(t_idx);
+                    loop_end = loop_end.max(idx);
+                }
+            }
+        }
+    }
+    assert!(
+        loop_start < loop_end,
+        "expected a loop in guarded_stride24:\n{fn_body}"
+    );
+    for (idx, line) in lines.iter().enumerate().take(loop_end + 1).skip(loop_start) {
+        assert!(
+            !line.contains("imul"),
+            "spec_licm_o2 should hoist imul out of guarded loop (found at line {idx}: {line}):\n{fn_body}"
+        );
+    }
 }

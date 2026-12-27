@@ -49,6 +49,28 @@ for each target.
 
 ### Changed
 
+- `-O2` register-allocation read/write sub-slots and frequency-guarded
+  speculative LICM (M58,
+  [docs/BACKEND_PROFILE_M58.md](docs/BACKEND_PROFILE_M58.md)): hcc's own native
+  back-end gains `use_def_slots_o2` (exact `2*p`/`2*p+1` read/write liveness
+  sub-slots in `regalloc_o2`, coalescing, second-chance promotion, and
+  `free_callee_saved`, plus `PtrOff` and integer cast partner hints so dying
+  operands can reuse their destination register) and `spec_licm_o2`
+  (frequency-guarded speculative hoisting of trap-free loop-invariant integer
+  multiplies, non-SIB-scale `PtrIndex` address computations, and feeding
+  `ZExt`/`SExt` casts out of non-must-execute loop blocks with
+  `bf * 2 >= header_freq`). Both passes are strictly `-O2`-only (`-O0` and
+  `-O1` stay 100% byte-identical across all 746 corpus files and 146 `-O1`
+  objects). Review fixes keep copy exclusions and
+  region conflict checks in the same read/write sub-slot coordinates, and
+  loops collected from a hash table are now ordered by header so `-O2`
+  output is reproducible. Fresh Callgrind (32 workloads): −712.7 M instructions (−0.68%),
+  total ratio 1.104x → 1.097x Clang (geomean 1.368x → 1.327x), with
+  regressions on `lua:math` (+0.48%) and `lua:objects` (+0.38%); `.text` shrank by 64,334 bytes (−1.03%) across all 7 targets;
+  quiet CPU 7 wall-clock (15 pooled rounds) improved from 9.729 s (1.037x) to
+  9.479 s (1.011x, geomean 1.022x → 1.002x). Verified 34/34 real programs give
+  the same results as Clang `-O2`, YARPGen 1,000/1,000, and Csmith 1,000 seeds
+  (909 agreement, 0 candidate failures).
 - `-O2` extended inlining, loop-carried scalar promotion, and hoisted-pattern
   64-byte SSE2 `memfill64` loops (M57,
   [docs/BACKEND_PROFILE_M57.md](docs/BACKEND_PROFILE_M57.md)): hcc's own native

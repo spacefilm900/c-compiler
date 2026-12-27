@@ -66,7 +66,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,base_hoist_o2,hoist_addr_pin_o2,ivsr,loop_idiom,fill_nest_o2,memfill64_loop_o2,loop_unroll,unroll_iv_o2,inline,inline_o2,inline_leaf_o2,inline_o2_ext,scalar_prom_o2,tailcall,addr_fold_o2,addr_chain_o2,mem_alu_o2,regalloc,regalloc_o2,short_temp_hint_o2,leaf_frame_o2,lea_fold_labels_o2,lea_fold_multi_o2,ret_copy_sink_o2,commute_copy_o2,align,align_o2,layout"
+            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,base_hoist_o2,spec_licm_o2,hoist_addr_pin_o2,ivsr,loop_idiom,fill_nest_o2,memfill64_loop_o2,loop_unroll,unroll_iv_o2,inline,inline_o2,inline_leaf_o2,inline_o2_ext,scalar_prom_o2,tailcall,addr_fold_o2,addr_chain_o2,mem_alu_o2,regalloc,regalloc_o2,short_temp_hint_o2,use_def_slots_o2,leaf_frame_o2,lea_fold_labels_o2,lea_fold_multi_o2,ret_copy_sink_o2,commute_copy_o2,align,align_o2,layout"
         ),
         Ok(Passes::O2)
     );
@@ -3991,5 +3991,130 @@ exit:
         !out.contains(".vfill"),
         "expected no BIR .vfill loop under memfill64_loop_o2:
 {out}"
+    );
+}
+
+#[test]
+fn m58_spec_licm_hoists_expensive_ops_and_feeding_ext_in_hot_branch() {
+    let body = r#"
+define i64 @guarded(ptr %base, i32 %row, i64 %a, i64 %b, i64 %n, i32 %flag) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %sum = phi i64 [ 0, %entry ], [ %sum2, %latch ]
+  %k = icmp ne i32 %flag, 0
+  br i1 %k, label %hot, label %latch
+hot:
+  %ext = sext i32 %row to i64
+  %p = getelementptr [3 x i64], ptr %base, i64 %ext
+  %v = load i64, ptr %p, align 8
+  %prod = mul i64 %a, %b
+  %cheap = add i64 %a, %b
+  %t1 = add i64 %v, %prod
+  %t2 = add i64 %t1, %cheap
+  %s1 = add i64 %sum, %t2
+  br label %latch
+latch:
+  %sum2 = phi i64 [ %sum, %hdr ], [ %s1, %hot ]
+  %next = add i64 %i, 1
+  %c = icmp slt i64 %next, %n
+  br i1 %c, label %hdr, label %exit
+exit:
+  ret i64 %sum2
+}
+"#;
+    let out_o1 = after(
+        body,
+        Passes {
+            licm: true,
+            ..Passes::NONE
+        },
+    );
+    let hot_o1 = out_o1.split("hot:").nth(1).unwrap_or("");
+    assert!(
+        hot_o1.contains("mul i64"),
+        "without spec_licm_o2, mul in guarded block must stay in hot:\n{out_o1}"
+    );
+
+    let out_o2 = after(
+        body,
+        Passes {
+            licm: true,
+            spec_licm_o2: true,
+            ..Passes::NONE
+        },
+    );
+    let pre_o2 = out_o2.split("hdr:").next().unwrap_or("");
+    let hot_o2 = out_o2
+        .split("hot:")
+        .nth(1)
+        .unwrap_or("")
+        .split("latch:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        pre_o2.contains("mul i64"),
+        "spec_licm_o2 should hoist mul to preheader:\n{out_o2}"
+    );
+    assert!(
+        pre_o2.contains("sext i32"),
+        "spec_licm_o2 should hoist feeding sext to preheader:\n{out_o2}"
+    );
+    assert!(
+        pre_o2.contains("getelementptr"),
+        "spec_licm_o2 should hoist scale-24 PtrIndex to preheader:\n{out_o2}"
+    );
+    assert!(
+        hot_o2.contains("add i64 %r2, %r3"),
+        "spec_licm_o2 must NOT speculatively hoist cheap add:\n{out_o2}"
+    );
+}
+
+#[test]
+fn m58_spec_licm_skips_cold_nested_branch() {
+    let body = r#"
+define i64 @cold_guard(i64 %a, i64 %b, i64 %n, i32 %f1, i32 %f2) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %sum = phi i64 [ 0, %entry ], [ %sum2, %latch ]
+  %k1 = icmp ne i32 %f1, 0
+  br i1 %k1, label %g2, label %latch
+g2:
+  %k2 = icmp ne i32 %f2, 0
+  br i1 %k2, label %cold, label %latch
+cold:
+  %prod = mul i64 %a, %b
+  %s1 = add i64 %sum, %prod
+  br label %latch
+latch:
+  %sum2 = phi i64 [ %sum, %hdr ], [ %sum, %g2 ], [ %s1, %cold ]
+  %next = add i64 %i, 1
+  %c = icmp slt i64 %next, %n
+  br i1 %c, label %hdr, label %exit
+exit:
+  ret i64 %sum2
+}
+"#;
+    let out = after(
+        body,
+        Passes {
+            licm: true,
+            spec_licm_o2: true,
+            ..Passes::NONE
+        },
+    );
+    let cold_blk = out
+        .split("cold:")
+        .nth(1)
+        .unwrap_or("")
+        .split("latch:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        cold_blk.contains("mul i64"),
+        "spec_licm_o2 must NOT hoist from cold block (bf * 2 < hf):\n{out}"
     );
 }

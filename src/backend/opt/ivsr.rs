@@ -71,10 +71,15 @@ fn natural_loops(func: &Function, preds: &[Vec<BlockId>], idom: &[Option<BlockId
             }
         }
     }
-    by_header
+    let mut loops: Vec<Loop> = by_header
         .into_iter()
         .map(|(header, blocks)| Loop { header, blocks })
-        .collect()
+        .collect();
+    // The hash table's iteration order varies between runs; order the
+    // loops by header so later stable sorts by size keep a fixed order
+    // and preheaders are appended in a reproducible order.
+    loops.sort_by_key(|l| l.header.0);
+    loops
 }
 
 fn fill_loop(

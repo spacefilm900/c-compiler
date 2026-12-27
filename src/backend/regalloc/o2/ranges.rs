@@ -81,6 +81,8 @@ pub struct FuncFacts {
     pub intervals: Vec<Interval>,
     pub interval_of: Vec<Option<usize>>,
     pub live: Vec<PosSet>,
+    pub occ_live: Vec<PosSet>,
+    pub use_def_slots_o2: bool,
     pub calls: Vec<u32>,
     pub call_index: PosIndex,
     pub bound_index: PosIndex,
@@ -101,6 +103,7 @@ pub struct FuncFacts {
 }
 
 impl FuncFacts {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         func: &Function,
         thread_locals: &HashSet<String>,
@@ -109,6 +112,7 @@ impl FuncFacts {
         tailcall: bool,
         remat: &[Option<RematKind>],
         table_base: &[u16],
+        use_def_slots_o2: bool,
     ) -> Self {
         let n = func.vreg_types.len();
         let nb = func.blocks.len();
@@ -207,6 +211,11 @@ impl FuncFacts {
         let call_index = PosIndex::new(calls.clone());
         let bound_index = PosIndex::new(bounds);
         let live = super::super::coalesce::live_for_coalesce(func, n);
+        let occ_live = if use_def_slots_o2 {
+            super::super::coalesce::live_for_coalesce_2x(func, n)
+        } else {
+            live.clone()
+        };
         let incoming = incoming_args(func);
 
         // Def block & def pos + per-block use counts.
@@ -389,6 +398,8 @@ impl FuncFacts {
             intervals,
             interval_of,
             live,
+            occ_live,
+            use_def_slots_o2,
             calls,
             call_index,
             bound_index,

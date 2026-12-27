@@ -24,8 +24,10 @@ pub struct Segment {
     pub vreg: usize,
     /// Indices into `facts.block_uses[vreg]` covered by this segment.
     pub block_indices: Vec<usize>,
-    /// Merged, sorted, non-overlapping `(lo, hi)` position runs for this segment.
+    /// Merged, sorted, non-overlapping `(lo, hi)` position runs for this segment (1x coords).
     pub runs: Vec<(u32, u32)>,
+    /// Position runs used for register occupancy (2x coords when `use_def_slots_o2`, else 1x).
+    pub occ_runs: Vec<(u32, u32)>,
     pub weight: f64,
     pub call_weight: f64,
     pub crosses_call: bool,
@@ -165,6 +167,28 @@ impl Hints {
                     {
                         add_partner(&mut partners, def.0 as usize, v.0 as usize, bf);
                     }
+                    (
+                        Op::PtrOff {
+                            base: Val::Reg(v), ..
+                        },
+                        Some(def),
+                    ) if facts.use_def_slots_o2 => {
+                        let dead = !facts.live[v.0 as usize].contains(pos + 1);
+                        let mult = if dead { 1.3 } else { 0.3 };
+                        add_partner(&mut partners, def.0 as usize, v.0 as usize, bf * mult);
+                    }
+                    (
+                        Op::Cast {
+                            op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
+                            a: Val::Reg(v),
+                            ..
+                        },
+                        Some(def),
+                    ) if facts.use_def_slots_o2 => {
+                        let dead = !facts.live[v.0 as usize].contains(pos + 1);
+                        let mult = if dead { 1.1 } else { 0.25 };
+                        add_partner(&mut partners, def.0 as usize, v.0 as usize, bf * mult);
+                    }
                     (Op::Bin { op, a, b: rhs, .. }, Some(def)) => {
                         if matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr) {
                             if let Val::Reg(cv) = rhs {
@@ -255,6 +279,16 @@ fn make_segment(
         }
     }
 
+    let occ_runs: Vec<(u32, u32)> = if facts.use_def_slots_o2 {
+        if split_depth == 0 && !facts.occ_live[v].runs().is_empty() {
+            facts.occ_live[v].runs().to_vec()
+        } else {
+            runs.iter().map(|&(lo, hi)| (lo * 2, hi * 2 + 1)).collect()
+        }
+    } else {
+        runs.clone()
+    };
+
     let total_len: u32 = runs
         .iter()
         .map(|&(lo, hi)| hi.saturating_sub(lo).saturating_add(1))
@@ -298,6 +332,7 @@ fn make_segment(
         vreg: v,
         block_indices,
         runs,
+        occ_runs,
         weight: eff_weight,
         call_weight,
         crosses_call,
@@ -400,13 +435,13 @@ pub fn run_with(
             if is_new_callee && my_weight <= entry_cost {
                 continue;
             }
-            if occ.is_free(r, &segs[id].runs) {
+            if occ.is_free(r, &segs[id].occ_runs) {
                 chosen = Some(r);
                 break;
             }
         }
         if let Some(r) = chosen {
-            occ.insert(r, &segs[id].runs, id);
+            occ.insert(r, &segs[id].occ_runs, id);
             segs[id].assigned = Some(r);
             if POOL.contains(&r) {
                 callee_used_mask |= reg_bit(r);
@@ -421,7 +456,7 @@ pub fn run_with(
         for &r in &ordered {
             let is_new_callee = POOL.contains(&r) && (callee_used_mask & reg_bit(r) == 0);
             let open_cost = if is_new_callee { entry_cost } else { 0.0 };
-            occ.overlapping(r, &segs[id].runs, &mut ov_buf);
+            occ.overlapping(r, &segs[id].occ_runs, &mut ov_buf);
             if ov_buf.is_empty() {
                 continue;
             }
@@ -450,7 +485,7 @@ pub fn run_with(
                     id: oid,
                 });
             }
-            occ.insert(r, &segs[id].runs, id);
+            occ.insert(r, &segs[id].occ_runs, id);
             segs[id].assigned = Some(r);
             if POOL.contains(&r) {
                 callee_used_mask |= reg_bit(r);
@@ -692,6 +727,19 @@ fn exact_boundary_cost(
     (cost, edges)
 }
 
+/// Convert 1x instruction-position runs to the coordinates stored in `occ`.
+/// With `use_def_slots_o2`, occupancy uses read/write sub-slots, so a 1x run
+/// `(lo, hi)` covers slots `2*lo ..= 2*hi + 1`. Without the flag the runs are unchanged.
+fn occ_probe_runs(facts: &FuncFacts, runs: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    if facts.use_def_slots_o2 {
+        runs.iter()
+            .map(|&(lo, hi)| (lo.saturating_mul(2), hi.saturating_mul(2).saturating_add(1)))
+            .collect()
+    } else {
+        runs.to_vec()
+    }
+}
+
 /// Choose a strictly profitable block-level split `(hot_part, cold_part)` for `segs[id]`.
 fn choose_split(
     id: usize,
@@ -731,6 +779,7 @@ fn choose_split(
                     (lo, bus[i].hi)
                 })
                 .collect();
+            let cf_runs = occ_probe_runs(facts, &cf_runs);
             let clob: u16 = call_free.iter().fold(0u16, |m, &i| m | bus[i].clobber_mask);
             let leaf_free = LEAF
                 .iter()
@@ -796,6 +845,7 @@ fn choose_split(
                 (lo, bus[i].hi)
             })
             .collect();
+        let hot_runs = occ_probe_runs(facts, &hot_runs);
         let hot_crosses_call = hot.iter().any(|&i| bus[i].crosses_call);
         let hot_clob: u16 = hot.iter().fold(0u16, |m, &i| m | bus[i].clobber_mask);
         let has_free = facts.pool.iter().any(|&r| occ.is_free(r, &hot_runs))
@@ -827,7 +877,8 @@ fn choose_split(
             } else {
                 bu.lo
             };
-            if ok_clob && ok_call && occ.is_free(r, &[(lo, bu.hi)]) {
+            let probe = occ_probe_runs(facts, &[(lo, bu.hi)]);
+            if ok_clob && ok_call && occ.is_free(r, &probe) {
                 free_w += bu.weight;
                 free_blocks.push(idx);
             } else {

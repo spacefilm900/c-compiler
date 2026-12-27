@@ -93,6 +93,19 @@ pub fn coalesce(
     live: &[PosSet],
     est: Option<&Estimate>,
 ) {
+    coalesce_slots(func, a, allow, live, est, false);
+}
+
+/// [`coalesce`] with the coordinate system of `live` stated explicitly.
+/// `slots_2x` is set when `live` holds `use_def_slots_o2` read/write sub-slots.
+pub fn coalesce_slots(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    est: Option<&Estimate>,
+    slots_2x: bool,
+) {
     let n = a.home.len();
     if n == 0 {
         return;
@@ -119,7 +132,7 @@ pub fn coalesce(
         w.get(&key).copied().unwrap_or(0.0)
     };
     let units = copy_units(func, n, &weight);
-    let exclude = copy_positions(func);
+    let exclude = copy_positions(func, slots_2x);
     let members = Members::new(&a.home, live);
     let mut j = Join {
         home: &mut a.home,
@@ -733,8 +746,17 @@ fn used_vregs(func: &Function) -> Vec<bool> {
 /// marking the dest live at the predecessor bottom.
 ///
 /// The positions of each pair (the smaller register first) are sorted.
-fn copy_positions(func: &Function) -> FastMap<(u32, u32), Vec<u32>> {
+fn copy_positions(func: &Function, slots_2x: bool) -> FastMap<(u32, u32), Vec<u32>> {
     let mut out: FastMap<(u32, u32), Vec<u32>> = FastMap::default();
+    // In 2x sub-slots a dying source occupies only the read slot `2*p`, while
+    // the definition occupies the write slot `2*p + 1`, so the pair does not
+    // meet at the defining instruction and needs no exclusion. A source that
+    // stays live occupies the write slot too and genuinely interferes. The
+    // 1x instruction numbers recorded below would otherwise be compared with
+    // unrelated 2x slots and could hide a real overlap, so record nothing.
+    if slots_2x {
+        return out;
+    }
     let used = used_vregs(func);
     let (tops, _bottoms) = super::liveness::number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
@@ -1185,6 +1207,193 @@ pub(super) fn live_for_coalesce(func: &Function, n: usize) -> Vec<PosSet> {
     live
 }
 
+/// Exact liveness with separate read (`2*p`) and write (`2*p + 1`) sub-slots
+/// per instruction position `p` (`use_def_slots_o2`, M58), so an operand whose
+/// last use is at `p` does not artificially interfere with the instruction's
+/// definition at `p`.
+pub(super) fn live_for_coalesce_2x(func: &Function, n: usize) -> Vec<PosSet> {
+    let mut live = vec![PosSet::default(); n];
+    if n == 0 || func.blocks.is_empty() {
+        return live;
+    }
+    let mark = |live: &mut [PosSet], r: VReg, pos: u32| {
+        if (r.0 as usize) < live.len() {
+            live[r.0 as usize].push(pos);
+        }
+    };
+    let index = |val: &Val| match val {
+        Val::Reg(r) if (r.0 as usize) < n => Some(*r),
+        _ => None,
+    };
+    let nb = func.blocks.len();
+    let (top, bottom) = super::liveness::number_positions(func);
+    let mut gen = vec![Bits::new(n); nb];
+    let mut kill = vec![Bits::new(n); nb];
+    let mut phi_out = vec![Bits::new(n); nb];
+    for (b, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            match &inst.op {
+                Op::Phi { incoming, .. } => {
+                    for (val, from) in incoming {
+                        if let Some(r) = index(val) {
+                            let p = from.0 as usize;
+                            if p < nb {
+                                phi_out[p].set(r.0 as usize);
+                            }
+                        }
+                    }
+                    if let Some(d) = inst.def {
+                        if (d.0 as usize) < n {
+                            kill[b].set(d.0 as usize);
+                        }
+                    }
+                }
+                op => {
+                    for_each_op_use(op, &mut |val| {
+                        if let Some(r) = index(val) {
+                            if !kill[b].get(r.0 as usize) {
+                                gen[b].set(r.0 as usize);
+                            }
+                        }
+                    });
+                    if let Some(d) = inst.def {
+                        if (d.0 as usize) < n {
+                            kill[b].set(d.0 as usize);
+                        }
+                    }
+                }
+            }
+        }
+        for_each_term_use(&block.term, &mut |val| {
+            if let Some(r) = index(val) {
+                if !kill[b].get(r.0 as usize) {
+                    gen[b].set(r.0 as usize);
+                }
+            }
+        });
+        if matches!(block.term, Term::Ret(None)) {
+            if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
+                if (param.reg.0 as usize) < n && !kill[b].get(param.reg.0 as usize) {
+                    gen[b].set(param.reg.0 as usize);
+                }
+            }
+        }
+    }
+    let succs: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|b| b.term.successors().iter().map(|s| s.0 as usize).collect())
+        .collect();
+    let mut live_in = gen.clone();
+    let mut live_out = phi_out;
+    let order: Vec<usize> = super::liveness::program_order(func)
+        .iter()
+        .rev()
+        .map(|b| b.0 as usize)
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            let mut out = live_out[b].clone();
+            for &s in &succs[b] {
+                out.union(&live_in[s]);
+            }
+            let mut inn = out.clone();
+            for (w, k) in inn.0.iter_mut().zip(&kill[b].0) {
+                *w &= !k;
+            }
+            changed |= live_in[b].union(&inn);
+            live_out[b] = out;
+        }
+    }
+    let mut current = Current::new(n);
+    for (b, block) in func.blocks.iter().enumerate() {
+        current.clear();
+        let bot2 = bottom[b] * 2;
+        for r in live_out[b].ones() {
+            current.insert(r as u32);
+            mark(&mut live, VReg(r as u32), bot2);
+            mark(&mut live, VReg(r as u32), bot2 + 1);
+        }
+        for &s in &succs[b] {
+            for inst in &func.blocks[s].insts {
+                if let (Op::Phi { incoming, .. }, Some(_)) = (&inst.op, inst.def) {
+                    for (val, from) in incoming {
+                        if *from == BlockId(b as u32) {
+                            if let Some(r) = index(val) {
+                                mark(&mut live, r, bot2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for_each_term_use(&block.term, &mut |val| {
+            if let Some(r) = index(val) {
+                mark(&mut live, r, bot2);
+                current.insert(r.0);
+            }
+        });
+        if matches!(block.term, Term::Ret(None)) {
+            if let Some(param) = func.params.iter().find(|p| p.attrs.sret.is_some()) {
+                mark(&mut live, param.reg, bot2);
+                current.insert(param.reg.0);
+            }
+        }
+        let mut inst_pos = Vec::new();
+        let mut p = top[b];
+        for inst in &block.insts {
+            if !matches!(inst.op, Op::Phi { .. }) {
+                p += 1;
+                inst_pos.push((p, inst));
+            }
+        }
+        for (p, inst) in inst_pos.into_iter().rev() {
+            let p_read = p * 2;
+            let p_write = p_read + 1;
+            // Values live AFTER inst occupy the write slot p_write.
+            for &r in current.items() {
+                mark(&mut live, VReg(r), p_write);
+            }
+            if let Some(d) = inst.def {
+                mark(&mut live, d, p_write);
+                current.remove(d.0);
+            }
+            for_each_op_use(&inst.op, &mut |val| {
+                if let Some(r) = index(val) {
+                    current.insert(r.0);
+                }
+            });
+            // Values live BEFORE inst (operands + live-through) occupy p_read.
+            for &r in current.items() {
+                mark(&mut live, VReg(r), p_read);
+            }
+        }
+        let top2 = top[b] * 2;
+        for inst in &block.insts {
+            if let (Op::Phi { .. }, Some(d)) = (&inst.op, inst.def) {
+                mark(&mut live, d, top2);
+                mark(&mut live, d, top2 + 1);
+            }
+        }
+        for r in live_in[b].ones() {
+            mark(&mut live, VReg(r as u32), top2);
+            mark(&mut live, VReg(r as u32), top2 + 1);
+        }
+    }
+    for param in &func.params {
+        if (param.reg.0 as usize) < n {
+            live[param.reg.0 as usize].push(0);
+            live[param.reg.0 as usize].push(1);
+        }
+    }
+    for set in &mut live {
+        set.normalize();
+    }
+    live
+}
+
 /// The values live at the instruction being scanned: a set with cheap
 /// insert, remove and iteration (hashing each one made the scan slow).
 struct Current {
@@ -1298,6 +1507,19 @@ pub fn second_chance(
     live: &[PosSet],
     cost: &[u64],
 ) -> usize {
+    second_chance_slots(func, a, allow, live, cost, false)
+}
+
+/// [`second_chance`] with the coordinate system of `live` stated explicitly
+/// (see [`coalesce_slots`]).
+pub fn second_chance_slots(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    cost: &[u64],
+    slots_2x: bool,
+) -> usize {
     let n = a.home.len();
     let mut todo: Vec<usize> = (0..n)
         .filter(|&v| {
@@ -1323,7 +1545,7 @@ pub fn second_chance(
             partners[y].push(x as u32);
         }
     }
-    let exclude = copy_positions(func);
+    let exclude = copy_positions(func, slots_2x);
     let mut members = Members::new(&a.home, live);
     let mut given = 0;
     let mut order: Vec<Reg> = Vec::new();
@@ -1373,12 +1595,19 @@ pub const SECOND_CHANCE_MAX: usize = 4096;
 /// is spilled, so it has no `home` and the member lists of
 /// [`free_callee_saved`] do not see it; moving another value into `x`
 /// there would let the split's reload overwrite it.
-fn region_overlaps(a: &Alloc, x: Reg, lv: &PosSet) -> bool {
+fn region_overlaps(a: &Alloc, x: Reg, lv: &PosSet, slots_2x: bool) -> bool {
     a.regions.iter().any(|g| {
         g.home == x
-            && g.ranges
-                .iter()
-                .any(|&(s, e)| lv.runs().iter().any(|&(ls, le)| s <= le && ls <= e))
+            && g.ranges.iter().any(|&(s, e)| {
+                // Region ranges are 1x instruction positions. When `lv` is in
+                // `use_def_slots_o2` sub-slots, `(s, e)` covers `2*s ..= 2*e + 1`.
+                let (s, e) = if slots_2x {
+                    (s.saturating_mul(2), e.saturating_mul(2).saturating_add(1))
+                } else {
+                    (s, e)
+                };
+                lv.runs().iter().any(|&(ls, le)| s <= le && ls <= e)
+            })
     })
 }
 
@@ -1400,6 +1629,19 @@ pub fn free_callee_saved(
     allow: &[Vec<Reg>],
     live: &[PosSet],
     crossing: &[bool],
+) -> usize {
+    free_callee_saved_slots(func, a, allow, live, crossing, false)
+}
+
+/// [`free_callee_saved`] with the coordinate system of `live` stated explicitly
+/// (see [`coalesce_slots`]).
+pub fn free_callee_saved_slots(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    crossing: &[bool],
+    slots_2x: bool,
 ) -> usize {
     let n = a.home.len();
     if a.used.is_empty() {
@@ -1426,7 +1668,7 @@ pub fn free_callee_saved(
         return 0;
     }
     by_reg.sort_by_key(|(r, vs)| (vs.len(), super::POOL.iter().position(|p| p == r)));
-    let exclude = copy_positions(func);
+    let exclude = copy_positions(func, slots_2x);
     let mut members = Members::new(&a.home, live);
     // M38: values that coalescing joined (copy partners, a phi and an
     // incoming value or an identity cast and its source, sharing the
@@ -1474,7 +1716,7 @@ pub fn free_callee_saved(
                 let fits = |x: Reg, members: &Members| {
                     comp.iter().all(|&v| {
                         allow[v].contains(&x)
-                            && !region_overlaps(a, x, &live[v])
+                            && !region_overlaps(a, x, &live[v], slots_2x)
                             && !members.any_overlapping(x, &live[v], |w| {
                                 w != v && interfere(v, w, live, &exclude)
                             })
@@ -1502,7 +1744,7 @@ pub fn free_callee_saved(
                     .copied()
                     .filter(|x| super::LEAF.contains(x))
                     .find(|&x| {
-                        !region_overlaps(a, x, &live[v])
+                        !region_overlaps(a, x, &live[v], slots_2x)
                             && !members.any_overlapping(x, &live[v], |w| {
                                 w != v && interfere(v, w, live, &exclude)
                             })
@@ -1546,3 +1788,112 @@ pub fn free_callee_saved(
 /// Most values a callee-saved register may hold for
 /// [`free_callee_saved`] to try to empty it (compile-time bound).
 pub const FREE_CALLEE_MAX: usize = 64;
+
+#[cfg(test)]
+mod m58_copy_exclusion_tests {
+    use super::*;
+
+    const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
+
+    fn func(body: &str) -> Function {
+        let m = crate::backend::reader::read_module(&format!("{HEAD}{body}")).unwrap();
+        m.funcs.into_iter().find(|f| !f.is_declaration()).unwrap()
+    }
+
+    fn set(runs: &[(u32, u32)]) -> PosSet {
+        let mut s = PosSet::default();
+        for &(lo, hi) in runs {
+            for p in lo..=hi {
+                s.insert(p);
+            }
+        }
+        s
+    }
+
+    /// `%a` is read by `%b = add %a, %y` and stays live afterwards, so the
+    /// copy-related pair (%a, %b) overlaps at a later instruction.
+    const LATER_OVERLAP: &str = r#"
+define i64 @f(i64 %x, i64 %y) {
+entry:
+  %a = add i64 %x, 1
+  %b = add i64 %a, %y
+  %c = add i64 %b, %a
+  ret i64 %c
+}
+"#;
+
+    #[test]
+    fn m58_2x_copy_pair_overlapping_later_still_interferes() {
+        let f = func(LATER_OVERLAP);
+        let n = f.vreg_types.len();
+        // %x=0, %y=1, %a=2, %b=3, %c=4.
+        let (a, b) = (2usize, 3usize);
+        let one_x = copy_positions(&f, false);
+        assert!(
+            one_x.contains_key(&(a as u32, b as u32)),
+            "1x mode records the copy position of (%a, %b): {one_x:?}"
+        );
+        assert!(
+            copy_positions(&f, true).is_empty(),
+            "2x mode records no copy exclusions"
+        );
+        let live2 = live_for_coalesce_2x(&f, n);
+        let copy_pos = one_x[&(a as u32, b as u32)][0];
+        let later = (copy_pos + 1) * 2;
+        assert!(
+            live2[a].contains(later) && live2[b].contains(later),
+            "%a and %b overlap after the copy: {:?} {:?}",
+            live2[a].runs(),
+            live2[b].runs()
+        );
+        assert!(
+            interfere(a, b, &live2, &copy_positions(&f, true)),
+            "a copy pair that overlaps at a later instruction must interfere in 2x mode"
+        );
+    }
+
+    #[test]
+    fn m58_1x_exclusion_positions_would_hide_unrelated_2x_overlap() {
+        let f = func(LATER_OVERLAP);
+        let one_x = copy_positions(&f, false);
+        let (a, b) = (2u32, 3u32);
+        let p = one_x[&(a, b)][0];
+        // 2x liveness in which the pair meets only at slot `p`, which is not
+        // the slot of the copy: an exclusion recorded as the 1x instruction
+        // number `p` would cancel that overlap.
+        let mut live = vec![PosSet::default(); 4];
+        live[a as usize] = set(&[(p, p)]);
+        live[b as usize] = set(&[(p, p + 3)]);
+        assert!(
+            !interfere(a as usize, b as usize, &live, &one_x),
+            "1x exclusion positions cancel an unrelated 2x overlap"
+        );
+        assert!(
+            interfere(a as usize, b as usize, &live, &copy_positions(&f, true)),
+            "without 2x exclusions the unrelated overlap is a real interference"
+        );
+    }
+
+    #[test]
+    fn m58_2x_dying_source_does_not_interfere_with_its_copy() {
+        let f = func(
+            r#"
+define i64 @f(i64 %x, i64 %y) {
+entry:
+  %a = add i64 %x, 1
+  %b = add i64 %a, %y
+  %c = add i64 %b, %y
+  ret i64 %c
+}
+"#,
+        );
+        let n = f.vreg_types.len();
+        let live2 = live_for_coalesce_2x(&f, n);
+        assert!(
+            !interfere(2, 3, &live2, &copy_positions(&f, true)),
+            "dying %a and its copy %b do not interfere in 2x mode: {:?} {:?}",
+            live2[2].runs(),
+            live2[3].runs()
+        );
+    }
+}

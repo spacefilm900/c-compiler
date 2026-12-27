@@ -1454,3 +1454,81 @@ fn m47_review_pos_reload_writes_reports_reload_register() {
     assert!(!a.pos_reload_writes(13, 14, "%rbx"));
     assert!(!a.pos_reload_writes(12, 12, "%r12"));
 }
+
+#[test]
+fn m58_use_def_slots_2x_separates_dying_operand_from_def() {
+    let ir = r#"
+define i64 @chain(i64 %x, i64 %keep) {
+entry:
+  %a = add i64 %x, 1
+  %b = add i64 %a, %keep
+  %c = add i64 %b, %keep
+  ret i64 %c
+}
+"#;
+    let f = func(ir);
+    let n = f.vreg_types.len();
+    let live1 = super::coalesce::live_for_coalesce(&f, n);
+    let live2 = super::coalesce::live_for_coalesce_2x(&f, n);
+    let overlaps = |a: &[(u32, u32)], b: &[(u32, u32)]| -> bool {
+        a.iter()
+            .any(|&(al, ah)| b.iter().any(|&(bl, bh)| al <= bh && bl <= ah))
+    };
+    // %x=0, %keep=1, %a=2, %b=3, %c=4.
+    assert!(
+        overlaps(live1[2].runs(), live1[3].runs()),
+        "1x liveness should overlap dying %a and def %b"
+    );
+    assert!(
+        !overlaps(live2[2].runs(), live2[3].runs()),
+        "2x liveness must separate dying %a (read) from def %b (write)"
+    );
+    assert!(
+        overlaps(live2[1].runs(), live2[2].runs()) && overlaps(live2[1].runs(), live2[3].runs()),
+        "live-through %keep must still interfere with both %a and %b in 2x liveness"
+    );
+}
+
+#[test]
+fn m58_use_def_slots_o2_reuses_dying_register_on_ptroff_cast_chain() {
+    let ir = r#"
+define i64 @reuse(ptr %p) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 8
+  %v = load i32, ptr %q, align 4
+  %e = zext i32 %v to i64
+  %r = add i64 %e, 3
+  ret i64 %r
+}
+"#;
+    let f = func(ir);
+    let tls = std::collections::HashSet::new();
+    let nr = std::collections::HashSet::new();
+    let est = super::super::blockorder::Estimate::new(
+        &f,
+        &nr,
+        super::super::blockorder::Knobs::from_env(),
+    );
+    let a = super::o2::allocate_with(
+        &f,
+        &tls,
+        false,
+        Some(&est),
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+    );
+    assert!(
+        a.home[2].is_some() && a.home[3].is_some(),
+        "homes: {:?}",
+        a.home
+    );
+    assert_eq!(
+        a.home[2], a.home[3],
+        "expected dying %v and zext %e to share a register under use_def_slots_o2: {:?}",
+        a.home
+    );
+}

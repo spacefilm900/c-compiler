@@ -263,6 +263,9 @@ pub struct ModuleInfo {
     /// Honour explicit `TEMP` physical hints for short single-block live
     /// ranges with no clobber (M54, `-O2`).
     pub short_temp_hint_o2: bool,
+    /// Separate read (`2*p`) and write (`2*p + 1`) liveness sub-slots in
+    /// `-O2` register allocation and coalescing (M58, `-O2`).
+    pub use_def_slots_o2: bool,
     /// Emit blocks in [`super::blockorder`]'s order (M30, `-O1`).
     pub layout: bool,
     /// Sibling tail-call optimisation (M48, `-O2`).
@@ -464,6 +467,7 @@ fn function_body_with(
                 info.hoist_addr_pin_o2,
                 info.leaf_frame_o2,
                 info.short_temp_hint_o2,
+                info.use_def_slots_o2,
             )
         })
     } else if info.regalloc {
