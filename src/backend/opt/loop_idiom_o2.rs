@@ -99,6 +99,7 @@ pub(super) fn try_lower_idiom_o2(
     fm: &FuncMem,
     done_headers: &mut FastSet<BlockId>,
     memfill64_loop_o2: bool,
+    periodic_fill_o2: bool,
 ) -> bool {
     if has_outside_uses(func, lp) || exit_has_loop_phi(func, lp, cl.exit) {
         return false;
@@ -292,8 +293,40 @@ pub(super) fn try_lower_idiom_o2(
         }
     }
 
-    // 4. Constant or loop-invariant fill.
+    // 4. Constant or loop-invariant fill (or M59 periodic constant-pattern fill).
     if !is_const_fill_val(st_val) && !is_loop_invariant(st_val, lp, &def_block) {
+        if periodic_fill_o2 && is_supported_fill_ty(st_ty) {
+            if let TripCount::Const(trips) = cl.trips {
+                if trips
+                    .checked_mul(elem_size)
+                    .is_some_and(|bytes| bytes >= 16)
+                {
+                    if let Some((period, seq)) =
+                        find_periodic_sequence(st_val, cl, trips, elem_size, &def_inst)
+                    {
+                        let st_ty = st_ty.clone();
+                        let st_align = *st_align;
+                        return lower_periodic_pattern(
+                            func,
+                            lp,
+                            cl,
+                            dst,
+                            st_ty,
+                            st_align,
+                            elem_size,
+                            period,
+                            &seq,
+                            trips,
+                            loops,
+                            preds,
+                            fm,
+                            done_headers,
+                            memfill64_loop_o2,
+                        );
+                    }
+                }
+            }
+        }
         return false;
     }
     if !is_supported_fill_ty(st_ty) {
@@ -685,6 +718,7 @@ pub(super) fn try_lower_diamond_fill(
     fm: &FuncMem,
     done_headers: &mut FastSet<BlockId>,
     memfill64_loop_o2: bool,
+    periodic_fill_o2: bool,
 ) -> bool {
     if lp.blocks.len() < 5 || lp.blocks.len() > 12 {
         return false;
@@ -978,6 +1012,51 @@ pub(super) fn try_lower_diamond_fill(
         &mut seen,
         &mut cond_chain,
     ) {
+        if periodic_fill_o2 {
+            if let TripCount::Const(trips) = cl.trips {
+                if trips
+                    .checked_mul(elem_size)
+                    .is_some_and(|bytes| bytes >= 16)
+                {
+                    if let (Some(then_bits), Some(else_bits)) =
+                        (fill_bits(&st_ty, &v_then), fill_bits(&st_ty, &v_else))
+                    {
+                        if let Some((period, cond_seq)) =
+                            find_periodic_sequence(&cond_val, &cl, trips, elem_size, &def_inst)
+                        {
+                            let elem_mask = if elem_size >= 8 {
+                                u64::MAX
+                            } else {
+                                (1u64 << (elem_size * 8)) - 1
+                            };
+                            let seq: Vec<u64> = cond_seq
+                                .into_iter()
+                                .map(|c| {
+                                    (if (c & 1) != 0 { then_bits } else { else_bits }) & elem_mask
+                                })
+                                .collect();
+                            return lower_periodic_pattern(
+                                func,
+                                lp,
+                                &cl,
+                                dst,
+                                st_ty,
+                                st_align,
+                                elem_size,
+                                period,
+                                &seq,
+                                trips,
+                                loops,
+                                preds,
+                                fm,
+                                done_headers,
+                                memfill64_loop_o2,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         return false;
     }
 
@@ -2300,4 +2379,575 @@ fn clear_loop_blocks(func: &mut Function, lp: &Loop) {
         func.blocks[b.0 as usize].insts.clear();
         func.blocks[b.0 as usize].term = Term::Unreachable;
     }
+}
+
+// ---------------------------------------------------------------------------
+// M59 (`periodic_fill_o2`): general repeating constant-pattern array fills
+// ---------------------------------------------------------------------------
+
+fn periodic_mask(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else if bits == 0 {
+        0
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+fn periodic_sext(bits: u128, w: u32) -> i128 {
+    let shift = 128 - w.min(128);
+    ((bits as i128) << shift) >> shift
+}
+
+fn is_iv_or_cast_of_iv(val: &Val, iv: VReg, def_inst: &FastMap<VReg, &Inst>, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let Val::Reg(r) = val else {
+        return false;
+    };
+    if *r == iv {
+        return true;
+    }
+    let Some(inst) = def_inst.get(r) else {
+        return false;
+    };
+    match &inst.op {
+        Op::Cast {
+            op: CastOp::Trunc | CastOp::ZExt | CastOp::SExt,
+            from: Ty::Int(fw),
+            to: Ty::Int(tw),
+            a,
+        } if *fw >= 8 && *tw >= 8 => is_iv_or_cast_of_iv(a, iv, def_inst, depth + 1),
+        _ => false,
+    }
+}
+
+/// Check that `val` is a pure function solely of `iv mod period` (for power-of-two
+/// `period` in {2, 4, 8}) and constants.
+fn depends_only_on_iv_mod(
+    val: &Val,
+    iv: VReg,
+    period: u64,
+    iv_nonneg: bool,
+    def_inst: &FastMap<VReg, &Inst>,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match val {
+        Val::Int(_) | Val::Zero => true,
+        Val::Reg(r) => {
+            if *r == iv {
+                // Raw IV is not periodic mod `period`.
+                return false;
+            }
+            let Some(inst) = def_inst.get(r) else {
+                return false;
+            };
+            match &inst.op {
+                Op::Bin {
+                    op: BinOp::And,
+                    ty: Ty::Int(_),
+                    a,
+                    b,
+                } => {
+                    let check_mask = |other: &Val, mask: u128| -> bool {
+                        let m = mask as u64;
+                        let span = m.wrapping_add(1);
+                        m < period
+                            && span.is_power_of_two()
+                            && period % span == 0
+                            && is_iv_or_cast_of_iv(other, iv, def_inst, 0)
+                    };
+                    match (a, b) {
+                        (other, Val::Int(k)) if check_mask(other, *k) => true,
+                        (Val::Int(k), other) if check_mask(other, *k) => true,
+                        _ => {
+                            depends_only_on_iv_mod(a, iv, period, iv_nonneg, def_inst, depth + 1)
+                                && depends_only_on_iv_mod(
+                                    b,
+                                    iv,
+                                    period,
+                                    iv_nonneg,
+                                    def_inst,
+                                    depth + 1,
+                                )
+                        }
+                    }
+                }
+                Op::Bin {
+                    op: BinOp::URem,
+                    ty: Ty::Int(_),
+                    a,
+                    b: Val::Int(d),
+                } if *d > 0
+                    && (*d as u64) <= period
+                    && period % (*d as u64) == 0
+                    && is_iv_or_cast_of_iv(a, iv, def_inst, 0) =>
+                {
+                    true
+                }
+                Op::Bin {
+                    op: BinOp::SRem,
+                    ty: Ty::Int(_),
+                    a,
+                    b: Val::Int(d),
+                } if iv_nonneg
+                    && *d > 0
+                    && (*d as u64) <= period
+                    && period % (*d as u64) == 0
+                    && is_iv_or_cast_of_iv(a, iv, def_inst, 0) =>
+                {
+                    true
+                }
+                Op::Bin {
+                    op,
+                    ty: Ty::Int(w),
+                    a,
+                    b,
+                } if *w <= 64
+                    && !matches!(
+                        op,
+                        BinOp::SDiv
+                            | BinOp::UDiv
+                            | BinOp::SRem
+                            | BinOp::URem
+                            | BinOp::FAdd
+                            | BinOp::FSub
+                            | BinOp::FMul
+                            | BinOp::FDiv
+                            | BinOp::FRem
+                    ) =>
+                {
+                    depends_only_on_iv_mod(a, iv, period, iv_nonneg, def_inst, depth + 1)
+                        && depends_only_on_iv_mod(b, iv, period, iv_nonneg, def_inst, depth + 1)
+                }
+                Op::ICmp {
+                    ty: Ty::Int(w),
+                    a,
+                    b,
+                    ..
+                } if *w <= 64 => {
+                    depends_only_on_iv_mod(a, iv, period, iv_nonneg, def_inst, depth + 1)
+                        && depends_only_on_iv_mod(b, iv, period, iv_nonneg, def_inst, depth + 1)
+                }
+                Op::Cast {
+                    op: CastOp::Trunc | CastOp::ZExt | CastOp::SExt,
+                    from: Ty::Int(fw),
+                    to: Ty::Int(tw),
+                    a,
+                } if *fw <= 64 && *tw <= 64 => {
+                    depends_only_on_iv_mod(a, iv, period, iv_nonneg, def_inst, depth + 1)
+                }
+                Op::Select {
+                    ty: Ty::Int(w),
+                    cond,
+                    a,
+                    b,
+                } if *w <= 64 => {
+                    depends_only_on_iv_mod(cond, iv, period, iv_nonneg, def_inst, depth + 1)
+                        && depends_only_on_iv_mod(a, iv, period, iv_nonneg, def_inst, depth + 1)
+                        && depends_only_on_iv_mod(b, iv, period, iv_nonneg, def_inst, depth + 1)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Evaluate a pure integer BIR DAG at a concrete IV value `iv_val`.
+fn eval_periodic_expr(
+    val: &Val,
+    iv: VReg,
+    iv_val: u128,
+    def_inst: &FastMap<VReg, &Inst>,
+    depth: usize,
+) -> Option<u128> {
+    if depth > 20 {
+        return None;
+    }
+    match val {
+        Val::Int(k) => Some(*k),
+        Val::Zero => Some(0),
+        Val::Reg(r) => {
+            if *r == iv {
+                return Some(iv_val);
+            }
+            let inst = def_inst.get(r)?;
+            match &inst.op {
+                Op::Bin {
+                    op,
+                    ty: Ty::Int(w),
+                    a,
+                    b,
+                } if *w <= 64 => {
+                    let m = periodic_mask(*w);
+                    let va = eval_periodic_expr(a, iv, iv_val, def_inst, depth + 1)? & m;
+                    let vb = eval_periodic_expr(b, iv, iv_val, def_inst, depth + 1)? & m;
+                    let res = match op {
+                        BinOp::Add => va.wrapping_add(vb),
+                        BinOp::Sub => va.wrapping_sub(vb),
+                        BinOp::Mul => va.wrapping_mul(vb),
+                        BinOp::And => va & vb,
+                        BinOp::Or => va | vb,
+                        BinOp::Xor => va ^ vb,
+                        BinOp::Shl => va.wrapping_shl((vb as u32).min(*w)),
+                        BinOp::LShr => va.wrapping_shr((vb as u32).min(*w)),
+                        BinOp::AShr => {
+                            let s = periodic_sext(va, *w);
+                            (s >> ((vb as u32).min(w.saturating_sub(1)))) as u128
+                        }
+                        BinOp::URem => {
+                            if vb == 0 {
+                                return None;
+                            }
+                            va % vb
+                        }
+                        BinOp::SRem => {
+                            let sb = periodic_sext(vb, *w);
+                            if sb == 0 {
+                                return None;
+                            }
+                            (periodic_sext(va, *w).wrapping_rem(sb)) as u128
+                        }
+                        _ => return None,
+                    };
+                    Some(res & m)
+                }
+                Op::ICmp {
+                    pred,
+                    ty: Ty::Int(w),
+                    a,
+                    b,
+                } if *w <= 64 => {
+                    let m = periodic_mask(*w);
+                    let va = eval_periodic_expr(a, iv, iv_val, def_inst, depth + 1)? & m;
+                    let vb = eval_periodic_expr(b, iv, iv_val, def_inst, depth + 1)? & m;
+                    let sa = periodic_sext(va, *w);
+                    let sb = periodic_sext(vb, *w);
+                    let bit = match *pred {
+                        "eq" => va == vb,
+                        "ne" => va != vb,
+                        "ult" => va < vb,
+                        "ule" => va <= vb,
+                        "ugt" => va > vb,
+                        "uge" => va >= vb,
+                        "slt" => sa < sb,
+                        "sle" => sa <= sb,
+                        "sgt" => sa > sb,
+                        "sge" => sa >= sb,
+                        _ => return None,
+                    };
+                    Some(u128::from(bit))
+                }
+                Op::Cast {
+                    op,
+                    from: Ty::Int(fw),
+                    to: Ty::Int(tw),
+                    a,
+                } if *fw <= 64 && *tw <= 64 => {
+                    let va = eval_periodic_expr(a, iv, iv_val, def_inst, depth + 1)?
+                        & periodic_mask(*fw);
+                    let tm = periodic_mask(*tw);
+                    match op {
+                        CastOp::Trunc | CastOp::ZExt => Some(va & tm),
+                        CastOp::SExt => Some((periodic_sext(va, *fw) as u128) & tm),
+                        _ => None,
+                    }
+                }
+                Op::Select {
+                    ty: Ty::Int(w),
+                    cond,
+                    a,
+                    b,
+                } if *w <= 64 => {
+                    let c = eval_periodic_expr(cond, iv, iv_val, def_inst, depth + 1)? & 1;
+                    let v = if c != 0 {
+                        eval_periodic_expr(a, iv, iv_val, def_inst, depth + 1)?
+                    } else {
+                        eval_periodic_expr(b, iv, iv_val, def_inst, depth + 1)?
+                    };
+                    Some(v & periodic_mask(*w))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn iv_is_nonneg_over_loop(cl: &CountedLoop, trips: u64) -> bool {
+    let Val::Int(init) = cl.init else {
+        return false;
+    };
+    let s_init = sext_val(init, cl.iv_bits);
+    if s_init < 0 {
+        return false;
+    }
+    let max_pos = if cl.iv_bits >= 64 {
+        i64::MAX
+    } else {
+        (1i64 << (cl.iv_bits - 1)) - 1
+    };
+    (s_init as u64).saturating_add(trips.saturating_sub(1)) <= max_pos as u64
+}
+
+fn find_periodic_sequence(
+    val: &Val,
+    cl: &CountedLoop,
+    trips: u64,
+    elem_size: u64,
+    def_inst: &FastMap<VReg, &Inst>,
+) -> Option<(usize, Vec<u64>)> {
+    let Val::Int(init) = cl.init else {
+        return None;
+    };
+    let iv_mask = periodic_mask(cl.iv_bits);
+    let iv_nonneg = iv_is_nonneg_over_loop(cl, trips);
+    let elem_mask = if elem_size >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (elem_size * 8)) - 1
+    };
+    for &p in &[2u64, 4, 8] {
+        if p * elem_size > 16 {
+            continue;
+        }
+        if !depends_only_on_iv_mod(val, cl.iv, p, iv_nonneg, def_inst, 0) {
+            continue;
+        }
+        let mut seq = Vec::with_capacity(p as usize);
+        let mut ok = true;
+        for k in 0..p {
+            let iv_v = init.wrapping_add(u128::from(k)) & iv_mask;
+            let Some(res) = eval_periodic_expr(val, cl.iv, iv_v, def_inst, 0) else {
+                ok = false;
+                break;
+            };
+            seq.push((res as u64) & elem_mask);
+        }
+        if ok {
+            return Some((p as usize, seq));
+        }
+    }
+    None
+}
+
+fn emit_memfill128_call(func: &mut Function, blk: BlockId, ptr: Val, lo: u64, hi: u64, bytes: u64) {
+    func.blocks[blk.0 as usize].insts.push(Inst {
+        def: None,
+        op: Op::Call {
+            ret: Ty::Void,
+            ret_attrs: ArgAttrs::default(),
+            callee: Callee::Direct("llvm.hcc.memfill128.p0.i64".to_string()),
+            sig: None,
+            args: vec![
+                (Ty::Ptr, ArgAttrs::default(), ptr),
+                (Ty::Int(64), ArgAttrs::default(), Val::Int(u128::from(lo))),
+                (Ty::Int(64), ArgAttrs::default(), Val::Int(u128::from(hi))),
+                (
+                    Ty::Int(64),
+                    ArgAttrs::default(),
+                    Val::Int(u128::from(bytes)),
+                ),
+                (Ty::Int(1), ArgAttrs::default(), Val::Int(0)),
+            ],
+        },
+    });
+}
+
+fn emit_periodic_byte_tail(
+    func: &mut Function,
+    blk: BlockId,
+    base_ptr: &Val,
+    start_off: u64,
+    rem_bytes: u64,
+    pat16: &[u8; 16],
+    align: u64,
+) {
+    let mut off = start_off;
+    let end = start_off + rem_bytes;
+    let mut idx = (start_off % 16) as usize;
+    while off < end {
+        let left = end - off;
+        let (sz, ty, val_u64) = if left >= 8 {
+            let mut b = [0u8; 8];
+            for (j, slot) in b.iter_mut().enumerate() {
+                *slot = pat16[(idx + j) % 16];
+            }
+            (8u64, Ty::Int(64), u64::from_le_bytes(b))
+        } else if left >= 4 {
+            let mut b = [0u8; 4];
+            for (j, slot) in b.iter_mut().enumerate() {
+                *slot = pat16[(idx + j) % 16];
+            }
+            (4u64, Ty::Int(32), u64::from(u32::from_le_bytes(b)))
+        } else if left >= 2 {
+            let mut b = [0u8; 2];
+            for (j, slot) in b.iter_mut().enumerate() {
+                *slot = pat16[(idx + j) % 16];
+            }
+            (2u64, Ty::Int(16), u64::from(u16::from_le_bytes(b)))
+        } else {
+            (1u64, Ty::Int(8), u64::from(pat16[idx % 16]))
+        };
+        let p = if off == 0 {
+            base_ptr.clone()
+        } else {
+            let r = fresh_vreg(func, Ty::Ptr);
+            func.blocks[blk.0 as usize].insts.push(Inst {
+                def: Some(r),
+                op: Op::PtrOff {
+                    base: base_ptr.clone(),
+                    offset: off as i64,
+                },
+            });
+            Val::Reg(r)
+        };
+        func.blocks[blk.0 as usize].insts.push(Inst {
+            def: None,
+            op: Op::Store {
+                ty,
+                val: Val::Int(u128::from(val_u64)),
+                ptr: p,
+                align: align.min(sz).max(1),
+                volatile: false,
+                atomic: None,
+            },
+        });
+        off += sz;
+        idx = (idx + sz as usize) % 16;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_periodic_pattern(
+    func: &mut Function,
+    lp: &Loop,
+    cl: &CountedLoop,
+    dst: ContigPtr,
+    _st_ty: Ty,
+    st_align: u64,
+    elem_size: u64,
+    period: usize,
+    seq: &[u64],
+    trips: u64,
+    loops: &[Loop],
+    preds: &[Vec<BlockId>],
+    fm: &FuncMem,
+    done_headers: &mut FastSet<BlockId>,
+    memfill64_loop_o2: bool,
+) -> bool {
+    let byte_period = period * (elem_size as usize);
+    if !matches!(byte_period, 2 | 4 | 8 | 16) {
+        return false;
+    }
+    let mut pat16 = [0u8; 16];
+    let mut raw = Vec::with_capacity(byte_period);
+    for &v in seq {
+        let le = v.to_le_bytes();
+        raw.extend_from_slice(&le[..elem_size as usize]);
+    }
+    for (i, slot) in pat16.iter_mut().enumerate() {
+        *slot = raw[i % byte_period];
+    }
+    let lo = u64::from_le_bytes(pat16[0..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(pat16[8..16].try_into().unwrap());
+
+    // Only collapse enclosing contiguous outer loops when `trips` is an exact
+    // multiple of `period`, so the repeating phase continues seamlessly across
+    // outer rows.
+    let (top_lp, top_cl, top_dst, total_trips) = if trips % (period as u64) == 0 {
+        let (tlp, tcl, tdst, ft) =
+            climb_fill_nest(func, lp, cl, dst, elem_size, &[], loops, preds, fm);
+        match ft {
+            FillTrips::Const(n) => (tlp, tcl, tdst, n),
+            FillTrips::Runtime { .. } => return false,
+        }
+    } else {
+        (lp, cl.clone(), dst, trips)
+    };
+
+    let Some(total_bytes) = total_trips.checked_mul(elem_size) else {
+        return false;
+    };
+    if total_bytes < 16 {
+        return false;
+    }
+    if total_bytes > MEMFILL64_MAX && !memfill64_loop_o2 && lo != hi {
+        // memfill128_loop is always available in memops.rs when total_bytes > 256.
+    }
+    let Some((pre, _)) = ensure_preheader(func, top_lp) else {
+        return false;
+    };
+    let blk = prepare_replacement_block(func, pre, &top_cl);
+    let base_ptr = emit_start_ptr(func, blk, &top_dst.start, &top_cl.iv_ty);
+
+    if lo == hi {
+        // Byte-uniform check first.
+        let b0 = pat16[0];
+        if pat16.iter().all(|&b| b == b0) {
+            if b0 == 0 && total_bytes <= AGGREGATE_MAX {
+                func.blocks[blk.0 as usize].insts.push(Inst {
+                    def: None,
+                    op: Op::MemZero {
+                        ptr: base_ptr,
+                        size: total_bytes,
+                        align: st_align.max(1),
+                        volatile: false,
+                    },
+                });
+            } else {
+                emit_memset_call(
+                    func,
+                    blk,
+                    base_ptr,
+                    Val::Int(u128::from(b0)),
+                    Val::Int(u128::from(total_bytes)),
+                );
+            }
+        } else {
+            let wide_bytes = total_bytes & !7;
+            if wide_bytes > 0 {
+                emit_memfill64_call(
+                    func,
+                    blk,
+                    base_ptr.clone(),
+                    Val::Int(u128::from(lo)),
+                    wide_bytes,
+                );
+            }
+            emit_periodic_byte_tail(
+                func,
+                blk,
+                &base_ptr,
+                wide_bytes,
+                total_bytes - wide_bytes,
+                &pat16,
+                st_align,
+            );
+        }
+    } else {
+        let wide_bytes = total_bytes & !15;
+        if wide_bytes > 0 {
+            emit_memfill128_call(func, blk, base_ptr.clone(), lo, hi, wide_bytes);
+        }
+        emit_periodic_byte_tail(
+            func,
+            blk,
+            &base_ptr,
+            wide_bytes,
+            total_bytes - wide_bytes,
+            &pat16,
+            st_align,
+        );
+    }
+
+    clear_loop_blocks(func, top_lp);
+    done_headers.insert(top_lp.header);
+    true
 }

@@ -1408,9 +1408,16 @@ impl Gen<'_> {
             "memmove.p0.p0.i64" | "memmove.p0.p0.i32" => "memmove",
             "memset.p0.i64" | "memset.p0.i32" => "memset",
             "hcc.memfill64.p0.i64" => "memfill64",
+            "hcc.memfill128.p0.i64" => "memfill128",
             _ => "",
         };
         match base {
+            "memfill128" if args.len() == 5 && def.is_none() => {
+                if let Some((base, n)) = super::memops::inline_len(name, args) {
+                    return self.inline_mem(base, n, args);
+                }
+                Err("internal error: invalid llvm.hcc.memfill128 call".into())
+            }
             "memcpy" | "memmove" | "memset" | "memfill64" if args.len() == 4 && def.is_none() => {
                 // M15 / M45: small constant lengths are copied inline at
                 // both -O0 and -O1; at -O1 the allocator does not treat

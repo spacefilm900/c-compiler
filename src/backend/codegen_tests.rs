@@ -3700,7 +3700,7 @@ fn m57_memfill64_loop_large_symbol_offset_keeps_the_symbol_address() {
     // The 8-byte tail still stores the pattern from %rax.
     assert!(far.contains("movq %rax, 48(%r11)"), "{far}");
     let near = body("near");
-    assert!(near.contains("leaq 8000(%r11), %r11"), "{near}");
+    assert!(near.contains("buf@GOTPCREL(%rip)"), "{near}");
     assert!(!near.contains("%rdx"), "{near}");
     let tls = body("far_tls");
     assert!(
@@ -3708,4 +3708,40 @@ fn m57_memfill64_loop_large_symbol_offset_keeps_the_symbol_address() {
         "{tls}"
     );
     assert!(!tls.contains("movabsq $2400000000, %r11"), "{tls}");
+}
+
+#[test]
+fn m59_rip_global_o2_folds_external_data_and_keeps_weak_and_tls_safe() {
+    let ir = format!(
+        "{HEAD}@ext = external global i32, align 4\n         @wext = extern_weak global i32, align 4\n         @tl = thread_local global i32 0, align 4\n         define i32 @f() {{\nentry:\n  %a = load i32, ptr @ext, align 4\n  %p = ptrtoint ptr @wext to i64\n  %t = load i32, ptr @tl, align 4\n  %s = add i32 %a, %t\n  %b = trunc i64 %p to i32\n  %r = add i32 %s, %b\n  ret i32 %r\n}}\n"
+    );
+    let o1 = super::compile_with(&ir, super::opt::Passes::O1).expect("O1");
+    let o2 = super::compile_with(&ir, super::opt::Passes::O2).expect("O2");
+    assert!(
+        o1.contains("ext@GOTPCREL(%rip)"),
+        "-O1 must keep GOTPCREL:\n{o1}"
+    );
+    assert!(
+        o2.contains("ext@GOTPCREL(%rip)"),
+        "-O2 objects must keep GOTPCREL for external data:\n{o2}"
+    );
+    let mut exe = super::opt::Passes::O2;
+    exe.rip_global_executable = true;
+    let linked = super::compile_with(&ir, exe).expect("O2 executable");
+    assert!(
+        linked.contains("ext(%rip)"),
+        "executable -O2 must fold ext(%rip):\n{linked}"
+    );
+    assert!(
+        !linked.contains(" ext@GOTPCREL(%rip)"),
+        "executable -O2 must drop ext@GOTPCREL:\n{linked}"
+    );
+    assert!(
+        o2.contains("wext@GOTPCREL(%rip)"),
+        "-O2 must keep extern_weak on GOTPCREL:\n{o2}"
+    );
+    assert!(
+        !o2.contains("tl(%rip)"),
+        "-O2 must never use plain RIP-rel for TLS:\n{o2}"
+    );
 }

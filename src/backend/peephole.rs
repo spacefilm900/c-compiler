@@ -41,6 +41,8 @@ pub struct Options {
     pub ret_copy_sink_o2: bool,
     /// M55: fold commutative `OP s, d; movq d, s` into `OP d, s` when `d` is dead.
     pub commute_copy_o2: bool,
+    /// M59: fuse `set<cc> %r; [flag-preserving mov/lea]; testb $1, %r; cmov[n]e` into `cmov<cc>`.
+    pub cmov_o2: bool,
 }
 
 /// As [`run_with_data_labels`], with `-O2` known-bits peepholes enabled when
@@ -113,10 +115,13 @@ pub fn run_with(asm: &str, data_labels: &HashSet<String>, opts: Options) -> Stri
         let t = l.trim();
         t != VOLATILE_START && t != VOLATILE_END
     });
-    let out = jumps(rotate(drop_redundant_zext32(
+    let mut out = jumps(rotate(drop_redundant_zext32(
         fold_leas(copies(out), opts.lea_fold_labels_o2),
         data_labels,
     )));
+    if opts.cmov_o2 {
+        out = fuse_setcc_cmov(out);
+    }
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
         text.push('\n');
@@ -983,6 +988,29 @@ fn reg_dead_after(
     false
 }
 
+/// True if `use_idx` is in a loop that does not contain `lea_idx`:
+/// some path from the use returns to the use without passing through
+/// the `leaq`.
+fn use_in_loop_without(cfg: &MultiLeaCfg, use_idx: usize, lea_idx: usize) -> bool {
+    let n = cfg.succ.len();
+    if use_idx >= n {
+        return false;
+    }
+    let mut seen = vec![false; n];
+    let mut stack: Vec<usize> = cfg.succ[use_idx].clone();
+    while let Some(x) = stack.pop() {
+        if x == lea_idx || x >= n || seen[x] {
+            continue;
+        }
+        if x == use_idx {
+            return true;
+        }
+        seen[x] = true;
+        stack.extend(cfg.succ[x].iter().copied());
+    }
+    false
+}
+
 /// M56 (`-O2`, `lea_fold_multi_o2`): fold `leaq A, %d` into one or more
 /// later uses of `%d` as a plain memory base (`disp(%d)`), across labels and
 /// conditional jumps, when:
@@ -1023,6 +1051,21 @@ fn fold_leas_multi(mut lines: Vec<String>, data_labels: &HashSet<String>) -> Vec
                                         other_addr_mask,
                                         &addr,
                                     ) {
+                                        // M59 (`-O2`): keep `leaq sym(%rip), %r`
+                                        // when a rewritten use sits in a loop
+                                        // that does not contain the `leaq`.
+                                        // The address is then computed once
+                                        // before the loop and read as `(%r)`;
+                                        // folding repeats `sym(%rip)` on every
+                                        // iteration.
+                                        if matches!(addr, LeaAddr::Rip { .. })
+                                            && rewrites
+                                                .iter()
+                                                .any(|&(j, _, _)| use_in_loop_without(&cfg, j, i))
+                                        {
+                                            i += 1;
+                                            continue;
+                                        }
                                         for (j, mem_idx, disp2) in rewrites {
                                             if let Some((mj, mut oj)) = split(&lines[j]) {
                                                 if let Some(new_mem) = format_lea_addr(&addr, disp2)
@@ -2448,6 +2491,440 @@ fn ret_copy_sink(mut lines: Vec<String>, data_labels: &HashSet<String>) -> Vec<S
     lines
 }
 
+/// M59 (`cmov_o2`): fuse `set<cc> %r8; [0..3 flag-preserving mov/lea]; testb $1, %r8; cmov[n]e`
+/// into `[mov/lea]; cmov<cc>/<inv_cc>` when `%r8` is dead after `testb` and no later
+/// instruction reads the flags produced by `testb`.
+fn fuse_setcc_cmov(lines: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut guard: Option<&str> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+            }
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            out.push(lines[i].clone());
+            i += 1;
+            continue;
+        }
+        if let Some((new_lines, next_i)) = try_fuse_setcc_cmov(&lines, i) {
+            out.extend(new_lines);
+            i = next_i;
+            continue;
+        }
+        out.push(lines[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn is_flag_preserving_move(m: &str) -> bool {
+    matches!(
+        m,
+        "movq"
+            | "movl"
+            | "movw"
+            | "movb"
+            | "movabsq"
+            | "movzbl"
+            | "movzbq"
+            | "movzwl"
+            | "movzwq"
+            | "movsbl"
+            | "movsbq"
+            | "movswl"
+            | "movswq"
+            | "movslq"
+            | "leaq"
+            | "leal"
+    )
+}
+
+fn reads_flags(line: &str) -> bool {
+    if !is_instruction(line) {
+        return false;
+    }
+    let Some((m, _)) = split(line) else {
+        return true;
+    };
+    (m.starts_with('j') && m != "jmp" && m != "jmpq")
+        || m.starts_with("set")
+        || m.starts_with("cmov")
+        || m.starts_with("adc")
+        || m.starts_with("sbb")
+        || matches!(m, "lahf" | "pushf" | "pushfq")
+}
+
+fn parse_cmov_eq(m: &str) -> Option<(bool, &'static str)> {
+    match m {
+        "cmoveq" => Some((true, "q")),
+        "cmovel" => Some((true, "l")),
+        "cmovew" => Some((true, "w")),
+        "cmovneq" => Some((false, "q")),
+        "cmovnel" => Some((false, "l")),
+        "cmovnew" => Some((false, "w")),
+        _ => None,
+    }
+}
+
+/// Instructions that leave the flags unchanged (and do not read them).
+fn keeps_flags(m: &str) -> bool {
+    is_flag_preserving_move(m)
+        || m.starts_with("movz")
+        || m.starts_with("movs")
+        || m.starts_with("cmov")
+        || m.starts_with("set")
+        || matches!(m, "nop" | "pushq" | "popq" | "movsbq" | "movswq")
+}
+
+/// Instructions that overwrite the flags, so earlier flag values are dead.
+fn writes_flags(m: &str) -> bool {
+    [
+        "add", "sub", "cmp", "test", "and", "or", "xor", "neg", "inc", "dec", "shl", "shr", "sar",
+        "sal", "imul", "mul", "bt",
+    ]
+    .iter()
+    .any(|p| m.starts_with(p))
+}
+
+/// True when no instruction reachable after line `start` reads the flags
+/// before they are overwritten. Conditional jumps end a block, so a label
+/// ends the scan; an unconditional jump continues at its target when that
+/// target is known. Anything unclear is treated as a read.
+fn flags_unread_after(lines: &[String], start: usize) -> bool {
+    let mut idx = start;
+    let mut hops = 0;
+    let mut steps = 0;
+    while idx < lines.len() && steps < 64 {
+        steps += 1;
+        let line = &lines[idx];
+        let t = line.trim();
+        if is_label(line) {
+            return true;
+        }
+        if !is_instruction(line) {
+            if t.is_empty() || t.starts_with('.') || t.starts_with('#') {
+                idx += 1;
+                continue;
+            }
+            return false;
+        }
+        let Some((m, _)) = split(line) else {
+            return false;
+        };
+        if reads_flags(line) {
+            return false;
+        }
+        if m == "jmp" || m == "jmpq" {
+            let Some((_, target)) = split(line).and_then(|(_, ops)| {
+                ops.first()
+                    .map(|o| ((), o.trim_start_matches('*').to_string()))
+            }) else {
+                return false;
+            };
+            if hops >= 4 || !target.starts_with(".L") {
+                return false;
+            }
+            let lbl = format!("{target}:");
+            let Some(t_idx) = lines.iter().position(|l| l.trim() == lbl) else {
+                return false;
+            };
+            hops += 1;
+            idx = t_idx + 1;
+            continue;
+        }
+        if m.starts_with("call") || matches!(m, "ret" | "retq") {
+            return true;
+        }
+        if writes_flags(m) {
+            return true;
+        }
+        if keeps_flags(m) {
+            idx += 1;
+            continue;
+        }
+        return false;
+    }
+    idx >= lines.len()
+}
+
+/// Is the byte register `r_idx` dead from line `start` on? Besides full
+/// writes, a later `setcc %r` (which redefines the byte before any read)
+/// ends the value. With `allow_back_edge`, a single conditional back edge
+/// to a label at or before `set_idx` is followed as in
+/// [`reg_dead_after_setcc`].
+fn byte_dead_after(
+    lines: &[String],
+    start: usize,
+    r_idx: usize,
+    set_idx: usize,
+    allow_back_edge: bool,
+) -> bool {
+    for (off, line) in lines[start..].iter().enumerate() {
+        let idx = start + off;
+        let t = line.trim();
+        if matches!(t, "ret" | "retq") && CALLER_SAVED_NON_RET.contains(&r_idx) {
+            return true;
+        }
+        if !is_instruction(line) {
+            if is_label(line) {
+                continue;
+            }
+            if t.starts_with('#') || t.starts_with('.') || t.is_empty() {
+                continue;
+            }
+            return false;
+        }
+        let Some((m, ops)) = split(line) else {
+            return false;
+        };
+        if m.starts_with("set")
+            && ops.len() == 1
+            && matches!(reg(&ops[0]), Some((r, 1)) if r == r_idx)
+        {
+            return true;
+        }
+        if is_pure_full_write(m, &ops, r_idx) {
+            return true;
+        }
+        if let Some((_, target)) = jcc(line) {
+            if !allow_back_edge {
+                return false;
+            }
+            if !byte_dead_after(lines, idx + 1, r_idx, set_idx, false) {
+                return false;
+            }
+            let lbl = format!("{target}:");
+            let Some(t_idx) = lines.iter().position(|l| l.trim() == lbl) else {
+                return false;
+            };
+            if t_idx > set_idx {
+                return false;
+            }
+            for l in &lines[t_idx + 1..set_idx] {
+                if !is_instruction(l) {
+                    if is_label(l) {
+                        continue;
+                    }
+                    return false;
+                }
+                let Some((tm, tops)) = split(l) else {
+                    return false;
+                };
+                if tm.starts_with("set")
+                    && tops.len() == 1
+                    && matches!(reg(&tops[0]), Some((r, 1)) if r == r_idx)
+                {
+                    return true;
+                }
+                if is_pure_full_write(tm, &tops, r_idx) {
+                    return true;
+                }
+                if tops.iter().any(|op| mentions_reg(op, r_idx))
+                    || tm.starts_with("call")
+                    || tm.starts_with('j')
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if m == "jmp" || m == "jmpq" || m.starts_with("call") {
+            // An unconditional jump: follow one local target.
+            if m.starts_with("call") {
+                // A call reads the System V integer argument registers and
+                // any register named by the call operand, so those are not
+                // dead at the call even when they are caller-saved.
+                const SYSV_INT_ARG_REGS: [usize; 6] = [5, 4, 2, 1, 6, 7];
+                let read_by_call = SYSV_INT_ARG_REGS.contains(&r_idx)
+                    || ops.iter().any(|op| mentions_reg(op, r_idx));
+                return !read_by_call
+                    && CALLER_SAVED_NON_RET.contains(&r_idx)
+                    && byte_dead_after_call(lines, idx + 1, r_idx);
+            }
+            let Some(target) = ops.first().map(|o| o.trim()) else {
+                return false;
+            };
+            if !target.starts_with(".L") || !allow_back_edge {
+                return false;
+            }
+            let lbl = format!("{target}:");
+            let Some(t_idx) = lines.iter().position(|l| l.trim() == lbl) else {
+                return false;
+            };
+            return byte_dead_after(lines, t_idx + 1, r_idx, set_idx, false);
+        }
+        if IMPLICIT.iter().any(|p| m.starts_with(p)) {
+            return false;
+        }
+        if ops.iter().any(|op| mentions_reg(op, r_idx)) {
+            return false;
+        }
+    }
+    false
+}
+
+/// After a call, caller-saved registers are dead unless read before a write.
+fn byte_dead_after_call(lines: &[String], start: usize, r_idx: usize) -> bool {
+    byte_dead_after(lines, start, r_idx, start, false)
+}
+
+/// M59 (`cmov_o2`): `set<cc> %r; ...; testb $1, %t; cmov[n]e ...` where `%t`
+/// holds the `setcc` byte (directly or through flag-preserving copies).
+/// Returns the replacement lines and the index after the last rewritten cmov.
+fn try_fuse_setcc_cmov(lines: &[String], i: usize) -> Option<(Vec<String>, usize)> {
+    if !is_instruction(&lines[i]) {
+        return None;
+    }
+    let (m_set, ops_set) = split(&lines[i])?;
+    let cc = m_set.strip_prefix("set")?;
+    let inv_cc = invert(cc)?;
+    if ops_set.len() != 1 {
+        return None;
+    }
+    let (r_idx, 1) = reg(&ops_set[0])? else {
+        return None;
+    };
+
+    // Registers that currently hold the setcc byte (zero- or sign-extended
+    // copies keep bit 0).
+    let mut holders: Vec<usize> = vec![r_idx];
+    let mut kept: Vec<(String, bool)> = Vec::new();
+    let mut k = i + 1;
+    let mut test_reg = None;
+    while k < lines.len() && k <= i + 8 {
+        if !is_instruction(&lines[k]) {
+            return None;
+        }
+        let (m, ops) = split(&lines[k])?;
+        if m == "testb" && ops.len() == 2 && ops[0] == "$1" {
+            if let Some((tr, 1)) = reg(&ops[1]) {
+                if holders.contains(&tr) {
+                    test_reg = Some(tr);
+                    break;
+                }
+            }
+            return None;
+        }
+        if !is_flag_preserving_move(m) {
+            return None;
+        }
+        // A copy from a holder to a register makes the destination a holder.
+        if ops.len() == 2 {
+            if let (Some((sr, _)), Some((dr, dw))) = (reg(&ops[0]), reg(&ops[1])) {
+                if holders.contains(&sr) && sr != dr {
+                    holders.retain(|&h| h != dr);
+                    holders.push(dr);
+                    kept.push((lines[k].clone(), true));
+                    k += 1;
+                    continue;
+                }
+                if holders.contains(&dr) {
+                    // Destination overwritten: no longer a holder.
+                    holders.retain(|&h| h != dr);
+                    if holders.is_empty() {
+                        return None;
+                    }
+                    kept.push((lines[k].clone(), false));
+                    k += 1;
+                    continue;
+                }
+                let _ = dw;
+            }
+        }
+        if ops
+            .iter()
+            .any(|op| holders.iter().any(|&h| mentions_reg(op, h)))
+        {
+            return None;
+        }
+        kept.push((lines[k].clone(), false));
+        k += 1;
+    }
+    test_reg?;
+    if k >= lines.len() {
+        return None;
+    }
+
+    let mut c_end = k + 1;
+    let mut rewritten_cmovs: Vec<String> = Vec::new();
+    while c_end < lines.len() && rewritten_cmovs.len() < 2 && is_instruction(&lines[c_end]) {
+        let (mc, ops_c) = split(&lines[c_end])?;
+        let Some((is_eq, suf)) = parse_cmov_eq(mc) else {
+            break;
+        };
+        if ops_c.len() != 2 {
+            return None;
+        }
+        // The rewritten cmov reads its operands after the setcc and its
+        // copies are removed. Keep the original sequence when either
+        // operand names a holder of the condition byte.
+        if ops_c
+            .iter()
+            .any(|op| holders.iter().any(|&h| mentions_reg(op, h)))
+        {
+            return None;
+        }
+        let new_cc = if is_eq { inv_cc } else { cc };
+        rewritten_cmovs.push(format!("\tcmov{new_cc}{suf} {}, {}", ops_c[0], ops_c[1]));
+        c_end += 1;
+    }
+    if rewritten_cmovs.is_empty() {
+        return None;
+    }
+    if !flags_unread_after(lines, c_end) {
+        return None;
+    }
+
+    // The setcc can be removed only when its byte is dead after the cmovs
+    // and none of the copies kept in between is needed later. Copies of the
+    // byte are kept only if their destination is live; otherwise drop them.
+    let mut live_holders_after = false;
+    for &h in &holders {
+        if !byte_dead_after(lines, c_end, h, i, true) {
+            live_holders_after = true;
+        }
+    }
+    let mut out = Vec::new();
+    if live_holders_after {
+        // Keep the setcc (its value is used elsewhere) and only drop the test.
+        out.push(lines[i].clone());
+        out.extend(kept.iter().map(|(l, _)| l.clone()));
+    } else {
+        // Drop the setcc. Copies whose destination is dead afterwards are
+        // dropped too; copies still live must stay only if the source lives,
+        // which it does not once setcc is removed, so require them dead.
+        for (line, is_copy) in &kept {
+            if *is_copy {
+                // A copy of the boolean byte is useless once the setcc is gone;
+                // it can be dropped only when its destination is dead.
+                let (_, ops) = split(line)?;
+                let (dr, _) = reg(&ops[1])?;
+                if !byte_dead_after(lines, c_end, dr, i, true) {
+                    return None;
+                }
+                continue;
+            }
+            out.push(line.clone());
+        }
+    }
+    out.extend(rewritten_cmovs);
+    Some((out, c_end))
+}
+
 /// M55 (`-O2`, `commute_copy_o2`): fold a commutative 64-bit register ALU
 /// instruction followed by a copy back to the source register
 /// (`OP %s, %d; movq %d, %s`) into `OP %d, %s` when `%d` is dead afterwards.
@@ -3469,5 +3946,33 @@ mod tests {
             "must not fold self-referencing loop lea:
 {got}"
         );
+    }
+
+    #[test]
+    fn m59_setcc_cmov_fusion_keeps_boolean_read_by_call() {
+        let opts = Options {
+            cmov_o2: true,
+            ..Options::default()
+        };
+        let empty = HashSet::new();
+        // The zero-extended boolean is the first argument of `sink`.
+        let arg = "\tcmpl %esi, %edi\n\tsetl %al\n\tmovzbl %al, %edi\n\ttestb $1, %al\n\tcmovel %ecx, %ebx\n\tcall sink\n\tret\n";
+        let out = run_with(arg, &empty, opts);
+        assert!(out.contains("movzbl %al, %edi"), "{out}");
+        assert!(out.contains("setl %al"), "{out}");
+        // The boolean itself is in an argument register.
+        let direct = "\tcmpl %esi, %edi\n\tsetl %sil\n\ttestb $1, %sil\n\tcmovel %ecx, %ebx\n\tcall sink\n\tret\n";
+        let out = run_with(direct, &empty, opts);
+        assert!(out.contains("setl %sil"), "{out}");
+        // An indirect call reads the register it jumps through.
+        let indirect = "\tcmpl %esi, %edi\n\tsetl %al\n\tmovzbl %al, %r10d\n\ttestb $1, %al\n\tcmovel %ecx, %ebx\n\tcall *%r10\n\tret\n";
+        let out = run_with(indirect, &empty, opts);
+        assert!(out.contains("movzbl %al, %r10d"), "{out}");
+        // A boolean in a caller-saved register that is not an argument is
+        // still dead at the call, so the fusion still applies.
+        let dead = "\tcmpl %esi, %edi\n\tsetl %r10b\n\ttestb $1, %r10b\n\tcmovel %ecx, %ebx\n\tcall sink\n\tret\n";
+        let out = run_with(dead, &empty, opts);
+        assert!(!out.contains("setl %r10b"), "{out}");
+        assert!(!out.contains("testb"), "{out}");
     }
 }

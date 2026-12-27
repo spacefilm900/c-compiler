@@ -56,8 +56,19 @@ pub fn inline_len(name: &str, args: &[(Ty, ArgAttrs, Val)]) -> Option<(&'static 
         "memmove.p0.p0.i64" | "memmove.p0.p0.i32" => "memmove",
         "memset.p0.i64" | "memset.p0.i32" => "memset",
         "hcc.memfill64.p0.i64" => "memfill64",
+        "hcc.memfill128.p0.i64" => "memfill128",
         _ => return None,
     };
+    if base == "memfill128" {
+        if args.len() != 5 || args[4].2 != Val::Int(0) {
+            return None;
+        }
+        let Val::Int(n) = args[3].2 else {
+            return None;
+        };
+        let n = u64::try_from(n).ok()?;
+        return (n > 0 && n % 16 == 0).then_some((base, n));
+    }
     if args.len() != 4 || args[3].2 != Val::Int(0) {
         return None;
     }
@@ -165,7 +176,10 @@ impl Gen<'_> {
         if base == "memfill64" && n > MEMFILL64_MAX {
             return self.inline_memfill64_loop(n, args);
         }
-        let src = if base == "memset" || base == "memfill64" {
+        if base == "memfill128" && n > MEMFILL64_MAX {
+            return self.inline_memfill128_loop(n, args);
+        }
+        let src = if base == "memset" || base == "memfill64" || base == "memfill128" {
             None
         } else {
             Some(self.mem_ptr(&args[1].2, Reg::R10, Reg::Ax, n)?)
@@ -210,6 +224,21 @@ impl Gen<'_> {
                         let r = Reg::Ax.name(c.size as u32);
                         self.ins(&format!("mov{} {r}, {d}", gpr_suffix(c.size)));
                     }
+                }
+            }
+            ("memfill128", _) => {
+                let (ty_lo, _, lo) = &args[1];
+                let (ty_hi, _, hi) = &args[2];
+                self.load(ty_lo, lo, Reg::Ax)?;
+                self.ins("movq %rax, %xmm0");
+                self.load(ty_hi, hi, Reg::Cx)?;
+                self.ins("movq %rcx, %xmm1");
+                self.ins("punpcklqdq %xmm1, %xmm0");
+                let mut off = 0u64;
+                while off + 16 <= n {
+                    let d = at(&dst, off)?;
+                    self.ins(&format!("movdqu %xmm0, {d}"));
+                    off += 16;
                 }
             }
             ("memfill64", _) => {
@@ -285,6 +314,63 @@ impl Gen<'_> {
                 }
             }
             _ => return Err("internal error: an inline memory operation".into()),
+        }
+        Ok(())
+    }
+
+    /// M59 (`periodic_fill_o2`): emit a tight 64-byte-per-iteration SSE2
+    /// 16-byte periodic fill loop with `%xmm0` holding `[lo, hi]` loaded once
+    /// before the loop and exact 16-byte tails. Uses `%rax`, `%rcx`, `%rdx`,
+    /// `%r11`, `%xmm0`, and `%xmm1`.
+    fn inline_memfill128_loop(
+        &mut self,
+        n: u64,
+        args: &[(Ty, ArgAttrs, Val)],
+    ) -> Result<(), String> {
+        let (ty_lo, _, lo) = &args[1];
+        let (ty_hi, _, hi) = &args[2];
+        self.load(ty_lo, lo, Reg::Ax)?;
+        self.ins("movq %rax, %xmm0");
+        self.load(ty_hi, hi, Reg::Cx)?;
+        self.ins("movq %rcx, %xmm1");
+        self.ins("punpcklqdq %xmm1, %xmm0");
+        match &args[0].2 {
+            Val::Sym(name, offset) if i32::try_from(*offset).is_err() => {
+                self.load(&Ty::Ptr, &Val::Sym(name.clone(), 0), Reg::R11)?;
+                self.ins(&format!("movabsq ${offset}, %rdx"));
+                self.ins("addq %rdx, %r11");
+            }
+            dst => self.load(&Ty::Ptr, dst, Reg::R11)?,
+        }
+        let chunks64 = n / 64;
+        let rem = n % 64;
+        if chunks64 > 0 {
+            let lbl = self.label();
+            if i32::try_from(chunks64).is_ok() {
+                self.ins(&format!("movq ${chunks64}, %rcx"));
+            } else {
+                self.ins(&format!("movabsq ${chunks64}, %rcx"));
+            }
+            self.out.push_str(&format!("{lbl}:\n"));
+            for off in (0..64).step_by(16) {
+                if off == 0 {
+                    self.ins("movdqu %xmm0, (%r11)");
+                } else {
+                    self.ins(&format!("movdqu %xmm0, {off}(%r11)"));
+                }
+            }
+            self.ins("addq $64, %r11");
+            self.ins("subq $1, %rcx");
+            self.ins(&format!("jne {lbl}"));
+        }
+        let mut off = 0u64;
+        while off + 16 <= rem {
+            if off == 0 {
+                self.ins("movdqu %xmm0, (%r11)");
+            } else {
+                self.ins(&format!("movdqu %xmm0, {off}(%r11)"));
+            }
+            off += 16;
         }
         Ok(())
     }

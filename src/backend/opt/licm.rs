@@ -1030,7 +1030,7 @@ pub const SYMBOLS_PER_LOOP: usize = 8;
 /// thread and is computed per use). Inline `asm` keeps its operands.
 /// Returns whether anything changed.
 pub fn hoist_symbols(func: &mut Function, local: &HashSet<String>, tls: &HashSet<String>) -> bool {
-    hoist_symbols_inner(func, local, tls, false, false)
+    hoist_symbols_inner(func, local, tls, false, false, &HashSet::new())
 }
 
 /// `-O2` symbol hoisting (M50): in addition to GOT symbols, also hoists
@@ -1041,7 +1041,7 @@ pub fn hoist_symbols_o2(
     local: &HashSet<String>,
     tls: &HashSet<String>,
 ) -> bool {
-    hoist_symbols_inner(func, local, tls, true, false)
+    hoist_symbols_inner(func, local, tls, true, false, &HashSet::new())
 }
 
 /// `-O2` symbol hoisting with optional M53 `base_hoist_o2`: hoists local
@@ -1056,7 +1056,41 @@ pub fn hoist_symbols_with(
     alias_o2: bool,
     base_hoist_o2: bool,
 ) -> bool {
-    hoist_symbols_inner(func, local, tls, alias_o2 || base_hoist_o2, base_hoist_o2)
+    hoist_symbols_inner(
+        func,
+        local,
+        tls,
+        alias_o2 || base_hoist_o2,
+        base_hoist_o2,
+        &HashSet::new(),
+    )
+}
+
+/// M59 (`rip_global_o2`): as [`hoist_symbols_with`], and also hoists the
+/// address of a non-weak, non-TLS external data global that `rip_global_o2`
+/// addresses directly (`rip_direct`) when that address is used inside a
+/// loop. Outside loops such a global stays a direct `sym(%rip)` operand.
+/// Inside a loop, a direct `sym(%rip)` memory operand repeats the address
+/// computation and its longer encoding on every access, while the address
+/// computed once in the preheader (`leaq sym(%rip), %r`) can stay in a
+/// register and be read as `(%r)`, which is how these globals were reached
+/// when their address came from the GOT and was hoisted.
+pub fn hoist_symbols_with_rip(
+    func: &mut Function,
+    local: &HashSet<String>,
+    tls: &HashSet<String>,
+    alias_o2: bool,
+    base_hoist_o2: bool,
+    rip_direct: &HashSet<String>,
+) -> bool {
+    hoist_symbols_inner(
+        func,
+        local,
+        tls,
+        alias_o2 || base_hoist_o2,
+        base_hoist_o2,
+        rip_direct,
+    )
 }
 
 fn hoist_symbols_inner(
@@ -1065,6 +1099,7 @@ fn hoist_symbols_inner(
     tls: &HashSet<String>,
     hoist_local_ptrindex: bool,
     base_hoist_o2: bool,
+    rip_direct: &HashSet<String>,
 ) -> bool {
     let preds = predecessors(func);
     let idom = dominators(func, &preds);
@@ -1077,7 +1112,8 @@ fn hoist_symbols_inner(
     // operands left, and the call-free inner loops of a loop that calls
     // still get their own preheader copy.
     loops.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
-    let movable_sym = |name: &str| !local.contains(name) && !tls.contains(name);
+    let movable_sym =
+        |name: &str| (!local.contains(name) || rip_direct.contains(name)) && !tls.contains(name);
     let mut changed = false;
     for i in 0..loops.len() {
         // Across a call the hoisted address needs a callee-saved

@@ -287,6 +287,7 @@ pub struct ModuleInfo {
     pub ret_copy_sink_o2: bool,
     /// `-O2` peephole commutative `OP s, d; movq d, s` folding (M55).
     pub commute_copy_o2: bool,
+    pub cmov_o2: bool,
     /// Functions declared or defined `noreturn` in this module.
     pub noreturn: HashSet<String>,
     /// M31: functions whose cold blocks may go to `.text.unlikely`
@@ -778,6 +779,7 @@ fn function_body_with(
                     lea_fold_multi_o2: gen.info.lea_fold_multi_o2,
                     ret_copy_sink_o2: gen.info.ret_copy_sink_o2,
                     commute_copy_o2: gen.info.commute_copy_o2,
+                    cmov_o2: gen.info.cmov_o2,
                 },
             )
         }))
