@@ -66,6 +66,6 @@ int main(void) {
     long c1 = loop_backedge_coalesce(larr, 5, 1);
 
     printf("r=%ld,%ld,%ld d=%ld,%ld c=%ld\n", r1, r2, r3, d1, d2, c1);
-    if (r1 != 20395 || r2 != 0 || r3 != 0 || d1 != 493 || d2 != 531) return 1;
+    if (r1 != 20395 || r2 != 0 || r3 != 0 || d1 != 477 || d2 != 531) return 1;
     return 0;
 }

@@ -727,6 +727,19 @@ fn exact_boundary_cost(
     (cost, edges)
 }
 
+/// Convert 1x instruction-position runs to the coordinates stored in `occ`.
+/// With `use_def_slots_o2`, occupancy uses read/write sub-slots, so a 1x run
+/// `(lo, hi)` covers slots `2*lo ..= 2*hi + 1`. Without the flag the runs are unchanged.
+fn occ_probe_runs(facts: &FuncFacts, runs: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    if facts.use_def_slots_o2 {
+        runs.iter()
+            .map(|&(lo, hi)| (lo.saturating_mul(2), hi.saturating_mul(2).saturating_add(1)))
+            .collect()
+    } else {
+        runs.to_vec()
+    }
+}
+
 /// Choose a strictly profitable block-level split `(hot_part, cold_part)` for `segs[id]`.
 fn choose_split(
     id: usize,
@@ -766,6 +779,7 @@ fn choose_split(
                     (lo, bus[i].hi)
                 })
                 .collect();
+            let cf_runs = occ_probe_runs(facts, &cf_runs);
             let clob: u16 = call_free.iter().fold(0u16, |m, &i| m | bus[i].clobber_mask);
             let leaf_free = LEAF
                 .iter()
@@ -831,6 +845,7 @@ fn choose_split(
                 (lo, bus[i].hi)
             })
             .collect();
+        let hot_runs = occ_probe_runs(facts, &hot_runs);
         let hot_crosses_call = hot.iter().any(|&i| bus[i].crosses_call);
         let hot_clob: u16 = hot.iter().fold(0u16, |m, &i| m | bus[i].clobber_mask);
         let has_free = facts.pool.iter().any(|&r| occ.is_free(r, &hot_runs))
@@ -862,7 +877,8 @@ fn choose_split(
             } else {
                 bu.lo
             };
-            if ok_clob && ok_call && occ.is_free(r, &[(lo, bu.hi)]) {
+            let probe = occ_probe_runs(facts, &[(lo, bu.hi)]);
+            if ok_clob && ok_call && occ.is_free(r, &probe) {
                 free_w += bu.weight;
                 free_blocks.push(idx);
             } else {

@@ -29,71 +29,72 @@
 - **Back-end program tests:** 86/86 `cargo test --test backend_programs` pass (including new header-free `tests/backend/m58_o2.c` and assembly check `m58_o2_asm`).
 - **`cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`:** clean.
 - **`-O0` and `-O1` byte-identity:**
-  - `tools/own_identity.py` against baseline `4d1da5d`: **745/745** corpus files byte-identical at both `-O0` and `-O1` (0 differ, 0 accept-mismatch), plus `tests/backend/m58_o2.c` verified byte-identical at `-O0` and `-O1` (**746/746** total).
+  - `tools/own_identity.py` against baseline `4d1da5d`: **746/746** corpus files byte-identical at both `-O0` and `-O1` (0 differ, 0 accept-mismatch), including `tests/backend/m58_o2.c`.
   - Real-program `-O1` objects (Lua, SQLite, DOOM, QuickJS, zlib, One True AWK): **146/146** byte-identical (0 differ).
 - **Real programs vs Clang `-O2`:** **34/34** workloads give the same results as Clang `-O2` for each individual flag (`m58-usedef`, `m58-speclicm`) and for combined default `-O2` (`m58-O2`).
 - **Fuzzing (`--backend own-O2`):**
   - **YARPGen (1,000 seeds, 1..1000):** **1,000/1,000** agreement, 0 candidate failures.
   - **Csmith (1,000 seeds, 1..1000):** **909** agreement, **91** reference-compiler timeouts, **0** candidate timeouts, **0** wrong outputs, **0** crashes/ICEs.
+- **Reproducible output:** repeated compilation of `quickjs.c` at `-O2` on the pre-fix M58 compiler (and on the `4d1da5d` baseline) produced two different objects that differ only in spill-slot offsets in `js_bigint_logic`. The cause was `natural_loops` in `src/backend/opt/licm.rs` and `src/backend/opt/ivsr.rs` collecting loops from a `std::collections::HashMap`, whose iteration order varies between runs; later stable sorts by loop size kept that order for equal-sized loops, so loop preheaders were appended in a varying order and slot colours were first assigned in a varying order. Both functions now sort the collected loops by header. After the fix, 185 benchmark objects compiled 5 times each at `-O2` (and twice each at `-O0` and `-O1`) were identical across repetitions.
 
 ## 3. Fresh Callgrind instruction counts (32 workloads)
 
-All **128** `.cg` profiles (baseline `own-O2`, `m58-usedef`, `m58-speclicm`, and combined `m58-O2` across all 32 workloads) were recorded freshly in `/workspace/m58/cg_impl_fresh` strictly after all binaries were built (verified `mtime(cg) > mtime(exe)` for 128/128 files, minimum margin 237.18 s).
+Measured after the review fixes and the reproducibility fix. All **128** `.cg` profiles (baseline `own-O2`, `m58-usedef`, `m58-speclicm`, and combined `m58-O2` across all 32 workloads) were recorded freshly in `/workspace/m58/cg_impl_fresh` strictly after all binaries were built (verified `mtime(cg) > mtime(exe)` for 128/128 files, minimum margin 257.11 s).
 
 ### Overall totals and per-pass attribution
 
 | Variant | 32-wl Total `Ir` | Delta vs `4d1da5d` | 32-wl Total Ratio | 32-wl Geomean | 31-wl Ratio / Geomean (excl. `csmith-20802273`) |
 |---|---:|---:|---:|---:|---:|
 | Clang `-O2` | 94,814,621,482 | — | 1.000x | 1.000x | 1.000x / 1.000x |
-| Baseline `own-O2` (`4d1da5d`) | 104,682,226,931 | — | 1.104x (1.1041x) | 1.368x (1.3677x) | 1.101x (1.1012x) / 1.363x (1.3631x) |
-| `m58-usedef` (`use_def_slots_o2`) | 104,117,705,121 | −564.5 M (−0.54%) | 1.098x (1.0981x) | 1.353x (1.3531x) | 1.095x (1.0952x) / 1.348x (1.3482x) |
-| `m58-speclicm` (`spec_licm_o2`) | 104,524,563,272 | −157.7 M (−0.15%) | 1.102x (1.1024x) | 1.339x (1.3389x) | 1.100x (1.0995x) / 1.334x (1.3335x) |
-| **`m58-O2` (combined default `-O2`)** | **103,911,683,035** | **−770.5 M (−0.74%)** | **1.096x (1.0959x)** | **1.324x (1.3242x)** | **1.093x (1.0930x) / 1.318x (1.3185x)** |
+| Baseline `own-O2` (`4d1da5d`) | 104,708,618,625 | — | 1.104x (1.1044x) | 1.368x (1.3676x) | 1.101x (1.1015x) / 1.363x (1.3630x) |
+| `m58-usedef` (`use_def_slots_o2`) | 104,196,996,871 | −511.6 M (−0.49%) | 1.099x (1.0990x) | 1.356x (1.3560x) | 1.096x (1.0961x) / 1.351x (1.3512x) |
+| `m58-speclicm` (`spec_licm_o2`) | 104,505,655,748 | −203.0 M (−0.19%) | 1.102x (1.1022x) | 1.338x (1.3384x) | 1.099x (1.0993x) / 1.333x (1.3330x) |
+| **`m58-O2` (combined default `-O2`)** | **103,995,871,087** | **−712.7 M (−0.68%)** | **1.097x (1.0968x)** | **1.327x (1.3265x)** | **1.094x (1.0939x) / 1.321x (1.3208x)** |
 
-The two passes are super-additive (−770.5 M combined vs −564.5 M + −157.7 M = −722.2 M individually), breaking **below 1.10x Clang** in total instruction count with **0 regressions across all 32 workloads**.
+The combined result stays **below 1.10x Clang** in total instruction count. Two workloads regress: `lua:math` +60.1 M (+0.48%) and `lua:objects` +11.6 M (+0.38%); the Lua suite as a whole still improves.
 
 ### Per-suite breakdown (`m58-O2` vs baseline `4d1da5d`)
 
 | Suite | Clang `-O2` | Baseline `own-O2` | `m58-O2` | Delta | Ratio vs Clang |
 |---|---:|---:|---:|---:|---:|
-| Lua (9 workloads) | 64,678,240,359 | 67,248,654,615 | 66,929,832,560 | −318.8 M (−0.47%) | 1.040x → 1.035x |
-| SQLite (1 workload) | 2,856,374,768 | 3,637,273,383 | 3,622,279,736 | −15.0 M (−0.41%) | 1.273x → 1.268x |
-| DOOM (1 workload) | 19,458,802,668 | 22,174,970,204 | 22,061,937,896 | −113.0 M (−0.51%) | 1.140x → 1.134x |
-| QuickJS (1 workload) | 3,572,836,262 | 4,899,281,936 | 4,827,045,156 | −72.2 M (−1.47%) | 1.371x → 1.351x |
-| Random 20 (20 workloads) | 4,248,367,425 | 6,722,046,793 | 6,470,587,687 | −251.5 M (−3.74%) | 1.582x → 1.523x |
-| **All 32 workloads** | **94,814,621,482** | **104,682,226,931** | **103,911,683,035** | **−770.5 M (−0.74%)** | **1.104x → 1.096x** |
+| Lua (9 workloads) | 64,678,240,359 | 67,275,045,478 | 67,015,157,192 | −259.9 M (−0.39%) | 1.040x → 1.036x |
+| SQLite (1 workload) | 2,856,374,768 | 3,637,273,388 | 3,595,398,490 | −41.9 M (−1.15%) | 1.273x → 1.259x |
+| DOOM (1 workload) | 19,458,802,668 | 22,174,971,247 | 22,061,373,455 | −113.6 M (−0.51%) | 1.140x → 1.134x |
+| QuickJS (1 workload) | 3,572,836,262 | 4,899,281,884 | 4,826,216,034 | −73.1 M (−1.49%) | 1.371x → 1.351x |
+| Random 20 (20 workloads) | 4,248,367,425 | 6,722,046,628 | 6,497,725,916 | −224.3 M (−3.34%) | 1.582x → 1.529x |
+| **All 32 workloads** | **94,814,621,482** | **104,708,618,625** | **103,995,871,087** | **−712.7 M (−0.68%)** | **1.104x → 1.097x** |
 
-Largest individual workload improvements: `lua:benchmarks` −172.2 M (−1.12%), `doom:freedoom2-demo1` −113.0 M (−0.51%), `qjs:mixed` −72.2 M (−1.47%), `rand:yarpgen-101` −70.6 M (−3.94%), `lua:tables` −64.1 M (−0.22%), `rand:yarpgen-174` −32.9 M (−16.53%), `rand:yarpgen-224` −29.7 M (−8.41%), `lua:gc` −24.4 M (−0.83%). Regressions (> 0 instructions): **none (0/32)**.
+Largest individual workload improvements: `lua:benchmarks` −222.2 M (−1.44%), `doom:freedoom2-demo1` −113.6 M (−0.51%), `qjs:mixed` −73.1 M (−1.49%), `rand:yarpgen-101` −54.7 M (−3.06%), `lua:tables` −49.2 M (−0.17%), `sqlite:bench` −41.9 M (−1.15%), `rand:yarpgen-174` −31.6 M (−15.89%), `lua:gc` −31.4 M (−1.07%). Regressions (> 0 instructions): `lua:math` +60.1 M (+0.48%), `lua:objects` +11.6 M (+0.38%).
 
 ## 4. Code size (`.text`, 7 targets)
 
-Every target shrank under `m58-O2`, saving **58,680 bytes (−0.94%)** across all 7 targets:
+Every target shrank under `m58-O2`, saving **64,334 bytes (−1.03%)** across all 7 targets:
 
 | Target | Baseline `own-O2` | `m58-O2` | Delta |
 |---|---:|---:|---:|
-| Lua | 334,992 B | 333,744 B | −1,248 B (−0.37%) |
-| SQLite | 2,033,723 B | 2,030,315 B | −3,408 B (−0.17%) |
-| DOOM | 457,441 B | 452,001 B | −5,440 B (−1.19%) |
-| QuickJS | 1,301,817 B | 1,295,193 B | −6,624 B (−0.51%) |
-| zlib | 108,346 B | 107,351 B | −995 B (−0.92%) |
-| One True AWK | 167,448 B | 166,168 B | −1,280 B (−0.76%) |
-| Random 20 | 1,817,186 B | 1,777,501 B | −39,685 B (−2.18%) |
-| **Total (7 targets)** | **6,220,953 B** | **6,162,273 B** | **−58,680 B (−0.94%)** |
+| Lua | 334,992 B | 333,600 B | −1,392 B (−0.42%) |
+| SQLite | 2,033,723 B | 2,025,851 B | −7,872 B (−0.39%) |
+| DOOM | 457,441 B | 451,713 B | −5,728 B (−1.25%) |
+| QuickJS | 1,301,817 B | 1,293,721 B | −8,096 B (−0.62%) |
+| zlib | 108,346 B | 107,191 B | −1,155 B (−1.07%) |
+| One True AWK | 167,448 B | 166,296 B | −1,152 B (−0.69%) |
+| Random 20 | 1,817,186 B | 1,778,247 B | −38,939 B (−2.14%) |
+| **Total (7 targets)** | **6,220,953 B** | **6,156,619 B** | **−64,334 B (−1.03%)** |
 
-(Individually: `m58-usedef` −71,022 B / −1.14%; `m58-speclicm` +8,629 B / +0.14%.)
+(Individually: `m58-usedef` −78,648 B / −1.26%; `m58-speclicm` +8,629 B / +0.14%.)
 
 ## 5. Quiet wall-clock timing (CPU 7, 15 pooled rounds)
 
-Measured on an idle box pinned to CPU 7 (`taskset -c 7`, three independent 5-round runs pooled into 15 samples per workload; the harness timer steps in ~50 ms increments):
+Measured on an idle box pinned to CPU 7 (`taskset -c 7`, three independent 5-round runs run one after another and pooled into 15 samples per workload; the harness timer steps in ~50 ms increments):
 
 | Suite | Clang `-O2` | Baseline `own-O2` | `m58-O2` | Delta |
 |---|---:|---:|---:|---:|
-| Lua (9 workloads) | 4.835 s | 4.886 s (1.010x) | 4.785 s (0.990x) | −100.6 ms |
-| SQLite | 0.314 s | 0.315 s (1.000x) | 0.315 s (1.000x) | 0.0 ms |
-| DOOM | 2.068 s | 2.168 s (1.048x) | 2.118 s (1.024x) | −49.8 ms |
-| QuickJS | 0.315 s | 0.365 s (1.159x) | 0.365 s (1.159x) | 0.0 ms |
-| Random 20 | 1.591 s | 1.705 s (1.072x) | 1.655 s (1.040x) | −49.6 ms |
-| **Total (32 workloads)** | **9.123 s** | **9.438 s (1.034x)** | **9.238 s (1.013x)** | **−199.9 ms** |
-| **Geometric mean** | **1.000x** | **1.084x** | **1.067x** | — |
+| Lua (9 workloads) | 4.888 s | 4.988 s (1.021x) | 4.838 s (0.990x) | −149.7 ms |
+| SQLite | 0.315 s | 0.365 s (1.159x) | 0.365 s (1.158x) | −0.2 ms |
+| DOOM | 2.069 s | 2.220 s (1.073x) | 2.120 s (1.024x) | −99.7 ms |
+| QuickJS | 0.315 s | 0.365 s (1.160x) | 0.365 s (1.160x) | 0.0 ms |
+| Random 20 | 1.791 s | 1.791 s (1.000x) | 1.791 s (1.000x) | 0.0 ms |
+| **Total (32 workloads)** | **9.377 s** | **9.729 s (1.037x)** | **9.479 s (1.011x)** | **−249.6 ms** |
+| **Geometric mean** | **1.000x** | **1.022x** | **1.002x** | — |
 
-All three individual 5-round runs also improved consistently (total 1.037x → 1.024x, 1.041x → 1.030x, and 1.024x → 1.009x).
+All three individual 5-round runs also improved in total time (total 1.037x → 1.011x, 1.051x → 1.013x, and 1.042x → 1.026x). Because the timer steps in ~50 ms increments, differences of one or two ticks are not meaningful on their own; Callgrind is the steadier measure.

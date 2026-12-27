@@ -302,9 +302,23 @@ pub fn finish_with(
     } else {
         &facts.live
     };
-    super::super::coalesce::coalesce(func, &mut a, &allow_of, coal_live, est);
+    super::super::coalesce::coalesce_slots(
+        func,
+        &mut a,
+        &allow_of,
+        coal_live,
+        est,
+        facts.use_def_slots_o2,
+    );
     let costs = cost::costs(func);
-    super::super::coalesce::second_chance(func, &mut a, &allow_of, coal_live, &costs.spill);
+    super::super::coalesce::second_chance_slots(
+        func,
+        &mut a,
+        &allow_of,
+        coal_live,
+        &costs.spill,
+        facts.use_def_slots_o2,
+    );
     super::super::region::assign(
         func,
         &mut a,
@@ -317,7 +331,14 @@ pub fn finish_with(
         &facts.call_index,
         facts.no_fp,
     );
-    super::super::coalesce::free_callee_saved(func, &mut a, &allow_of, coal_live, &crossing);
+    super::super::coalesce::free_callee_saved_slots(
+        func,
+        &mut a,
+        &allow_of,
+        coal_live,
+        &crossing,
+        facts.use_def_slots_o2,
+    );
 
     // Refresh `used` and `leaf_saved` from BOTH `a.home` and `o2.segments`.
     let mut used_mask: u16 = 0;

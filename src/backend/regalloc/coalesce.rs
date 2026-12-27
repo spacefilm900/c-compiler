@@ -93,6 +93,19 @@ pub fn coalesce(
     live: &[PosSet],
     est: Option<&Estimate>,
 ) {
+    coalesce_slots(func, a, allow, live, est, false);
+}
+
+/// [`coalesce`] with the coordinate system of `live` stated explicitly.
+/// `slots_2x` is set when `live` holds `use_def_slots_o2` read/write sub-slots.
+pub fn coalesce_slots(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    est: Option<&Estimate>,
+    slots_2x: bool,
+) {
     let n = a.home.len();
     if n == 0 {
         return;
@@ -119,7 +132,7 @@ pub fn coalesce(
         w.get(&key).copied().unwrap_or(0.0)
     };
     let units = copy_units(func, n, &weight);
-    let exclude = copy_positions(func);
+    let exclude = copy_positions(func, slots_2x);
     let members = Members::new(&a.home, live);
     let mut j = Join {
         home: &mut a.home,
@@ -733,8 +746,17 @@ fn used_vregs(func: &Function) -> Vec<bool> {
 /// marking the dest live at the predecessor bottom.
 ///
 /// The positions of each pair (the smaller register first) are sorted.
-fn copy_positions(func: &Function) -> FastMap<(u32, u32), Vec<u32>> {
+fn copy_positions(func: &Function, slots_2x: bool) -> FastMap<(u32, u32), Vec<u32>> {
     let mut out: FastMap<(u32, u32), Vec<u32>> = FastMap::default();
+    // In 2x sub-slots a dying source occupies only the read slot `2*p`, while
+    // the definition occupies the write slot `2*p + 1`, so the pair does not
+    // meet at the defining instruction and needs no exclusion. A source that
+    // stays live occupies the write slot too and genuinely interferes. The
+    // 1x instruction numbers recorded below would otherwise be compared with
+    // unrelated 2x slots and could hide a real overlap, so record nothing.
+    if slots_2x {
+        return out;
+    }
     let used = used_vregs(func);
     let (tops, _bottoms) = super::liveness::number_positions(func);
     for (b, block) in func.blocks.iter().enumerate() {
@@ -1485,6 +1507,19 @@ pub fn second_chance(
     live: &[PosSet],
     cost: &[u64],
 ) -> usize {
+    second_chance_slots(func, a, allow, live, cost, false)
+}
+
+/// [`second_chance`] with the coordinate system of `live` stated explicitly
+/// (see [`coalesce_slots`]).
+pub fn second_chance_slots(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    cost: &[u64],
+    slots_2x: bool,
+) -> usize {
     let n = a.home.len();
     let mut todo: Vec<usize> = (0..n)
         .filter(|&v| {
@@ -1510,7 +1545,7 @@ pub fn second_chance(
             partners[y].push(x as u32);
         }
     }
-    let exclude = copy_positions(func);
+    let exclude = copy_positions(func, slots_2x);
     let mut members = Members::new(&a.home, live);
     let mut given = 0;
     let mut order: Vec<Reg> = Vec::new();
@@ -1560,12 +1595,19 @@ pub const SECOND_CHANCE_MAX: usize = 4096;
 /// is spilled, so it has no `home` and the member lists of
 /// [`free_callee_saved`] do not see it; moving another value into `x`
 /// there would let the split's reload overwrite it.
-fn region_overlaps(a: &Alloc, x: Reg, lv: &PosSet) -> bool {
+fn region_overlaps(a: &Alloc, x: Reg, lv: &PosSet, slots_2x: bool) -> bool {
     a.regions.iter().any(|g| {
         g.home == x
-            && g.ranges
-                .iter()
-                .any(|&(s, e)| lv.runs().iter().any(|&(ls, le)| s <= le && ls <= e))
+            && g.ranges.iter().any(|&(s, e)| {
+                // Region ranges are 1x instruction positions. When `lv` is in
+                // `use_def_slots_o2` sub-slots, `(s, e)` covers `2*s ..= 2*e + 1`.
+                let (s, e) = if slots_2x {
+                    (s.saturating_mul(2), e.saturating_mul(2).saturating_add(1))
+                } else {
+                    (s, e)
+                };
+                lv.runs().iter().any(|&(ls, le)| s <= le && ls <= e)
+            })
     })
 }
 
@@ -1587,6 +1629,19 @@ pub fn free_callee_saved(
     allow: &[Vec<Reg>],
     live: &[PosSet],
     crossing: &[bool],
+) -> usize {
+    free_callee_saved_slots(func, a, allow, live, crossing, false)
+}
+
+/// [`free_callee_saved`] with the coordinate system of `live` stated explicitly
+/// (see [`coalesce_slots`]).
+pub fn free_callee_saved_slots(
+    func: &Function,
+    a: &mut Alloc,
+    allow: &[Vec<Reg>],
+    live: &[PosSet],
+    crossing: &[bool],
+    slots_2x: bool,
 ) -> usize {
     let n = a.home.len();
     if a.used.is_empty() {
@@ -1613,7 +1668,7 @@ pub fn free_callee_saved(
         return 0;
     }
     by_reg.sort_by_key(|(r, vs)| (vs.len(), super::POOL.iter().position(|p| p == r)));
-    let exclude = copy_positions(func);
+    let exclude = copy_positions(func, slots_2x);
     let mut members = Members::new(&a.home, live);
     // M38: values that coalescing joined (copy partners, a phi and an
     // incoming value or an identity cast and its source, sharing the
@@ -1661,7 +1716,7 @@ pub fn free_callee_saved(
                 let fits = |x: Reg, members: &Members| {
                     comp.iter().all(|&v| {
                         allow[v].contains(&x)
-                            && !region_overlaps(a, x, &live[v])
+                            && !region_overlaps(a, x, &live[v], slots_2x)
                             && !members.any_overlapping(x, &live[v], |w| {
                                 w != v && interfere(v, w, live, &exclude)
                             })
@@ -1689,7 +1744,7 @@ pub fn free_callee_saved(
                     .copied()
                     .filter(|x| super::LEAF.contains(x))
                     .find(|&x| {
-                        !region_overlaps(a, x, &live[v])
+                        !region_overlaps(a, x, &live[v], slots_2x)
                             && !members.any_overlapping(x, &live[v], |w| {
                                 w != v && interfere(v, w, live, &exclude)
                             })
