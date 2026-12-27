@@ -74,6 +74,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         ret_copy_sink_o2: passes.ret_copy_sink_o2,
         commute_copy_o2: passes.commute_copy_o2,
         cmov_o2: passes.cmov_o2,
+        got_addr_o2: passes.got_addr_o2,
         noreturn: module
             .funcs
             .iter()

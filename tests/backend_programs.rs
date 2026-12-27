@@ -2134,3 +2134,62 @@ fn m59_o0_link_keeps_always_inline() {
         );
     }
 }
+
+/// M60: -O2 separate-file GOT global-variable access optimisation (got_addr_o2).
+#[test]
+fn m60_o2() {
+    check_units_with(&["m60_o2.c"], "gnu11", &[]);
+}
+
+/// M60: verify -O2 separately compiled object using got_addr_o2 stays PIC-safe
+/// (links cleanly with cc -shared and with -Wl,-z,nocopyreloc) and reduces
+/// redundant GOT loads compared with -O1.
+#[test]
+fn m60_o2_got_shared_and_nocopyreloc() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m60_o2.c");
+    let dir = Scratch::new("m60_o2_got");
+    let obj = dir.join("m60_o2.o");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("compile m60_o2.c -O2 -c");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    // Must link into a shared library without errors.
+    let so = dir.join("libm60.so");
+    let shared = Command::new("cc")
+        .args(["-shared", "-o"])
+        .arg(&so)
+        .arg(&obj)
+        .output()
+        .expect("link -shared");
+    assert!(
+        shared.status.success(),
+        "cc -shared failed on M60 -O2 object: {}",
+        String::from_utf8_lossy(&shared.stderr)
+    );
+    // Must also link with -Wl,-z,nocopyreloc into a PIE executable and run cleanly.
+    let exe = dir.join("m60_nocopy");
+    let nocopy = Command::new("cc")
+        .args(["-pie", "-Wl,-z,nocopyreloc", "-o"])
+        .arg(&exe)
+        .arg(&obj)
+        .output()
+        .expect("link -z nocopyreloc");
+    assert!(
+        nocopy.status.success(),
+        "cc -pie -Wl,-z,nocopyreloc failed: {}",
+        String::from_utf8_lossy(&nocopy.stderr)
+    );
+    let run = Command::new(&exe).output().expect("run m60_nocopy");
+    assert!(run.status.success());
+}

@@ -43,6 +43,8 @@ pub struct Options {
     pub commute_copy_o2: bool,
     /// M59: fuse `set<cc> %r; [flag-preserving mov/lea]; testb $1, %r; cmov[n]e` into `cmov<cc>`.
     pub cmov_o2: bool,
+    /// M60: drop redundant `movq sym@GOTPCREL(%rip), %r` loads within a basic block.
+    pub got_addr_o2: bool,
 }
 
 /// As [`run_with_data_labels`], with `-O2` known-bits peepholes enabled when
@@ -122,6 +124,9 @@ pub fn run_with(asm: &str, data_labels: &HashSet<String>, opts: Options) -> Stri
     if opts.cmov_o2 {
         out = fuse_setcc_cmov(out);
     }
+    if opts.got_addr_o2 {
+        out = drop_redundant_got_loads(out);
+    }
     let mut text = out.join("\n");
     if asm.ends_with('\n') {
         text.push('\n');
@@ -137,6 +142,206 @@ const IMPLICIT: [&str; 34] = [
     "xchg", "xadd", "syscall", "cpuid", "rdtsc", "lods", "stos", "scas", "cmps", "loop", "jrcxz",
     "jecxz", "lahf", "sahf", "xlat", "enter", "leave", "ret", "fnstsw", "fstsw", "jmp", "xgetbv",
 ];
+
+/// M60 (`got_addr_o2`): drop redundant `movq sym@GOTPCREL(%rip), %r` loads
+/// within a basic block when `%r` already holds `sym@GOTPCREL(%rip)`, or
+/// substitute another register holding the same symbol into an immediately
+/// following memory operand when `%r` is overwritten or dead.
+fn drop_redundant_got_loads(lines: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut got_reg: [Option<String>; 16] = Default::default();
+    let mut guard: Option<&str> = None;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = &lines[i];
+        let t = line.trim();
+        if let Some(end) = guard {
+            if t == end {
+                guard = None;
+            }
+            got_reg = Default::default();
+            out.push(line.clone());
+            i += 1;
+            continue;
+        }
+        if t == "#APP" {
+            guard = Some("#NO_APP");
+            got_reg = Default::default();
+            out.push(line.clone());
+            i += 1;
+            continue;
+        }
+        if t == VOLATILE_START {
+            guard = Some(VOLATILE_END);
+            got_reg = Default::default();
+            out.push(line.clone());
+            i += 1;
+            continue;
+        }
+        if is_label(line) || !is_instruction(line) {
+            if is_label(line) {
+                got_reg = Default::default();
+            }
+            out.push(line.clone());
+            i += 1;
+            continue;
+        }
+        if let Some((m, ops)) = split(line) {
+            if m == "movq" && ops.len() == 2 {
+                if let (Some(sym), Some((d, 8))) =
+                    (ops[0].strip_suffix("@GOTPCREL(%rip)"), reg16(&ops[1]))
+                {
+                    if got_reg[d].as_deref() == Some(sym) {
+                        // %d already holds sym@GOTPCREL(%rip): drop duplicate load.
+                        i += 1;
+                        continue;
+                    }
+                    // If another register %s already holds sym@GOTPCREL(%rip) and
+                    // the very next instruction only uses (%d)/disp(%d) and either
+                    // overwrites %d or leaves %d dead, substitute %s and drop this load.
+                    if let Some(s) = (0..16).find(|&r| r != d && got_reg[r].as_deref() == Some(sym))
+                    {
+                        if let Some(next_line) = lines.get(i + 1) {
+                            if is_instruction(next_line) {
+                                if let Some(rewritten) =
+                                    try_sub_got_base(next_line, d, s, &lines, i + 1)
+                                {
+                                    // Update got_reg for the rewritten next instruction.
+                                    if let Some((nm, nops)) = split(&rewritten) {
+                                        invalidate_got_regs(&mut got_reg, nm, &nops);
+                                    } else {
+                                        got_reg = Default::default();
+                                    }
+                                    out.push(rewritten);
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    got_reg[d] = Some(sym.to_string());
+                    out.push(line.clone());
+                    i += 1;
+                    continue;
+                }
+            }
+            invalidate_got_regs(&mut got_reg, m, &ops);
+        } else {
+            got_reg = Default::default();
+        }
+        out.push(line.clone());
+        i += 1;
+    }
+    out
+}
+
+fn invalidate_got_regs(got_reg: &mut [Option<String>; 16], m: &str, ops: &[String]) {
+    if m.starts_with('j') || m == "ret" || is_implicit_for_multi_lea(m, ops) {
+        *got_reg = Default::default();
+        return;
+    }
+    for (r, slot) in got_reg.iter_mut().enumerate() {
+        if slot.is_some() && inst_clobbers_mask(m, ops, 1u16 << r) {
+            *slot = None;
+        }
+    }
+}
+
+fn reg16_dead_after_in_block(lines: &[String], after: usize, r: usize) -> bool {
+    for line in &lines[after + 1..] {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('.') {
+            continue;
+        }
+        if is_label(line) || t == "#APP" || t == VOLATILE_START || !is_instruction(line) {
+            return false;
+        }
+        let Some((m, ops)) = split(line) else {
+            return false;
+        };
+        if m == "ret" {
+            // Non-return caller-saved registers are dead at ret.
+            return (CALLER_SAVED_MASK16 & (1u16 << r)) != 0 && r != 0 && r != 2;
+        }
+        if m.starts_with('j') || m.starts_with("call") || is_implicit_for_multi_lea(m, &ops) {
+            return false;
+        }
+        if is_pure_full_write16(m, &ops, r) {
+            return true;
+        }
+        if ops.iter().any(|op| mentions_reg16(op, r)) {
+            return false;
+        }
+    }
+    false
+}
+
+fn try_sub_got_base(
+    next_line: &str,
+    d: usize,
+    s: usize,
+    lines: &[String],
+    next_idx: usize,
+) -> Option<String> {
+    let (m, ops) = split(next_line)?;
+    if ops.len() != 2
+        || m.starts_with('j')
+        || m.starts_with("call")
+        || is_implicit_for_multi_lea(m, &ops)
+    {
+        return None;
+    }
+    let s64 = REGS[s][3];
+    // Case A: memory source disp(%d) -> dst (e.g. movl (%r10), %eax or movl (%rax), %eax).
+    // Only pure full-register writes (not RMW like addl/cmpl/cmov*) overwrite %d without reading it.
+    if let Some(disp) = parse_base_mem16(&ops[0], d) {
+        let pure_overwrite_d = matches!(
+            m,
+            "movq"
+                | "movl"
+                | "leaq"
+                | "leal"
+                | "movzbl"
+                | "movzbq"
+                | "movzwl"
+                | "movzwq"
+                | "movsbl"
+                | "movsbq"
+                | "movswl"
+                | "movswq"
+                | "movslq"
+        ) && matches!(reg16(&ops[1]), Some((dst, 4 | 8)) if dst == d);
+        let other_uses_d = !pure_overwrite_d && mentions_reg16(&ops[1], d);
+        if other_uses_d {
+            return None;
+        }
+        if !pure_overwrite_d && !reg16_dead_after_in_block(lines, next_idx, d) {
+            return None;
+        }
+        let new_mem = if disp == 0 {
+            format!("({s64})")
+        } else {
+            format!("{disp}({s64})")
+        };
+        return Some(format!("\t{m} {new_mem}, {}", ops[1]));
+    }
+    // Case B: src -> memory dest disp(%d) (e.g. movl %eax, (%r11))
+    if let Some(disp) = parse_base_mem16(&ops[1], d) {
+        if mentions_reg16(&ops[0], d) {
+            return None;
+        }
+        if !reg16_dead_after_in_block(lines, next_idx, d) {
+            return None;
+        }
+        let new_mem = if disp == 0 {
+            format!("({s64})")
+        } else {
+            format!("{disp}({s64})")
+        };
+        return Some(format!("\t{m} {}, {new_mem}", ops[0]));
+    }
+    None
+}
 
 /// Parse a frame-pointer or stack-pointer slot `N(%rbp)` or `N(%rsp)`.
 fn parse_frame_slot(op: &str) -> Option<(bool, i64)> {
@@ -3974,5 +4179,76 @@ mod tests {
         let out = run_with(dead, &empty, opts);
         assert!(!out.contains("setl %r10b"), "{out}");
         assert!(!out.contains("testb"), "{out}");
+    }
+
+    #[test]
+    fn m60_drop_redundant_got_loads_eliminates_duplicates_and_respects_clobbers() {
+        let opts = Options {
+            got_addr_o2: true,
+            ..Options::default()
+        };
+        let empty = HashSet::new();
+        // Same register reloads same GOT symbol without clobber: second load dropped.
+        let dup = "	movq g@GOTPCREL(%rip), %r11
+	movl (%r11), %eax
+	addl %edi, %eax
+	movq g@GOTPCREL(%rip), %r11
+	movl %eax, (%r11)
+	ret
+";
+        let out = run_with(dup, &empty, opts);
+        assert_eq!(out.matches("g@GOTPCREL(%rip)").count(), 1, "{out}");
+        assert!(out.contains("movl %eax, (%r11)"), "{out}");
+
+        // Caller-saved %r11 clobbered by call must NOT be reused after call.
+        let across_call = "	movq g@GOTPCREL(%rip), %r11
+	movl (%r11), %edi
+	call foo
+	movq g@GOTPCREL(%rip), %r11
+	movl %eax, (%r11)
+	ret
+";
+        let out = run_with(across_call, &empty, opts);
+        assert_eq!(out.matches("g@GOTPCREL(%rip)").count(), 2, "{out}");
+
+        // Callee-saved %r12 survives call, so a second load into %r12 is dropped.
+        let callee_saved = "	movq g@GOTPCREL(%rip), %r12
+	movl (%r12), %edi
+	call foo
+	movq g@GOTPCREL(%rip), %r12
+	movl %eax, (%r12)
+	ret
+";
+        let out = run_with(callee_saved, &empty, opts);
+        assert_eq!(out.matches("g@GOTPCREL(%rip)").count(), 1, "{out}");
+
+        // Label resets tracking.
+        let with_label = "	movq g@GOTPCREL(%rip), %r11
+.L1:
+	movq g@GOTPCREL(%rip), %r11
+	movl (%r11), %eax
+	ret
+";
+        let out = run_with(with_label, &empty, opts);
+        assert_eq!(out.matches("g@GOTPCREL(%rip)").count(), 2, "{out}");
+
+        // RMW/cmp instruction whose destination register reads %rax must NOT drop the GOT load.
+        let rmw_reads_dst = "	movq g@GOTPCREL(%rip), %r11
+	movq g@GOTPCREL(%rip), %rax
+	addq (%rax), %rax
+	ret
+";
+        let out = run_with(rmw_reads_dst, &empty, opts);
+        assert_eq!(out.matches("g@GOTPCREL(%rip)").count(), 2, "{out}");
+
+        // Pure full write into %rax (movl (%rax), %eax) CAN substitute %r11 and drop the second load.
+        let pure_overwrite = "	movq g@GOTPCREL(%rip), %r11
+	movq g@GOTPCREL(%rip), %rax
+	movl (%rax), %eax
+	ret
+";
+        let out = run_with(pure_overwrite, &empty, opts);
+        assert_eq!(out.matches("g@GOTPCREL(%rip)").count(), 1, "{out}");
+        assert!(out.contains("movl (%r11), %eax"), "{out}");
     }
 }

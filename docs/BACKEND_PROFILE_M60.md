@@ -1,0 +1,77 @@
+# Back-end profile: M60 (`-O2` separate-file GOT global-variable access)
+
+*Date: 2026-12-27. Base: `12b9998` (`backend-m59`, PR #158). Branch: `backend-m60`.*
+
+## 1. Scope and design
+
+M59 kept GOT-based addressing (`movq sym@GOTPCREL(%rip), %reg`) for external data symbols in separately compiled `-O2` objects (`-c` and `-S`) so they remain compatible with `-shared` libraries and `-Wl,-z,nocopyreloc`. In separately compiled multi-file programs, each access to an external global still emitted a fresh GOT load even when the same symbol was read or written multiple times in a basic block (for example `g = g + x`) or across dominated blocks, and read-modify-write / ALU / compare / load-extend patterns could not fold the GOT address.
+
+M60 adds a single strictly `-O2`-only optimisation, `got_addr_o2` (`false` in `Passes::NONE` and `Passes::O1`), with three coordinated pieces in `src/backend/`:
+
+1. **Dominator-tree GOT-address CSE (`src/backend/opt/got_addr.rs`)**: for non-local, non-TLS symbols with 32-bit signed offsets used at least twice in a dominated region, materialises `Op::PtrOff { base: Val::Sym(name, 0), offset: 0 }` once at the first dominating use (strictly non-speculative) and rewrites dominated uses to reuse that virtual register (directly for offset 0, or via a local `Op::PtrOff { base: Val::Reg(r), offset }` folded into `off(%reg)`). Because `regalloc_o2` classifies `Op::PtrOff { base: Val::Sym(..), .. }` as `RematKind::Sym`, a materialised address that does not win a register is never spilled to the stack; it is rematerialised at its uses.
+2. **Instruction-selection GOT folding (`src/backend/direct.rs`)**: loads zero-offset GOT addresses into scratch `%r11` (`movq sym@GOTPCREL(%rip), %r11`) and folds `(%r11)` into read-modify-write, ALU, compare, and load-extend patterns without clobbering the destination register.
+3. **Peephole redundant GOT-load elimination (`src/backend/peephole.rs`)**: `drop_redundant_got_loads` tracks registers holding `sym@GOTPCREL(%rip)` within a basic block (respecting labels, calls, implicit-register ops, inline assembly `#APP`..`#NO_APP`, and volatile regions `#VOLATILE`..`#NO_VOLATILE`), drops duplicate loads into the same register, and substitutes an already-loaded register into an immediately following memory operand when the redundant destination register is purely overwritten or dead.
+
+Every separately compiled `-O2` object still emits `@GOTPCREL(%rip)` for external data symbols, preserving full `-shared` library and `-Wl,-z,nocopyreloc` compatibility.
+
+## 2. Method
+
+- **Instruction counts**: Valgrind Callgrind (`--cache-sim=no`) across all 32 workloads (Lua 9, SQLite 1, DOOM 1, QuickJS 1, random 20 — 19 YARPGen + 1 Csmith). Every Callgrind output file was verified newer than its binary (`min_mtime_margin = 696.7 s`). This computer has no hardware PMU counters.
+- **Wall-clock time**: `taskset -c 7`, 2 runs of 5 interleaved rounds pooled (10 samples per workload per compiler), taking per-workload medians and summing per suite. Wall-clock measurements on this VM exhibit ~50 ms timer quantization.
+- **Code size**: `.text` section size from `size -A` across all 7 linked targets (Lua, SQLite, DOOM, QuickJS, zlib, awk, and the 20 random programs combined).
+- **Correctness**: byte-identity checks at `-O0` and `-O1` against M59 (`12b9998`), 34-workload differential testing against Clang `-O2`, 1,000-seed YARPGen and 1,000-seed Csmith campaigns at `--backend=own -O2`, 5x compilation determinism across all 185 benchmark objects, and shared-library (`cc -shared`) + `-pie -Wl,-z,nocopyreloc` link/run tests.
+
+## 3. Instruction counts (Callgrind, 32 workloads)
+
+| Suite | Clang `-O2` | M58 `own-O2` | M59 `own-O2` (`12b9998`) | M60 `own-O2` | M60 vs M59 | M60 vs Clang |
+|---|---:|---:|---:|---:|---:|---:|
+| Lua (9) | 64,678,240,359 | 66,938,934,292 | 66,958,238,078 | 66,919,196,763 | −0.058% | 1.035x |
+| SQLite (1) | 2,856,374,768 | 3,595,398,449 | 3,601,218,279 | 3,601,218,279 | +0.000% | 1.261x |
+| DOOM (1) | 19,458,802,668 | 22,061,373,403 | 22,092,038,316 | 21,977,017,630 | −0.521% | 1.129x |
+| QuickJS (1) | 3,572,836,262 | 4,826,216,007 | 4,830,465,060 | 4,830,465,060 | +0.000% | 1.352x |
+| Random 20 | 4,248,367,425 | 6,497,726,016 | 5,942,547,763 | 5,906,243,198 | −0.611% | 1.390x |
+| **Total (32 wl)** | **94,814,621,482** | **103,919,648,167** | **103,424,507,496** | **103,234,140,930** | **−0.184%** | **1.089x** |
+| **Geometric mean (32 wl)** | **1.000x** | **1.326x** | **1.244x** | **1.239x** | **−0.38%** | **1.239x** |
+
+- Total instructions drop by **190.4 M (−0.184%)** vs M59: total ratio to Clang improves from **1.091x** to **1.089x** (`1.088800x`), and the 32-workload geometric mean improves from **1.244x** to **1.239x** (`1.239300x`).
+- Biggest wins: `rand:yarpgen-174` (−4.16%), `rand:yarpgen-22` (−1.48%), `rand:yarpgen-101` (−1.26%), `rand:yarpgen-163` (−1.13%), `rand:yarpgen-103` (−0.91%), `rand:yarpgen-167` (−0.82%), `lua:objects` (−0.72%), and `doom:freedoom2-demo1` (−0.52%, −115.0 M instructions).
+- Individual workload regressions (3 non-trivial, all in Lua; Lua as a suite improves −0.058%): `lua:coroutines` (+1.57%), `lua:format` (+0.16%), `lua:strings` (+0.02%). `rand:yarpgen-91` is +2 instructions (+0.000%). No suite regresses.
+
+## 4. Code size (`.text` of linked programs, 7 targets)
+
+| Target | Clang `-O2` | M59 `own-O2` (`12b9998`) | M60 `own-O2` | M60 vs M59 |
+|---|---:|---:|---:|---:|
+| Lua | 191,684 B | 298,133 B | 297,960 B | −173 B (−0.06%) |
+| SQLite | 1,467,614 B | 1,883,438 B | 1,883,086 B | −352 B (−0.02%) |
+| DOOM | 248,574 B | 346,718 B | 339,790 B | −6,928 B (−2.00%) |
+| QuickJS | 824,270 B | 1,175,102 B | 1,175,022 B | −80 B (−0.01%) |
+| zlib | 55,948 B | 69,462 B | 69,462 B | 0 B (+0.00%) |
+| awk | 89,480 B | 129,501 B | 126,701 B | −2,800 B (−2.16%) |
+| Random 20 | 2,379,557 B | 1,737,735 B | 1,727,599 B | −10,136 B (−0.58%) |
+| **Total (7 targets)** | **5,257,127 B** | **5,640,089 B** | **5,619,620 B** | **−20,469 B (−0.36%)** |
+
+Every target shrinks or stays unchanged.
+
+## 5. Wall-clock time (CPU 7, 10 pooled rounds)
+
+| Suite | Clang `-O2` | M59 `own-O2` (`12b9998`) | M60 `own-O2` | M60 vs Clang |
+|---|---:|---:|---:|---:|
+| Lua (9) | 4.886 s | 4.861 s (0.995x) | 4.986 s (1.020x) | 1.020x |
+| SQLite (1) | 0.315 s | 0.365 s (1.159x) | 0.365 s (1.159x) | 1.159x |
+| DOOM (1) | 2.118 s | 2.119 s (1.000x) | 2.118 s (1.000x) | 1.000x |
+| QuickJS (1) | 0.315 s | 0.365 s (1.159x) | 0.365 s (1.159x) | 1.159x |
+| Random 20 | 1.739 s | 1.788 s (1.029x) | 1.788 s (1.029x) | 1.029x |
+| **Total (32 wl)** | **9.371 s** | **9.497 s (1.013x)** | **9.622 s (1.027x)** | **1.027x** |
+| **Geometric mean (32 wl)** | **1.000x** | **1.025x** | **1.032x** | **1.032x** |
+
+Note: on this VM, wall-clock timings are quantized to 50 ms ticks; the +0.125 s difference on Lua comes from four workloads stepping by 0.5–1.0 timer ticks (`lua:benchmarks` +50 ms, `lua:format`/+25 ms, `lua:math` +25 ms, `lua:tables` +26 ms; run 1 had Lua M60 +0.199 s, run 2 had Lua M60 −0.049 s). SQLite, DOOM, QuickJS, and Random 20 are identical within 1 ms.
+
+## 6. Correctness and verification
+
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean.
+- 780/780 unit tests and 95/95 back-end program tests pass (including new `m60_o2`, `m60_o2_got_shared_and_nocopyreloc`, codegen, and peephole tests).
+- `-O0` and `-O1` output is 100% byte-identical to M59 (`12b9998`): 745/745 corpus files at `-O0` and `-O1`, 146/146 real-program objects at `-O0` and `-O1`, and 503/503 executables built directly with `--link` at `-O0` and `-O1`.
+- 34/34 benchmark workloads give the same results as Clang `-O2`.
+- YARPGen, 1,000 seeds (`--backend=own -O2`): 1,000/1,000 agreement, 0 candidate failures.
+- Csmith, 1,000 seeds (`--backend=own -O2`): 909 agreement, 91 reference-compiler timeouts, 0 candidate failures.
+- `-O2` output is reproducible: 185/185 benchmark objects compiled 5 times each are byte-identical across repetitions.

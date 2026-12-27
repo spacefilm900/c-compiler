@@ -1218,12 +1218,21 @@ impl Gen<'_> {
                                     && self.uses.get(v3.0 as usize) == Some(&1)
                                     && self.uses.get(v4.0 as usize) == Some(&1)
                                 {
-                                    let Some(mem) = self.folded_addr(ptr) else {
-                                        return false;
+                                    let (mem_op, got_sym) = match self.folded_addr(ptr) {
+                                        Some(mem) => {
+                                            if self.reload_clobbers_folded(&mem, 4) {
+                                                return false;
+                                            }
+                                            (mem.operand(), None)
+                                        }
+                                        None if self.got_fuse_enabled() => {
+                                            let Some(sym) = self.got_sym_zero_asm(ptr) else {
+                                                return false;
+                                            };
+                                            ("(%r11)".to_string(), Some(sym))
+                                        }
+                                        None => return false,
                                     };
-                                    if self.reload_clobbers_folded(&mem, 4) {
-                                        return false;
-                                    }
                                     let (mnem, other) = match op {
                                         BinOp::Add if *a == Val::Reg(v2) && *b != Val::Reg(v2) => {
                                             ("add", b)
@@ -1254,17 +1263,26 @@ impl Gen<'_> {
                                         }
                                         _ => return false,
                                     };
-                                    let mem_op = mem.operand();
                                     let s = suffix(bytes);
                                     match other {
                                         Val::Int(bits) => {
                                             let imm = signed_imm(*bits, bytes);
+                                            if let Some(sym) = got_sym {
+                                                self.ins(&format!(
+                                                    "movq {sym}@GOTPCREL(%rip), %r11"
+                                                ));
+                                            }
                                             self.ins(&format!("{mnem}{s} ${imm}, {mem_op}"));
                                             self.skip_insts = 4;
                                             return true;
                                         }
                                         _ => {
                                             if let Some(Loc::R(reg)) = self.loc(to, other) {
+                                                if let Some(sym) = got_sym {
+                                                    self.ins(&format!(
+                                                        "movq {sym}@GOTPCREL(%rip), %r11"
+                                                    ));
+                                                }
                                                 self.ins(&format!(
                                                     "{mnem}{s} {}, {mem_op}",
                                                     reg.name(bytes)
@@ -1295,13 +1313,21 @@ impl Gen<'_> {
         if *sv != v2 || sty != ty || sptr != ptr {
             return false;
         }
-        let Some(mem) = self.folded_addr(ptr) else {
-            return false;
+        let (mem_op, got_sym) = match self.folded_addr(ptr) {
+            Some(mem) => {
+                if self.reload_clobbers_folded(&mem, 2) {
+                    return false;
+                }
+                (mem.operand(), None)
+            }
+            None if self.got_fuse_enabled() => {
+                let Some(sym) = self.got_sym_zero_asm(ptr) else {
+                    return false;
+                };
+                ("(%r11)".to_string(), Some(sym))
+            }
+            None => return false,
         };
-        if self.reload_clobbers_folded(&mem, 2) {
-            return false;
-        }
-        let mem_op = mem.operand();
         let s = suffix(bytes);
         match &next.op {
             Op::Bin { op, ty: bty, a, b } if bty == ty => {
@@ -1319,11 +1345,17 @@ impl Gen<'_> {
                 };
                 match self.loc(ty, other) {
                     Some(Loc::I(imm)) => {
+                        if let Some(sym) = got_sym {
+                            self.ins(&format!("movq {sym}@GOTPCREL(%rip), %r11"));
+                        }
                         self.ins(&format!("{mnem}{s} ${imm}, {mem_op}"));
                         self.skip_insts = 2;
                         true
                     }
                     Some(Loc::R(reg)) => {
+                        if let Some(sym) = got_sym {
+                            self.ins(&format!("movq {sym}@GOTPCREL(%rip), %r11"));
+                        }
                         self.ins(&format!("{mnem}{s} {}, {mem_op}", reg.name(bytes)));
                         self.skip_insts = 2;
                         true
@@ -1335,6 +1367,11 @@ impl Gen<'_> {
                 base: Val::Reg(b),
                 offset,
             } if *ty == Ty::Ptr && *b == d && i32::try_from(*offset).is_ok() => {
+                if *offset != 0 {
+                    if let Some(sym) = got_sym {
+                        self.ins(&format!("movq {sym}@GOTPCREL(%rip), %r11"));
+                    }
+                }
                 match (*offset).cmp(&0) {
                     std::cmp::Ordering::Greater => {
                         self.ins(&format!("addq ${offset}, {mem_op}"));
@@ -1368,18 +1405,36 @@ impl Gen<'_> {
         if self.uses.get(d.0 as usize) != Some(&1) {
             return false;
         }
-        let Some(mem) = self.folded_addr(ptr) else {
-            return false;
+        let (mem, got_sym) = match self.folded_addr(ptr) {
+            Some(m) => {
+                if m.uses_temp() {
+                    return false;
+                }
+                (m, None)
+            }
+            None if self.got_fuse_enabled() => {
+                let Some(sym) = self.got_sym_zero_asm(ptr) else {
+                    return false;
+                };
+                (
+                    Mem {
+                        disp: 0,
+                        base: Some("%r11"),
+                        index: None,
+                        rip: None,
+                    },
+                    Some(sym),
+                )
+            }
+            None => return false,
         };
-        if mem.uses_temp() {
-            return false;
-        }
         let mem_uses_reg = |r: Reg| -> bool {
             let n8 = r.name(8);
             mem.base == Some(n8) || mem.index.is_some_and(|(idx, _)| idx == n8)
         };
         let block = &self.func.blocks[self.block.0 as usize];
-        for step in 1..=3usize {
+        let max_step = if got_sym.is_some() { 1 } else { 3 };
+        for step in 1..=max_step {
             let Some(cand) = block.insts.get(self.inst_index + step) else {
                 break;
             };
@@ -1438,7 +1493,8 @@ impl Gen<'_> {
                         index,
                         index_ty,
                         scale,
-                    } if bytes == 8
+                    } if got_sym.is_none()
+                        && bytes == 8
                         && *br == d
                         && *scale > 8
                         && (*scale as u64).is_power_of_two()
@@ -1457,6 +1513,9 @@ impl Gen<'_> {
                 };
                 self.pos = saved;
                 if ok && !self.reload_clobbers_folded(&mem, step as u32) {
+                    if let Some(sym) = got_sym {
+                        self.ins(&format!("movq {sym}@GOTPCREL(%rip), %r11"));
+                    }
                     self.folded_load_alu.insert(d, (mem, bytes));
                     return true;
                 }
@@ -1511,12 +1570,35 @@ impl Gen<'_> {
         {
             return false;
         }
-        let Some(mem) = self.folded_addr(ptr) else {
-            return false;
+        let (mem, got_sym) = match self.folded_addr(ptr) {
+            Some(m) => {
+                if m.uses_temp() || (self.info.addr_fold_o2 && self.reload_clobbers_folded(&m, 1)) {
+                    return false;
+                }
+                (m, None)
+            }
+            None if self.got_fuse_enabled()
+                && self
+                    .alloc
+                    .o2
+                    .as_deref()
+                    .is_none_or(|o2| o2.pos_moves_at(self.pos + 1).is_empty()) =>
+            {
+                let Some(sym) = self.got_sym_zero_asm(ptr) else {
+                    return false;
+                };
+                (
+                    Mem {
+                        disp: 0,
+                        base: Some("%r11"),
+                        index: None,
+                        rip: None,
+                    },
+                    Some(sym),
+                )
+            }
+            None => return false,
         };
-        if mem.uses_temp() || (self.info.addr_fold_o2 && self.reload_clobbers_folded(&mem, 1)) {
-            return false;
-        }
         let block = &self.func.blocks[self.block.0 as usize];
         let Some(next) = block.insts.get(self.inst_index + 1) else {
             return false;
@@ -1540,6 +1622,9 @@ impl Gen<'_> {
                         let ok = matches!(self.loc(ty, other), Some(Loc::R(_) | Loc::I(_)));
                         self.pos = saved;
                         if ok && !self.terminator_tls_clobbers_folded(&mem, 1) {
+                            if let Some(sym) = got_sym {
+                                self.ins(&format!("movq {sym}@GOTPCREL(%rip), %r11"));
+                            }
                             self.folded_load_cmp.insert(d, (mem, None, None));
                             return true;
                         }
@@ -1547,7 +1632,10 @@ impl Gen<'_> {
                 }
             }
         }
-        // Case 2: load -> and $imm -> icmp eq/ne 0
+        // Case 2: load -> and $imm -> icmp eq/ne 0 (only for non-GOT folded addrs)
+        if got_sym.is_some() {
+            return false;
+        }
         if let (
             Some(m),
             Op::Bin {
@@ -1791,6 +1879,42 @@ impl Gen<'_> {
         false
     }
 
+    /// M60 (`got_addr_o2`): whether `ptr` loads a zero-offset GOT symbol
+    /// (`movq sym@GOTPCREL(%rip), %reg`) rather than a local/TLS symbol or a
+    /// register home. Loading into scratch `%r11` instead of clobbering the
+    /// load's destination register lets the peephole reuse `%r11` for a
+    /// following store or load of the same global (e.g. `g = g + x`).
+    fn got_sym_zero_asm(&self, ptr: &Val) -> Option<String> {
+        let name = match ptr {
+            Val::Sym(name, 0)
+                if !self.info.local.contains(name) && !self.info.thread_locals.contains(name) =>
+            {
+                name.as_str()
+            }
+            Val::Reg(v) if self.alloc.home_at(*v, self.pos).is_none() => {
+                match self.alloc.o2_remat(*v) {
+                    Some(super::regalloc::o2::RematKind::Sym(name, 0))
+                        if !self.info.local.contains(name)
+                            && !self.info.thread_locals.contains(name) =>
+                    {
+                        name.as_str()
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        super::isel::symbol(name).ok()
+    }
+
+    fn is_got_sym_zero(&self, ptr: &Val) -> bool {
+        self.got_sym_zero_asm(ptr).is_some()
+    }
+
+    fn got_fuse_enabled(&self) -> bool {
+        self.info.got_addr_o2
+    }
+
     fn direct_load(
         &mut self,
         def: Option<VReg>,
@@ -1834,8 +1958,13 @@ impl Gen<'_> {
                 if !self.loadable(ptr) {
                     return Ok(false);
                 }
-                self.load(&Ty::Ptr, ptr, d)?;
-                format!("({})", d.name(8))
+                if self.info.got_addr_o2 && self.is_got_sym_zero(ptr) {
+                    self.load(&Ty::Ptr, ptr, Reg::R11)?;
+                    "(%r11)".to_string()
+                } else {
+                    self.load(&Ty::Ptr, ptr, d)?;
+                    format!("({})", d.name(8))
+                }
             }
         };
         match bytes {
@@ -2221,8 +2350,13 @@ impl Gen<'_> {
                 if !self.loadable(ptr) {
                     return Ok(false);
                 }
-                self.load(&Ty::Ptr, ptr, d)?;
-                format!("({})", d.name(8))
+                if self.got_fuse_enabled() && self.is_got_sym_zero(ptr) {
+                    self.load(&Ty::Ptr, ptr, Reg::R11)?;
+                    "(%r11)".to_string()
+                } else {
+                    self.load(&Ty::Ptr, ptr, d)?;
+                    format!("({})", d.name(8))
+                }
             }
         };
         self.ins(&format!("{mnemonic} {mem}, {dname}"));
