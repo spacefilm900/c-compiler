@@ -54,8 +54,9 @@ and `/usr/lib/llvm-N/lib`, and takes the newest version it finds.
   inputs and `-l`/`-Wl,` options in command-line order, then the runtime
   and the C library. `-pthread` adds `-lpthread`.
 - `.ll` and `.bc` inputs are compiled by the LLVM library. `.s` inputs go
-  to the assembler, and `.S` inputs are preprocessed by hcc first. Other
-  inputs go to the linker unchanged.
+  to the assembler, and `.S` inputs are preprocessed by hcc first, keeping
+  `#` comment lines and unmatched quotes as text. Other inputs go to the
+  linker unchanged.
 
 ## Differences from the Clang driver
 
@@ -67,6 +68,13 @@ and `/usr/lib/llvm-N/lib`, and takes the newest version it finds.
 - Objects carry no `.llvm_addrsig` section, and `-S` output has no
   comments.
 
+LLVM releases also differ among themselves. When an `__int128` argument
+does not fit in the last free register and goes on the stack, LLVM 18 and
+19 put the next integer argument on the stack too, while LLVM 20 and later
+put it in that register, as GCC does. Code built with one release can
+disagree with code built with another in that case, whichever driver is
+used. Set `HCC_LLVM` to choose a release.
+
 ## Testing
 
 ```sh
@@ -76,7 +84,8 @@ python3 harness/run_tests.py --backend llvm-library --opt O2
 
 `tests/llvm_library.rs` runs hcc with a `PATH` that holds only `ld` and
 `as`, so no Clang can be reached. The harness compares programs built this
-way with Clang's.
+way with Clang's, using the libLLVM of that Clang's release unless
+`HCC_LLVM` is set.
 
 ## Later stages
 

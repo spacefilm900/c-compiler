@@ -386,7 +386,7 @@ fn candidates(dirs: &[PathBuf]) -> Vec<String> {
             found.push((version.unwrap_or(0), path));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     found
         .into_iter()
         .map(|(_, path)| path.to_string_lossy().into_owned())

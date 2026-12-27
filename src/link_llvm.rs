@@ -18,7 +18,7 @@ use crate::link::{
     threads_runtime, Scratch,
 };
 use crate::llvm_lib::{llvm, FileType, Level, Llvm};
-use crate::pp::{preprocess, CliMacro};
+use crate::pp::{preprocess_assembly, CliMacro};
 use crate::target::Target;
 
 /// Which driver finishes a build on the LLVM path.
@@ -330,7 +330,7 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                         replacement: Some("1".to_string()),
                     },
                 );
-                let text = preprocess(&source, input, &pp).map_err(|diag| {
+                let text = preprocess_assembly(&source, input, &pp).map_err(|diag| {
                     let _ = writeln!(io::stderr(), "{diag}");
                     1
                 })?;
@@ -776,15 +776,35 @@ mod tests {
             items: vec!["a.o".into()],
             ..UserLink::default()
         };
-        let args = strings(toolchain(runtime).link_args(&user, "prog"));
+        let dir = std::env::temp_dir().join(format!("hcc-unwind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut chain = toolchain(runtime);
+        chain.lib_dirs = vec![dir.clone()];
+        let search = format!("-L{}", dir.display());
+        let args = strings(chain.link_args(&user, "prog"));
+        std::fs::write(dir.join("libgcc_s.so.1"), b"").unwrap();
+        let with_unwind = strings(chain.link_args(&user, "prog"));
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             &args[args.len() - 7..],
             [
-                "-L/usr/lib",
+                search.as_str(),
                 "a.o",
                 "/rt/lib.a",
                 "-lc",
                 "/rt/lib.a",
+                "/rt/e.o",
+                "/crt/crtn.o"
+            ]
+        );
+        assert_eq!(
+            &with_unwind[with_unwind.len() - 6..],
+            [
+                "/rt/lib.a",
+                "--as-needed",
+                "-l:libgcc_s.so.1",
+                "--no-as-needed",
                 "/rt/e.o",
                 "/crt/crtn.o"
             ]
@@ -806,6 +826,22 @@ mod tests {
         ];
         assert_eq!(level_of(&line), Level::Os);
         assert_eq!(level_of(&[]), Level::O0);
+    }
+
+    #[test]
+    fn assembly_preprocessing_keeps_comments_and_quotes() {
+        let pp = crate::pp::PpOptions {
+            gnu: true,
+            ..Default::default()
+        };
+        let source = "# helper routine\n# 12 \"x\"\n#define N 4\n.text # don't\n  movl $N, %eax\n";
+        let text = preprocess_assembly(source, "a.S", &pp).unwrap();
+        assert!(text.contains("# helper routine"), "{text}");
+        assert!(text.contains("# 12 \"x\""), "{text}");
+        assert!(text.contains("don't"), "{text}");
+        assert!(text.contains("$4"), "{text}");
+        // C preprocessing is unchanged afterwards.
+        assert!(crate::pp::preprocess(source, "a.c", &pp).is_err());
     }
 
     #[test]

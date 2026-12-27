@@ -167,8 +167,9 @@ sources; IR, objects and libraries go to the back end unchecked.
 On x86-64 Linux, hcc compiles the IR with the LLVM library (`libLLVM` 18
 or newer) and links with the system linker `ld`, without Clang
 ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). There, `hcc -c FILE.c -o FILE.o`
-writes an object file and `hcc -S FILE.c -o FILE.s` writes assembly.
-Elsewhere, when libLLVM is missing, or with `--llvm-driver=clang`, hcc runs
+writes an object file and `hcc -S FILE.c -o FILE.s` writes assembly; both
+require libLLVM. Elsewhere, when libLLVM is missing, or with
+`--llvm-driver=clang`, `--link` runs
 `$HCC_CLANG` if it is set, else `clang` from `PATH`, with the target's LLVM
 triple. Clang never sees the C sources.
 

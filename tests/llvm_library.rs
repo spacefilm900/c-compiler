@@ -57,7 +57,7 @@ fn bare_path(dir: &Dir) -> PathBuf {
         let found = find_on_path(tool).unwrap_or_else(|| panic!("{tool} is needed"));
         let link = bin.join(tool);
         if !link.exists() {
-            std::os::unix::fs::symlink(found, link).unwrap();
+            std::os::unix::fs::symlink(std::path::absolute(found).unwrap(), link).unwrap();
         }
     }
     bin
@@ -206,7 +206,7 @@ fn links_ir_archives_and_preprocessed_assembly() {
 
     let asm = dir.write(
         "twice.S",
-        "#define SCALE 2\n.text\n.globl twice\ntwice:\n  movl %edi, %eax\n  imull $SCALE, %eax\n  ret\n\
+        "# helper routine\n#define SCALE 2\n.text # don't\n.globl twice\ntwice:\n  movl %edi, %eax\n  imull $SCALE, %eax\n  ret\n\
          .section .note.GNU-stack,\"\",@progbits\n",
     );
     let prog2 = dir.name("prog2");

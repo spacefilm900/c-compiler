@@ -167,7 +167,7 @@ impl Scanner<'_> {
             }
             spelling.push(char::from_u32(code).expect("checked above"));
         }
-        if matches!(spelling.as_str(), "L" | "u" | "U" | "u8") {
+        if matches!(spelling.as_str(), "L" | "u" | "U" | "u8") && !assembly_mode() {
             if self.peek_byte_logical() == Some(b'"') {
                 let mut tok_spelling = self.read_quoted(line, column, true)?;
                 tok_spelling.insert_str(0, &spelling);
@@ -230,6 +230,16 @@ impl Scanner<'_> {
         column: usize,
         string: bool,
     ) -> Result<(), Diagnostic> {
+        if assembly_mode() {
+            let saved = (self.index, self.line, self.column);
+            if self.read_quoted(line, column, string).is_err() {
+                (self.index, self.line, self.column) = saved;
+                self.next_logical();
+                self.push(PpKind::Other, if string { "\"" } else { "'" }, line, column);
+                return Ok(());
+            }
+            (self.index, self.line, self.column) = saved;
+        }
         let spelling = self.read_quoted(line, column, string)?;
         let kind = if string { PpKind::String } else { PpKind::Char };
         self.push(kind, &spelling, line, column);

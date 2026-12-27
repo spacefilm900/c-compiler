@@ -58,6 +58,8 @@ With --backend llvm-library (PLAN.md step 21, docs/LLVM_LIBRARY.md), this
 compiler's programs are built by hcc itself through the LLVM library
 (`hcc --llvm-driver=library --link`, at the level `--opt` names; the
 default is O0), and its side of each tests/xabi pair with `hcc -c`.
+Unless `HCC_LLVM` is set, it uses the libLLVM of the oracle Clang's
+release, because LLVM releases differ in one `__int128` calling detail.
 
 With --backend own (PLAN.md step 18, docs/BACKEND_DESIGN.md section 13),
 this compiler's programs are built with `hcc --backend=own --link` (and
@@ -111,6 +113,28 @@ def clang_major():
         return None, False
     m = re.search(r"version (\d+)", out)
     return (int(m.group(1)) if m else None), "Apple clang" in out
+
+def llvm_library_for(major):
+    """The libLLVM of the oracle Clang's major version, or None.
+
+    LLVM releases differ in where an argument after a stacked __int128 goes
+    (LLVM 20 moved it to %r9, as GCC has it), so the tests/xabi pairs must
+    use the same LLVM release on both sides.
+    """
+    dirs = [d for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
+    dirs += ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/local/lib",
+             "/usr/local/lib64", "/usr/lib64", "/usr/lib", f"/usr/lib/llvm-{major}/lib",
+             f"/usr/lib64/llvm{major}/lib64", f"/usr/lib/llvm{major}/lib", f"/opt/llvm-{major}/lib"]
+    pattern = re.compile(rf"libLLVM(\.so\.{major}(\.[0-9]+)*|-{major}(\.[0-9]+)*\.so(\.[0-9]+)*)$")
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if pattern.match(name) and os.path.isfile(os.path.join(d, name)):
+                return os.path.join(d, name)
+    return None
 
 def known_failures_path():
     path = os.environ.get("KNOWN_FAILURES")
@@ -435,6 +459,11 @@ def main():
                 f"Clang/LLVM >= {MIN_CLANG_MAJOR} is required (LLVM 15-17 split an "
                 f"i128 argument between a register and the stack); got: {major}"
             )
+    if LLVM_LIBRARY and not problems and not os.environ.get("HCC_LLVM"):
+        library = llvm_library_for(clang_major()[0])
+        if library:
+            os.environ["HCC_LLVM"] = library
+            print(f"LLVM library: {library}")
     total = len(tests) + len(hosted) + len(posix) + len(crosses) + len(gnu) + len(both) + 2
     if problems:
         for t in tests:
