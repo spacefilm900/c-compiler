@@ -114,7 +114,10 @@ with a `PATH` that holds only `ld` and `as`, so no Clang can be reached.
 Its cross-compilation test runs when the cross tools and qemu are
 installed; `HCC_REQUIRE_CROSS` makes their absence a failure. The harness compares programs built this
 way with Clang's, using the libLLVM of that Clang's release unless
-`HCC_LLVM` is set.
+`HCC_LLVM` is set. Above `-O0`, a result that differs from the
+unoptimised oracle is accepted only when Clang compiling the same IR at
+the same level gives that result and the `-O0` library build agrees with
+the oracle.
 
 ## Later stages
 
