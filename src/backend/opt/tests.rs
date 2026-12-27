@@ -66,7 +66,7 @@ fn levels_and_pass_lists() {
     );
     assert_eq!(
         Passes::parse(
-            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,base_hoist_o2,spec_licm_o2,hoist_addr_pin_o2,ivsr,loop_idiom,fill_nest_o2,memfill64_loop_o2,loop_unroll,unroll_iv_o2,inline,inline_o2,inline_leaf_o2,inline_o2_ext,scalar_prom_o2,tailcall,addr_fold_o2,addr_chain_o2,mem_alu_o2,regalloc,regalloc_o2,short_temp_hint_o2,use_def_slots_o2,leaf_frame_o2,lea_fold_labels_o2,lea_fold_multi_o2,ret_copy_sink_o2,commute_copy_o2,align,align_o2,layout"
+            "dispatch,sra,sroa_o2,mem2reg,constfold,simplify,known_bits_o2,branch,dce,gvn,gvn_o2,loadelim,dse,licm,alias_o2,base_hoist_o2,spec_licm_o2,hoist_addr_pin_o2,ivsr,loop_idiom,fill_nest_o2,memfill64_loop_o2,periodic_fill_o2,cmov_o2,rip_global_o2,loop_unroll,unroll_iv_o2,inline,inline_o2,inline_leaf_o2,inline_o2_ext,scalar_prom_o2,tailcall,addr_fold_o2,addr_chain_o2,mem_alu_o2,regalloc,regalloc_o2,short_temp_hint_o2,use_def_slots_o2,leaf_frame_o2,lea_fold_labels_o2,lea_fold_multi_o2,ret_copy_sink_o2,commute_copy_o2,align,align_o2,layout"
         ),
         Ok(Passes::O2)
     );
@@ -4116,5 +4116,142 @@ exit:
     assert!(
         cold_blk.contains("mul i64"),
         "spec_licm_o2 must NOT hoist from cold block (bf * 2 < hf):\n{out}"
+    );
+}
+
+#[test]
+fn m59_cmov_if_converts_min_max_and_respects_trapping_ops() {
+    let ir = "define i32 @max2(i32 %a, i32 %b) {
+entry:
+  %c = icmp sgt i32 %a, %b
+  br i1 %c, label %t, label %f
+t:
+  br label %m
+f:
+  br label %m
+m:
+  %r = phi i32 [ %a, %t ], [ %b, %f ]
+  ret i32 %r
+}
+define i32 @safe_div(i32 %n, i32 %d) {
+entry:
+  %c = icmp ne i32 %d, 0
+  br i1 %c, label %t, label %m
+t:
+  %q = sdiv i32 %n, %d
+  br label %m
+m:
+  %r = phi i32 [ %q, %t ], [ 0, %entry ]
+  ret i32 %r
+}
+define i32 @safe_load(ptr %p) {
+entry:
+  %c = icmp ne ptr %p, null
+  br i1 %c, label %t, label %m
+t:
+  %v = load i32, ptr %p, align 4
+  br label %m
+m:
+  %r = phi i32 [ %v, %t ], [ -1, %entry ]
+  ret i32 %r
+}
+";
+    let mut m = read_module(ir).expect("read");
+    let passes = Passes {
+        cmov_o2: true,
+        dce: true,
+        constfold: true,
+        ..Passes::NONE
+    };
+    super::run(&mut m, passes).expect("opt");
+    let out = print_module(&m).expect("print");
+    let max2 = out.split("define i32 @safe_div").next().unwrap();
+    assert!(
+        max2.contains("select i1"),
+        "expected select in max2:\n{max2}"
+    );
+    let safe_div = out
+        .split("define i32 @safe_div")
+        .nth(1)
+        .unwrap()
+        .split("define i32 @safe_load")
+        .next()
+        .unwrap();
+    assert!(
+        !safe_div.contains("select i1"),
+        "must not speculate sdiv:\n{safe_div}"
+    );
+    let safe_load = out.split("define i32 @safe_load").nth(1).unwrap();
+    assert!(
+        !safe_load.contains("select i1"),
+        "must not speculate load:\n{safe_load}"
+    );
+}
+
+#[test]
+fn m59_cmov_simplifies_multistep_boolean_chains() {
+    let ir = "define i64 @not_bool(i16 %x) {
+entry:
+  %c1 = icmp ne i16 %x, 0
+  %z1 = zext i1 %c1 to i8
+  %c2 = icmp eq i8 %z1, 0
+  %z2 = zext i1 %c2 to i64
+  ret i64 %z2
+}
+";
+    let mut m = read_module(ir).expect("read");
+    let passes = Passes {
+        cmov_o2: true,
+        dce: true,
+        ..Passes::NONE
+    };
+    super::run(&mut m, passes).expect("opt");
+    let out = print_module(&m).expect("print");
+    assert!(
+        out.contains("icmp eq i16 %r0, 0"),
+        "expected folded icmp eq:\n{out}"
+    );
+    assert!(
+        !out.contains("to i8"),
+        "expected redundant zext dropped:\n{out}"
+    );
+}
+
+#[test]
+fn m59_periodic_fill_lowers_alternating_u64_to_memfill128() {
+    let ir = "define void @fill(ptr %p) {
+entry:
+  br label %head
+head:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %c = icmp ult i64 %i, 25
+  br i1 %c, label %body, label %exit
+body:
+  %bit = and i64 %i, 1
+  %even = icmp eq i64 %bit, 0
+  %val = select i1 %even, i64 111, i64 222
+  %elem = getelementptr i64, ptr %p, i64 %i
+  store i64 %val, ptr %elem, align 8
+  br label %latch
+latch:
+  %next = add i64 %i, 1
+  br label %head
+exit:
+  ret void
+}
+";
+    let mut m = read_module(ir).expect("read");
+    let passes = Passes {
+        constfold: true,
+        simplify: true,
+        periodic_fill_o2: true,
+        dce: true,
+        ..Passes::NONE
+    };
+    super::run(&mut m, passes).expect("opt");
+    let out = print_module(&m).expect("print");
+    assert!(
+        out.contains("llvm.hcc.memfill128.p0.i64") && out.contains("i64 192"),
+        "expected memfill128(192) + 8-byte tail:\n{out}"
     );
 }

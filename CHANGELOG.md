@@ -49,6 +49,26 @@ for each target.
 
 ### Changed
 
+- `-O2` repeating-pattern array fills, conditional moves for simple choices,
+  and direct `%rip`-relative access to external globals (M59,
+  [docs/BACKEND_PROFILE_M59.md](docs/BACKEND_PROFILE_M59.md)): hcc's own native
+  back-end gains `periodic_fill_o2` (counted loops that store a repeating
+  constant pattern, periodic in the induction variable modulo 2, 4 or 8, become
+  a 64-byte-per-iteration SSE2 fill), `cmov_o2` (early multi-step boolean
+  simplification, and late if-conversion of side-effect-free, trap-free
+  diamonds and triangles to `select`/`cmov`, only when the arms compute nothing
+  and the merge does not choose between two constants) and `rip_global_o2`
+  (non-weak, non-TLS external data globals addressed directly as `sym(%rip)`
+  instead of through the GOT). All three are strictly `-O2`-only (`-O0` and
+  `-O1` stay 100% byte-identical across all 747 corpus files and 146 objects at
+  each of `-O0` and `-O1`). Fresh Callgrind (32 workloads): −1,244.7 M
+  instructions (−1.20%), total ratio 1.096x → 1.083x Clang (geometric mean
+  1.326x → 1.228x); the random 20 programs fall 10.26%. Quiet CPU 7 wall-clock
+  (15 pooled rounds) improved from 9.678 s (1.047x) to 9.528 s (1.030x,
+  geometric mean 1.089x → 1.051x), but DOOM takes about 2.3% longer, traced to
+  `rip_global_o2`. `.text` shrank by 97,855 bytes (−1.59%) across 7 targets.
+  Verified 34/34 workloads give the same results as Clang `-O2`, YARPGen
+  1,000/1,000, and Csmith 1,000 seeds (909 agreement, 0 candidate failures).
 - `-O2` register-allocation read/write sub-slots and frequency-guarded
   speculative LICM (M58,
   [docs/BACKEND_PROFILE_M58.md](docs/BACKEND_PROFILE_M58.md)): hcc's own native

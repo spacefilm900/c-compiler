@@ -1841,3 +1841,60 @@ fn m58_o2_asm() {
         );
     }
 }
+
+/// M59: verify -O2 periodic_fill_o2, cmov_o2, and rip_global_o2 end-to-end execution.
+#[test]
+fn m59_o2() {
+    check_units_with(&["m59_o2.c"], "gnu11", &[]);
+}
+
+/// M59: verify -O2 assembly for m59_o2.c emits wide SSE2 stores for periodic
+/// fills, branchless cmov for clamp_min_max, and direct RIP-relative accesses
+/// for external globals without GOTPCREL.
+#[test]
+fn m59_o2_asm() {
+    if !supported() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m59_o2.c");
+    let dir = Scratch::new("m59_o2_asm");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .arg(&src)
+        .arg("-o")
+        .arg(dir.join("o2.s"))
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "hcc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let asm = std::fs::read_to_string(dir.join("o2.s")).expect("read o2.s");
+    let fn_body = |name: &str| -> String {
+        asm.lines()
+            .skip_while(|l| *l != format!("{name}:"))
+            .take_while(|l| !l.contains(&format!(".size\t{name}")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let fill64 = fn_body("fill_alt_u64");
+    assert!(
+        fill64.contains("movdqu %xmm0"),
+        "expected SSE2 movdqu in fill_alt_u64:\n{fill64}"
+    );
+    let clamp = fn_body("clamp_min_max");
+    assert!(
+        clamp.contains("cmov"),
+        "expected cmov in clamp_min_max:\n{clamp}"
+    );
+    let ug = fn_body("update_globals");
+    assert!(
+        ug.contains("g_ext(%rip)"),
+        "expected g_ext(%rip) in update_globals:\n{ug}"
+    );
+    assert!(
+        !ug.contains("GOTPCREL"),
+        "unexpected GOTPCREL in update_globals:\n{ug}"
+    );
+}

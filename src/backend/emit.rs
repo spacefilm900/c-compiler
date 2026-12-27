@@ -26,7 +26,7 @@ use super::opt::Passes;
 /// with `regalloc`.
 pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
     let fall_through = true;
-    let local = local_symbols(module);
+    let local = local_symbols_with(module, passes.rip_global_o2);
     let thread_locals = thread_local_symbols(module);
     let mut block_labels = HashMap::new();
     for (index, func) in module.funcs.iter().enumerate() {
@@ -73,6 +73,7 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
         lea_fold_multi_o2: passes.lea_fold_multi_o2,
         ret_copy_sink_o2: passes.ret_copy_sink_o2,
         commute_copy_o2: passes.commute_copy_o2,
+        cmov_o2: passes.cmov_o2,
         noreturn: module
             .funcs
             .iter()
@@ -211,8 +212,15 @@ fn split_candidates(module: &Module, used: &HashSet<String>) -> HashMap<String, 
 /// Symbols known to bind in this module: internal definitions (and
 /// `available_externally` `alwaysinline` copies), reached `%rip`-relative
 /// rather than through the GOT.
-pub(super) fn local_symbols(module: &Module) -> HashSet<String> {
-    module
+/// Symbols reached directly `%rip`-relative rather than through the GOT.
+/// When `rip_global_o2` is false (`-O0` and `-O1`), only internal/private
+/// definitions (and `available_externally` `alwaysinline` copies) are included.
+/// When `rip_global_o2` is true (`-O2`), non-weak, non-TLS external data
+/// globals are also reached directly via `sym(%rip)` (hcc's own native
+/// back-end emits non-PIC x86-64 Linux code; `R_X86_64_PC32` works for both
+/// `-no-pie` and `-pie` executables while weak and TLS symbols stay on GOT/TLS).
+pub(super) fn local_symbols_with(module: &Module, rip_global_o2: bool) -> HashSet<String> {
+    let mut syms: HashSet<String> = module
         .funcs
         .iter()
         // Only an internal definition is known to bind here: an external
@@ -239,7 +247,30 @@ pub(super) fn local_symbols(module: &Module) -> HashSet<String> {
                 .filter(|a| matches!(a.linkage, Linkage::Internal | Linkage::Private))
                 .map(|a| a.name.clone()),
         )
-        .collect()
+        .collect();
+    if rip_global_o2 {
+        let tls = thread_local_symbols(module);
+        for g in &module.globals {
+            if !g.thread_local && matches!(g.linkage, Linkage::External) {
+                syms.insert(g.name.clone());
+            }
+        }
+        loop {
+            let before = syms.len();
+            for a in &module.aliases {
+                if matches!(a.linkage, Linkage::External)
+                    && !tls.contains(&a.name)
+                    && syms.contains(&a.target)
+                {
+                    syms.insert(a.name.clone());
+                }
+            }
+            if syms.len() == before {
+                break;
+            }
+        }
+    }
+    syms
 }
 
 /// Thread-local symbols, including aliases of them.

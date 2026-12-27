@@ -699,6 +699,18 @@ pub fn run_with_opts(
     fill_nest_o2: bool,
     memfill64_loop_o2: bool,
 ) -> bool {
+    run_with_m59(func, globals, fill_nest_o2, memfill64_loop_o2, false)
+}
+
+/// Run loop-idiom recognition on func, optionally enabling M52 `fill_nest_o2`,
+/// M57 `memfill64_loop_o2`, and M59 `periodic_fill_o2`.
+pub fn run_with_m59(
+    func: &mut Function,
+    globals: &Globals,
+    fill_nest_o2: bool,
+    memfill64_loop_o2: bool,
+    periodic_fill_o2: bool,
+) -> bool {
     let mut changed = false;
     let mut done_headers: FastSet<BlockId> = FastSet::default();
     loop {
@@ -717,7 +729,7 @@ pub fn run_with_opts(
             }
             done_headers.insert(lp.header);
             let prev_blocks = func.blocks.len();
-            let lowered = if fill_nest_o2 {
+            let lowered = if fill_nest_o2 || periodic_fill_o2 {
                 if let Some(cl) = analyze_counted_loop(func, lp, &preds) {
                     if cl.step == 1 {
                         super::loop_idiom_o2::try_lower_idiom_o2(
@@ -730,6 +742,7 @@ pub fn run_with_opts(
                             &fm,
                             &mut done_headers,
                             memfill64_loop_o2,
+                            periodic_fill_o2,
                         )
                     } else {
                         false
@@ -743,6 +756,7 @@ pub fn run_with_opts(
                         &fm,
                         &mut done_headers,
                         memfill64_loop_o2,
+                        periodic_fill_o2,
                     )
                 }
             } else if let Some(cl) = analyze_counted_loop(func, lp, &preds) {
@@ -1948,6 +1962,7 @@ pub(super) fn ensure_intrinsic_decls(module: &mut Module) {
                             | "llvm.memcpy.p0.p0.i64"
                             | "llvm.memmove.p0.p0.i64"
                             | "llvm.hcc.memfill64.p0.i64"
+                            | "llvm.hcc.memfill128.p0.i64"
                     ) && declared.insert(name.clone())
                     {
                         needed.push(name.clone());
@@ -1960,6 +1975,9 @@ pub(super) fn ensure_intrinsic_decls(module: &mut Module) {
         let param_tys = match name.as_str() {
             "llvm.memset.p0.i64" => vec![Ty::Ptr, Ty::Int(8), Ty::Int(64), Ty::Int(1)],
             "llvm.hcc.memfill64.p0.i64" => vec![Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Int(1)],
+            "llvm.hcc.memfill128.p0.i64" => {
+                vec![Ty::Ptr, Ty::Int(64), Ty::Int(64), Ty::Int(64), Ty::Int(1)]
+            }
             _ => vec![Ty::Ptr, Ty::Ptr, Ty::Int(64), Ty::Int(1)],
         };
         let params = param_tys

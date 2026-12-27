@@ -40,6 +40,7 @@
 
 pub mod addrsink;
 pub mod branch;
+pub mod cmov;
 pub mod constfold;
 pub mod dce;
 pub mod dispatch;
@@ -166,6 +167,12 @@ pub struct Passes {
     pub use_def_slots_o2: bool,
     /// Frequency-guarded speculative LICM for expensive trap-free loop-invariant ops (M58, `-O2`).
     pub spec_licm_o2: bool,
+    /// Repeating constant-pattern array fills via wide SSE2 stores (M59, `-O2`).
+    pub periodic_fill_o2: bool,
+    /// If-conversion of simple pure diamonds/triangles to `select`/`cmov` and multi-step boolean simplification (M59, `-O2`).
+    pub cmov_o2: bool,
+    /// Direct `%rip`-relative addressing for non-weak, non-TLS external data globals (M59, `-O2`).
+    pub rip_global_o2: bool,
 }
 
 impl Passes {
@@ -217,6 +224,9 @@ impl Passes {
         memfill64_loop_o2: false,
         use_def_slots_o2: false,
         spec_licm_o2: false,
+        periodic_fill_o2: false,
+        cmov_o2: false,
+        rip_global_o2: false,
     };
     /// Frozen `-O1` pass set (byte-identical to M47).
     pub const O1: Passes = Passes {
@@ -266,6 +276,9 @@ impl Passes {
         memfill64_loop_o2: false,
         use_def_slots_o2: false,
         spec_licm_o2: false,
+        periodic_fill_o2: false,
+        cmov_o2: false,
+        rip_global_o2: false,
     };
     /// `-O2` pass set: `-O1` plus M48+ aggressive passes.
     pub const O2: Passes = Passes {
@@ -296,6 +309,9 @@ impl Passes {
         scalar_prom_o2: true,
         short_temp_hint_o2: true,
         spec_licm_o2: true,
+        periodic_fill_o2: true,
+        cmov_o2: true,
+        rip_global_o2: true,
         sroa_o2: true,
         use_def_slots_o2: true,
         tailcall: true,
@@ -379,9 +395,12 @@ impl Passes {
                 "memfill64_loop_o2" => passes.memfill64_loop_o2 = true,
                 "use_def_slots_o2" => passes.use_def_slots_o2 = true,
                 "spec_licm_o2" => passes.spec_licm_o2 = true,
+                "periodic_fill_o2" => passes.periodic_fill_o2 = true,
+                "cmov_o2" => passes.cmov_o2 = true,
+                "rip_global_o2" => passes.rip_global_o2 = true,
                 _ => {
                     return Err(format!(
-                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, spec_licm_o2, hoist_addr_pin_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, inline_o2_ext, scalar_prom_o2, memfill64_loop_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, use_def_slots_o2, leaf_frame_o2, lea_fold_labels_o2, lea_fold_multi_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
+                        "unknown own back end pass '{name}'; use dispatch, sra, sroa_o2, mem2reg, constfold, simplify, known_bits_o2, branch, jump_thread_o2, dce, gvn, gvn_o2, loadelim, dse, licm, alias_o2, base_hoist_o2, spec_licm_o2, hoist_addr_pin_o2, ivsr, loop_idiom, fill_nest_o2, loop_unroll, unroll_iv_o2, inline, inline_o2, inline_leaf_o2, inline_o2_ext, scalar_prom_o2, memfill64_loop_o2, periodic_fill_o2, cmov_o2, rip_global_o2, tailcall, addr_fold_o2, addr_chain_o2, mem_alu_o2, regalloc, regalloc_o2, short_temp_hint_o2, use_def_slots_o2, leaf_frame_o2, lea_fold_labels_o2, lea_fold_multi_o2, ret_copy_sink_o2, commute_copy_o2, align, align_o2, layout, o1, o2, all or none (layout also needs regalloc: use regalloc,layout)"
                     ))
                 }
             }
@@ -470,7 +489,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
         }
     }
-    let local = super::emit::local_symbols(module);
+    let local = super::emit::local_symbols_with(module, passes.rip_global_o2);
     let tls = super::emit::thread_local_symbols(module);
     let globals = if passes.loadelim
         || passes.licm
@@ -479,6 +498,7 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         || passes.loop_idiom
         || passes.fill_nest_o2
         || passes.memfill64_loop_o2
+        || passes.periodic_fill_o2
     {
         if passes.alias_o2 || passes.scalar_prom_o2 {
             loadelim::globals_o2(module)
@@ -527,6 +547,14 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             {
                 // Checked only when it changed something.
                 check(func, "branch simplification")?;
+                changed = true;
+            }
+            if passes.cmov_o2
+                && phase::time_func("opt/cmov_simplify", &fname, Column::Opt, || {
+                    cmov::simplify(func)
+                })
+            {
+                check(func, "cmov boolean simplification")?;
                 changed = true;
             }
             if passes.jump_thread_o2
@@ -609,13 +637,17 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
         }
         let mut loop_changed = false;
-        if (passes.loop_idiom || passes.fill_nest_o2 || passes.memfill64_loop_o2)
+        if (passes.loop_idiom
+            || passes.fill_nest_o2
+            || passes.memfill64_loop_o2
+            || passes.periodic_fill_o2)
             && phase::time_func("opt/loop_idiom", &fname, Column::Opt, || {
-                loop_idiom::run_with_opts(
+                loop_idiom::run_with_m59(
                     func,
                     &globals,
                     passes.fill_nest_o2,
                     passes.memfill64_loop_o2,
+                    passes.periodic_fill_o2,
                 )
             })
         {
@@ -656,6 +688,11 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 })
             {
                 check(func, "post-loop branch simplification")?;
+            }
+            if passes.cmov_o2
+                && phase::time_func("opt/cmov", &fname, Column::Opt, || cmov::run(func, keep))
+            {
+                check(func, "post-loop cmov if-conversion")?;
             }
             if passes.jump_thread_o2
                 && phase::time_func("opt/jump_thread", &fname, Column::Opt, || {
@@ -706,6 +743,11 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
                 phase::time_func("opt/dce", &fname, Column::Opt, || dce::run(func, keep));
                 check(func, "post-loop dead-code removal")?;
             }
+        }
+        if passes.cmov_o2
+            && phase::time_func("opt/cmov", &fname, Column::Opt, || cmov::run(func, keep))
+        {
+            check(func, "late cmov if-conversion")?;
         }
         if passes.branch
             && phase::time_func("opt/branch", &fname, Column::Opt, || {
