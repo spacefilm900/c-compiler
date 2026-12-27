@@ -43,8 +43,9 @@ Output:
   -o FILE         write the result to FILE
   --link          compile each .c input to IR, then link the IR and any
                   other inputs (.ll, .o, .a, ...) into an executable. On
-                  x86-64 Linux hcc uses the LLVM library (libLLVM) and the
-                  system linker ld; elsewhere, or when libLLVM is missing,
+                  x86-64 and AArch64 Linux hcc uses the LLVM library
+                  (libLLVM) and the system linker ld; elsewhere, for a
+                  target other than the host's, or when libLLVM is missing,
                   clang ($HCC_CLANG, else clang on PATH). When the program
                   uses <threads.h>, adds -pthread on POSIX targets and
                   compiles and links lib/threads.c where the C library has
@@ -56,15 +57,18 @@ Output:
                   (types, conversions, constants, record layouts)
   --dump-ir       print the LLVM IR (to standard output unless -o is given)
 
-LLVM library (x86_64-linux-gnu on x86-64 Linux; docs/LLVM_LIBRARY.md):
+LLVM library (x86_64-linux-gnu and aarch64-linux-gnu on Linux;
+docs/LLVM_LIBRARY.md):
   -c              write an object file
   -S              write assembly
   --llvm-driver=library
-                  --link uses the LLVM library, or fails if it is missing
+                  --link uses the LLVM library, or fails if it is missing;
+                  for the other Linux target it uses the cross tools
   --llvm-driver=clang
                   --link uses clang
                   HCC_LLVM names libLLVM, HCC_LD the linker (default ld)
-                  and HCC_AS the assembler for .s inputs (default as)
+                  and HCC_AS the assembler for .s inputs (default as);
+                  cross builds default to TRIPLE-ld and TRIPLE-as
 
 Linking (with --link only, except -O with -c or -S):
   -O0, -O1, -O2, -O3, -Os, -Oz
@@ -813,9 +817,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
     }
     if own_output != OwnOutput::None && !own_backend {
-        if target != crate::target::Target::X86_64Linux {
+        if crate::link_llvm::arch_of(target).is_none() {
             return Err(
-                "-S and -c need --backend=own or the x86_64-linux-gnu target; the LLVM path                  writes IR with -o FILE.ll"
+                "-S and -c need --backend=own or the x86_64-linux-gnu or aarch64-linux-gnu \
+                 target; the LLVM path writes IR with -o FILE.ll"
                     .to_string(),
             );
         }
@@ -1454,6 +1459,14 @@ mod tests {
         assert!(!options.wants_assembly());
         let options = parse_args(&argv(&["-S", "a.c", "-o", "-"])).expect("parsed");
         assert!(options.wants_assembly());
+        for target in ["--target=x86_64-linux-gnu", "--target=aarch64-linux-gnu"] {
+            let options = parse_args(&argv(&[target, "-c", "a.c", "-o", "a.o"])).expect("parsed");
+            assert_eq!(options.own_output, OwnOutput::Object);
+        }
+        assert!(
+            err(&["--target=arm64-apple-macos", "-c", "a.c", "-o", "a.o"])
+                .contains("aarch64-linux-gnu")
+        );
         assert!(err(&["-c", "a.c", "-o", "-"]).contains("standard output"));
         assert!(err(&["-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined"));
         assert!(err(&["-S", "-E", "a.c"]).contains("-E or a --dump"));

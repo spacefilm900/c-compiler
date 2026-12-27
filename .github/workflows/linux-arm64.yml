@@ -10,8 +10,8 @@
 # checks in ci.yml (no extra runner there).
 #
 # - Pull requests: the "arm64 quick" job only (unit tests, the
-#   differential harness with tests/arm64, stage dumps, random
-#   calling-convention pairs). About 2-3 billed
+#   differential harness with tests/arm64, programs through the LLVM
+#   library, stage dumps, random calling-convention pairs). A few billed
 #   minutes per run.
 # - Pushes to main (merges): the quick job only, as on pull requests.
 # - Nightly at 02:30 UTC, and manual dispatch: also every suite, in two
@@ -83,6 +83,17 @@ jobs:
           set -euo pipefail
           make
           python3 harness/run_tests.py
+
+      # PLAN.md step 21: programs built through libLLVM and ld, with no
+      # Clang on PATH in tests/llvm_library.rs, compared with Clang's.
+      - name: Programs through the LLVM library (step 21)
+        env:
+          HCC_REQUIRE_LLVM: "1"
+        run: |
+          set -euo pipefail
+          cargo test --offline --release --test llvm_library
+          python3 harness/run_tests.py --backend llvm-library
+          python3 harness/run_tests.py --backend llvm-library --opt O2
 
       - name: Stage dump golden tests and reducer unit tests
         run: |

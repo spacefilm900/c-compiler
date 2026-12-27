@@ -164,6 +164,14 @@ jobs:
           python3 harness/run_cross.py --target aarch64-linux-gnu
           python3 harness/run_cross.py --target arm64-apple-macos
 
+      # PLAN.md step 21: cross-building an AArch64 program through libLLVM
+      # and the cross linker, run under qemu.
+      - name: AArch64 cross build through the LLVM library (step 21)
+        env:
+          HCC_REQUIRE_LLVM: "1"
+          HCC_REQUIRE_CROSS: "1"
+        run: cargo test --offline --release --test llvm_library cross_compiles_for_the_other_linux_architecture
+
       # Intel macOS (x86_64-apple-macos) through its x86_64 Linux stand-in
       # (harness/intel_mac_proxy.py): the differential harness and 100
       # random calling-convention pairs with __int128. The real Mac job is

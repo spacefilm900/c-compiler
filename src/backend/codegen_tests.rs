@@ -527,7 +527,7 @@ mod driver {
         ]);
         ok(&["--backend=own", "--dump-ir", "a.c"]);
         assert!(
-            err(&["-S", "--target=aarch64-linux-gnu", "a.c", "-o", "a.s"])
+            err(&["-S", "--target=arm64-apple-macos", "a.c", "-o", "a.s"])
                 .contains("need --backend=own")
         );
         assert!(err(&["--backend=own", "a.c", "-o", "a.s"]).contains("needs -S"));

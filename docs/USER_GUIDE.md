@@ -44,8 +44,8 @@ It describes version 1.0.1; `hcc --version` prints the version you have.
 ## 1. Install
 
 hcc needs **Clang/LLVM 18 or newer** to turn its IR into programs. Emitting
-IR alone needs nothing else. On x86-64 Linux, the LLVM shared library
-(`libLLVM`) and the system linker are enough; see
+IR alone needs nothing else. On x86-64 and AArch64 Linux, the LLVM shared
+library (`libLLVM`) and the system linker are enough; see
 [LLVM_LIBRARY.md](LLVM_LIBRARY.md).
 
 | Platform | Clang |
@@ -164,11 +164,12 @@ other languages that Clang would compile itself (C++ such as `.cpp`,
 Objective-C, headers) are refused. hcc checks and compiles only the C
 sources; IR, objects and libraries go to the back end unchecked.
 
-On x86-64 Linux, hcc compiles the IR with the LLVM library (`libLLVM` 18
-or newer) and links with the system linker `ld`, without Clang
+On x86-64 and AArch64 Linux, hcc compiles the IR with the LLVM library
+(`libLLVM` 18 or newer) and links with the system linker `ld`, without Clang
 ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). There, `hcc -c FILE.c -o FILE.o`
 writes an object file and `hcc -S FILE.c -o FILE.s` writes assembly; both
-require libLLVM. Elsewhere, when libLLVM is missing, or with
+require libLLVM. Elsewhere, for a target other than the host's, when
+libLLVM is missing, or with
 `--llvm-driver=clang`, `--link` runs
 `$HCC_CLANG` if it is set, else `clang` from `PATH`, with the target's LLVM
 triple. Clang never sees the C sources.
@@ -188,8 +189,8 @@ standard output (or `-o FILE.i`).
 | --- | --- |
 | `-o FILE` | Output file: IR, preprocessed text, a dump, or with `--link` the program |
 | `--link` | Compile, then link a program (section 3) |
-| `-c`, `-S` | Write an object file or assembly through the LLVM library (x86-64 Linux) |
-| `--llvm-driver=library`, `--llvm-driver=clang` | Choose what `--link` uses (section 3) |
+| `-c`, `-S` | Write an object file or assembly through the LLVM library (x86-64 and AArch64 Linux) |
+| `--llvm-driver=library`, `--llvm-driver=clang` | Choose what `--link` uses (section 3); `library` also cross-links between x86-64 and AArch64 Linux |
 | `-E`, `--dump-pp` | Preprocess only |
 | `--dump-tokens`, `--dump-ast`, `--dump-sema`, `--dump-ir` | Stop after that stage and print it (see [DEBUGGING.md](DEBUGGING.md)) |
 | `-I DIR`, `-IDIR` | Add an include directory, searched before the system headers |

@@ -1,8 +1,8 @@
 //! `--link`: compile each C source to LLVM IR, then link the IR and the
 //! other inputs into an executable.
 //!
-//! On x86-64 Linux with libLLVM installed, `link_llvm` does this through
-//! the LLVM library (PLAN.md step 21). Otherwise, or with
+//! On x86-64 and AArch64 Linux with libLLVM installed, `link_llvm` does
+//! this through the LLVM library (PLAN.md step 21). Otherwise, or with
 //! `--llvm-driver=clang` or `$HCC_CLANG`, Clang does it, as follows.
 //!
 //! Clang is only the LLVM backend and the linker driver here: it reads the

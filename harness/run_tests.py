@@ -122,7 +122,8 @@ def llvm_library_for(major):
     use the same LLVM release on both sides.
     """
     dirs = [d for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
-    dirs += ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/local/lib",
+    multiarch = f"{os.uname().machine}-linux-gnu"
+    dirs += [f"/usr/lib/{multiarch}", f"/lib/{multiarch}", "/usr/local/lib",
              "/usr/local/lib64", "/usr/lib64", "/usr/lib", f"/usr/lib/llvm-{major}/lib",
              f"/usr/lib64/llvm{major}/lib64", f"/usr/lib/llvm{major}/lib", f"/opt/llvm-{major}/lib"]
     pattern = re.compile(rf"libLLVM(\.so\.{major}(\.[0-9]+)*|-{major}(\.[0-9]+)*\.so(\.[0-9]+)*)$")

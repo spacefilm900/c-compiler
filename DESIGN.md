@@ -115,7 +115,7 @@ The plan is in `PLAN.md`: the C11 work, the GNU-compatibility layer, the big pro
 
 ## LLVM library driver
 
-On x86-64 Linux, `--link`, `-c` and `-S` call the LLVM library through its documented C API, loaded at run time so that building hcc needs no LLVM (PLAN.md step 21, [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)). Linking runs the system ELF linker with a command line hcc builds. The IR hcc writes is unchanged.
+On x86-64 and AArch64 Linux, `--link`, `-c` and `-S` call the LLVM library through its documented C API, loaded at run time so that building hcc needs no LLVM (PLAN.md step 21, [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)). Linking runs the system ELF linker with a command line hcc builds. The IR hcc writes is unchanged.
 
 ## After 1.0
 

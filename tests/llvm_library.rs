@@ -1,15 +1,69 @@
 //! Step 21: the LLVM path writes objects and programs through the LLVM
 //! library, without Clang (docs/LLVM_LIBRARY.md).
 //!
-//! These tests run on x86-64 Linux only. When libLLVM is not installed
-//! they are skipped, unless `HCC_REQUIRE_LLVM` is set (CI sets it).
+//! These tests run on x86-64 and AArch64 Linux. When libLLVM is not
+//! installed they are skipped, unless `HCC_REQUIRE_LLVM` is set (CI sets
+//! it). The cross-compilation test needs the other architecture's cross
+//! toolchain and qemu, and is skipped without them unless
+//! `HCC_REQUIRE_CROSS` is set.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const HCC: &str = env!("CARGO_BIN_EXE_hcc");
+
+/// The ELF `e_machine` values (gABI) of the two Linux architectures.
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
+/// This host's architecture, and the other Linux architecture.
+#[cfg(target_arch = "x86_64")]
+const HOST: (&str, u16, &str) = ("x86_64", EM_X86_64, "/lib64/ld-linux-x86-64.so.2");
+#[cfg(target_arch = "x86_64")]
+const OTHER: (&str, u16, &str) = ("aarch64", EM_AARCH64, "/lib/ld-linux-aarch64.so.1");
+#[cfg(target_arch = "aarch64")]
+const HOST: (&str, u16, &str) = ("aarch64", EM_AARCH64, "/lib/ld-linux-aarch64.so.1");
+#[cfg(target_arch = "aarch64")]
+const OTHER: (&str, u16, &str) = ("x86_64", EM_X86_64, "/lib64/ld-linux-x86-64.so.2");
+
+/// Checks that `file` is an ELF file for `machine`.
+fn assert_elf(file: &str, machine: u16) -> Vec<u8> {
+    let bytes = std::fs::read(file).unwrap();
+    assert_eq!(&bytes[..4], b"\x7fELF", "{file}");
+    assert_eq!(
+        u16::from_le_bytes([bytes[18], bytes[19]]),
+        machine,
+        "{file}"
+    );
+    bytes
+}
+
+/// Checks that `file` is a dynamically linked program for an architecture.
+fn assert_program(file: &str, (_, machine, loader): (&str, u16, &str)) {
+    let bytes = assert_elf(file, machine);
+    assert!(
+        bytes
+            .windows(loader.len())
+            .any(|window| window == loader.as_bytes()),
+        "{file} does not name {loader}"
+    );
+}
+
+/// `twice` in preprocessed assembly for `arch`.
+fn twice_assembly(arch: &str) -> &'static str {
+    if arch == "aarch64" {
+        "// helper routine\n#define SCALE 1\n.text // don't\n.globl twice\ntwice:\n  lsl w0, w0, #SCALE\n  ret\n\
+         .section .note.GNU-stack,\"\",%progbits\n"
+    } else {
+        "# helper routine\n#define SCALE 2\n.text # don't\n.globl twice\ntwice:\n  movl %edi, %eax\n  imull $SCALE, %eax\n  ret\n\
+         .section .note.GNU-stack,\"\",@progbits\n"
+    }
+}
 
 /// A scratch directory removed when dropped.
 struct Dir(PathBuf);
@@ -130,6 +184,7 @@ fn links_a_program_without_clang_at_every_level() {
     for level in ["-O0", "-O", "-O1", "-O2", "-O3", "-Os", "-Oz"] {
         let prog = dir.name(&format!("prog{level}"));
         ok(&dir, &["--link", level, &main, &twice, "-lm", "-o", &prog]);
+        assert_program(&prog, HOST);
         assert_eq!(run(&prog), (Some(0), "90 1.4\n".to_string()), "{level}");
     }
 }
@@ -144,8 +199,7 @@ fn writes_objects_and_assembly() {
     let twice = dir.write("twice.c", TWICE);
     let obj = dir.name("twice.o");
     ok(&dir, &["-c", "-O2", &twice, "-o", &obj]);
-    let bytes = std::fs::read(&obj).unwrap();
-    assert_eq!(&bytes[..4], b"\x7fELF");
+    assert_elf(&obj, HOST.1);
     let asm = dir.name("main.s");
     ok(&dir, &["-S", "-O1", &main, "-o", &asm]);
     assert!(std::fs::read_to_string(&asm).unwrap().contains("main:"));
@@ -204,11 +258,7 @@ fn links_ir_archives_and_preprocessed_assembly() {
         assert_eq!(run(&prog_bc), (Some(0), "90 1.4\n".to_string()));
     }
 
-    let asm = dir.write(
-        "twice.S",
-        "# helper routine\n#define SCALE 2\n.text # don't\n.globl twice\ntwice:\n  movl %edi, %eax\n  imull $SCALE, %eax\n  ret\n\
-         .section .note.GNU-stack,\"\",@progbits\n",
-    );
+    let asm = dir.write("twice.S", twice_assembly(HOST.0));
     let prog2 = dir.name("prog2");
     ok(&dir, &["--link", &main, &asm, "-lm", "-o", &prog2]);
     assert_eq!(run(&prog2), (Some(0), "90 1.4\n".to_string()));
@@ -300,4 +350,123 @@ fn corpus_programs_give_the_same_results_as_clang() {
         assert!(built.success());
         assert_eq!(run(&ours), run(&theirs), "{name}");
     }
+}
+
+#[test]
+fn runtime_helpers_and_thread_locals_link() {
+    let dir = Dir::new("runtime");
+    if !available(&dir) {
+        return;
+    }
+    // 128-bit division and long double arithmetic need the compiler
+    // runtime on AArch64; thread locals need the linker's TLS handling.
+    let src = dir.write(
+        "r.c",
+        "static _Thread_local int tls = 5;\n\
+         volatile unsigned long long big = 1000000007ULL;\n\
+         volatile long double third = 3.0L;\n\
+         int main(void) {\n\
+           unsigned __int128 n = (unsigned __int128)big * big * big;\n\
+           unsigned __int128 q = n / ((unsigned __int128)big * big);\n\
+           long double x = (long double)(unsigned long long)q / third;\n\
+           return q == big && x > 333333335.0L && x < 333333336.0L ? tls : 1;\n\
+         }\n",
+    );
+    for level in ["-O0", "-O2"] {
+        let prog = dir.name("r");
+        ok(&dir, &["--link", level, &src, "-o", &prog]);
+        assert_eq!(run(&prog).0, Some(5), "{level}");
+        ok(&dir, &["--link", level, "-static", &src, "-o", &prog]);
+        assert_elf(&prog, HOST.1);
+        assert_eq!(run(&prog).0, Some(5), "{level} -static");
+    }
+}
+
+#[test]
+fn cross_compiles_for_the_other_linux_architecture() {
+    let dir = Dir::new("cross");
+    if !available(&dir) {
+        return;
+    }
+    let (arch, machine, _) = OTHER;
+    let target = format!("--target={arch}-linux-gnu");
+    let main = dir.write("main.c", MAIN);
+    let twice = dir.write("twice.c", TWICE);
+
+    // Without --llvm-driver=library, a cross --link still goes to Clang.
+    let out = hcc(&dir, &[&target, "--link", &main, "-o", &dir.name("a")]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot run 'clang'"));
+
+    let obj = dir.name("twice.o");
+    let out = hcc(&dir, &[&target, "-c", "-O2", &twice, "-o", &obj]);
+    if !out.status.success() {
+        // A libLLVM built for this host's architecture only.
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("libLLVM") && std::env::var_os("HCC_REQUIRE_CROSS").is_none(),
+            "hcc {target} -c failed: {err}"
+        );
+        eprintln!("skipped: {err}");
+        return;
+    }
+    assert_elf(&obj, machine);
+    let asm = dir.name("main.s");
+    ok(&dir, &[&target, "-S", "-O1", &main, "-o", &asm]);
+
+    let ld = format!("{arch}-linux-gnu-ld");
+    let assembler = format!("{arch}-linux-gnu-as");
+    let qemu = format!("qemu-{arch}");
+    let sysroot = format!("/usr/{arch}-linux-gnu");
+    let tools = [&ld, &assembler, &qemu].map(|tool| find_on_path(tool));
+    let [Some(ld_path), Some(as_path), Some(qemu_path)] = tools else {
+        assert!(
+            std::env::var_os("HCC_REQUIRE_CROSS").is_none(),
+            "{ld}, {assembler} and {qemu} are needed"
+        );
+        eprintln!("skipped: no {arch} cross toolchain and qemu");
+        return;
+    };
+    let bin = dir.path("cross-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, path) in [(&ld, ld_path), (&assembler, as_path)] {
+        std::os::unix::fs::symlink(std::path::absolute(path).unwrap(), bin.join(name)).unwrap();
+    }
+    let link = |args: &[&str]| {
+        let out = Command::new(HCC)
+            .args([target.as_str(), "--llvm-driver=library", "--link"])
+            .args(args)
+            .env("PATH", &bin)
+            .env_remove("HCC_CLANG")
+            .env_remove("HCC_LD")
+            .env_remove("HCC_AS")
+            .output()
+            .expect("run hcc");
+        assert!(
+            out.status.success(),
+            "hcc {target} {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let emulate = |program: &str| {
+        let out = Command::new(&qemu_path)
+            .args(["-L", &sysroot, program])
+            .output()
+            .expect("run qemu");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let expected = (Some(0), "90 1.4\n".to_string());
+    let prog = dir.name("prog");
+    link(&["-O2", &main, &twice, "-lm", "-o", &prog]);
+    assert_program(&prog, OTHER);
+    assert_eq!(emulate(&prog), expected);
+    link(&[&asm, &obj, "-lm", "-o", &prog]);
+    assert_eq!(emulate(&prog), expected);
+    let pre = dir.write("twice.S", twice_assembly(arch));
+    link(&["-static", &main, &pre, "-lm", "-o", &prog]);
+    assert_elf(&prog, machine);
+    assert_eq!(emulate(&prog), expected);
 }
