@@ -64,12 +64,28 @@ Every target shrinks or stays unchanged.
 | **Total (32 wl)** | **9.371 s** | **9.497 s (1.013x)** | **9.622 s (1.027x)** | **1.027x** |
 | **Geometric mean (32 wl)** | **1.000x** | **1.025x** | **1.032x** | **1.032x** |
 
-Note: on this VM, wall-clock timings are quantized to 50 ms ticks; the +0.125 s difference on Lua comes from four workloads stepping by 0.5–1.0 timer ticks (`lua:benchmarks` +50 ms, `lua:format`/+25 ms, `lua:math` +25 ms, `lua:tables` +26 ms; run 1 had Lua M60 +0.199 s, run 2 had Lua M60 −0.049 s). SQLite, DOOM, QuickJS, and Random 20 are identical within 1 ms.
+Note: Python's `subprocess.run(..., timeout=300)` polls child exit in 50 ms steps, which quantized the pooled 10-round table above. To separate real timing changes from polling quantization, Lua (all 9 workloads) and DOOM were remeasured on an otherwise idle machine (CPU 7) using `os.wait4` + `time.perf_counter()` (sub-millisecond resolution, no timeout polling), alternating M59 and M60 (flipping order each rep) over 15 repetitions after 1 warmup each:
+
+| Workload | M59 wall median (IQR) | M60 wall median (IQR) | Paired wall diff median | Paired CPU diff mean ± stdev |
+|---|---:|---:|---:|---:|
+| `lua:benchmarks` | 1.0616 s (51.4 ms) | 1.1016 s (52.5 ms) | +45.9 ms | +42.2 ± 49.0 ms |
+| `lua:closures` | 0.2511 s (67.5 ms) | 0.2353 s (34.7 ms) | −8.6 ms | −17.7 ± 24.6 ms |
+| `lua:coroutines` | 0.0896 s (3.6 ms) | 0.0909 s (5.0 ms) | −0.1 ms | −1.3 ± 5.6 ms |
+| `lua:format` | 0.1169 s (5.9 ms) | 0.1175 s (6.5 ms) | +0.4 ms | +0.9 ± 4.5 ms |
+| `lua:gc` | 0.2462 s (47.5 ms) | 0.2473 s (100.9 ms) | +0.6 ms | +26.2 ± 84.5 ms |
+| `lua:math` | 1.0441 s (39.1 ms) | 1.0682 s (17.5 ms) | +20.1 ms | +17.2 ± 20.1 ms |
+| `lua:objects` | 0.2287 s (15.7 ms) | 0.2323 s (17.1 ms) | +0.2 ms | +0.8 ± 16.5 ms |
+| `lua:strings` | 0.0625 s (0.2 ms) | 0.0609 s (0.6 ms) | −1.6 ms | −1.5 ± 1.1 ms |
+| `lua:tables` | 1.6626 s (11.2 ms) | 1.6687 s (12.4 ms) | +9.6 ms | +4.7 ± 10.9 ms |
+| **Lua total (9)** | **4.7632 s** | **4.8227 s** | **+59.4 ms (+1.25%)** | **CPU +61.8 ms (+1.30%)** |
+| `doom:freedoom2-demo1` | 2.0958 s (10.5 ms) | 2.0967 s (13.8 ms) | +2.2 ms | −1.5 ± 24.4 ms |
+
+**Root cause of the +59 ms Lua wall-clock shift:** comparing every compiled `.o` file in Lua by SHA-256 shows that all hot VM, table, math, GC, and runtime objects (`lvm.o`, `ltable.o`, `lmathlib.o`, `lgc.o`, `ldo.o`, `lcorolib.o`, `lstrlib.o`, `ltablib.o`) are **100% byte-identical** between M59 and M60. Only six cold driver/library/lexer objects changed (`lauxlib.o`, `lbaselib.o`, `ldblib.o`, `liolib.o`, `llex.o`, `lua.o`), shrinking `.text` by 173 bytes total. Shrinking `llex.o` (which links before `ltable.o` and `lvm.o`) shifted the link-time virtual addresses of the unchanged `luaH_get` (`0x42b8d0` → `0x42b8c0`) and `luaV_execute` (`0x4303f0` → `0x4303e0`) by −16 bytes, changing branch/cache-line alignment inside the unchanged Lua VM loop (the paired differences on `lua:benchmarks` and `lua:math` are also within ~1 standard deviation of zero). DOOM is tied within noise (mean CPU diff −1.5 ± 24.4 ms).
 
 ## 6. Correctness and verification
 
 - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean.
-- 780/780 unit tests and 95/95 back-end program tests pass (including new `m60_o2`, `m60_o2_got_shared_and_nocopyreloc`, codegen, and peephole tests).
+- 781/781 unit tests and 95/95 back-end program tests pass (including new `m60_o2`, `m60_o2_got_shared_and_nocopyreloc`, codegen, and peephole tests).
 - `-O0` and `-O1` output is 100% byte-identical to M59 (`12b9998`): 745/745 corpus files at `-O0` and `-O1`, 146/146 real-program objects at `-O0` and `-O1`, and 503/503 executables built directly with `--link` at `-O0` and `-O1`.
 - 34/34 benchmark workloads give the same results as Clang `-O2`.
 - YARPGen, 1,000 seeds (`--backend=own -O2`): 1,000/1,000 agreement, 0 candidate failures.

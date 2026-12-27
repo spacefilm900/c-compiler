@@ -1082,12 +1082,18 @@ impl Gen<'_> {
                 // An evacuated TEMP operand moves to a frame slot on fused
                 // branches; load it into scratch %r11 so we never fall back
                 // to reading the skipped load's unwritten home.
-                let r11 = Reg::R11.name(bytes);
-                self.ins(&format!("mov{s} {m}(%rbp), {r11}"));
-                if a_folded {
-                    self.ins(&format!("cmp{s} {r11}, {mem_op}"));
+                // A GOT-folded address keeps its base in %r11, so use %r10 there.
+                let scratch = if mem.base == Some("%r11") {
+                    Reg::R10
                 } else {
-                    self.ins(&format!("cmp{s} {mem_op}, {r11}"));
+                    Reg::R11
+                };
+                let tmp = scratch.name(bytes);
+                self.ins(&format!("mov{s} {m}(%rbp), {tmp}"));
+                if a_folded {
+                    self.ins(&format!("cmp{s} {tmp}, {mem_op}"));
+                } else {
+                    self.ins(&format!("cmp{s} {mem_op}, {tmp}"));
                 }
                 Ok(Some(cc))
             }
@@ -2600,7 +2606,7 @@ impl Gen<'_> {
         let caller_saved = |name: &str| {
             matches!(
                 name,
-                "%rdi" | "%rsi" | "%r8" | "%r9" | "%rax" | "%rcx" | "%rdx"
+                "%rdi" | "%rsi" | "%r8" | "%r9" | "%r10" | "%r11" | "%rax" | "%rcx" | "%rdx"
             )
         };
         let uses_caller_saved = mem.base.is_some_and(caller_saved)

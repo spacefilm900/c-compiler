@@ -2166,7 +2166,7 @@ fn m60_o2_got_shared_and_nocopyreloc() {
     );
     // Must link into a shared library without errors.
     let so = dir.join("libm60.so");
-    let shared = Command::new("cc")
+    let shared = Command::new(cc())
         .args(["-shared", "-o"])
         .arg(&so)
         .arg(&obj)
@@ -2179,7 +2179,7 @@ fn m60_o2_got_shared_and_nocopyreloc() {
     );
     // Must also link with -Wl,-z,nocopyreloc into a PIE executable and run cleanly.
     let exe = dir.join("m60_nocopy");
-    let nocopy = Command::new("cc")
+    let nocopy = Command::new(cc())
         .args(["-pie", "-Wl,-z,nocopyreloc", "-o"])
         .arg(&exe)
         .arg(&obj)
