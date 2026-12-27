@@ -464,6 +464,13 @@ def main():
         if library:
             os.environ["HCC_LLVM"] = library
             print(f"LLVM library: {library}")
+        else:
+            # Without a pin, hcc would load the newest libLLVM it finds,
+            # which may be another release with the __int128 difference.
+            problems.append(
+                f"no libLLVM {clang_major()[0]} found for the oracle Clang's release; "
+                "install it or set HCC_LLVM to its path"
+            )
     total = len(tests) + len(hosted) + len(posix) + len(crosses) + len(gnu) + len(both) + 2
     if problems:
         for t in tests:
