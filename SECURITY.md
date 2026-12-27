@@ -22,9 +22,10 @@ hcc reads C source and writes LLVM IR. Please report privately:
 An ordinary wrong-code bug or a rejected valid program is a normal bug:
 open an issue (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-hcc runs no code from the program it compiles. `--link` runs Clang (or
-`$HCC_CLANG`) with the arguments you give, so treat `HCC_CLANG` and the
-command line as trusted.
+hcc runs no code from the program it compiles. `--link` loads the LLVM
+library (or `$HCC_LLVM`) and runs the linker (or `$HCC_LD`) and assembler
+(or `$HCC_AS`), or runs Clang (or `$HCC_CLANG`), with the arguments you
+give, so treat those variables and the command line as trusted.
 
 ## Reporting
 

@@ -526,7 +526,10 @@ mod driver {
             "prog",
         ]);
         ok(&["--backend=own", "--dump-ir", "a.c"]);
-        assert!(err(&["-S", "a.c", "-o", "a.s"]).contains("need --backend=own"));
+        assert!(
+            err(&["-S", "--target=aarch64-linux-gnu", "a.c", "-o", "a.s"])
+                .contains("need --backend=own")
+        );
         assert!(err(&["--backend=own", "a.c", "-o", "a.s"]).contains("needs -S"));
         assert!(
             err(&["--backend=own", "-S", "-c", "a.c", "-o", "a"]).contains("cannot be combined")

@@ -110,8 +110,8 @@ version 1.0.1, the exceptions are:
 New work in those places should tend to shrink them, not grow them, when
 that is practical.
 
-**No `unsafe` without justification.** The compiler currently contains
-no `unsafe` blocks. Do not add `unsafe` unless the need is explained in
+**No `unsafe` without justification.** The compiler's only `unsafe` code is
+in `src/llvm_lib.rs`, which calls the LLVM C API. Do not add `unsafe` unless the need is explained in
 a comment next to it and in the pull request.
 
 **Module introductions.** Keep the `//!` comment at the top of each

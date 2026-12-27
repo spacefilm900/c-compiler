@@ -19,6 +19,10 @@ agentic software engineering, is not intended to replace GCC or Clang,
 and is provided "as is" under the MIT licence. The next step in `PLAN.md`
 is step 16, an improved specification for a fresh rebuild.
 
+## Finished programs through the LLVM libraries (step 21)
+
+Step 21 has started on the `own-backend` branch. Its first milestone covers x86-64 Linux: `hcc --link` compiles IR to objects through the LLVM C API (`src/llvm_lib.rs`, libLLVM 18 or newer loaded at run time) and links them with the system `ld`, the C library's start-up files and libgcc or compiler-rt (`src/link_llvm.rs`). `hcc -c` and `hcc -S` write objects and assembly. Clang is not run on this path; `tests/llvm_library.rs` checks that with a `PATH` holding only `ld` and `as`. `python3 harness/run_tests.py --backend llvm-library` passes 231/231 at `-O0`, `-O1`, `-O2`, `-O3`, `-Os` and `-Oz`. `--link` still uses Clang on other targets and on x86-64 Linux without libLLVM; `-c` and `-S` on the LLVM path require libLLVM. hcc's own native back-end is unchanged. Linux ARM, macOS and Windows are the next stages. See [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md).
+
 ## Experimental own back end (step 18)
 
 Step 18 has started. Its design, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md), was approved by the owner on 2026-11-29 with all seven of its decisions (section 15 of the note). The back end reads the LLVM IR text that hcc already writes, converts it into a form of its own (BIR), and writes x86-64 assembly for Linux (System V ABI), which the system `cc` assembles and links. LLVM stays the default and its path is not changed. The work is on the long-lived `own-backend` branch, one pull request per milestone (M0 to M26, and any further milestones chosen from the M24 and M25 profiles); `.coderabbit.yaml` adds that branch to CodeRabbit's automatic reviews. Nothing of the back end is on `main`. Each milestone's gate results will be recorded here.

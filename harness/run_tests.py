@@ -54,6 +54,13 @@ Identifiers with universal character names or UTF-8 characters that C11
 forbids (6.4.3p2, Annex D) must be rejected by both this compiler and
 Clang, with an ordinary diagnostic (label lex/ucn_constraints).
 
+With --backend llvm-library (PLAN.md step 21, docs/LLVM_LIBRARY.md), this
+compiler's programs are built by hcc itself through the LLVM library
+(`hcc --llvm-driver=library --link`, at the level `--opt` names; the
+default is O0), and its side of each tests/xabi pair with `hcc -c`.
+Unless `HCC_LLVM` is set, it uses the libLLVM of the oracle Clang's
+release, because LLVM releases differ in one `__int128` calling detail.
+
 With --backend own (PLAN.md step 18, docs/BACKEND_DESIGN.md section 13),
 this compiler's programs are built with `hcc --backend=own --link` (and
 its side of each tests/xabi pair with `--backend=own -c`) instead of IR
@@ -78,6 +85,9 @@ sys.path.insert(0, str(ROOT / "harness"))
 from target_arch import arch_of, clang_triple  # noqa: E402
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 OWN_BACKEND = False
+# --backend llvm-library: build hcc's programs with hcc --link through the
+# LLVM library (PLAN.md step 21) instead of handing the IR to Clang.
+LLVM_LIBRARY = False
 # `--own-opt`: the -O level of the own back end's builds.
 OWN_OPT = "O0"
 OWN_KNOWN_FAILURES = ROOT / "harness" / "own_backend_known_failures.txt"
@@ -103,6 +113,28 @@ def clang_major():
         return None, False
     m = re.search(r"version (\d+)", out)
     return (int(m.group(1)) if m else None), "Apple clang" in out
+
+def llvm_library_for(major):
+    """The libLLVM of the oracle Clang's major version, or None.
+
+    LLVM releases differ in where an argument after a stacked __int128 goes
+    (LLVM 20 moved it to %r9, as GCC has it), so the tests/xabi pairs must
+    use the same LLVM release on both sides.
+    """
+    dirs = [d for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
+    dirs += ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/local/lib",
+             "/usr/local/lib64", "/usr/lib64", "/usr/lib", f"/usr/lib/llvm-{major}/lib",
+             f"/usr/lib64/llvm{major}/lib64", f"/usr/lib/llvm{major}/lib", f"/opt/llvm-{major}/lib"]
+    pattern = re.compile(rf"libLLVM(\.so\.{major}(\.[0-9]+)*|-{major}(\.[0-9]+)*\.so(\.[0-9]+)*)$")
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if pattern.match(name) and os.path.isfile(os.path.join(d, name)):
+                return os.path.join(d, name)
+    return None
 
 def known_failures_path():
     path = os.environ.get("KNOWN_FAILURES")
@@ -175,7 +207,7 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
     oracle_flags = list(oracle_flags or [])
     ours = [str(COMPILER)] + ([f"-std={std}"] if std != "c11" else [])
     extra_lls = []
-    for i, es in enumerate(extra_srcs if not OWN_BACKEND else []):
+    for i, es in enumerate(extra_srcs if not (OWN_BACKEND or LLVM_LIBRARY) else []):
         ell = tmp / f"{name}.extra{i}.ll"
         rc, _, err = run(ours + [str(es), "-o", str(ell)])
         if rc != 0:
@@ -190,6 +222,11 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
             text = err.decode(errors="replace").strip()
             errors = [line for line in text.splitlines() if "error:" in line]
             return f"own back end failed ({rc}): {(errors[-1] if errors else text)[:300]}"
+    elif LLVM_LIBRARY:
+        rc, _, err = run(ours + ["--llvm-driver=library", f"-{OWN_OPT}", "--link", str(src),
+                                 *map(str, extra_srcs), "-o", str(a)] + extras)
+        if rc != 0:
+            return f"LLVM library build failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
     else:
         rc, _, err = run(ours + [str(src), "-o", str(ll)])
         if rc != 0:
@@ -253,6 +290,8 @@ def test_cross(def_src, use_src, tmp):
     ref = tmp / f"{name}.ref"
 
     def compile_ours(src, ll):
+        if LLVM_LIBRARY:
+            return run([str(COMPILER), f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
         if OWN_BACKEND:
             # An object file; Clang links it like the .ll below.
             return run([str(COMPILER), "--backend=own", f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
@@ -271,7 +310,7 @@ def test_cross(def_src, use_src, tmp):
 
     def mixed(our_src, clang_src, label):
         # Ours is an object file with the own back end (not the Clang .o).
-        ll = tmp / (f"{name}.{label}.own.o" if OWN_BACKEND else f"{name}.{label}.ll")
+        ll = tmp / (f"{name}.{label}.own.o" if OWN_BACKEND or LLVM_LIBRARY else f"{name}.{label}.ll")
         obj = tmp / f"{name}.{label}.o"
         binary = tmp / f"{name}.{label}"
         rc, _, err = compile_ours(our_src, ll)
@@ -280,7 +319,11 @@ def test_cross(def_src, use_src, tmp):
         rc, _, err = clang_obj(clang_src, obj)
         if rc != 0:
             return f"{label}: clang failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
-        rc, _, err = run([CLANG, "-w", str(ll), str(obj), "-o", str(binary), "-lm"])
+        if LLVM_LIBRARY:
+            rc, _, err = run([str(COMPILER), "--llvm-driver=library", "--link", str(ll), str(obj),
+                              "-o", str(binary), "-lm"])
+        else:
+            rc, _, err = run([CLANG, "-w", str(ll), str(obj), "-o", str(binary), "-lm"])
         if rc != 0:
             return f"{label}: link failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
         got = run([str(binary)])
@@ -365,15 +408,19 @@ def test_ucn_constraints(tmp):
 
 
 def main():
-    global OWN_BACKEND, OWN_OPT
-    ap = argparse.ArgumentParser(usage=f"{sys.argv[0]} [--backend llvm|own [--own-opt O0|O1|O2]]")
-    ap.add_argument("--backend", choices=["llvm", "own"], default="llvm")
+    global OWN_BACKEND, OWN_OPT, LLVM_LIBRARY
+    ap = argparse.ArgumentParser(usage=f"{sys.argv[0]} [--backend llvm|own|llvm-library [--own-opt O0|O1|O2] [--opt O0|O1|O2|O3|Os|Oz]]")
+    ap.add_argument("--backend", choices=["llvm", "own", "llvm-library"], default="llvm")
     ap.add_argument("--own-opt", choices=["O0", "O1", "O2"], default=None)
+    ap.add_argument("--opt", choices=["O0", "O1", "O2", "O3", "Os", "Oz"], default=None)
     args = ap.parse_args()
     OWN_BACKEND = args.backend == "own"
+    LLVM_LIBRARY = args.backend == "llvm-library"
     if args.own_opt and not OWN_BACKEND:
         ap.error("--own-opt needs --backend own")
-    OWN_OPT = args.own_opt or "O0"
+    if args.opt and not LLVM_LIBRARY:
+        ap.error("--opt needs --backend llvm-library")
+    OWN_OPT = args.own_opt or args.opt or "O0"
     tests = sorted((ROOT / "tests").glob("*.c"))
     hosted = sorted((ROOT / "tests" / "hosted").glob("*.c"))
     posix_root = ROOT / "tests" / "posix"
@@ -411,6 +458,18 @@ def main():
             problems.append(
                 f"Clang/LLVM >= {MIN_CLANG_MAJOR} is required (LLVM 15-17 split an "
                 f"i128 argument between a register and the stack); got: {major}"
+            )
+    if LLVM_LIBRARY and not problems and not os.environ.get("HCC_LLVM"):
+        library = llvm_library_for(clang_major()[0])
+        if library:
+            os.environ["HCC_LLVM"] = library
+            print(f"LLVM library: {library}")
+        else:
+            # Without a pin, hcc would load the newest libLLVM it finds,
+            # which may be another release with the __int128 difference.
+            problems.append(
+                f"no libLLVM {clang_major()[0]} found for the oracle Clang's release; "
+                "install it or set HCC_LLVM to its path"
             )
     total = len(tests) + len(hosted) + len(posix) + len(crosses) + len(gnu) + len(both) + 2
     if problems:

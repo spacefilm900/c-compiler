@@ -138,7 +138,37 @@ impl Processor {
     }
 
     pub(super) fn at_directive(&self) -> bool {
-        self.index < self.tokens.len() && self.at_line_start() && self.tokens[self.index].is_hash()
+        self.index < self.tokens.len()
+            && self.at_line_start()
+            && self.tokens[self.index].is_hash()
+            && !(assembly_mode() && self.at_assembly_comment())
+    }
+
+    /// Whether the `#` line here names no directive hcc knows.
+    fn at_assembly_comment(&self) -> bool {
+        let Some(next) = self.tokens.get(self.index + 1) else {
+            return false;
+        };
+        if next.kind == PpKind::Newline {
+            return false;
+        }
+        !(next.kind == PpKind::Ident
+            && matches!(
+                &*next.spelling,
+                "define"
+                    | "undef"
+                    | "include"
+                    | "include_next"
+                    | "if"
+                    | "ifdef"
+                    | "ifndef"
+                    | "elif"
+                    | "else"
+                    | "endif"
+                    | "error"
+                    | "line"
+                    | "pragma"
+            ))
     }
 
     pub(super) fn try_expand(&mut self, isolated: bool) -> Result<bool, Diagnostic> {

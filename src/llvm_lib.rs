@@ -1,0 +1,662 @@
+//! The LLVM library, loaded at run time and called through its C API
+//! (PLAN.md step 21, docs/LLVM_LIBRARY.md).
+//!
+//! hcc has no crates.io dependencies and is not linked against LLVM. When
+//! a command needs machine code, this module opens the shared library
+//! `libLLVM` (version 18 or newer) with `dlopen` and looks up the few
+//! C API functions it uses. The signatures are those of the official
+//! LLVM-C API reference (llvm.org/doxygen, "LLVM-C: C interface to LLVM").
+//!
+//! One module goes through four steps: parse the IR, verify it, run the
+//! optimisation pipeline `default<O#>` (the pipeline names `opt` takes),
+//! and have a target machine emit an object file or assembly.
+
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The oldest LLVM whose x86-64 back end places an `i128` argument as
+/// the System V ABI requires (see README.md).
+pub(crate) const MIN_LLVM_MAJOR: u32 = 18;
+
+/// The newest major version looked for by directory name.
+const MAX_LLVM_MAJOR: u32 = 40;
+
+/// An optimisation level, as `-O` names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Level {
+    #[default]
+    O0,
+    O1,
+    O2,
+    O3,
+    Os,
+    Oz,
+}
+
+impl Level {
+    /// The level an `-O` option names; `-O` alone is `-O1`.
+    pub(crate) fn parse(arg: &str) -> Option<Level> {
+        Some(match arg {
+            "-O0" => Level::O0,
+            "-O" | "-O1" => Level::O1,
+            "-O2" => Level::O2,
+            "-O3" => Level::O3,
+            "-Os" => Level::Os,
+            "-Oz" => Level::Oz,
+            _ => return None,
+        })
+    }
+
+    /// The default pipeline for this level, in `opt -passes=` syntax.
+    fn pipeline(self) -> &'static CStr {
+        match self {
+            Level::O0 => c"default<O0>",
+            Level::O1 => c"default<O1>",
+            Level::O2 => c"default<O2>",
+            Level::O3 => c"default<O3>",
+            Level::Os => c"default<Os>",
+            Level::Oz => c"default<Oz>",
+        }
+    }
+
+    /// The `LLVMCodeGenOptLevel` for this level.
+    fn codegen(self) -> c_uint {
+        match self {
+            // LLVMCodeGenLevelNone, Less, Default and Aggressive.
+            Level::O0 => 0,
+            Level::O1 => 1,
+            Level::O2 | Level::Os | Level::Oz => 2,
+            Level::O3 => 3,
+        }
+    }
+
+    /// Whether loops are unrolled: from `-O2` up, as Clang's driver does
+    /// (observed with `clang -O1 -funroll-loops` as a black box).
+    fn unroll(self) -> bool {
+        !matches!(self, Level::O0 | Level::O1)
+    }
+
+    /// Whether loops and straight-line code are vectorised.
+    fn vectorise(self) -> (bool, bool) {
+        match self {
+            Level::O0 | Level::O1 => (false, false),
+            Level::O2 | Level::O3 | Level::Os => (true, true),
+            Level::Oz => (false, true),
+        }
+    }
+}
+
+/// What the target machine writes (`LLVMCodeGenFileType`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FileType {
+    Assembly,
+    Object,
+}
+
+const RELOC_PIC: c_uint = 2; // LLVMRelocPIC
+const CODE_MODEL_DEFAULT: c_uint = 0; // LLVMCodeModelDefault
+const RETURN_STATUS: c_uint = 2; // LLVMReturnStatusAction
+const SEVERITY_ERROR: c_uint = 0; // LLVMDSError
+
+/// An opaque LLVM-C reference (`LLVMContextRef`, `LLVMModuleRef`, ...).
+type Ref = *mut c_void;
+type DiagnosticHandler = extern "C" fn(Ref, *mut c_void);
+
+/// Declares the table of C API functions and loads each by name.
+macro_rules! api {
+    ($($name:ident: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        #[allow(non_snake_case)]
+        struct Api {
+            $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+        }
+
+        impl Api {
+            fn load(library: &Library) -> Result<Api, String> {
+                Ok(Api {
+                    $($name: {
+                        let symbol = library.symbol(concat!(stringify!($name), "\0"))?;
+                        // SAFETY: `symbol` is the address of the LLVM-C function of
+                        // this name, whose C signature is the one declared here.
+                        unsafe {
+                            std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($arg),*) $(-> $ret)?>(symbol)
+                        }
+                    },)*
+                })
+            }
+        }
+    };
+}
+
+api! {
+    LLVMGetVersion: fn(*mut c_uint, *mut c_uint, *mut c_uint);
+    LLVMDisposeMessage: fn(*mut c_char);
+    LLVMContextCreate: fn() -> Ref;
+    LLVMContextDispose: fn(Ref);
+    LLVMContextSetDiagnosticHandler: fn(Ref, DiagnosticHandler, *mut c_void);
+    LLVMGetDiagInfoDescription: fn(Ref) -> *mut c_char;
+    LLVMGetDiagInfoSeverity: fn(Ref) -> c_uint;
+    LLVMCreateMemoryBufferWithMemoryRangeCopy: fn(*const c_char, usize, *const c_char) -> Ref;
+    LLVMGetBufferStart: fn(Ref) -> *const c_char;
+    LLVMGetBufferSize: fn(Ref) -> usize;
+    LLVMDisposeMemoryBuffer: fn(Ref);
+    LLVMParseIRInContext: fn(Ref, Ref, *mut Ref, *mut *mut c_char) -> c_int;
+    LLVMDisposeModule: fn(Ref);
+    LLVMVerifyModule: fn(Ref, c_uint, *mut *mut c_char) -> c_int;
+    LLVMSetTarget: fn(Ref, *const c_char);
+    LLVMGetDataLayoutStr: fn(Ref) -> *const c_char;
+    LLVMSetModuleDataLayout: fn(Ref, Ref);
+    LLVMInitializeX86TargetInfo: fn();
+    LLVMInitializeX86Target: fn();
+    LLVMInitializeX86TargetMC: fn();
+    LLVMInitializeX86AsmPrinter: fn();
+    LLVMInitializeX86AsmParser: fn();
+    LLVMGetTargetFromTriple: fn(*const c_char, *mut Ref, *mut *mut c_char) -> c_int;
+    LLVMCreateTargetMachine: fn(Ref, *const c_char, *const c_char, *const c_char, c_uint, c_uint, c_uint) -> Ref;
+    LLVMDisposeTargetMachine: fn(Ref);
+    LLVMCreateTargetDataLayout: fn(Ref) -> Ref;
+    LLVMDisposeTargetData: fn(Ref);
+    LLVMTargetMachineEmitToMemoryBuffer: fn(Ref, Ref, c_uint, *mut *mut c_char, *mut Ref) -> c_int;
+    LLVMCreatePassBuilderOptions: fn() -> Ref;
+    LLVMDisposePassBuilderOptions: fn(Ref);
+    LLVMPassBuilderOptionsSetLoopUnrolling: fn(Ref, c_int);
+    LLVMPassBuilderOptionsSetLoopVectorization: fn(Ref, c_int);
+    LLVMPassBuilderOptionsSetLoopInterleaving: fn(Ref, c_int);
+    LLVMPassBuilderOptionsSetSLPVectorization: fn(Ref, c_int);
+    LLVMRunPasses: fn(Ref, *const c_char, Ref, Ref) -> Ref;
+    LLVMGetErrorMessage: fn(Ref) -> *mut c_char;
+    LLVMDisposeErrorMessage: fn(*mut c_char);
+}
+
+/// A shared library opened with `dlopen`. It is never closed: LLVM keeps
+/// process-wide state, and the library lives as long as the process.
+struct Library {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    handle: *mut c_void,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    name: String,
+}
+
+#[cfg(unix)]
+mod dl {
+    use std::ffi::{c_char, c_int, c_void};
+
+    pub const RTLD_NOW: c_int = 2;
+
+    #[cfg_attr(all(target_os = "linux", target_env = "gnu"), link(name = "dl"))]
+    extern "C" {
+        pub fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dlerror() -> *mut c_char;
+    }
+}
+
+impl Library {
+    #[cfg(unix)]
+    fn open(name: &str) -> Result<Library, String> {
+        let c_name = CString::new(name).map_err(|_| format!("invalid library name '{name}'"))?;
+        // SAFETY: `c_name` is a NUL-terminated string that outlives the call.
+        let handle = unsafe { dl::dlopen(c_name.as_ptr(), dl::RTLD_NOW) };
+        if handle.is_null() {
+            // SAFETY: dlerror returns null or a NUL-terminated message.
+            let message = unsafe {
+                let text = dl::dlerror();
+                if text.is_null() {
+                    "unknown error".to_string()
+                } else {
+                    CStr::from_ptr(text).to_string_lossy().into_owned()
+                }
+            };
+            return Err(message);
+        }
+        Ok(Library {
+            handle,
+            name: name.to_string(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn open(_name: &str) -> Result<Library, String> {
+        Err("loading libLLVM is not supported on this host yet".to_string())
+    }
+
+    /// The address of `name`, which ends in a NUL.
+    #[cfg(unix)]
+    fn symbol(&self, name: &str) -> Result<*mut c_void, String> {
+        // SAFETY: `handle` came from dlopen and `name` is NUL-terminated.
+        let address = unsafe { dl::dlsym(self.handle, name.as_ptr().cast()) };
+        if address.is_null() {
+            Err(format!(
+                "{} has no {}",
+                self.name,
+                name.trim_end_matches('\0')
+            ))
+        } else {
+            Ok(address)
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn symbol(&self, _name: &str) -> Result<*mut c_void, String> {
+        Err("loading libLLVM is not supported on this host yet".to_string())
+    }
+}
+
+/// The loaded LLVM library.
+pub(crate) struct Llvm {
+    api: Api,
+    /// The library's path, as it was opened.
+    pub(crate) path: PathBuf,
+    /// Major, minor and patch version.
+    pub(crate) version: (u32, u32, u32),
+}
+
+/// The process's LLVM library, loaded on first use. The error says why
+/// none could be used.
+pub(crate) fn llvm() -> Result<&'static Llvm, &'static str> {
+    static LLVM: OnceLock<Result<Llvm, String>> = OnceLock::new();
+    LLVM.get_or_init(load).as_ref().map_err(String::as_str)
+}
+
+fn load() -> Result<Llvm, String> {
+    if let Some(path) = std::env::var_os("HCC_LLVM").filter(|path| !path.is_empty()) {
+        let path = path.to_string_lossy().into_owned();
+        return open(&path)
+            .map_err(|err| format!("cannot use libLLVM from HCC_LLVM={path}: {err}"));
+    }
+    let mut seen = Vec::new();
+    for candidate in candidates(&search_dirs()) {
+        match open(&candidate) {
+            Ok(llvm) => return Ok(llvm),
+            Err(err) => seen.push(format!("{candidate}: {err}")),
+        }
+    }
+    let detail = if seen.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", seen.join("; "))
+    };
+    Err(format!(
+        "cannot find libLLVM {MIN_LLVM_MAJOR} or newer{detail}; install the LLVM shared \
+         library (for example libllvm{MIN_LLVM_MAJOR}) or set HCC_LLVM to its path"
+    ))
+}
+
+fn open(name: &str) -> Result<Llvm, String> {
+    let library = Library::open(name)?;
+    let api = Api::load(&library)?;
+    let (mut major, mut minor, mut patch) = (0, 0, 0);
+    // SAFETY: the three pointers are valid for writes.
+    unsafe { (api.LLVMGetVersion)(&mut major, &mut minor, &mut patch) };
+    if major < MIN_LLVM_MAJOR {
+        return Err(format!(
+            "LLVM {major}.{minor}.{patch} is too old; {MIN_LLVM_MAJOR} or newer is needed"
+        ));
+    }
+    // SAFETY: these take no arguments and run once, inside `llvm`'s
+    // OnceLock, before any target is used.
+    unsafe {
+        (api.LLVMInitializeX86TargetInfo)();
+        (api.LLVMInitializeX86Target)();
+        (api.LLVMInitializeX86TargetMC)();
+        (api.LLVMInitializeX86AsmPrinter)();
+        (api.LLVMInitializeX86AsmParser)();
+    }
+    Ok(Llvm {
+        api,
+        path: PathBuf::from(name),
+        version: (major, minor, patch),
+    })
+}
+
+/// Directories where distributions install libLLVM.
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("LD_LIBRARY_PATH")
+        .map(|list| std::env::split_paths(&list).collect())
+        .unwrap_or_default();
+    dirs.retain(|dir| !dir.as_os_str().is_empty());
+    for dir in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/usr/local/lib",
+        "/usr/local/lib64",
+        "/usr/lib64",
+        "/usr/lib",
+    ] {
+        dirs.push(dir.into());
+    }
+    for major in (MIN_LLVM_MAJOR..=MAX_LLVM_MAJOR).rev() {
+        dirs.push(format!("/usr/lib/llvm-{major}/lib").into());
+        dirs.push(format!("/usr/lib64/llvm{major}/lib64").into());
+        dirs.push(format!("/usr/lib/llvm{major}/lib").into());
+        dirs.push(format!("/opt/llvm-{major}/lib").into());
+    }
+    dirs
+}
+
+/// The major version in a libLLVM file name: `libLLVM.so.19.1`,
+/// `libLLVM-19.so`, `libLLVM.so.18.1.8`. `Some(None)` for an unversioned
+/// `libLLVM.so`; `None` for any other file.
+fn library_version(file: &str) -> Option<Option<u32>> {
+    let rest = file.strip_prefix("libLLVM")?;
+    if rest == ".so" {
+        return Some(None);
+    }
+    let digits = if let Some(version) = rest.strip_prefix(".so.") {
+        version
+    } else {
+        let version = rest.strip_prefix('-')?;
+        &version[..version.find(".so")?]
+    };
+    if !digits.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    digits.split('.').next()?.parse().ok().map(Some)
+}
+
+/// libLLVM files in `dirs`, newest version first and unversioned names
+/// last, each real file once.
+fn candidates(dirs: &[PathBuf]) -> Vec<String> {
+    let mut found: Vec<(u32, PathBuf)> = Vec::new();
+    let mut real: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        for name in names {
+            let Some(version) = library_version(&name) else {
+                continue;
+            };
+            if version.is_some_and(|major| major < MIN_LLVM_MAJOR) {
+                continue;
+            }
+            let path = dir.join(&name);
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if real.contains(&canonical) {
+                continue;
+            }
+            let version = version.or_else(|| version_in_path(&canonical));
+            real.push(canonical);
+            found.push((version.unwrap_or(0), path));
+        }
+    }
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    found
+        .into_iter()
+        .map(|(_, path)| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn version_in_path(path: &Path) -> Option<u32> {
+    library_version(path.file_name()?.to_str()?).flatten()
+}
+
+/// Error diagnostics LLVM reported for one context.
+struct Diagnostics {
+    api: *const Api,
+    errors: Vec<String>,
+}
+
+/// Keeps error diagnostics and drops warnings and remarks, as `clang -w`
+/// does for hcc's IR.
+extern "C" fn on_diagnostic(info: Ref, context: *mut c_void) {
+    // SAFETY: `context` is the `Diagnostics` that `compile` registered and
+    // keeps alive until the LLVM context is disposed; `info` is valid for
+    // the duration of this call.
+    unsafe {
+        let diagnostics = &mut *context.cast::<Diagnostics>();
+        let api = &*diagnostics.api;
+        if (api.LLVMGetDiagInfoSeverity)(info) == SEVERITY_ERROR {
+            let text = (api.LLVMGetDiagInfoDescription)(info);
+            diagnostics.errors.push(api.take_message(text));
+        }
+    }
+}
+
+impl Api {
+    /// Copies and frees a message LLVM allocated.
+    ///
+    /// # Safety
+    /// `message` is null or a message from LLVM that `LLVMDisposeMessage` frees.
+    unsafe fn take_message(&self, message: *mut c_char) -> String {
+        if message.is_null() {
+            return "unknown LLVM error".to_string();
+        }
+        let text = CStr::from_ptr(message).to_string_lossy().trim().to_string();
+        (self.LLVMDisposeMessage)(message);
+        text
+    }
+}
+
+/// The LLVM objects of one compilation, freed in reverse order.
+struct Session<'a> {
+    api: &'a Api,
+    context: Ref,
+    module: Ref,
+    machine: Ref,
+    diagnostics: Box<Diagnostics>,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        // SAFETY: each handle was created by this session and is freed once.
+        unsafe {
+            if !self.machine.is_null() {
+                (self.api.LLVMDisposeTargetMachine)(self.machine);
+            }
+            if !self.module.is_null() {
+                (self.api.LLVMDisposeModule)(self.module);
+            }
+            (self.api.LLVMContextDispose)(self.context);
+        }
+    }
+}
+
+impl Llvm {
+    /// Compiles LLVM IR (text or bitcode) named `name` for `triple` into
+    /// an object file or assembly.
+    pub(crate) fn compile(
+        &self,
+        ir: &[u8],
+        name: &str,
+        triple: &str,
+        level: Level,
+        file_type: FileType,
+    ) -> Result<Vec<u8>, String> {
+        let api = &self.api;
+        let c_name = CString::new(name).unwrap_or_else(|_| c"input".to_owned());
+        let c_triple = CString::new(triple).map_err(|_| "invalid target triple".to_string())?;
+        // SAFETY: every call below follows the LLVM-C API contract: handles
+        // are checked before use, strings are NUL-terminated and outlive the
+        // calls, and each allocation is freed exactly once (by `Session` or
+        // right after use).
+        unsafe {
+            let context = (api.LLVMContextCreate)();
+            let mut session = Session {
+                api,
+                context,
+                module: std::ptr::null_mut(),
+                machine: std::ptr::null_mut(),
+                diagnostics: Box::new(Diagnostics {
+                    api,
+                    errors: Vec::new(),
+                }),
+            };
+            let diagnostics: *mut Diagnostics = &mut *session.diagnostics;
+            (api.LLVMContextSetDiagnosticHandler)(context, on_diagnostic, diagnostics.cast());
+
+            let buffer = (api.LLVMCreateMemoryBufferWithMemoryRangeCopy)(
+                ir.as_ptr().cast(),
+                ir.len(),
+                c_name.as_ptr(),
+            );
+            let mut message = std::ptr::null_mut();
+            let mut module = std::ptr::null_mut();
+            // LLVMParseIRInContext consumes the buffer.
+            if (api.LLVMParseIRInContext)(context, buffer, &mut module, &mut message) != 0 {
+                return Err(api.take_message(message));
+            }
+            session.module = module;
+
+            let mut message = std::ptr::null_mut();
+            let broken = (api.LLVMVerifyModule)(module, RETURN_STATUS, &mut message) != 0;
+            let verify_text = api.take_message(message);
+            if broken {
+                return Err(format!("invalid LLVM IR: {verify_text}"));
+            }
+
+            let mut target = std::ptr::null_mut();
+            let mut message = std::ptr::null_mut();
+            if (api.LLVMGetTargetFromTriple)(c_triple.as_ptr(), &mut target, &mut message) != 0 {
+                return Err(api.take_message(message));
+            }
+            let machine = (api.LLVMCreateTargetMachine)(
+                target,
+                c_triple.as_ptr(),
+                c"x86-64".as_ptr(),
+                c"".as_ptr(),
+                level.codegen(),
+                RELOC_PIC,
+                CODE_MODEL_DEFAULT,
+            );
+            if machine.is_null() {
+                return Err(format!("LLVM cannot create a target machine for {triple}"));
+            }
+            session.machine = machine;
+            (api.LLVMSetTarget)(module, c_triple.as_ptr());
+            let layout = (api.LLVMGetDataLayoutStr)(module);
+            if layout.is_null() || *layout == 0 {
+                let data = (api.LLVMCreateTargetDataLayout)(machine);
+                (api.LLVMSetModuleDataLayout)(module, data);
+                (api.LLVMDisposeTargetData)(data);
+            }
+
+            let options = (api.LLVMCreatePassBuilderOptions)();
+            let (loops, slp) = level.vectorise();
+            (api.LLVMPassBuilderOptionsSetLoopUnrolling)(options, level.unroll().into());
+            (api.LLVMPassBuilderOptionsSetLoopVectorization)(options, loops.into());
+            (api.LLVMPassBuilderOptionsSetLoopInterleaving)(options, loops.into());
+            (api.LLVMPassBuilderOptionsSetSLPVectorization)(options, slp.into());
+            let error = (api.LLVMRunPasses)(module, level.pipeline().as_ptr(), machine, options);
+            (api.LLVMDisposePassBuilderOptions)(options);
+            if !error.is_null() {
+                let text = (api.LLVMGetErrorMessage)(error);
+                let owned = CStr::from_ptr(text).to_string_lossy().into_owned();
+                (api.LLVMDisposeErrorMessage)(text);
+                return Err(owned);
+            }
+
+            let kind = match file_type {
+                FileType::Assembly => 0,
+                FileType::Object => 1,
+            };
+            let mut message = std::ptr::null_mut();
+            let mut output = std::ptr::null_mut();
+            if (api.LLVMTargetMachineEmitToMemoryBuffer)(
+                machine,
+                module,
+                kind,
+                &mut message,
+                &mut output,
+            ) != 0
+            {
+                return Err(api.take_message(message));
+            }
+            let start = (api.LLVMGetBufferStart)(output);
+            let size = (api.LLVMGetBufferSize)(output);
+            let bytes = if size == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(start.cast::<u8>(), size).to_vec()
+            };
+            (api.LLVMDisposeMemoryBuffer)(output);
+            if !session.diagnostics.errors.is_empty() {
+                return Err(session.diagnostics.errors.join("\n"));
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_and_pipelines() {
+        assert_eq!(Level::parse("-O"), Some(Level::O1));
+        assert_eq!(Level::parse("-Oz"), Some(Level::Oz));
+        assert_eq!(Level::parse("-O4"), None);
+        assert_eq!(Level::default(), Level::O0);
+        assert_eq!(Level::O2.pipeline(), c"default<O2>");
+        assert_eq!(Level::Os.codegen(), Level::O2.codegen());
+    }
+
+    #[test]
+    fn library_names() {
+        assert_eq!(library_version("libLLVM.so.19.1"), Some(Some(19)));
+        assert_eq!(library_version("libLLVM-18.so"), Some(Some(18)));
+        assert_eq!(library_version("libLLVM-18.so.1"), Some(Some(18)));
+        assert_eq!(library_version("libLLVM.so"), Some(None));
+        assert_eq!(library_version("libLLVM-19-rust-1.85.1-stable.so"), None);
+        assert_eq!(library_version("libLLVMSupport.a"), None);
+        assert_eq!(library_version("libc.so.6"), None);
+    }
+
+    #[test]
+    fn newest_library_first() {
+        let dir = std::env::temp_dir().join(format!("hcc-llvm-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "libLLVM.so.17",
+            "libLLVM.so.18.1",
+            "libLLVM.so.20.1",
+            "libLLVM.so",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let names: Vec<String> = candidates(std::slice::from_ref(&dir))
+            .iter()
+            .map(|path| {
+                Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, ["libLLVM.so.20.1", "libLLVM.so.18.1", "libLLVM.so"]);
+    }
+
+    #[test]
+    fn compiles_a_module_when_installed() {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return;
+        }
+        let Ok(llvm) = llvm() else {
+            return;
+        };
+        assert!(llvm.version.0 >= MIN_LLVM_MAJOR);
+        let ir = b"define i32 @f(i32 %x) {\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n";
+        let triple = "x86_64-pc-linux-gnu";
+        let object = llvm
+            .compile(ir, "f", triple, Level::O2, FileType::Object)
+            .unwrap();
+        assert_eq!(&object[..4], b"\x7fELF");
+        let asm = llvm
+            .compile(ir, "f", triple, Level::O0, FileType::Assembly)
+            .unwrap();
+        assert!(String::from_utf8(asm).unwrap().contains("f:"));
+        assert!(llvm
+            .compile(b"nonsense", "bad", triple, Level::O0, FileType::Object)
+            .is_err());
+    }
+}

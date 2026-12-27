@@ -120,6 +120,15 @@ jobs:
           make
           python3 harness/run_tests.py
 
+      - name: Programs through the LLVM library (step 21)
+        env:
+          HCC_REQUIRE_LLVM: "1"
+        run: |
+          set -euo pipefail
+          cargo test --offline --release --test llvm_library
+          python3 harness/run_tests.py --backend llvm-library
+          python3 harness/run_tests.py --backend llvm-library --opt O2
+
       - name: C11 conformance probes and documentation claims
         run: |
           set -euo pipefail

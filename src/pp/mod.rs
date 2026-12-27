@@ -122,6 +122,34 @@ pub fn preprocess(source: &str, filename: &str, options: &PpOptions) -> Result<S
     Ok(format_tokens(&tokens))
 }
 
+thread_local! {
+    /// Whether the preprocessor is reading assembly (`.S`) on this thread.
+    static ASSEMBLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn assembly_mode() -> bool {
+    ASSEMBLY.with(std::cell::Cell::get)
+}
+
+/// Preprocess an assembly source (`.S`). A `#` line that names no
+/// directive is kept as text, since `#` starts an assembler comment, and
+/// a quote with no closing quote on its line is kept as a character.
+pub(crate) fn preprocess_assembly(
+    source: &str,
+    filename: &str,
+    options: &PpOptions,
+) -> Result<String, Diagnostic> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ASSEMBLY.with(|mode| mode.set(false));
+        }
+    }
+    ASSEMBLY.with(|mode| mode.set(true));
+    let _reset = Reset;
+    preprocess(source, filename, options)
+}
+
 /// Preprocess `source` into the tokens the parser already accepts.
 pub fn preprocess_tokens(
     source: &str,
