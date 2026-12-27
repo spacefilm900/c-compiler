@@ -1032,14 +1032,14 @@ impl Gen<'_> {
         a: &Val,
         b: &Val,
     ) -> Result<Option<&'static str>, String> {
-        let (a_folded, other, mem, mask, ext_bytes) = match (a, b) {
+        let (a_folded, other, mem, mask, ext_bytes, got_sym) = match (a, b) {
             (Val::Reg(r), o) if self.folded_load_cmp.contains_key(r) => {
-                let (m, k, eb) = self.folded_load_cmp[r].clone();
-                (true, o, m, k, eb)
+                let (m, k, eb, gs) = self.folded_load_cmp[r].clone();
+                (true, o, m, k, eb, gs)
             }
             (o, Val::Reg(r)) if self.folded_load_cmp.contains_key(r) => {
-                let (m, k, eb) = self.folded_load_cmp[r].clone();
-                (false, o, m, k, eb)
+                let (m, k, eb, gs) = self.folded_load_cmp[r].clone();
+                (false, o, m, k, eb, gs)
             }
             _ => return Ok(None),
         };
@@ -1065,6 +1065,9 @@ impl Gen<'_> {
         let Some(other_loc) = self.loc(ty, other) else {
             return Ok(None);
         };
+        if let Some(ref sym) = got_sym {
+            self.ins(&format!("movq {sym}@GOTPCREL(%rip), %r11"));
+        }
         match other_loc {
             Loc::I(imm) => {
                 self.ins(&format!("cmp{s} ${imm}, {mem_op}"));
@@ -1627,11 +1630,10 @@ impl Gen<'_> {
                         self.pos += 1;
                         let ok = matches!(self.loc(ty, other), Some(Loc::R(_) | Loc::I(_)));
                         self.pos = saved;
-                        if ok && !self.terminator_tls_clobbers_folded(&mem, 1) {
-                            if let Some(sym) = got_sym {
-                                self.ins(&format!("movq {sym}@GOTPCREL(%rip), %r11"));
-                            }
-                            self.folded_load_cmp.insert(d, (mem, None, None));
+                        if ok
+                            && (got_sym.is_some() || !self.terminator_tls_clobbers_folded(&mem, 1))
+                        {
+                            self.folded_load_cmp.insert(d, (mem, None, None, got_sym));
                             return true;
                         }
                     }
@@ -1690,7 +1692,7 @@ impl Gen<'_> {
                                 if self.terminator_tls_clobbers_folded(&mem, 2) {
                                     return false;
                                 }
-                                self.folded_load_cmp.insert(m, (mem, Some(imm), None));
+                                self.folded_load_cmp.insert(m, (mem, Some(imm), None, None));
                                 self.skip_insts = 1;
                                 return true;
                             }
@@ -1773,7 +1775,8 @@ impl Gen<'_> {
                                     _ => false,
                                 };
                                 if fits && !self.terminator_tls_clobbers_folded(&mem, 2) {
-                                    self.folded_load_cmp.insert(ext, (mem, None, Some(bytes)));
+                                    self.folded_load_cmp
+                                        .insert(ext, (mem, None, Some(bytes), None));
                                     self.skip_insts = 1;
                                     return true;
                                 }
@@ -1869,7 +1872,7 @@ impl Gen<'_> {
                                                     return false;
                                                 }
                                                 self.folded_load_cmp
-                                                    .insert(m, (mem, Some(imm), Some(bytes)));
+                                                    .insert(m, (mem, Some(imm), Some(bytes), None));
                                                 self.skip_insts = 2;
                                                 return true;
                                             }

@@ -3781,12 +3781,15 @@ fn m60_got_cmp_does_not_fold_across_terminator_tls_lookup() {
         "{HEAD}@g = external global i32, align 4\n         @t = external thread_local global i32, align 4\n         declare void @side()\n         define ptr @got_cmp_tls_phi(ptr %p) {{\n         entry:\n           %a = load i32, ptr @g, align 4\n           %z = icmp eq i32 %a, 0\n           br i1 %z, label %join, label %other\n         other:\n           call void @side()\n           br label %join\n         join:\n           %q = phi ptr [ @t, %entry ], [ %p, %other ]\n           ret ptr %q\n         }}\n"
     );
     let o2 = super::compile_with(&ir, super::opt::Passes::O2).expect("O2");
-    // Must not compare through (%r11) across a terminator TLS lookup that clobbers %r11.
+    // If the compare reads (%r11) after __tls_get_addr, %r11 must be reloaded after the call.
     let tls_pos = o2.find("__tls_get_addr").expect("expected TLS lookup");
     if let Some(cmp_pos) = o2.find("cmpl $0, (%r11)") {
-        assert!(
-            cmp_pos < tls_pos,
-            "GOT compare must not read (%r11) after __tls_get_addr:\n{o2}"
-        );
+        if cmp_pos > tls_pos {
+            let between = &o2[tls_pos..cmp_pos];
+            assert!(
+                between.contains("movq g@GOTPCREL(%rip), %r11"),
+                "GOT compare must reload %r11 after __tls_get_addr:\n{o2}"
+            );
+        }
     }
 }

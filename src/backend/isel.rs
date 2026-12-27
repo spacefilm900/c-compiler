@@ -320,6 +320,8 @@ pub fn symbol(name: &str) -> Result<String, String> {
     Err(format!("the symbol name '{name}' is not supported yet"))
 }
 
+pub(super) type FoldedLoadCmp = (super::addr::Mem, Option<i64>, Option<u32>, Option<String>);
+
 pub(super) struct Gen<'a> {
     pub(super) func: &'a Function,
     pub(super) frame: Frame,
@@ -362,7 +364,7 @@ pub(super) struct Gen<'a> {
     pub(super) folded_ptrs: HashMap<VReg, super::addr::Mem>,
     /// Single-use loads (optionally masked by `and`) folded into an
     /// adjacent `icmp` as a memory-operand `cmp`/`test` (M46, `-O1` only).
-    pub(super) folded_load_cmp: HashMap<VReg, (super::addr::Mem, Option<i64>, Option<u32>)>,
+    pub(super) folded_load_cmp: HashMap<VReg, FoldedLoadCmp>,
     /// Single-use non-volatile loads folded into a same-block `BinOp` or
     /// power-of-two `PtrIndex` (M54, `-O2` only).
     pub(super) folded_load_alu: HashMap<VReg, (super::addr::Mem, u32)>,
