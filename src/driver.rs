@@ -576,6 +576,21 @@ fn link_option(arg: &str) -> Option<bool> {
     (attached || is_opt_level(arg) || matches!(arg, "-pthread" | "-static")).then_some(false)
 }
 
+/// True when the `--link` command line asks for a shared library.
+fn links_shared_library(link_line: &[LinkArg]) -> bool {
+    link_line.iter().any(|item| match item {
+        LinkArg::Option(option) => option.iter().any(|arg| {
+            arg == "-shared"
+                || arg == "-dynamiclib"
+                || arg.strip_prefix("-Wl,").is_some_and(|rest| {
+                    rest.split(',')
+                        .any(|part| part == "-shared" || part == "-dynamiclib")
+                })
+        }),
+        LinkArg::File(_) => false,
+    })
+}
+
 /// `-O`, `-O0` to `-O3`, `-Os` or `-Oz`.
 fn is_opt_level(arg: &str) -> bool {
     matches!(arg, "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz")
@@ -790,6 +805,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     pp.target = target;
     pp.gnu = dialect.gnu();
     pp.system_dirs = crate::pp::system_dirs_for(target, sysroot.as_deref());
+    let executable_link = link && own_backend && !links_shared_library(&link_line);
     Ok(Options {
         inputs,
         output,
@@ -805,7 +821,17 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         roundtrip_ir,
         own_backend,
         own_output,
-        own_passes: own_passes.unwrap_or_else(|| crate::backend::opt::Passes::for_level(opt_level)),
+        own_passes: {
+            let mut passes =
+                own_passes.unwrap_or_else(|| crate::backend::opt::Passes::for_level(opt_level));
+            // Direct `%rip` access to external data is valid in an executable,
+            // including PIE, but a separately compiled object must still link
+            // into a shared library. `--link -Wl,-shared` builds a shared library.
+            if executable_link {
+                passes.rip_global_executable = true;
+            }
+            passes
+        },
     })
 }
 

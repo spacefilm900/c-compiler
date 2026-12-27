@@ -988,6 +988,29 @@ fn reg_dead_after(
     false
 }
 
+/// True if `use_idx` is in a loop that does not contain `lea_idx`:
+/// some path from the use returns to the use without passing through
+/// the `leaq`.
+fn use_in_loop_without(cfg: &MultiLeaCfg, use_idx: usize, lea_idx: usize) -> bool {
+    let n = cfg.succ.len();
+    if use_idx >= n {
+        return false;
+    }
+    let mut seen = vec![false; n];
+    let mut stack: Vec<usize> = cfg.succ[use_idx].clone();
+    while let Some(x) = stack.pop() {
+        if x == lea_idx || x >= n || seen[x] {
+            continue;
+        }
+        if x == use_idx {
+            return true;
+        }
+        seen[x] = true;
+        stack.extend(cfg.succ[x].iter().copied());
+    }
+    false
+}
+
 /// M56 (`-O2`, `lea_fold_multi_o2`): fold `leaq A, %d` into one or more
 /// later uses of `%d` as a plain memory base (`disp(%d)`), across labels and
 /// conditional jumps, when:
@@ -1028,6 +1051,21 @@ fn fold_leas_multi(mut lines: Vec<String>, data_labels: &HashSet<String>) -> Vec
                                         other_addr_mask,
                                         &addr,
                                     ) {
+                                        // M59 (`-O2`): keep `leaq sym(%rip), %r`
+                                        // when a rewritten use sits in a loop
+                                        // that does not contain the `leaq`.
+                                        // The address is then computed once
+                                        // before the loop and read as `(%r)`;
+                                        // folding repeats `sym(%rip)` on every
+                                        // iteration.
+                                        if matches!(addr, LeaAddr::Rip { .. })
+                                            && rewrites
+                                                .iter()
+                                                .any(|&(j, _, _)| use_in_loop_without(&cfg, j, i))
+                                        {
+                                            i += 1;
+                                            continue;
+                                        }
                                         for (j, mem_idx, disp2) in rewrites {
                                             if let Some((mj, mut oj)) = split(&lines[j]) {
                                                 if let Some(new_mem) = format_lea_addr(&addr, disp2)
@@ -2822,6 +2860,15 @@ fn try_fuse_setcc_cmov(lines: &[String], i: usize) -> Option<(Vec<String>, usize
             break;
         };
         if ops_c.len() != 2 {
+            return None;
+        }
+        // The rewritten cmov reads its operands after the setcc and its
+        // copies are removed. Keep the original sequence when either
+        // operand names a holder of the condition byte.
+        if ops_c
+            .iter()
+            .any(|op| holders.iter().any(|&h| mentions_reg(op, h)))
+        {
             return None;
         }
         let new_cc = if is_eq { inv_cc } else { cc };

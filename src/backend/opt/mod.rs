@@ -172,7 +172,13 @@ pub struct Passes {
     /// If-conversion of simple pure diamonds/triangles to `select`/`cmov` and multi-step boolean simplification (M59, `-O2`).
     pub cmov_o2: bool,
     /// Direct `%rip`-relative addressing for non-weak, non-TLS external data globals (M59, `-O2`).
+    /// Applied only together with [`Passes::rip_global_executable`], because a
+    /// separately compiled object must stay linkable into a shared library.
     pub rip_global_o2: bool,
+    /// Set by the driver when `--backend=own --link` builds an executable
+    /// (not a shared library). Only then may `rip_global_o2` address external
+    /// data directly. `-c` and `-S` leave this false.
+    pub rip_global_executable: bool,
 }
 
 impl Passes {
@@ -227,6 +233,7 @@ impl Passes {
         periodic_fill_o2: false,
         cmov_o2: false,
         rip_global_o2: false,
+        rip_global_executable: false,
     };
     /// Frozen `-O1` pass set (byte-identical to M47).
     pub const O1: Passes = Passes {
@@ -279,6 +286,7 @@ impl Passes {
         periodic_fill_o2: false,
         cmov_o2: false,
         rip_global_o2: false,
+        rip_global_executable: false,
     };
     /// `-O2` pass set: `-O1` plus M48+ aggressive passes.
     pub const O2: Passes = Passes {
@@ -312,6 +320,7 @@ impl Passes {
         periodic_fill_o2: true,
         cmov_o2: true,
         rip_global_o2: true,
+        rip_global_executable: false,
         sroa_o2: true,
         use_def_slots_o2: true,
         tailcall: true,
@@ -489,8 +498,20 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
             }
         }
     }
-    let local = super::emit::local_symbols_with(module, passes.rip_global_o2);
+    let local = super::emit::local_symbols_with(
+        module,
+        passes.rip_global_o2 && passes.rip_global_executable,
+    );
     let tls = super::emit::thread_local_symbols(module);
+    // M59: external data globals that `rip_global_o2` addresses directly.
+    // Their addresses are still hoisted out of loops (see
+    // `licm::hoist_symbols_with_rip`).
+    let rip_direct: HashSet<String> = if passes.rip_global_o2 && passes.rip_global_executable {
+        let before = super::emit::local_symbols_with(module, false);
+        local.difference(&before).cloned().collect()
+    } else {
+        HashSet::new()
+    };
     let globals = if passes.loadelim
         || passes.licm
         || passes.dse
@@ -762,7 +783,16 @@ pub fn run(module: &mut Module, passes: Passes) -> Result<(), String> {
         }
         if passes.licm
             && phase::time_func("opt/licm", &fname, Column::Opt, || {
-                if passes.alias_o2 || passes.base_hoist_o2 {
+                if passes.rip_global_o2 {
+                    licm::hoist_symbols_with_rip(
+                        func,
+                        &local,
+                        &tls,
+                        passes.alias_o2,
+                        passes.base_hoist_o2,
+                        &rip_direct,
+                    )
+                } else if passes.alias_o2 || passes.base_hoist_o2 {
                     licm::hoist_symbols_with(
                         func,
                         &local,

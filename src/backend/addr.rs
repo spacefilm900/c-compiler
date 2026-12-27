@@ -472,6 +472,31 @@ impl Gen<'_> {
             }
             return false;
         }
+        // M59 (`-O2`): a symbol address computed once before a loop and
+        // used as the address of loads or stores inside the loop should
+        // stay in its register. Folding it into `sym(%rip)` at every use
+        // repeats the address computation, with a longer encoding, on
+        // each access. Keep it when the uses are outside the defining
+        // block and either there are several of them or a use is in a
+        // deeper loop than the definition.
+        if self.info.addr_fold_o2 && addr.rip.is_some() && !self.same_block_address_uses(def) {
+            let i = def.0 as usize;
+            let blocks = self.addr.address_blocks(i);
+            let depths = super::regalloc::cost::loop_depths(self.func);
+            let def_depth = self
+                .addr
+                .def_block
+                .get(i)
+                .and_then(|&b| depths.get(b as usize))
+                .copied()
+                .unwrap_or(0);
+            let deeper = blocks
+                .iter()
+                .any(|&b| depths.get(b as usize).copied().unwrap_or(0) > def_depth);
+            if blocks.len() >= 2 || deeper {
+                return false;
+            }
+        }
         self.folded_ptrs.insert(def, addr);
         true
     }

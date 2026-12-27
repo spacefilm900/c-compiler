@@ -59,7 +59,9 @@ for each target.
   diamonds and triangles to `select`/`cmov`, only when the arms compute nothing
   and the merge does not choose between two constants) and `rip_global_o2`
   (non-weak, non-TLS external data globals addressed directly as `sym(%rip)`
-  instead of through the GOT). All three are strictly `-O2`-only (`-O0` and
+  instead of through the GOT when `--backend=own --link` builds an executable;
+  separately compiled `-O2` objects keep GOT access so they still link into a
+  shared library). All three are strictly `-O2`-only (`-O0` and
   `-O1` stay 100% byte-identical across all 747 corpus files and 146 objects at
   each of `-O0` and `-O1`). Fresh Callgrind (32 workloads): −1,244.7 M
   instructions (−1.20%), total ratio 1.096x → 1.083x Clang (geometric mean

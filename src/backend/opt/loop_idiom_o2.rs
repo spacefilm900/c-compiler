@@ -297,7 +297,10 @@ pub(super) fn try_lower_idiom_o2(
     if !is_const_fill_val(st_val) && !is_loop_invariant(st_val, lp, &def_block) {
         if periodic_fill_o2 && is_supported_fill_ty(st_ty) {
             if let TripCount::Const(trips) = cl.trips {
-                if trips * elem_size >= 16 {
+                if trips
+                    .checked_mul(elem_size)
+                    .is_some_and(|bytes| bytes >= 16)
+                {
                     if let Some((period, seq)) =
                         find_periodic_sequence(st_val, cl, trips, elem_size, &def_inst)
                     {
@@ -1011,7 +1014,10 @@ pub(super) fn try_lower_diamond_fill(
     ) {
         if periodic_fill_o2 {
             if let TripCount::Const(trips) = cl.trips {
-                if trips * elem_size >= 16 {
+                if trips
+                    .checked_mul(elem_size)
+                    .is_some_and(|bytes| bytes >= 16)
+                {
                     if let (Some(then_bits), Some(else_bits)) =
                         (fill_bits(&st_ty, &v_then), fill_bits(&st_ty, &v_else))
                     {

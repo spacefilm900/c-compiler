@@ -123,7 +123,24 @@ The slowdown follows `rip_global_o2`: `m59-periodic` and `m59-cmov` match the ba
 
 The likely cause is in `cmap_to_fb`, which executes about 66% of DOOM's instructions. It converts the 320×200 paletted screen to a 640×400, 32-bit framebuffer (scaling factor 2). In the baseline, the address of the global `fb_scaling` is held in `%r15`, and the inner scaling loop tests its counter with `cmp (%r15), %r9d` (3 bytes). With `rip_global_o2`, that test becomes `cmp fb_scaling(%rip), %r9d` (8 bytes), and the same happens in the other compares against `fb_scaling`. The number of instructions in `cmap_to_fb` is almost unchanged (14,557.3 M → 14,554.0 M), but each compare is 5 bytes longer, in the hottest loop of the program. Without hardware counters this explanation cannot be confirmed with cycle or cache measurements; it is the main code change in that loop. The combined build is faster than `m59-rip` alone, which suggests that the other two passes change code layout or nearby functions (`R_RenderSegLoop` differs between `m59-rip` and `m59-O2`).
 
-This is a real but limited regression: DOOM executes 2.54% fewer instructions and its `.text` is 3.88% smaller, while it takes about 2.3% longer, and the 32-workload total time still improves. A possible follow-up is to keep a global's address in a register when it is read repeatedly inside a loop, instead of using a `%rip`-relative memory operand on every read. That is not part of M59.
+This is a real but limited regression: DOOM executes 2.54% fewer instructions and its `.text` is 3.88% smaller, while it takes about 2.3% longer, and the 32-workload total time still improves.
+
+### Follow-up in the same milestone
+
+Two later changes are part of this pull request.
+
+1. **Shared libraries.** Direct `sym(%rip)` access to a global with external linkage produces `R_X86_64_PC32`, which the linker rejects when a separately compiled object is linked with `-shared`. `-c` and `-S` therefore keep GOT access for external data, including external definitions in the same file. Internal and private definitions stay `%rip`-relative. When `hcc --backend=own -O2 --link` builds an executable, and the link line does not request a shared library (`-shared`, `-dynamiclib`, or `-Wl,-shared`), external non-weak non-TLS data may still be addressed directly. `tests/backend_programs.rs` has `m59_o2_object_links_shared`, which compiles an `-O2` object that reads an external global and links it with `cc -shared`.
+2. **Register-held global addresses in loops.** At `-O2`, the address of a global that `rip_global_o2` would address directly is still hoisted out of a loop when it is used inside the loop. Later folding is refused when that would replace the hoisted address with `sym(%rip)` at uses outside the defining block, if there are several such uses or a use is in a deeper loop. The assembly peephole likewise keeps `leaq sym(%rip), %r` when a use it would rewrite is in a loop that does not contain the `leaq`. This is a general rule, not specific to one program. On the benchmark harness, programs are compiled with `-c`, so external globals stay on the GOT and this rule mainly matters for executable links.
+
+The benchmark objects below are `-c` objects, so they keep GOT access for external data.
+
+Fresh Callgrind of those `-c` builds, 32 workloads: total 103,414,026,925 instructions, 505.6 M fewer than the baseline 103,919,648,167 (−0.49%), total ratio 1.091x Clang, geometric mean 1.244x (baseline 1.096x and 1.326x). Random 20: 5,942,594,831 versus baseline 6,497,726,016 (−8.54%, 1.529x → 1.399x). DOOM is within 0.14% of the baseline instruction count.
+
+Quiet CPU 7 wall-clock, two 5-round runs pooled into 10 samples: DOOM baseline 2.144 s, current 2.143 s, so the earlier DOOM slowdown is gone. Random 20: baseline 1.738 s, current 1.713 s. Total: baseline 9.622 s, current 9.497 s. Geometric mean: baseline 1.056x, current 1.050x.
+
+`.text` of the `-c` builds, 7 targets: baseline 6,156,619 B, current 6,133,144 B (−23,475 B, −0.38%).
+
+Correctness of this compiler: `-O0` and `-O1` remain byte-identical (747/747 corpus files, 146/146 real-program objects at each level); 776 unit tests and 89 back-end program tests pass; 34/34 workloads give the same results as Clang `-O2`; YARPGen 1,000/1,000 agreement; Csmith 909 agreement, 91 reference timeouts, 0 candidate failures; `-O2` determinism 185/185.
 
 ## 6. Summary
 

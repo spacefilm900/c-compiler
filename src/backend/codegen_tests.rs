@@ -3684,7 +3684,9 @@ fn m57_memfill64_loop_large_symbol_offset_keeps_the_symbol_address() {
     };
     let far = body("far");
     assert!(
-        far.contains("leaq buf(%rip), %r11\n\tmovabsq $2400000000, %rdx\n\taddq %rdx, %r11"),
+        far.contains(
+            "movq buf@GOTPCREL(%rip), %r11\n\tmovabsq $2400000000, %rdx\n\taddq %rdx, %r11"
+        ),
         "{far}"
     );
     assert!(!far.contains("movabsq $2400000000, %r11"), "{far}");
@@ -3698,7 +3700,7 @@ fn m57_memfill64_loop_large_symbol_offset_keeps_the_symbol_address() {
     // The 8-byte tail still stores the pattern from %rax.
     assert!(far.contains("movq %rax, 48(%r11)"), "{far}");
     let near = body("near");
-    assert!(near.contains("leaq buf+8000(%rip), %r11"), "{near}");
+    assert!(near.contains("buf@GOTPCREL(%rip)"), "{near}");
     assert!(!near.contains("%rdx"), "{near}");
     let tls = body("far_tls");
     assert!(
@@ -3719,10 +3721,20 @@ fn m59_rip_global_o2_folds_external_data_and_keeps_weak_and_tls_safe() {
         o1.contains("ext@GOTPCREL(%rip)"),
         "-O1 must keep GOTPCREL:\n{o1}"
     );
-    assert!(o2.contains("ext(%rip)"), "-O2 must fold ext(%rip):\n{o2}");
     assert!(
-        !o2.contains(" ext@GOTPCREL(%rip)"),
-        "-O2 must drop ext@GOTPCREL:\n{o2}"
+        o2.contains("ext@GOTPCREL(%rip)"),
+        "-O2 objects must keep GOTPCREL for external data:\n{o2}"
+    );
+    let mut exe = super::opt::Passes::O2;
+    exe.rip_global_executable = true;
+    let linked = super::compile_with(&ir, exe).expect("O2 executable");
+    assert!(
+        linked.contains("ext(%rip)"),
+        "executable -O2 must fold ext(%rip):\n{linked}"
+    );
+    assert!(
+        !linked.contains(" ext@GOTPCREL(%rip)"),
+        "executable -O2 must drop ext@GOTPCREL:\n{linked}"
     );
     assert!(
         o2.contains("wext@GOTPCREL(%rip)"),

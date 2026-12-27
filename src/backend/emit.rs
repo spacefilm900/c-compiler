@@ -26,7 +26,7 @@ use super::opt::Passes;
 /// with `regalloc`.
 pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
     let fall_through = true;
-    let local = local_symbols_with(module, passes.rip_global_o2);
+    let local = local_symbols_with(module, passes.rip_global_o2 && passes.rip_global_executable);
     let thread_locals = thread_local_symbols(module);
     let mut block_labels = HashMap::new();
     for (index, func) in module.funcs.iter().enumerate() {
@@ -215,10 +215,13 @@ fn split_candidates(module: &Module, used: &HashSet<String>) -> HashMap<String, 
 /// Symbols reached directly `%rip`-relative rather than through the GOT.
 /// When `rip_global_o2` is false (`-O0` and `-O1`), only internal/private
 /// definitions (and `available_externally` `alwaysinline` copies) are included.
-/// When `rip_global_o2` is true (`-O2`), non-weak, non-TLS external data
-/// globals are also reached directly via `sym(%rip)` (hcc's own native
-/// back-end emits non-PIC x86-64 Linux code; `R_X86_64_PC32` works for both
-/// `-no-pie` and `-pie` executables while weak and TLS symbols stay on GOT/TLS).
+/// When `rip_global_o2` is true and the driver is linking an executable
+/// (`rip_global_executable`), non-weak, non-TLS external data globals are
+/// also reached directly via `sym(%rip)`. `R_X86_64_PC32` is valid in
+/// `-no-pie` and `-pie` executables, but not when the object is linked
+/// into a shared library, so `-c` and `-S` keep the GOT for symbols that
+/// may bind outside the object. Internal and private definitions stay
+/// direct at every level. Weak and TLS symbols stay on the GOT or TLS path.
 pub(super) fn local_symbols_with(module: &Module, rip_global_o2: bool) -> HashSet<String> {
     let mut syms: HashSet<String> = module
         .funcs

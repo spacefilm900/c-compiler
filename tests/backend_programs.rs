@@ -1890,11 +1890,61 @@ fn m59_o2_asm() {
     );
     let ug = fn_body("update_globals");
     assert!(
-        ug.contains("g_ext(%rip)"),
-        "expected g_ext(%rip) in update_globals:\n{ug}"
+        ug.contains("g_ext@GOTPCREL(%rip)"),
+        "-S -O2 must keep GOT access for external data so the object can link into a shared library:\n{ug}"
+    );
+}
+
+/// M59: an `-O2` object that refers to external data must link with `-shared`.
+#[test]
+fn m59_o2_object_links_shared() {
+    if !supported() {
+        return;
+    }
+    let dir = Scratch::new("m59_o2_shared");
+    let src = dir.join("ext.c");
+    std::fs::write(
+        &src,
+        "extern int extv;\nint getv(void) { return extv; }\nint *addrv(void) { return &extv; }\n",
+    )
+    .unwrap();
+    let obj = dir.join("ext.o");
+    let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["--backend=own", "-O2", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("run hcc");
+    assert!(
+        built.status.success(),
+        "hcc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let shared = dir.join("ext.so");
+    let linked = Command::new(cc())
+        .args(["-shared", "-o"])
+        .arg(&shared)
+        .arg(&obj)
+        .output()
+        .expect("link shared");
+    assert!(
+        linked.status.success(),
+        "-O2 object failed to link with -shared: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    let reloc = Command::new("objdump")
+        .args(["-dr"])
+        .arg(&obj)
+        .output()
+        .expect("objdump");
+    let text = String::from_utf8_lossy(&reloc.stdout);
+    assert!(
+        text.contains("R_X86_64_REX_GOTPCRELX") && text.contains("extv"),
+        "expected GOT relocation for external data:\n{text}"
     );
     assert!(
-        !ug.contains("GOTPCREL"),
-        "unexpected GOTPCREL in update_globals:\n{ug}"
+        !text.contains("R_X86_64_PC32"),
+        "external data must not use PC32 in a separately compiled -O2 object:\n{text}"
     );
 }
