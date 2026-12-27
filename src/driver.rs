@@ -609,13 +609,19 @@ fn linker_options(link_line: &[LinkArg]) -> Vec<&str> {
 ///   is an object that may later be linked into a shared library;
 /// - a link that disables copy relocations (`-z nocopyreloc`), where a
 ///   PC-relative reference to data defined in a shared library fails (non-PIE)
-///   or needs a text relocation (PIE).
+///   or needs a text relocation (PIE);
+/// - a linker response file (`@file`, including `-Wl,@file`), whose contents
+///   the linker expands later and which may select any of the modes above.
 ///
-/// `-z copyreloc` after `-z nocopyreloc` re-enables copy relocations.
+/// `-z copyreloc` does not undo `-z nocopyreloc`: GNU ld ignores it, so any
+/// `-z nocopyreloc` on the link line keeps external data on the GOT.
 fn links_without_direct_external_data(link_line: &[LinkArg]) -> bool {
     let options = linker_options(link_line);
     let mut nocopyreloc = false;
     for (i, opt) in options.iter().enumerate() {
+        if opt.starts_with('@') {
+            return true;
+        }
         if matches!(
             *opt,
             "-shared"
@@ -632,15 +638,8 @@ fn links_without_direct_external_data(link_line: &[LinkArg]) -> bool {
         if *opt == "-znocopyreloc" {
             nocopyreloc = true;
         }
-        if *opt == "-zcopyreloc" {
-            nocopyreloc = false;
-        }
-        if *opt == "-z" {
-            match options.get(i + 1).copied() {
-                Some("nocopyreloc") => nocopyreloc = true,
-                Some("copyreloc") => nocopyreloc = false,
-                _ => {}
-            }
+        if *opt == "-z" && options.get(i + 1).copied() == Some("nocopyreloc") {
+            nocopyreloc = true;
         }
     }
     nocopyreloc
@@ -1675,7 +1674,13 @@ mod tests {
         ] {
             assert!(!with(&[opt]).rip_global_executable, "{opt}");
         }
-        assert!(with(&["-Wl,-z,nocopyreloc,-z,copyreloc"]).rip_global_executable);
+        // GNU ld ignores `-z copyreloc`, so nocopyreloc stays in effect.
+        assert!(!with(&["-Wl,-z,nocopyreloc,-z,copyreloc"]).rip_global_executable);
+        assert!(!with(&["-Wl,-zcopyreloc,-znocopyreloc"]).rip_global_executable);
+        assert!(with(&["-Wl,-z,copyreloc"]).rip_global_executable);
+        // Linker response files may hide the output mode.
+        assert!(!with(&["-Wl,@shared.rsp"]).rip_global_executable);
+        assert!(!with(&["-Wl,-z,relro,@args.rsp"]).rip_global_executable);
         assert!(!with(&["-Wl,-no-pie,-r"]).rip_global_executable);
         // A library named like an option is not an option.
         assert!(with(&["-l", "-r"]).rip_global_executable);

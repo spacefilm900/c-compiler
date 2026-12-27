@@ -1988,6 +1988,41 @@ fn m59_o2_link_shared_spellings() {
     }
 }
 
+/// M59: a shared-library request hidden in a linker response file still
+/// links, because external data stays on the GOT.
+#[test]
+fn m59_o2_link_shared_response_file() {
+    if !supported() {
+        return;
+    }
+    let dir = Scratch::new("m59_o2_shared_rsp");
+    let src = dir.join("ext.c");
+    std::fs::write(
+        &src,
+        "extern int extv;
+int getv(void) { return extv; }
+int *addrv(void) { return &extv; }
+",
+    )
+    .unwrap();
+    std::fs::write(dir.join("shared.rsp"), "-shared\n").unwrap();
+    let out = dir.join("ext.so");
+    let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .args(["--backend=own", "-O2", "--link"])
+        .arg(&src)
+        .arg("-Wl,@shared.rsp")
+        .arg("-o")
+        .arg(&out)
+        .current_dir(&dir.0)
+        .output()
+        .expect("run hcc");
+    assert!(
+        linked.status.success(),
+        "-O2 --link -Wl,@shared.rsp failed: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+}
+
 /// M59: an executable linked with `-z nocopyreloc` against a shared library
 /// that defines the data must still link, as a PIE and as a non-PIE.
 #[test]
