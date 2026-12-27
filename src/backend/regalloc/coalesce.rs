@@ -1788,3 +1788,112 @@ pub fn free_callee_saved_slots(
 /// Most values a callee-saved register may hold for
 /// [`free_callee_saved`] to try to empty it (compile-time bound).
 pub const FREE_CALLEE_MAX: usize = 64;
+
+#[cfg(test)]
+mod m58_copy_exclusion_tests {
+    use super::*;
+
+    const HEAD: &str = "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n";
+
+    fn func(body: &str) -> Function {
+        let m = crate::backend::reader::read_module(&format!("{HEAD}{body}")).unwrap();
+        m.funcs.into_iter().find(|f| !f.is_declaration()).unwrap()
+    }
+
+    fn set(runs: &[(u32, u32)]) -> PosSet {
+        let mut s = PosSet::default();
+        for &(lo, hi) in runs {
+            for p in lo..=hi {
+                s.insert(p);
+            }
+        }
+        s
+    }
+
+    /// `%a` is read by `%b = add %a, %y` and stays live afterwards, so the
+    /// copy-related pair (%a, %b) overlaps at a later instruction.
+    const LATER_OVERLAP: &str = r#"
+define i64 @f(i64 %x, i64 %y) {
+entry:
+  %a = add i64 %x, 1
+  %b = add i64 %a, %y
+  %c = add i64 %b, %a
+  ret i64 %c
+}
+"#;
+
+    #[test]
+    fn m58_2x_copy_pair_overlapping_later_still_interferes() {
+        let f = func(LATER_OVERLAP);
+        let n = f.vreg_types.len();
+        // %x=0, %y=1, %a=2, %b=3, %c=4.
+        let (a, b) = (2usize, 3usize);
+        let one_x = copy_positions(&f, false);
+        assert!(
+            one_x.contains_key(&(a as u32, b as u32)),
+            "1x mode records the copy position of (%a, %b): {one_x:?}"
+        );
+        assert!(
+            copy_positions(&f, true).is_empty(),
+            "2x mode records no copy exclusions"
+        );
+        let live2 = live_for_coalesce_2x(&f, n);
+        let copy_pos = one_x[&(a as u32, b as u32)][0];
+        let later = (copy_pos + 1) * 2;
+        assert!(
+            live2[a].contains(later) && live2[b].contains(later),
+            "%a and %b overlap after the copy: {:?} {:?}",
+            live2[a].runs(),
+            live2[b].runs()
+        );
+        assert!(
+            interfere(a, b, &live2, &copy_positions(&f, true)),
+            "a copy pair that overlaps at a later instruction must interfere in 2x mode"
+        );
+    }
+
+    #[test]
+    fn m58_1x_exclusion_positions_would_hide_unrelated_2x_overlap() {
+        let f = func(LATER_OVERLAP);
+        let one_x = copy_positions(&f, false);
+        let (a, b) = (2u32, 3u32);
+        let p = one_x[&(a, b)][0];
+        // 2x liveness in which the pair meets only at slot `p`, which is not
+        // the slot of the copy: an exclusion recorded as the 1x instruction
+        // number `p` would cancel that overlap.
+        let mut live = vec![PosSet::default(); 4];
+        live[a as usize] = set(&[(p, p)]);
+        live[b as usize] = set(&[(p, p + 3)]);
+        assert!(
+            !interfere(a as usize, b as usize, &live, &one_x),
+            "1x exclusion positions cancel an unrelated 2x overlap"
+        );
+        assert!(
+            interfere(a as usize, b as usize, &live, &copy_positions(&f, true)),
+            "without 2x exclusions the unrelated overlap is a real interference"
+        );
+    }
+
+    #[test]
+    fn m58_2x_dying_source_does_not_interfere_with_its_copy() {
+        let f = func(
+            r#"
+define i64 @f(i64 %x, i64 %y) {
+entry:
+  %a = add i64 %x, 1
+  %b = add i64 %a, %y
+  %c = add i64 %b, %y
+  ret i64 %c
+}
+"#,
+        );
+        let n = f.vreg_types.len();
+        let live2 = live_for_coalesce_2x(&f, n);
+        assert!(
+            !interfere(2, 3, &live2, &copy_positions(&f, true)),
+            "dying %a and its copy %b do not interfere in 2x mode: {:?} {:?}",
+            live2[2].runs(),
+            live2[3].runs()
+        );
+    }
+}

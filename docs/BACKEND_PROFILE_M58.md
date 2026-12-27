@@ -25,7 +25,7 @@
 
 ## 2. Correctness and invariants
 
-- **Unit tests:** 769/769 `cargo test --lib` pass (including 4 new M58 tests covering `live_for_coalesce_2x` read/write separation, `use_def_slots_o2` dying-operand register reuse, `spec_licm_o2` hot-branch hoisting, and `spec_licm_o2` cold-branch rejection).
+- **Unit tests:** 772/772 `cargo test --lib` pass (including 4 new M58 tests covering `live_for_coalesce_2x` read/write separation, `use_def_slots_o2` dying-operand register reuse, `spec_licm_o2` hot-branch hoisting, and `spec_licm_o2` cold-branch rejection, plus 3 review regression tests checking that in 2x mode no copy exclusions are recorded, a copy pair that overlaps at a later instruction still interferes, a dying source still shares with its copy, and 1x exclusion positions applied to 2x liveness would hide an unrelated overlap).
 - **Back-end program tests:** 86/86 `cargo test --test backend_programs` pass (including new header-free `tests/backend/m58_o2.c` and assembly check `m58_o2_asm`).
 - **`cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`:** clean.
 - **`-O0` and `-O1` byte-identity:**
