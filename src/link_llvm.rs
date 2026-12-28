@@ -337,6 +337,18 @@ impl Builder<'_> {
         let assembler = tool("HCC_AS", &binutil(self.arch, self.cross, "as"));
         let mut command = Command::new(&assembler);
         if self.darwin {
+            // Apple's assembler driver is found through `xcrun` and runs
+            // shell utilities such as `dirname`, so it needs the system
+            // directories on its PATH even when the caller's PATH is small.
+            let mut dirs = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+            if let Some(path) = std::env::var_os("PATH") {
+                dirs.extend(std::env::split_paths(&path));
+            }
+            if let Ok(path) = std::env::join_paths(dirs) {
+                command.env("PATH", path);
+            }
+        }
+        if self.darwin {
             // Apple's `as` takes `-arch`; it has no `--64`.
             command.args(["-arch", crate::link_macho::macho_arch(self.arch)]);
         } else if self.arch == Arch::X86_64 {
@@ -463,7 +475,16 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
         }
     }
     if uses_threads {
-        if needs_threads_runtime(target, &options.pp.system_dirs) {
+        // The caller may already link the runtime, as the test harness does
+        // on macOS by naming lib/threads.c on the command line.
+        let runtime_given = threads_runtime().is_some_and(|runtime| {
+            let runtime = std::fs::canonicalize(runtime).ok();
+            options.link_line.iter().any(|item| {
+                matches!(item, LinkArg::File(input)
+                    if runtime.is_some() && std::fs::canonicalize(input).ok() == runtime)
+            })
+        });
+        if !runtime_given && needs_threads_runtime(target, &options.pp.system_dirs) {
             let runtime = threads_runtime().ok_or_else(|| {
                 fail(&format!(
                     "the program uses <threads.h>, which needs lib/threads.c on {}, \

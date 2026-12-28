@@ -125,6 +125,13 @@ jobs:
           python3 harness/run_lua.py --backend llvm-library --opt O0 --opt O2 --run-jobs "${JOBS}" \
             --json build/step21/lua.json --scorecard build/step21/lua.md --title "Lua on macOS through the LLVM library"
 
+      - name: SQLite IR check (does hcc accept sqlite3.c on this SDK at all)
+        if: success() || failure()
+        run: |
+          scripts/fetch_sqlite.sh
+          src="$(ls -d tests/external/sqlite/sqlite-amalgamation-*/sqlite3.c)"
+          build/hcc -std=gnu11 -D_DEFAULT_SOURCE -DSQLITE_THREADSAFE=0 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS -I "$(dirname "${src}")" "${src}" -o build/step21/sqlite3.ll && echo "IR path accepts sqlite3.c" || echo "IR path rejects sqlite3.c"
+
       - name: SQLite through the LLVM library
         if: success() || failure()
         run: |
@@ -139,7 +146,7 @@ jobs:
           set -euo pipefail
           scripts/fetch_quickjs.sh
           python3 harness/run_quickjs.py --backend llvm-library --opt O0 --opt O2 \
-            --json build/step21/quickjs.json --scorecard build/step21/quickjs.md --title "QuickJS on macOS through the LLVM library"
+            --json build/step21/quickjs.json
 
       - name: DOOM through the LLVM library
         if: success() || failure()
@@ -156,7 +163,7 @@ jobs:
           set -euo pipefail
           scripts/fetch_zlib.sh
           python3 harness/run_zlib.py --backend llvm-library --opt O0 --opt O2 \
-            --json build/step21/zlib.json --scorecard build/step21/zlib.md --title "zlib on macOS through the LLVM library"
+            --json build/step21/zlib.json
 
       - name: One True AWK through the LLVM library
         if: success() || failure()

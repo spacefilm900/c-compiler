@@ -60,9 +60,6 @@ fn macho_filetype(bytes: &[u8]) -> u32 {
 /// Checks that `file` is an ELF file for `machine`.
 fn assert_elf(file: &str, machine: u16) -> Vec<u8> {
     if MACOS {
-        return assert_macho(file);
-    }
-    if MACOS {
         let bytes = assert_macho(file);
         assert_eq!(macho_filetype(&bytes), 2, "{file} is not MH_EXECUTE");
         return bytes;
@@ -79,6 +76,11 @@ fn assert_elf(file: &str, machine: u16) -> Vec<u8> {
 
 /// Checks that `file` is a dynamically linked program for an architecture.
 fn assert_program(file: &str, (_, machine, loader): (&str, u16, &str)) {
+    if MACOS {
+        let bytes = assert_macho(file);
+        assert_eq!(macho_filetype(&bytes), 2, "{file} is not MH_EXECUTE");
+        return;
+    }
     let bytes = assert_elf(file, machine);
     assert!(
         bytes
