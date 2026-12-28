@@ -272,8 +272,10 @@ impl Processor {
             parts
         };
         // `0` resets to default (None); powers of two up to 16 cap alignment.
+        // The argument is an integer constant, so `0x1`, `01`, `0b1`, `1U`
+        // and `1L` are the same value as `1`.
         let parse_pack = |s: &str| -> Option<Option<u32>> {
-            let n = s.parse::<u32>().ok()?;
+            let n = parse_pack_constant(s)?;
             if n == 0 {
                 Some(None)
             } else if n.is_power_of_two() && n <= 16 {
@@ -1251,4 +1253,35 @@ pub(super) fn is_ident_text(text: &str) -> bool {
             }
     };
     chars.next().is_some_and(|ch| ok(ch, true)) && chars.all(|ch| ok(ch, false))
+}
+
+/// The value of a C integer constant used as a `#pragma pack` argument.
+/// Decimal, octal (`0`), hexadecimal (`0x`) and binary (`0b`) digits are
+/// accepted, with an optional `u`/`l` suffix. `None` if `s` is not such a
+/// constant or does not fit in `u32`.
+fn parse_pack_constant(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let (radix, rest) = if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (16, rest)
+    } else if let Some(rest) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        (2, rest)
+    } else if s.len() > 1 && s.starts_with('0') {
+        (8, &s[1..])
+    } else {
+        (10, s)
+    };
+    let digits = rest.trim_end_matches(['u', 'U', 'l', 'L']);
+    let suffix = rest[digits.len()..].to_ascii_lowercase();
+    if !matches!(
+        suffix.as_str(),
+        "" | "u" | "l" | "ul" | "lu" | "ll" | "ull" | "llu"
+    ) {
+        return None;
+    }
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    u32::from_str_radix(digits, radix).ok()
 }

@@ -415,6 +415,19 @@ pub fn layout_members(
     members: &[LayoutMember],
     union_layout: bool,
 ) -> Option<(Vec<LayoutPlace>, u64, u32)> {
+    layout_members_with(members, union_layout, false)
+}
+
+/// Like [`layout_members`], but `pack_bits` is set when `#pragma pack(n)`
+/// is in effect and the record is not `packed`. On the System V layout,
+/// a bit-field is then placed at the next free bit and may cross the
+/// storage unit of its declared type (observed with Clang as a black box).
+/// A zero-width bit-field still rounds up to its natural alignment.
+pub fn layout_members_with(
+    members: &[LayoutMember],
+    union_layout: bool,
+    pack_bits: bool,
+) -> Option<(Vec<LayoutPlace>, u64, u32)> {
     if crate::target::current().ms_layout() {
         return if union_layout {
             ms_layout_union_members(members)
@@ -447,10 +460,24 @@ pub fn layout_members(
             } else {
                 let width = u64::from(width);
                 let within = bit_pos % unit_bits;
-                if within + width > unit_bits {
+                if !pack_bits && within + width > unit_bits {
                     bit_pos = align_up(bit_pos, align_bits)?;
                 }
                 let unit_start = bit_pos - (bit_pos % unit_bits);
+                // Under `#pragma pack`, the field may leave that unit.
+                // Record the byte of its first bit when the declared-size
+                // unit at `unit_start` does not contain it, so accesses
+                // can start there.
+                let unit_start = if pack_bits {
+                    let shift = bit_pos - unit_start;
+                    if shift + width > unit_bits {
+                        (bit_pos / 8) * 8
+                    } else {
+                        unit_start
+                    }
+                } else {
+                    unit_start
+                };
                 // A bit-field's position is kept in 32 bits, so a record with
                 // a bit-field at or past 512 MiB is reported as too large
                 // (an implementation limit, C11 5.2.4.1) rather than

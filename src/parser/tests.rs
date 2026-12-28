@@ -1786,4 +1786,31 @@ _Static_assert(sizeof(struct ResetByZero) == 8, "pack(0) resets");
     assert!(pp_text.contains("#pragma pack(4)"), "{pp_text}");
     assert!(pp_text.contains("#pragma pack()"), "{pp_text}");
     assert!(parse_pp(&pp_text).is_ok(), "{:?}", parse_pp(&pp_text).err());
+    let spellings = r#"
+#pragma pack(4)
+#pragma pack(0x1)
+struct Hex { char a; unsigned int b; };
+_Static_assert(sizeof(struct Hex) == 5, "pack(0x1)");
+#pragma pack(4)
+#pragma pack(1U)
+struct Suf { char a; unsigned int b; };
+_Static_assert(sizeof(struct Suf) == 5, "pack(1U)");
+#pragma pack(4)
+#pragma pack(01)
+struct Oct { char a; unsigned int b; };
+_Static_assert(sizeof(struct Oct) == 5, "pack(01)");
+#pragma pack(2)
+struct PackedBits {
+    char a[3];
+    unsigned int b : 16;
+    char tail[4];
+};
+_Static_assert(sizeof(struct PackedBits) == 10, "packed bit-field size");
+_Static_assert(__builtin_offsetof(struct PackedBits, tail) == 5, "packed bit-field offset");
+"#;
+    assert!(
+        parse_pp(spellings).is_ok(),
+        "{:?}",
+        parse_pp(spellings).err()
+    );
 }

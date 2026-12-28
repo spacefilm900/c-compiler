@@ -161,6 +161,7 @@ api! {
     LLVMGetEnumAttributeKindForName: fn(*const c_char, usize) -> c_uint;
     LLVMCreateEnumAttribute: fn(Ref, c_uint, u64) -> Ref;
     LLVMAddAttributeAtIndex: fn(Ref, c_uint, Ref);
+    LLVMGetEnumAttributeAtIndex: fn(Ref, c_uint, c_uint) -> Ref;
     LLVMSetTarget: fn(Ref, *const c_char);
     LLVMGetDataLayoutStr: fn(Ref) -> *const c_char;
     LLVMSetModuleDataLayout: fn(Ref, Ref);
@@ -679,10 +680,26 @@ impl Llvm {
                 );
                 if kind != 0 {
                     let attr = (api.LLVMCreateEnumAttribute)(context, kind, 0);
+                    let optnone_kind = (api.LLVMGetEnumAttributeKindForName)(
+                        c"optnone".as_ptr().cast(),
+                        c"optnone".to_bytes().len(),
+                    );
                     let mut func = (api.LLVMGetFirstFunction)(module);
                     while !func.is_null() {
                         if (api.LLVMIsDeclaration)(func) == 0 {
-                            (api.LLVMAddAttributeAtIndex)(func, ATTR_FUNCTION_INDEX, attr);
+                            // `optnone` cannot be combined with `optsize` or
+                            // `minsize` (LLVM language reference, function
+                            // attributes). Leave such functions unchanged.
+                            let optnone = optnone_kind != 0
+                                && !(api.LLVMGetEnumAttributeAtIndex)(
+                                    func,
+                                    ATTR_FUNCTION_INDEX,
+                                    optnone_kind,
+                                )
+                                .is_null();
+                            if !optnone {
+                                (api.LLVMAddAttributeAtIndex)(func, ATTR_FUNCTION_INDEX, attr);
+                            }
                         }
                         func = (api.LLVMGetNextFunction)(func);
                     }

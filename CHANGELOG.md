@@ -18,7 +18,7 @@ for each target.
   `$SDKROOT` or `xcrun`, as before. `--llvm-driver=clang` or `HCC_CLANG`
   keeps the Clang driver, which is also the fallback when libLLVM or the
   SDK is missing. Added `#pragma pack` (`pack(n)`, `pack()`, `pack(0)`,
-  `push`/`pop` with optional identifiers) so macOS SDK headers such as
+  `push`/`pop` with optional identifiers, including integer-constant spellings such as `0x1` and `1U`, and packed bit-fields laid out as Clang lays them out) so macOS SDK headers such as
   `<mach/message.h>` lay out packed structs as expected, and mapped `-Os`
   and `-Oz` onto `default<O2>` with `optsize` / `minsize` function
   attributes for LLVM 21+ compatibility. See [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md).

@@ -206,6 +206,9 @@ pub struct BitStore {
     pub abs_bit: u64,
     pub width: u32,
     pub container_bits: u32,
+    /// Byte offset of the storage unit the access starts at, from the
+    /// start of the object being initialized.
+    pub container_off: u64,
     pub signed_field: bool,
     /// Declared type, before the integer promotions. A `_Bool` field converts
     /// to 0 or 1 before the width mask.
