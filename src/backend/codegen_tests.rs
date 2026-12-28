@@ -3748,3 +3748,51 @@ fn m59_rip_global_o2_folds_external_data_and_keeps_weak_and_tls_safe() {
         "-O2 must never use plain RIP-rel for TLS:\n{o2}"
     );
 }
+
+#[test]
+fn m60_got_addr_o2_fuses_rmw_cmp_alu_and_reuses_got_loads() {
+    let ir = format!(
+        "{HEAD}@g = external global i32, align 4\n         @h = external global i32, align 4\n         define i32 @rmw_and_cmp(i32 %x) {{\n         entry:\n           %a = load i32, ptr @g, align 4\n           %b = add i32 %a, %x\n           store i32 %b, ptr @g, align 4\n           %c = load i32, ptr @h, align 4\n           %z = icmp eq i32 %c, 0\n           br i1 %z, label %then, label %else\n         then:\n           %d = load i32, ptr @g, align 4\n           ret i32 %d\n         else:\n           ret i32 %b\n         }}\n"
+    );
+    let o1 = super::compile_with(&ir, super::opt::Passes::O1).expect("O1");
+    let o2 = super::compile_with(&ir, super::opt::Passes::O2).expect("O2");
+    assert!(
+        o1.contains("g@GOTPCREL(%rip)"),
+        "-O1 must keep GOTPCREL:\n{o1}"
+    );
+    // -O2 separate-object code must keep GOTPCREL (PIC / -shared compatible)
+    // while reducing the number of GOT loads for @g.
+    assert!(
+        o2.contains("g@GOTPCREL(%rip)"),
+        "-O2 object must keep GOTPCREL for external data:\n{o2}"
+    );
+    assert!(
+        !o2.contains("g(%rip)"),
+        "-O2 object must not use direct PC32 for external data:\n{o2}"
+    );
+    let o1_g_loads = o1.matches("g@GOTPCREL(%rip)").count();
+    let o2_g_loads = o2.matches("g@GOTPCREL(%rip)").count();
+    assert!(
+        o2_g_loads < o1_g_loads,
+        "expected fewer GOT loads for @g at -O2 ({o2_g_loads}) than -O1 ({o1_g_loads}):\n{o2}"
+    );
+}
+
+#[test]
+fn m60_got_cmp_does_not_fold_across_terminator_tls_lookup() {
+    let ir = format!(
+        "{HEAD}@g = external global i32, align 4\n         @t = external thread_local global i32, align 4\n         declare void @side()\n         define ptr @got_cmp_tls_phi(ptr %p) {{\n         entry:\n           %a = load i32, ptr @g, align 4\n           %z = icmp eq i32 %a, 0\n           br i1 %z, label %join, label %other\n         other:\n           call void @side()\n           br label %join\n         join:\n           %q = phi ptr [ @t, %entry ], [ %p, %other ]\n           ret ptr %q\n         }}\n"
+    );
+    let o2 = super::compile_with(&ir, super::opt::Passes::O2).expect("O2");
+    // If the compare reads (%r11) after __tls_get_addr, %r11 must be reloaded after the call.
+    let tls_pos = o2.find("__tls_get_addr").expect("expected TLS lookup");
+    if let Some(cmp_pos) = o2.find("cmpl $0, (%r11)") {
+        if cmp_pos > tls_pos {
+            let between = &o2[tls_pos..cmp_pos];
+            assert!(
+                between.contains("movq g@GOTPCREL(%rip), %r11"),
+                "GOT compare must reload %r11 after __tls_get_addr:\n{o2}"
+            );
+        }
+    }
+}
