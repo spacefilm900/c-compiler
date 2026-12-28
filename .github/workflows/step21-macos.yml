@@ -118,7 +118,9 @@ jobs:
         env:
           KNOWN_FAILURES: ${{ matrix.name == 'x86_64' && 'harness/macos_x86_64_known_failures.txt' || 'harness/macos_known_failures.txt' }}
         run: |
-          set -uo pipefail
+          # GitHub starts the step with -e; disable it so every level runs
+          # and the step fails at the end if any level failed.
+          set +e -uo pipefail
           rc=0
           python3 harness/run_tests.py --backend llvm-library 2>&1 | tee build/step21/harness-O0.log | tail -n 15
           test "${PIPESTATUS[0]}" = 0 || rc=1
@@ -172,7 +174,9 @@ jobs:
       - name: One True AWK through the LLVM library
         if: success() || failure()
         run: |
-          set -uo pipefail
+          # GitHub starts the step with -e; disable it so every level runs
+          # and the step fails at the end if any level failed.
+          set +e -uo pipefail
           scripts/fetch_onetrueawk.sh || exit 1
           rc=0
           for level in O0 O1 O2; do
