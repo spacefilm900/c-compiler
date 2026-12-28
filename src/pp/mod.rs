@@ -156,6 +156,19 @@ pub fn preprocess_tokens(
     filename: &str,
     options: &PpOptions,
 ) -> Result<Vec<Token>, Diagnostic> {
+    preprocess_tokens_with_packs(source, filename, options).map(|(tokens, _)| tokens)
+}
+
+/// `#pragma pack` changes in a translation unit: `(token_index, max_member_alignment)`.
+pub type PackChanges = Vec<(usize, Option<u32>)>;
+
+/// Preprocess `source` into parser tokens together with its `#pragma pack`
+/// changes as `(token_index, max_member_alignment)` pairs.
+pub fn preprocess_tokens_with_packs(
+    source: &str,
+    filename: &str,
+    options: &PpOptions,
+) -> Result<(Vec<Token>, PackChanges), Diagnostic> {
     let pp_tokens = run(source, filename, options)?;
     let mut out = Vec::new();
     let mut eof_file: Rc<str> = Rc::from(filename);
@@ -190,8 +203,7 @@ pub fn preprocess_tokens(
         float_kind: None,
         bytes: None,
     });
-    crate::parser::set_pack_changes(packs);
-    Ok(out)
+    Ok((out, packs))
 }
 
 fn run(source: &str, filename: &str, options: &PpOptions) -> Result<Vec<PpToken>, Diagnostic> {
@@ -215,7 +227,18 @@ fn format_tokens(tokens: &[PpToken]) -> String {
             previous = Rc::from("");
             continue;
         }
-        if tok.kind == PpKind::Placemarker || tok.kind == PpKind::PackMark {
+        if tok.kind == PpKind::Placemarker {
+            continue;
+        }
+        if tok.kind == PpKind::PackMark {
+            if !at_bol {
+                out.push('\n');
+            }
+            out.push_str("#pragma pack(");
+            out.push_str(&tok.spelling);
+            out.push_str(")\n");
+            at_bol = true;
+            previous = Rc::from("");
             continue;
         }
         if !at_bol && (tok.leading_space || tokens_glue(&previous, &tok.spelling)) {
@@ -387,7 +410,8 @@ enum PpKind {
     Placemarker,
     /// A `#pragma pack` change, placed where it takes effect. The
     /// spelling is the new maximum member alignment, or empty for none.
-    /// It never reaches the parser or `-E` output.
+    /// It is emitted as `#pragma pack(...)` in `-E` output and collected
+    /// into pack-change entries for the parser.
     PackMark,
 }
 

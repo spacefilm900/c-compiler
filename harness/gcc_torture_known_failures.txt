@@ -305,6 +305,7 @@ pr56837.c complex
 pr56866.c compile-error
 pr57344-1.c compile-error
 pr57344-3.c compile-error
+pr58570.c compile-error
 pr60003.c builtin
 pr60960.c compile-error
 pr64242.c builtin
@@ -322,6 +323,8 @@ pr71494.c compile-error
 pr71626-1.c compile-error
 pr71626-2.c compile-error
 pr78726.c compile-error
+pr79737-1.c compile-error
+pr79737-2.c compile-error
 pr80421.c compile-error
 pr80692.c compile-error
 pr81588.c compile-error

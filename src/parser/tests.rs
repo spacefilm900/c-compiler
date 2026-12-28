@@ -1722,9 +1722,13 @@ fn unit_records_whether_it_has_an_atomic_token() {
 #[test]
 fn pragma_pack_controls_record_layout() {
     let parse_pp = |source: &str| {
-        let tokens = crate::pp::preprocess_tokens(source, "t.c", &crate::pp::PpOptions::default())
-            .expect("preprocess");
-        parse(&tokens, "t.c")
+        let (tokens, packs) = crate::pp::preprocess_tokens_with_packs(
+            source,
+            "t.c",
+            &crate::pp::PpOptions::default(),
+        )
+        .expect("preprocess");
+        parse_with_packs(&tokens, "t.c", Dialect::C11, false, packs)
     };
     let src = r#"
 #pragma pack(push, 4)
@@ -1748,8 +1752,9 @@ _Static_assert(_Alignof(struct Natural) == 8, "natural align");
 #define P2 2
 #pragma pack(push, outer, 4)
 #pragma pack(push, inner, P2)
+#pragma pack(,)
 struct Two { char a; unsigned int b; };
-_Static_assert(sizeof(struct Two) == 6, "pack(2) size");
+_Static_assert(sizeof(struct Two) == 6, "pack(2) size and malformed pack(,) ignored");
 _Static_assert(_Alignof(struct Two) == 2, "pack(2) align");
 #pragma pack(pop, outer)
 struct BackToNatural { char a; unsigned int b; };
@@ -1760,11 +1765,25 @@ struct OverAlignedMember {
     char a;
     _Alignas(8) unsigned int b;
 };
-_Static_assert(sizeof(struct OverAlignedMember) == 16, "explicit _Alignas wins");
-_Static_assert(_Alignof(struct OverAlignedMember) == 8, "explicit _Alignas align");
+_Static_assert(sizeof(struct OverAlignedMember) == 5, "pack(1) caps _Alignas");
+_Static_assert(_Alignof(struct OverAlignedMember) == 1, "pack(1) caps _Alignas align");
+struct ZeroWidthBf {
+    char a;
+    int : 0;
+    char b;
+};
+_Static_assert(sizeof(struct ZeroWidthBf) == 5, "zero-width bit-field keeps natural align");
+_Static_assert(_Alignof(struct ZeroWidthBf) == 1, "zero-width bit-field struct align");
 #pragma pack(0)
 struct ResetByZero { char a; unsigned int b; };
 _Static_assert(sizeof(struct ResetByZero) == 8, "pack(0) resets");
 "#;
     assert!(parse_pp(src).is_ok(), "{:?}", parse_pp(src).err());
+    // Preprocessed (-E) output preserves #pragma pack directives so
+    // compiling the preprocessed text produces the same layout.
+    let pp_text =
+        crate::pp::preprocess(src, "t.c", &crate::pp::PpOptions::default()).expect("preprocess -E");
+    assert!(pp_text.contains("#pragma pack(4)"), "{pp_text}");
+    assert!(pp_text.contains("#pragma pack()"), "{pp_text}");
+    assert!(parse_pp(&pp_text).is_ok(), "{:?}", parse_pp(&pp_text).err());
 }

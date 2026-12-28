@@ -81,7 +81,7 @@ jobs:
             curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C /tmp bin/micromamba
             /tmp/bin/micromamba create -y -p /tmp/llvm-conda -c conda-forge libllvm20
             ls -l /tmp/llvm-conda/lib/ | grep -i libllvm || true
-            HCC_LLVM="/tmp/llvm-conda/lib/libLLVM.dylib"
+            HCC_LLVM="/tmp/llvm-conda/lib/libLLVM-20.dylib"
           fi
           test -f "${HCC_LLVM}"
           echo "HCC_LLVM=${HCC_LLVM}" >> "$GITHUB_ENV"

@@ -450,9 +450,10 @@ fn library_version(file: &str) -> Option<Option<u32>> {
     if rest == ".so" || rest == ".dylib" {
         return Some(None);
     }
-    // macOS: `libLLVM.19.dylib`.
+    // macOS: `libLLVM.19.dylib` or `libLLVM-20.dylib`.
     if let Some(version) = rest
         .strip_prefix('.')
+        .or_else(|| rest.strip_prefix('-'))
         .and_then(|r| r.strip_suffix(".dylib"))
     {
         if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
@@ -759,6 +760,7 @@ mod tests {
         assert_eq!(library_version("libLLVM.so.19.1"), Some(Some(19)));
         assert_eq!(library_version("libLLVM.dylib"), Some(None));
         assert_eq!(library_version("libLLVM.19.dylib"), Some(Some(19)));
+        assert_eq!(library_version("libLLVM-20.dylib"), Some(Some(20)));
         assert_eq!(library_version("libLLVMSupport.dylib"), None);
         assert_eq!(library_version("libLLVM-18.so"), Some(Some(18)));
         assert_eq!(library_version("libLLVM-18.so.1"), Some(Some(18)));

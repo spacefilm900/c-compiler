@@ -1154,7 +1154,10 @@ mod tests {
             arch_of(Target::parse("arm64-apple-macos").unwrap()),
             Some(Arch::Aarch64)
         );
-        assert!(!supported(Target::parse("arm64-apple-macos").unwrap()));
+        assert_eq!(
+            supported(Target::parse("arm64-apple-macos").unwrap()),
+            cfg!(target_os = "macos")
+        );
         assert_eq!(binutil(Arch::Aarch64, false, "ld"), "ld");
         assert_eq!(binutil(Arch::Aarch64, true, "ld"), "aarch64-linux-gnu-ld");
         assert_eq!(binutil(Arch::X86_64, true, "as"), "x86_64-linux-gnu-as");

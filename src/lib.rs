@@ -139,7 +139,7 @@ fn compile_impl(
         gnu: dialect.gnu(),
         ..options.clone()
     };
-    let tokens = pp::preprocess_tokens(source, filename, options)?;
+    let (tokens, pack_changes) = pp::preprocess_tokens_with_packs(source, filename, options)?;
     times.lex = timing::take_lex();
     times.preprocess = start.elapsed().saturating_sub(times.lex);
     if stop == Some(Stage::Tokens) {
@@ -150,7 +150,13 @@ fn compile_impl(
         });
     }
     let start = Instant::now();
-    let mut unit = parser::parse_with(&tokens, filename, dialect, options.gnu89_inline)?;
+    let mut unit = parser::parse_with_packs(
+        &tokens,
+        filename,
+        dialect,
+        options.gnu89_inline,
+        pack_changes,
+    )?;
     times.parse = start.elapsed();
     if stop == Some(Stage::Ast) {
         return Ok(Output {

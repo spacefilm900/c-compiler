@@ -256,11 +256,21 @@ impl Processor {
         if args.first() != Some(&"(") || args.last() != Some(&")") {
             return Ok(());
         }
-        let inner: Vec<&str> = args[1..args.len() - 1]
-            .iter()
-            .copied()
-            .filter(|a| *a != ",")
-            .collect();
+        let raw_inner = &args[1..args.len() - 1];
+        let inner: Vec<&str> = if raw_inner.is_empty() {
+            Vec::new()
+        } else {
+            let mut parts = Vec::new();
+            for group in raw_inner.split(|a| *a == ",") {
+                // Reject empty segments (e.g. `pack(,)` or `pack(4,)`) and
+                // multi-token segments (e.g. `pack(push 4)`).
+                if group.len() != 1 {
+                    return Ok(());
+                }
+                parts.push(group[0]);
+            }
+            parts
+        };
         // `0` resets to default (None); powers of two up to 16 cap alignment.
         let parse_pack = |s: &str| -> Option<Option<u32>> {
             let n = s.parse::<u32>().ok()?;

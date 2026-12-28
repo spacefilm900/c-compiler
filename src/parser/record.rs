@@ -106,11 +106,11 @@ impl Parser<'_> {
         let packed = attrs.iter().any(|attr| attr.name == "packed");
         let record_align = self.attrs_align(&attrs)?;
         let mut spec = attributed_layout_spec(&natural_spec, &member_attrs, packed, true);
-        // `#pragma pack(n)` caps each member's alignment at `n`, unless the
-        // member is explicitly aligned with `_Alignas` / `aligned(N)`.
+        // `#pragma pack(n)` caps every member's alignment at `n` (including
+        // explicitly aligned members), except unnamed zero-width bit-fields.
         if let (Some(pack), false) = (pack, packed) {
-            for (member, extra) in spec.iter_mut().zip(&member_attrs) {
-                if extra.align.is_none() && !extra.packed {
+            for (member, field) in spec.iter_mut().zip(&fields) {
+                if field.bit_width != Some(0) {
                     member.align = member.align.min(pack);
                 }
             }
