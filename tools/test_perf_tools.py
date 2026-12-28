@@ -109,10 +109,10 @@ Ir                      file:function
 Ir                      file:function
 --------------------------------------------------------------------------------
 6,306,480,450 (98.82%)  ???:hcc::compile_impl [/w/build/hcc]
-2,132,884,927 (33.41%)  ???:hcc::pp::preprocess_tokens [/w/build/hcc]
+2,132,884,927 (33.41%)  ???:hcc::pp::preprocess_tokens_with_packs [/w/build/hcc]
 1,506,992,453 (23.61%)  ???:hcc::sema::analyze_dialect [/w/build/hcc]
 1,378,394,684 (21.60%)  ???:hcc::irgen::render [/w/build/hcc]
-1,287,387,449 (20.17%)  src/parser/mod.rs:hcc::parser::parse_with [/w/build/hcc]
+1,287,387,449 (20.17%)  src/parser/mod.rs:hcc::parser::parse_with_packs [/w/build/hcc]
   900,000,000 (14.10%)  ???:hcc::sema::analyze_dialect'2 [/w/build/hcc]
    12,000,000  ???:hcc::sema::analyze_dialect_helper [/w/build/hcc]
 """

@@ -68,8 +68,8 @@ CALLGRIND_ANNOTATE = os.environ.get("CALLGRIND_ANNOTATE", "callgrind_annotate")
 # The function `compile_impl` in src/lib.rs calls for each phase. Lexing
 # happens inside preprocessing, so it is counted there.
 PHASE_FUNCTIONS = {
-    "preprocess": "hcc::pp::preprocess_tokens",
-    "parse": "hcc::parser::parse_with",
+    "preprocess": "hcc::pp::preprocess_tokens_with_packs",
+    "parse": "hcc::parser::parse_with_packs",
     "sema": "hcc::sema::analyze_dialect",
     "irgen": "hcc::irgen::render",
 }
