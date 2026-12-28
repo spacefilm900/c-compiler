@@ -9,6 +9,7 @@ impl Processor {
         while self.index < self.tokens.len() {
             if !isolated && self.at_directive() {
                 self.handle_directive()?;
+                out.append(&mut self.pack_marks);
                 continue;
             }
             if self.tokens[self.index].kind == PpKind::Newline {
@@ -39,6 +40,7 @@ impl Processor {
             }
             if !isolated && !self.in_if && self.at_pragma_operator() {
                 self.pragma_operator()?;
+                out.append(&mut self.pack_marks);
                 continue;
             }
             if self.try_expand(isolated)? {

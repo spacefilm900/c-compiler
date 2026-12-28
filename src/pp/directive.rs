@@ -221,20 +221,103 @@ impl Processor {
     }
 
     /// Carry out a pragma, from a `#pragma` line or a `_Pragma` operator.
-    /// `once` is the only pragma this implementation acts on; every other
-    /// one, `STDC` pragmas included, is ignored (C11 6.10.6p1 lets an
-    /// implementation ignore the ones it does not recognize).
+    /// `once` and `pack` are acted on; every other pragma, `STDC` pragmas
+    /// included, is ignored (C11 6.10.6p1 lets an implementation ignore
+    /// the ones it does not recognize).
     pub(super) fn apply_pragma(
         &mut self,
         at: &PpToken,
         line: &[PpToken],
     ) -> Result<(), Diagnostic> {
+        if line.first().is_some_and(|tok| &*tok.spelling == "pack") {
+            return self.pack_pragma(at, &line[1..]);
+        }
         if line.first().is_some_and(|tok| &*tok.spelling == "once") {
             if line.len() != 1 {
                 return Err(error_at(&line[1], "extra tokens after #pragma once"));
             }
             let canonical = self.files[at.file_id as usize].canonical.clone();
             self.once.insert(canonical);
+        }
+        Ok(())
+    }
+
+    /// `#pragma pack(n)`, `#pragma pack()`, `#pragma pack(push[, id][, n])`,
+    /// `#pragma pack(pop[, id][, n])` (GCC manual, "Structure-Layout
+    /// Pragmas"). `n` caps the alignment of record members. Unknown forms
+    /// are ignored, as GCC ignores unknown pragmas.
+    fn pack_pragma(&mut self, at: &PpToken, rest: &[PpToken]) -> Result<(), Diagnostic> {
+        let expanded = self.expand_list(rest.to_vec())?;
+        let args: Vec<&str> = expanded
+            .iter()
+            .filter(|tok| !matches!(tok.kind, PpKind::Newline | PpKind::Placemarker))
+            .map(|tok| &*tok.spelling)
+            .collect();
+        if args.first() != Some(&"(") || args.last() != Some(&")") {
+            return Ok(());
+        }
+        let inner: Vec<&str> = args[1..args.len() - 1]
+            .iter()
+            .copied()
+            .filter(|a| *a != ",")
+            .collect();
+        // `0` resets to default (None); powers of two up to 16 cap alignment.
+        let parse_pack = |s: &str| -> Option<Option<u32>> {
+            let n = s.parse::<u32>().ok()?;
+            if n == 0 {
+                Some(None)
+            } else if n.is_power_of_two() && n <= 16 {
+                Some(Some(n))
+            } else {
+                None
+            }
+        };
+        let is_ident = |s: &str| {
+            let mut chars = s.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        let before = self.pack;
+        match inner.as_slice() {
+            [] => self.pack = None,
+            [n] if parse_pack(n).is_some() => self.pack = parse_pack(n).unwrap(),
+            ["push", tail @ ..] => {
+                let id = tail
+                    .first()
+                    .copied()
+                    .filter(|s| is_ident(s))
+                    .map(str::to_string);
+                self.pack_stack.push((id, self.pack));
+                if let Some(next) = tail.iter().rev().find_map(|a| parse_pack(a)) {
+                    self.pack = next;
+                }
+            }
+            ["pop", tail @ ..] => {
+                if let Some(id) = tail.first().copied().filter(|s| is_ident(s)) {
+                    if let Some(pos) = self
+                        .pack_stack
+                        .iter()
+                        .rposition(|(name, _)| name.as_deref() == Some(id))
+                    {
+                        self.pack = self.pack_stack[pos].1;
+                        self.pack_stack.truncate(pos);
+                    }
+                } else if let Some((_, saved)) = self.pack_stack.pop() {
+                    self.pack = saved;
+                }
+                if let Some(next) = tail.iter().rev().find_map(|a| parse_pack(a)) {
+                    self.pack = next;
+                }
+            }
+            _ => return Ok(()),
+        }
+        if self.pack != before {
+            let mut mark = at.clone();
+            mark.kind = PpKind::PackMark;
+            mark.spelling = Rc::from(self.pack.map(|n| n.to_string()).unwrap_or_default());
+            self.pack_marks.push(mark);
         }
         Ok(())
     }

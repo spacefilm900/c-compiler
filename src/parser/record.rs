@@ -87,6 +87,7 @@ impl Parser<'_> {
         mut attrs: Vec<Attr>,
     ) -> Result<CType, Diagnostic> {
         let word = kind.word();
+        let pack = self.pack_at(self.index);
         let handle = self.record_being_defined(kind, tag, line, column)?;
         self.expect_skip(TokenKind::LBrace, "'{'")?;
         let id = handle.id();
@@ -104,7 +105,16 @@ impl Parser<'_> {
         let natural_spec = natural_layout_spec(&fields);
         let packed = attrs.iter().any(|attr| attr.name == "packed");
         let record_align = self.attrs_align(&attrs)?;
-        let spec = attributed_layout_spec(&natural_spec, &member_attrs, packed, true);
+        let mut spec = attributed_layout_spec(&natural_spec, &member_attrs, packed, true);
+        // `#pragma pack(n)` caps each member's alignment at `n`, unless the
+        // member is explicitly aligned with `_Alignas` / `aligned(N)`.
+        if let (Some(pack), false) = (pack, packed) {
+            for (member, extra) in spec.iter_mut().zip(&member_attrs) {
+                if extra.align.is_none() && !extra.packed {
+                    member.align = member.align.min(pack);
+                }
+            }
+        }
         let union_layout = kind == RecordKind::Union;
         let too_large = || self.error_at(line, column, format!("{word} '{label}' is too large"));
         let natural = layout_members(&natural_spec, union_layout).ok_or_else(too_large)?;

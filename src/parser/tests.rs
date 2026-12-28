@@ -1718,3 +1718,53 @@ fn unit_records_whether_it_has_an_atomic_token() {
         "void f(void) { if (1) { struct { _Atomic int n; } s; (void)s; } }\n"
     ));
 }
+
+#[test]
+fn pragma_pack_controls_record_layout() {
+    let parse_pp = |source: &str| {
+        let tokens = crate::pp::preprocess_tokens(source, "t.c", &crate::pp::PpOptions::default())
+            .expect("preprocess");
+        parse(&tokens, "t.c")
+    };
+    let src = r#"
+#pragma pack(push, 4)
+struct MachLike {
+    unsigned int a;
+    unsigned long long b;
+    unsigned int c;
+};
+_Static_assert(sizeof(struct MachLike) == 16, "pack(4) size");
+_Static_assert(_Alignof(struct MachLike) == 4, "pack(4) align");
+#pragma pack(pop)
+
+struct Natural {
+    unsigned int a;
+    unsigned long long b;
+    unsigned int c;
+};
+_Static_assert(sizeof(struct Natural) == 24, "natural size");
+_Static_assert(_Alignof(struct Natural) == 8, "natural align");
+
+#define P2 2
+#pragma pack(push, outer, 4)
+#pragma pack(push, inner, P2)
+struct Two { char a; unsigned int b; };
+_Static_assert(sizeof(struct Two) == 6, "pack(2) size");
+_Static_assert(_Alignof(struct Two) == 2, "pack(2) align");
+#pragma pack(pop, outer)
+struct BackToNatural { char a; unsigned int b; };
+_Static_assert(sizeof(struct BackToNatural) == 8, "named pop restores outer");
+
+#pragma pack(1)
+struct OverAlignedMember {
+    char a;
+    _Alignas(8) unsigned int b;
+};
+_Static_assert(sizeof(struct OverAlignedMember) == 16, "explicit _Alignas wins");
+_Static_assert(_Alignof(struct OverAlignedMember) == 8, "explicit _Alignas align");
+#pragma pack(0)
+struct ResetByZero { char a; unsigned int b; };
+_Static_assert(sizeof(struct ResetByZero) == 8, "pack(0) resets");
+"#;
+    assert!(parse_pp(src).is_ok(), "{:?}", parse_pp(src).err());
+}

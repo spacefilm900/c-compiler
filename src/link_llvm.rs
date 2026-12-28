@@ -96,6 +96,17 @@ fn binutil(arch: Arch, cross: bool, name: &str) -> String {
     }
 }
 
+/// Default assembler name. Apple's `as` assembles for either Mac
+/// architecture with `-arch`, so Darwin targets never use a Linux
+/// cross-assembler prefix.
+fn default_assembler(arch: Arch, cross: bool, darwin: bool) -> String {
+    if darwin {
+        "as".to_string()
+    } else {
+        binutil(arch, cross, "as")
+    }
+}
+
 /// The library, loaded and able to generate code for `arch`.
 fn library_for(arch: Arch) -> Result<&'static Llvm, String> {
     let llvm = llvm().map_err(str::to_string)?;
@@ -334,7 +345,10 @@ impl Builder<'_> {
 
     fn assemble(&self, index: usize, name: &str, source: &Path) -> Result<PathBuf, i32> {
         let path = self.scratch.path_with(index, name, "o");
-        let assembler = tool("HCC_AS", &binutil(self.arch, self.cross, "as"));
+        let assembler = tool(
+            "HCC_AS",
+            &default_assembler(self.arch, self.cross, self.darwin),
+        );
         let mut command = Command::new(&assembler);
         if self.darwin {
             // Apple's assembler driver is found through `xcrun` and runs
@@ -406,14 +420,14 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
             .iter()
             .any(|item| matches!(item, LinkArg::Option(option) if option[0] == flag))
     };
-    if darwin && given("-static") {
-        return Err(fail(
-            "-static is not supported on macOS, which has no static system libraries",
-        ));
-    }
     if given("-shared") && given("-static") {
         return Err(fail(
             "-shared and -static cannot be combined through the LLVM library",
+        ));
+    }
+    if darwin && given("-static") {
+        return Err(fail(
+            "-static is not supported on macOS, which has no static system libraries",
         ));
     }
     for (index, item) in options.link_line.iter().enumerate() {
@@ -1144,6 +1158,12 @@ mod tests {
         assert_eq!(binutil(Arch::Aarch64, false, "ld"), "ld");
         assert_eq!(binutil(Arch::Aarch64, true, "ld"), "aarch64-linux-gnu-ld");
         assert_eq!(binutil(Arch::X86_64, true, "as"), "x86_64-linux-gnu-as");
+        assert_eq!(
+            default_assembler(Arch::X86_64, true, false),
+            "x86_64-linux-gnu-as"
+        );
+        assert_eq!(default_assembler(Arch::X86_64, true, true), "as");
+        assert_eq!(default_assembler(Arch::Aarch64, true, true), "as");
         assert_eq!(
             library_dirs(Arch::Aarch64, false),
             [

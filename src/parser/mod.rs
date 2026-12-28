@@ -80,6 +80,7 @@ pub fn parse_with(
         param_depth: 0,
         vla_next: 0,
         vla_sizes: Vec::new(),
+        pack_changes: take_pack_changes(),
     }
     .parse_translation_unit()
 }
@@ -144,6 +145,8 @@ struct Parser<'a> {
     param_depth: usize,
     vla_next: u32,
     vla_sizes: Vec<VlaBound>,
+    /// `#pragma pack` changes in this translation unit: `(token index, cap)`.
+    pack_changes: Vec<(usize, Option<u32>)>,
 }
 
 /// One GNU attribute, `name` or `name(args)` inside `__attribute__((...))`
@@ -807,3 +810,31 @@ fn unsupported(kind: TokenKind) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests;
+
+thread_local! {
+    /// `#pragma pack` changes from the last preprocessing on this thread,
+    /// as (token index, maximum member alignment).
+    static PACK_CHANGES: std::cell::RefCell<Vec<(usize, Option<u32>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records the `#pragma pack` changes of the translation unit about to be
+/// parsed.
+pub fn set_pack_changes(changes: Vec<(usize, Option<u32>)>) {
+    PACK_CHANGES.with(|cell| *cell.borrow_mut() = changes);
+}
+
+fn take_pack_changes() -> Vec<(usize, Option<u32>)> {
+    PACK_CHANGES.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+impl Parser<'_> {
+    /// The `#pragma pack` maximum member alignment in effect at token `index`.
+    pub(super) fn pack_at(&self, index: usize) -> Option<u32> {
+        self.pack_changes
+            .iter()
+            .take_while(|(at, _)| *at <= index)
+            .last()
+            .and_then(|(_, pack)| *pack)
+    }
+}

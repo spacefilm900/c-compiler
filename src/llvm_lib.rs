@@ -49,14 +49,25 @@ impl Level {
     }
 
     /// The default pipeline for this level, in `opt -passes=` syntax.
+    /// LLVM 21+ removed `default<Os>` and `default<Oz>` in favour of
+    /// `default<O2>` with the `optsize` / `minsize` function attributes,
+    /// which every LLVM from 18 onward supports.
     fn pipeline(self) -> &'static CStr {
         match self {
             Level::O0 => c"default<O0>",
             Level::O1 => c"default<O1>",
-            Level::O2 => c"default<O2>",
+            Level::O2 | Level::Os | Level::Oz => c"default<O2>",
             Level::O3 => c"default<O3>",
-            Level::Os => c"default<Os>",
-            Level::Oz => c"default<Oz>",
+        }
+    }
+
+    /// Size-optimisation function attributes added to defined functions
+    /// before running the pipeline.
+    fn size_attrs(self) -> &'static [&'static str] {
+        match self {
+            Level::Os => &["optsize"],
+            Level::Oz => &["optsize", "minsize"],
+            Level::O0 | Level::O1 | Level::O2 | Level::O3 => &[],
         }
     }
 
@@ -98,6 +109,7 @@ const RELOC_PIC: c_uint = 2; // LLVMRelocPIC
 const CODE_MODEL_DEFAULT: c_uint = 0; // LLVMCodeModelDefault
 const RETURN_STATUS: c_uint = 2; // LLVMReturnStatusAction
 const SEVERITY_ERROR: c_uint = 0; // LLVMDSError
+const ATTR_FUNCTION_INDEX: c_uint = u32::MAX; // LLVMAttributeFunctionIndex
 
 /// An opaque LLVM-C reference (`LLVMContextRef`, `LLVMModuleRef`, ...).
 type Ref = *mut c_void;
@@ -143,6 +155,12 @@ api! {
     LLVMParseIRInContext: fn(Ref, Ref, *mut Ref, *mut *mut c_char) -> c_int;
     LLVMDisposeModule: fn(Ref);
     LLVMVerifyModule: fn(Ref, c_uint, *mut *mut c_char) -> c_int;
+    LLVMGetFirstFunction: fn(Ref) -> Ref;
+    LLVMGetNextFunction: fn(Ref) -> Ref;
+    LLVMIsDeclaration: fn(Ref) -> c_int;
+    LLVMGetEnumAttributeKindForName: fn(*const c_char, usize) -> c_uint;
+    LLVMCreateEnumAttribute: fn(Ref, c_uint, u64) -> Ref;
+    LLVMAddAttributeAtIndex: fn(Ref, c_uint, Ref);
     LLVMSetTarget: fn(Ref, *const c_char);
     LLVMGetDataLayoutStr: fn(Ref) -> *const c_char;
     LLVMSetModuleDataLayout: fn(Ref, Ref);
@@ -653,6 +671,23 @@ impl Llvm {
                 (api.LLVMDisposeTargetData)(data);
             }
 
+            for attr_name in level.size_attrs() {
+                let kind = (api.LLVMGetEnumAttributeKindForName)(
+                    attr_name.as_ptr().cast(),
+                    attr_name.len(),
+                );
+                if kind != 0 {
+                    let attr = (api.LLVMCreateEnumAttribute)(context, kind, 0);
+                    let mut func = (api.LLVMGetFirstFunction)(module);
+                    while !func.is_null() {
+                        if (api.LLVMIsDeclaration)(func) == 0 {
+                            (api.LLVMAddAttributeAtIndex)(func, ATTR_FUNCTION_INDEX, attr);
+                        }
+                        func = (api.LLVMGetNextFunction)(func);
+                    }
+                }
+            }
+
             let options = (api.LLVMCreatePassBuilderOptions)();
             let (loops, slp) = level.vectorise();
             (api.LLVMPassBuilderOptionsSetLoopUnrolling)(options, level.unroll().into());
@@ -711,6 +746,11 @@ mod tests {
         assert_eq!(Level::parse("-O4"), None);
         assert_eq!(Level::default(), Level::O0);
         assert_eq!(Level::O2.pipeline(), c"default<O2>");
+        assert_eq!(Level::Os.pipeline(), c"default<O2>");
+        assert_eq!(Level::Oz.pipeline(), c"default<O2>");
+        assert_eq!(Level::Os.size_attrs(), &["optsize"]);
+        assert_eq!(Level::Oz.size_attrs(), &["optsize", "minsize"]);
+        assert!(Level::O2.size_attrs().is_empty());
         assert_eq!(Level::Os.codegen(), Level::O2.codegen());
     }
 

@@ -161,7 +161,12 @@ pub fn preprocess_tokens(
     let mut eof_file: Rc<str> = Rc::from(filename);
     let mut eof_line = 1usize;
     let mut eof_col = 1usize;
+    let mut packs = Vec::new();
     for tok in &pp_tokens {
+        if tok.kind == PpKind::PackMark {
+            packs.push((out.len(), tok.spelling.parse::<u32>().ok()));
+            continue;
+        }
         if tok.kind == PpKind::Newline || tok.kind == PpKind::Placemarker {
             eof_file = tok.display.clone();
             eof_line = tok.line;
@@ -185,6 +190,7 @@ pub fn preprocess_tokens(
         float_kind: None,
         bytes: None,
     });
+    crate::parser::set_pack_changes(packs);
     Ok(out)
 }
 
@@ -209,7 +215,7 @@ fn format_tokens(tokens: &[PpToken]) -> String {
             previous = Rc::from("");
             continue;
         }
-        if tok.kind == PpKind::Placemarker {
+        if tok.kind == PpKind::Placemarker || tok.kind == PpKind::PackMark {
             continue;
         }
         if !at_bol && (tok.leading_space || tokens_glue(&previous, &tok.spelling)) {
@@ -379,6 +385,10 @@ enum PpKind {
     Other,
     Newline,
     Placemarker,
+    /// A `#pragma pack` change, placed where it takes effect. The
+    /// spelling is the new maximum member alignment, or empty for none.
+    /// It never reaches the parser or `-E` output.
+    PackMark,
 }
 
 #[derive(Clone)]
@@ -486,6 +496,12 @@ struct Processor {
     macros: FxHashMap<String, MacroEntry>,
     files: Vec<FileInfo>,
     once: HashSet<PathBuf>,
+    /// `#pragma pack`: the current maximum member alignment, if any.
+    pack: Option<u32>,
+    /// Saved `(optional identifier, alignment)` entries for `#pragma pack(push...)`.
+    pack_stack: Vec<(Option<String>, Option<u32>)>,
+    /// `#pragma pack` changes not yet placed in the output.
+    pack_marks: Vec<PpToken>,
     cond: Vec<Cond>,
     expansions: u32,
     /// Free slots `splice` last put in front of the cursor when it rebuilt
@@ -509,6 +525,9 @@ impl Processor {
             macros: FxHashMap::default(),
             files: Vec::new(),
             once: HashSet::new(),
+            pack: None,
+            pack_stack: Vec::new(),
+            pack_marks: Vec::new(),
             cond: Vec::new(),
             expansions: 0,
             headroom: 0,

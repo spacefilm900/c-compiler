@@ -17,7 +17,11 @@ for each target.
   system linker `ld`, without Clang. The SDK comes from `-isysroot`,
   `$SDKROOT` or `xcrun`, as before. `--llvm-driver=clang` or `HCC_CLANG`
   keeps the Clang driver, which is also the fallback when libLLVM or the
-  SDK is missing. See [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md).
+  SDK is missing. Added `#pragma pack` (`pack(n)`, `pack()`, `pack(0)`,
+  `push`/`pop` with optional identifiers) so macOS SDK headers such as
+  `<mach/message.h>` lay out packed structs as expected, and mapped `-Os`
+  and `-Oz` onto `default<O2>` with `optsize` / `minsize` function
+  attributes for LLVM 21+ compatibility. See [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md).
 
 - Step 21, second milestone: on AArch64 Linux, `hcc --link`, `hcc -c` and
   `hcc -S` build programs, object files and assembly through the LLVM

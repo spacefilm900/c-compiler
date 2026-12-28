@@ -171,7 +171,12 @@ def ours_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
 
 def link(objs: list[Path], exe: Path, shared: bool = False, ours: bool = False) -> dict:
     driver = llvm_library.link_driver(COMPILER) if ours and LLVM_LIBRARY else [CLANG]
-    return run([*driver, *(["-shared"] if shared else []), "-o", str(exe), *map(str, objs), *LIBS], 300)
+    shared_flags = (
+        ["-shared", *(["-Wl,-undefined,dynamic_lookup"] if sys.platform == "darwin" else [])]
+        if shared
+        else []
+    )
+    return run([*driver, *shared_flags, "-o", str(exe), *map(str, objs), *LIBS], 300)
 
 
 def build(opt: str, out: Path, jobs: int) -> dict:

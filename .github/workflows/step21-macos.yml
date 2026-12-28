@@ -68,12 +68,21 @@ jobs:
           head -n 5 /usr/bin/as 2>/dev/null || true
           mkdir -p build/step21
 
-      - name: Install Homebrew LLVM (libLLVM.dylib)
+      - name: Install LLVM library (libLLVM.dylib)
         run: |
           set -euo pipefail
-          brew install llvm
-          ls -l "$(brew --prefix llvm)/lib/" | grep -i libllvm || true
-          HCC_LLVM="$(brew --prefix llvm)/lib/libLLVM.dylib"
+          if [ "${{ matrix.name }}" = "arm64" ]; then
+            brew install llvm
+            ls -l "$(brew --prefix llvm)/lib/" | grep -i libllvm || true
+            HCC_LLVM="$(brew --prefix llvm)/lib/libLLVM.dylib"
+          else
+            # Homebrew no longer ships Intel macOS bottles for llvm; fetch a
+            # prebuilt x86_64 libLLVM.dylib (LLVM 20) from conda-forge.
+            curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C /tmp bin/micromamba
+            /tmp/bin/micromamba create -y -p /tmp/llvm-conda -c conda-forge libllvm20
+            ls -l /tmp/llvm-conda/lib/ | grep -i libllvm || true
+            HCC_LLVM="/tmp/llvm-conda/lib/libLLVM.dylib"
+          fi
           test -f "${HCC_LLVM}"
           echo "HCC_LLVM=${HCC_LLVM}" >> "$GITHUB_ENV"
 
@@ -124,13 +133,6 @@ jobs:
           scripts/fetch_lua.sh
           python3 harness/run_lua.py --backend llvm-library --opt O0 --opt O2 --run-jobs "${JOBS}" \
             --json build/step21/lua.json --scorecard build/step21/lua.md --title "Lua on macOS through the LLVM library"
-
-      - name: SQLite IR check (does hcc accept sqlite3.c on this SDK at all)
-        if: success() || failure()
-        run: |
-          scripts/fetch_sqlite.sh
-          src="$(ls -d tests/external/sqlite/sqlite-amalgamation-*/sqlite3.c)"
-          build/hcc -std=gnu11 -D_DEFAULT_SOURCE -DSQLITE_THREADSAFE=0 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS -I "$(dirname "${src}")" "${src}" -o build/step21/sqlite3.ll && echo "IR path accepts sqlite3.c" || echo "IR path rejects sqlite3.c"
 
       - name: SQLite through the LLVM library
         if: success() || failure()

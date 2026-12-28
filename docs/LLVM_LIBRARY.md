@@ -184,7 +184,10 @@ and `DYLD_FALLBACK_LIBRARY_PATH`, then `/opt/homebrew/opt/llvm/lib` and
 `/opt/homebrew/opt/llvm@N/lib` (Apple Silicon), `/usr/local/opt/llvm/lib`
 and `/usr/local/opt/llvm@N/lib` (Intel), and `/opt/homebrew/lib` and
 `/usr/local/lib`. Last, it tries `libLLVM.dylib` through the dynamic
-linker's own search. `brew install llvm` provides it.
+linker's own search. `brew install llvm` provides a prebuilt bottle on
+Apple Silicon; on Intel Macs where Homebrew no longer ships an `llvm`
+bottle, a prebuilt `libLLVM.dylib` (for example `libllvm20` from
+conda-forge) can be named with `$HCC_LLVM`.
 
 The linker command line is:
 

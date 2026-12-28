@@ -59,11 +59,6 @@ fn macho_filetype(bytes: &[u8]) -> u32 {
 
 /// Checks that `file` is an ELF file for `machine`.
 fn assert_elf(file: &str, machine: u16) -> Vec<u8> {
-    if MACOS {
-        let bytes = assert_macho(file);
-        assert_eq!(macho_filetype(&bytes), 2, "{file} is not MH_EXECUTE");
-        return bytes;
-    }
     let bytes = std::fs::read(file).unwrap();
     assert_eq!(&bytes[..4], b"\x7fELF", "{file}");
     assert_eq!(
@@ -72,6 +67,21 @@ fn assert_elf(file: &str, machine: u16) -> Vec<u8> {
         "{file}"
     );
     bytes
+}
+
+/// Checks that `file` is a relocatable object file for `machine`.
+fn assert_object(file: &str, machine: u16) {
+    if MACOS {
+        let bytes = assert_macho(file);
+        assert_eq!(macho_filetype(&bytes), 1, "{file} is not MH_OBJECT");
+        return;
+    }
+    let bytes = assert_elf(file, machine);
+    assert_eq!(
+        u16::from_le_bytes([bytes[16], bytes[17]]),
+        1,
+        "{file} is not ET_REL"
+    );
 }
 
 /// Checks that `file` is a dynamically linked program for an architecture.
@@ -239,7 +249,7 @@ fn writes_objects_and_assembly() {
     let twice = dir.write("twice.c", TWICE);
     let obj = dir.name("twice.o");
     ok(&dir, &["-c", "-O2", &twice, "-o", &obj]);
-    assert_elf(&obj, HOST.1);
+    assert_object(&obj, HOST.1);
     let asm = dir.name("main.s");
     ok(&dir, &["-S", "-O1", &main, "-o", &asm]);
     assert!(std::fs::read_to_string(&asm).unwrap().contains("main:"));
@@ -554,7 +564,7 @@ fn cross_compiles_for_the_other_linux_architecture() {
         eprintln!("skipped: {err}");
         return;
     }
-    assert_elf(&obj, machine);
+    assert_object(&obj, machine);
     let asm = dir.name("main.s");
     ok(&dir, &[&target, "-S", "-O1", &main, "-o", &asm]);
 
