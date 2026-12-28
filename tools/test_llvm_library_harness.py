@@ -175,6 +175,25 @@ class Isolation(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(out[0])), ["as", "ld"])
             self.assertEqual(out[1:], ["/lib/libLLVM.so.19", "unset", "-c a b.c"])
 
+    def test_cross_wrapper_builds_for_the_oracle_target(self) -> None:
+        host = llvm_library.arch_of(os.uname().machine)
+        target = "x86_64" if host == "aarch64" else "aarch64"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name in llvm_library.tool_names(host, target):
+                (d / name).write_text("#!/bin/sh\nexit 0\n")
+                (d / name).chmod(0o755)
+            compiler = d / "compiler"
+            compiler.write_text('#!/bin/sh\necho "$@"\n')
+            compiler.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(d), "HCC_LLVM": "/lib/libLLVM.so.19"}), \
+                    mock.patch.object(llvm_library, "clang_triple", return_value=f"{target}-unknown-linux-gnu"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                wrapper = llvm_library.isolate(compiler, "clang")
+                out = subprocess.run([str(wrapper), "-c", "a.c"], capture_output=True, text=True,
+                                     check=True).stdout.strip()
+            self.assertEqual(out, f"-target {target}-linux-gnu -c a.c")
+
     def test_other_targets_are_refused(self) -> None:
         for triple in ("riscv64-linux-gnu", "x86_64-pc-windows-msvc"):
             with self.subTest(triple), mock.patch.object(llvm_library, "clang_triple", return_value=triple), \

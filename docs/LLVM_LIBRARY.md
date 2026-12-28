@@ -134,8 +134,9 @@ hcc then writes each object with `hcc -c` and links its programs with
 linker and the assembler. Clang builds only the reference programs, at
 the same level. `run_onetrueawk.py` takes the level from `--opt`
 (default `O0`). Unless `HCC_LLVM` is set, hcc uses the libLLVM of
-Clang's release. For a cross build, `CC_UNDER_TEST` and `CLANG` name
-wrappers that add the target, and the programs need an emulator. These
+Clang's release. For a cross build, `CLANG` names a wrapper that adds
+the target, and hcc is given the same target; the programs then need an
+emulator. These
 runs are not part of CI, whose large-program jobs still have Clang
 compile hcc's IR.
 

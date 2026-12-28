@@ -71,7 +71,9 @@ def tool_names(host: str, target: str) -> list[str]:
 def isolate(compiler: Path, clang: str) -> Path:
     """A wrapper that runs `compiler` with only the linker and assembler on
     its PATH. Unless HCC_LLVM is set, it uses the libLLVM of `clang`'s
-    release, so both builds use the same LLVM. Exits when either is missing."""
+    release, so both builds use the same LLVM. When `clang` targets the
+    other Linux architecture, the wrapper builds for that target too.
+    Exits when the library or either tool is missing."""
     host = arch_of(os.uname().machine)
     triple = clang_triple(clang)
     target = arch_of(triple) or host
@@ -105,11 +107,12 @@ def isolate(compiler: Path, clang: str) -> Path:
             raise SystemExit(f"--backend {BACKEND} needs {name} on PATH")
         (bin_dir / name).symlink_to(os.path.abspath(path))
     settings = [f"PATH={shlex.quote(str(bin_dir))}", f"HCC_LLVM={shlex.quote(os.path.abspath(env['HCC_LLVM']))}"]
+    cross = "" if target == host else f" -target {target}-linux-gnu"
     wrapper = work / "hcc"
     wrapper.write_text(
         "#!/bin/sh\n"
         "unset HCC_CLANG HCC_LD HCC_AS\n"
-        f"{' '.join(settings)} exec {shlex.quote(os.path.abspath(compiler))} \"$@\"\n"
+        f"{' '.join(settings)} exec {shlex.quote(os.path.abspath(compiler))}{cross} \"$@\"\n"
     )
     wrapper.chmod(0o755)
     print(f"LLVM library: {env['HCC_LLVM']} (hcc's PATH holds only {', '.join(tool_names(host, target))})",
