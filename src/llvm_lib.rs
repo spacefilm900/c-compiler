@@ -251,7 +251,8 @@ impl Arch {
     fn of_triple(triple: &str) -> Option<Arch> {
         match triple.split('-').next()? {
             "x86_64" => Some(Arch::X86_64),
-            "aarch64" => Some(Arch::Aarch64),
+            // Apple names its 64-bit Arm architecture `arm64`.
+            "aarch64" | "arm64" => Some(Arch::Aarch64),
             _ => None,
         }
     }
@@ -327,7 +328,12 @@ fn load() -> Result<Llvm, String> {
             .map_err(|err| format!("cannot use libLLVM from HCC_LLVM={path}: {err}"));
     }
     let mut seen = Vec::new();
-    for candidate in candidates(&search_dirs()) {
+    let mut candidates = candidates(&search_dirs());
+    if cfg!(target_os = "macos") {
+        // The dynamic linker's own search, for a libLLVM installed elsewhere.
+        candidates.push("libLLVM.dylib".to_string());
+    }
+    for candidate in candidates {
         match open(&candidate) {
             Ok(llvm) => return Ok(llvm),
             Err(err) => seen.push(format!("{candidate}: {err}")),
@@ -340,7 +346,7 @@ fn load() -> Result<Llvm, String> {
     };
     Err(format!(
         "cannot find libLLVM {MIN_LLVM_MAJOR} or newer{detail}; install the LLVM shared \
-         library (for example libllvm{MIN_LLVM_MAJOR}) or set HCC_LLVM to its path"
+         library (for example libllvm{MIN_LLVM_MAJOR}, or Homebrew's llvm on macOS)          or set HCC_LLVM to its path"
     ))
 }
 
@@ -369,6 +375,9 @@ fn open(name: &str) -> Result<Llvm, String> {
 
 /// Directories where distributions install libLLVM.
 fn search_dirs() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return macos_search_dirs();
+    }
     let mut dirs: Vec<PathBuf> = std::env::var_os("LD_LIBRARY_PATH")
         .map(|list| std::env::split_paths(&list).collect())
         .unwrap_or_default();
@@ -394,13 +403,44 @@ fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Directories where libLLVM is installed on macOS. Apple's Xcode and
+/// Command Line Tools do not ship a public libLLVM, so the usual source
+/// is Homebrew's LLVM (`llvm` or a versioned `llvm@N`), in its prefix
+/// for Apple Silicon (`/opt/homebrew`) or for Intel (`/usr/local`).
+fn macos_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|list| std::env::split_paths(&list).collect::<Vec<_>>())
+        .collect();
+    dirs.retain(|dir| !dir.as_os_str().is_empty());
+    for prefix in ["/opt/homebrew", "/usr/local"] {
+        dirs.push(format!("{prefix}/opt/llvm/lib").into());
+        for major in (MIN_LLVM_MAJOR..=MAX_LLVM_MAJOR).rev() {
+            dirs.push(format!("{prefix}/opt/llvm@{major}/lib").into());
+        }
+        dirs.push(format!("{prefix}/lib").into());
+    }
+    dirs
+}
+
 /// The major version in a libLLVM file name: `libLLVM.so.19.1`,
 /// `libLLVM-19.so`, `libLLVM.so.18.1.8`. `Some(None)` for an unversioned
 /// `libLLVM.so`; `None` for any other file.
 fn library_version(file: &str) -> Option<Option<u32>> {
     let rest = file.strip_prefix("libLLVM")?;
-    if rest == ".so" {
+    if rest == ".so" || rest == ".dylib" {
         return Some(None);
+    }
+    // macOS: `libLLVM.19.dylib`.
+    if let Some(version) = rest
+        .strip_prefix('.')
+        .and_then(|r| r.strip_suffix(".dylib"))
+    {
+        if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+        return version.split('.').next()?.parse().ok().map(Some);
     }
     let digits = if let Some(version) = rest.strip_prefix(".so.") {
         version
@@ -677,6 +717,9 @@ mod tests {
     #[test]
     fn library_names() {
         assert_eq!(library_version("libLLVM.so.19.1"), Some(Some(19)));
+        assert_eq!(library_version("libLLVM.dylib"), Some(None));
+        assert_eq!(library_version("libLLVM.19.dylib"), Some(Some(19)));
+        assert_eq!(library_version("libLLVMSupport.dylib"), None);
         assert_eq!(library_version("libLLVM-18.so"), Some(Some(18)));
         assert_eq!(library_version("libLLVM-18.so.1"), Some(Some(18)));
         assert_eq!(library_version("libLLVM.so"), Some(None));

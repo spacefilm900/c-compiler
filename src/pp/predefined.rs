@@ -100,7 +100,7 @@ pub fn system_dirs_for(target: Target, sysroot: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-pub(super) fn apple_sdk(sysroot: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn apple_sdk(sysroot: Option<&Path>) -> Option<PathBuf> {
     if let Some(root) = sysroot {
         return Some(root.to_path_buf());
     }

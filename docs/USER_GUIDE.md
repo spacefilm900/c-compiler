@@ -164,8 +164,9 @@ other languages that Clang would compile itself (C++ such as `.cpp`,
 Objective-C, headers) are refused. hcc checks and compiles only the C
 sources; IR, objects and libraries go to the back end unchecked.
 
-On x86-64 and AArch64 Linux, hcc compiles the IR with the LLVM library
-(`libLLVM` 18 or newer) and links with the system linker `ld`, without Clang
+On x86-64 and AArch64 Linux, and on macOS (Apple Silicon and Intel), hcc
+compiles the IR with the LLVM library (`libLLVM` 18 or newer) and links with
+the system linker `ld`, without Clang
 ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). There, `hcc -c FILE.c -o FILE.o`
 writes an object file and `hcc -S FILE.c -o FILE.s` writes assembly; both
 require libLLVM. Elsewhere, for a target other than the host's, when
@@ -189,7 +190,7 @@ standard output (or `-o FILE.i`).
 | --- | --- |
 | `-o FILE` | Output file: IR, preprocessed text, a dump, or with `--link` the program |
 | `--link` | Compile, then link a program (section 3) |
-| `-c`, `-S` | Write an object file or assembly through the LLVM library (x86-64 and AArch64 Linux) |
+| `-c`, `-S` | Write an object file or assembly through the LLVM library (x86-64 and AArch64 Linux, and macOS) |
 | `--llvm-driver=library`, `--llvm-driver=clang` | Choose what `--link` uses (section 3); `library` also cross-links between x86-64 and AArch64 Linux |
 | `-E`, `--dump-pp` | Preprocess only |
 | `--dump-tokens`, `--dump-ast`, `--dump-sema`, `--dump-ir` | Stop after that stage and print it (see [DEBUGGING.md](DEBUGGING.md)) |

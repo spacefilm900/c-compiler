@@ -822,7 +822,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
     }
     if own_output != OwnOutput::None && !own_backend {
-        if crate::link_llvm::arch_of(target).is_none() {
+        if !crate::link_llvm::supported(target) {
             return Err(
                 "-S and -c need --backend=own or the x86_64-linux-gnu or aarch64-linux-gnu \
                  target; the LLVM path writes IR with -o FILE.ll"

@@ -21,6 +21,7 @@ pub mod irgen;
 pub mod lexer;
 mod link;
 mod link_llvm;
+mod link_macho;
 mod link_own;
 mod llvm_lib;
 pub mod parser;

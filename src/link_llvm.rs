@@ -42,13 +42,40 @@ pub(crate) fn arch_of(target: Target) -> Option<Arch> {
     match target {
         Target::X86_64Linux => Some(Arch::X86_64),
         Target::Aarch64Linux => Some(Arch::Aarch64),
-        _ => None,
+        _ => crate::link_macho::apple_target(target).map(|(arch, _)| arch),
     }
 }
 
-/// Whether this host and `target` have the LLVM library path.
+/// Whether `target` is a Linux target.
+fn is_linux(target: Target) -> bool {
+    matches!(target, Target::X86_64Linux | Target::Aarch64Linux)
+}
+
+/// Whether this host and `target` have the LLVM library path: both Linux,
+/// or a macOS target on a macOS host.
 pub(crate) fn supported(target: Target) -> bool {
-    arch_of(target).is_some() && arch_of(Target::host()).is_some()
+    let host = Target::host();
+    if is_linux(target) {
+        return is_linux(host);
+    }
+    crate::link_macho::apple_target(target).is_some() && host.is_apple()
+}
+
+/// Whether `target` is built for another architecture or system than the
+/// host's own.
+fn is_cross(target: Target) -> bool {
+    if target == Target::host() {
+        return false;
+    }
+    // The macOS host's default target names its minimum macOS version,
+    // which `-target` may spell differently for the same architecture.
+    match (
+        crate::link_macho::apple_target(target),
+        crate::link_macho::apple_target(Target::host()),
+    ) {
+        (Some((arch, _)), Some((host_arch, _))) => arch != host_arch,
+        _ => true,
+    }
 }
 
 /// The architecture's name in Linux triples and directory names.
@@ -84,10 +111,7 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
         LlvmDriver::Clang => return Ok(None),
         LlvmDriver::Library => true,
         LlvmDriver::Auto => {
-            if !supported(target)
-                || target != Target::host()
-                || std::env::var_os("HCC_CLANG").is_some()
-            {
+            if !supported(target) || is_cross(target) || std::env::var_os("HCC_CLANG").is_some() {
                 return Ok(None);
             }
             // A library the user named is used or reported, never skipped.
@@ -99,14 +123,25 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
         _ => {
             return Err(fail(&format!(
                 "the LLVM library path supports only x86_64-linux-gnu and aarch64-linux-gnu \
-                 on an x86-64 or AArch64 Linux host, not {} on {}",
+                 on an x86-64 or AArch64 Linux host, and macOS targets on a macOS host, not {} on {}",
                 target.name(),
                 Target::host().name()
             )))
         }
     };
-    let cross = target != Target::host();
-    let found = library_for(arch).and_then(|llvm| Ok((llvm, Toolchain::find(llvm, arch, cross)?)));
+    let cross = is_cross(target);
+    let found = library_for(arch).and_then(|llvm| {
+        let toolchain = if crate::link_macho::apple_target(target).is_some() {
+            Toolchain::Darwin(crate::link_macho::Darwin::find(
+                &llvm.path,
+                target,
+                options.sysroot.as_deref(),
+            )?)
+        } else {
+            Toolchain::Linux(Linux::find(llvm, arch, cross)?)
+        };
+        Ok((llvm, toolchain))
+    });
     match found {
         Ok(found) => Ok(Some(found)),
         Err(message) if forced => Err(fail(&message)),
@@ -132,7 +167,7 @@ fn fail_at(path: &str, message: &str) -> i32 {
 }
 
 /// The executable `tool` names: a path, or a name found on `PATH`.
-fn on_path(tool: &str) -> Option<PathBuf> {
+pub(crate) fn on_path(tool: &str) -> Option<PathBuf> {
     if tool.contains('/') {
         let path = PathBuf::from(tool);
         return path.is_file().then_some(path);
@@ -142,7 +177,7 @@ fn on_path(tool: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn tool(variable: &str, default: &str) -> String {
+pub(crate) fn tool(variable: &str, default: &str) -> String {
     std::env::var(variable)
         .ok()
         .filter(|value| !value.is_empty())
@@ -168,7 +203,8 @@ pub(crate) fn write_output(options: &Options, input: &str, ir: &str, output: &st
         Some(arch) if supported(target) => arch,
         _ => {
             return fail(&format!(
-                "-c and -S through the LLVM library need an x86-64 or AArch64 Linux host, not {}",
+                "-c and -S through the LLVM library need a Linux target on an x86-64 or AArch64                  Linux host, or a macOS target on a macOS host, not {} for {}",
+                target.name(),
                 Target::host().name()
             ))
         }
@@ -232,17 +268,17 @@ fn literal_path(path: &str) -> OsString {
 
 /// The user's part of the link line.
 #[derive(Default, Debug)]
-struct UserLink {
+pub(crate) struct UserLink {
     /// `-L` directories, searched before the system's.
-    dirs: Vec<OsString>,
+    pub(crate) dirs: Vec<OsString>,
     /// Objects, `-l` libraries and `-Wl,` options, in command-line order.
-    items: Vec<OsString>,
-    pthread: bool,
-    static_link: bool,
+    pub(crate) items: Vec<OsString>,
+    pub(crate) pthread: bool,
+    pub(crate) static_link: bool,
     /// `-shared`: a shared library instead of an executable.
-    shared: bool,
+    pub(crate) shared: bool,
     /// `-rdynamic`: every symbol goes into the dynamic symbol table.
-    export_dynamic: bool,
+    pub(crate) export_dynamic: bool,
 }
 
 impl UserLink {
@@ -277,6 +313,8 @@ struct Builder<'a> {
     llvm: &'a Llvm,
     arch: Arch,
     cross: bool,
+    /// A macOS target.
+    darwin: bool,
     triple: String,
     level: Level,
     scratch: Scratch,
@@ -298,7 +336,10 @@ impl Builder<'_> {
         let path = self.scratch.path_with(index, name, "o");
         let assembler = tool("HCC_AS", &binutil(self.arch, self.cross, "as"));
         let mut command = Command::new(&assembler);
-        if self.arch == Arch::X86_64 {
+        if self.darwin {
+            // Apple's `as` takes `-arch`; it has no `--64`.
+            command.args(["-arch", crate::link_macho::macho_arch(self.arch)]);
+        } else if self.arch == Arch::X86_64 {
             command.arg("--64");
         }
         let status = command.arg(source).arg("-o").arg(&path).status();
@@ -332,10 +373,15 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
             "cannot create a temporary directory for the objects: {err}"
         ))
     })?;
+    let (arch, cross, darwin) = match toolchain {
+        Toolchain::Linux(linux) => (linux.arch, linux.cross, false),
+        Toolchain::Darwin(darwin) => (darwin.arch(), is_cross(target), true),
+    };
     let builder = Builder {
         llvm,
-        arch: toolchain.arch,
-        cross: toolchain.cross,
+        arch,
+        cross,
+        darwin,
         triple: target.triple(),
         level: level_of(&options.link_line),
         scratch,
@@ -348,6 +394,11 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
             .iter()
             .any(|item| matches!(item, LinkArg::Option(option) if option[0] == flag))
     };
+    if darwin && given("-static") {
+        return Err(fail(
+            "-static is not supported on macOS, which has no static system libraries",
+        ));
+    }
     if given("-shared") && given("-static") {
         return Err(fail(
             "-shared and -static cannot be combined through the LLVM library",
@@ -427,8 +478,10 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
         }
         user.pthread = true;
     }
-    let args = toolchain.link_args(&user, output);
-    let linker = &toolchain.linker;
+    let (args, linker) = match toolchain {
+        Toolchain::Linux(linux) => (linux.link_args(&user, output), linux.linker.as_str()),
+        Toolchain::Darwin(darwin) => (darwin.link_args(&user, output), darwin.linker()),
+    };
     match Command::new(linker).args(&args).status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(fail(&format!(
@@ -453,7 +506,7 @@ enum Runtime {
 
 /// The linker, start-up files and libraries of this Linux system.
 #[derive(Debug, Clone)]
-pub(crate) struct Toolchain {
+pub(crate) struct Linux {
     arch: Arch,
     /// Whether `arch` is not the host's.
     cross: bool,
@@ -513,8 +566,15 @@ fn dynamic_linker(arch: Arch) -> &'static str {
     }
 }
 
-impl Toolchain {
-    fn find(llvm: &Llvm, arch: Arch, cross: bool) -> Result<Toolchain, String> {
+/// The system tools and libraries for the target.
+#[derive(Debug, Clone)]
+pub(crate) enum Toolchain {
+    Linux(Linux),
+    Darwin(crate::link_macho::Darwin),
+}
+
+impl Linux {
+    fn find(llvm: &Llvm, arch: Arch, cross: bool) -> Result<Linux, String> {
         let linker = tool("HCC_LD", &binutil(arch, cross, "ld"));
         if on_path(&linker).is_none() {
             let package = if cross {
@@ -552,7 +612,7 @@ impl Toolchain {
                  install libgcc-dev or libclang-rt"
                     .to_string()
             })?;
-        Ok(Toolchain {
+        Ok(Linux {
             arch,
             cross,
             linker,
@@ -801,8 +861,8 @@ fn compiler_rt_in(lib: &Path, arch: Arch) -> Option<Runtime> {
 mod tests {
     use super::*;
 
-    fn toolchain(runtime: Runtime) -> Toolchain {
-        Toolchain {
+    fn toolchain(runtime: Runtime) -> Linux {
+        Linux {
             arch: Arch::X86_64,
             cross: false,
             linker: "ld".into(),
@@ -1041,7 +1101,7 @@ mod tests {
             ..UserLink::default()
         };
         let x86 = toolchain(Runtime::Libgcc("/gcc".into()));
-        let arm = Toolchain {
+        let arm = Linux {
             arch: Arch::Aarch64,
             ..x86.clone()
         };
@@ -1055,7 +1115,11 @@ mod tests {
     fn native_and_cross_tools() {
         assert_eq!(arch_of(Target::X86_64Linux), Some(Arch::X86_64));
         assert_eq!(arch_of(Target::Aarch64Linux), Some(Arch::Aarch64));
-        assert_eq!(arch_of(Target::parse("arm64-apple-macos").unwrap()), None);
+        assert_eq!(
+            arch_of(Target::parse("arm64-apple-macos").unwrap()),
+            Some(Arch::Aarch64)
+        );
+        assert!(!supported(Target::parse("arm64-apple-macos").unwrap()));
         assert_eq!(binutil(Arch::Aarch64, false, "ld"), "ld");
         assert_eq!(binutil(Arch::Aarch64, true, "ld"), "aarch64-linux-gnu-ld");
         assert_eq!(binutil(Arch::X86_64, true, "as"), "x86_64-linux-gnu-as");
