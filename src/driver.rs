@@ -75,6 +75,8 @@ Linking (with --link only, except -O with -c or -S):
                   optimisation level for the IR and the program
   -l NAME, -L DIR, -Wl,ARGS, -pthread, -static
                   libraries, library directories and linker options
+  -shared         link a shared library instead of a program
+  -rdynamic       export the program's symbols to libraries it loads
 
 Preprocessor:
   -I DIR          add DIR to the include search path
@@ -597,7 +599,10 @@ fn link_option(arg: &str) -> Option<bool> {
     let attached = ["-l", "-L", "-Wl,"]
         .iter()
         .any(|prefix| arg.len() > prefix.len() && arg.starts_with(prefix));
-    (attached || is_opt_level(arg) || matches!(arg, "-pthread" | "-static")).then_some(false)
+    (attached
+        || is_opt_level(arg)
+        || matches!(arg, "-pthread" | "-static" | "-shared" | "-rdynamic"))
+    .then_some(false)
 }
 
 /// Linker options named on a `--link` command line, including those passed
@@ -1510,6 +1515,8 @@ mod tests {
             "/opt/lib",
             "-Wl,--as-needed",
             "-pthread",
+            "-rdynamic",
+            "-shared",
             "lib.a",
             "-o",
             "prog",
@@ -1531,6 +1538,8 @@ mod tests {
                 option(&["-L", "/opt/lib"]),
                 option(&["-Wl,--as-needed"]),
                 option(&["-pthread"]),
+                option(&["-rdynamic"]),
+                option(&["-shared"]),
                 file("lib.a"),
             ]
         );
@@ -1760,6 +1769,7 @@ mod tests {
         assert!(!passes(&["--backend=own", "-O2", "-S", "a.c", "-o", "a.s"]).rip_global_executable);
         // Shared-library spellings, including those passed with -Wl,.
         for shared in [
+            "-shared",
             "-Wl,-shared",
             "-Wl,--shared",
             "-Wl,-Bshareable",

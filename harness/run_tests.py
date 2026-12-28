@@ -88,6 +88,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
 from target_arch import arch_of, clang_triple  # noqa: E402
+from llvm_library import library_for as llvm_library_for  # noqa: E402
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 OWN_BACKEND = False
 # --backend llvm-library: build hcc's programs with hcc --link through the
@@ -118,29 +119,6 @@ def clang_major():
         return None, False
     m = re.search(r"version (\d+)", out)
     return (int(m.group(1)) if m else None), "Apple clang" in out
-
-def llvm_library_for(major):
-    """The libLLVM of the oracle Clang's major version, or None.
-
-    LLVM releases differ in where an argument after a stacked __int128 goes
-    (LLVM 20 moved it to %r9, as GCC has it), so the tests/xabi pairs must
-    use the same LLVM release on both sides.
-    """
-    dirs = [d for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
-    multiarch = f"{os.uname().machine}-linux-gnu"
-    dirs += [f"/usr/lib/{multiarch}", f"/lib/{multiarch}", "/usr/local/lib",
-             "/usr/local/lib64", "/usr/lib64", "/usr/lib", f"/usr/lib/llvm-{major}/lib",
-             f"/usr/lib64/llvm{major}/lib64", f"/usr/lib/llvm{major}/lib", f"/opt/llvm-{major}/lib"]
-    pattern = re.compile(rf"libLLVM(\.so\.{major}(\.[0-9]+)*|-{major}(\.[0-9]+)*\.so(\.[0-9]+)*)$")
-    for d in dirs:
-        try:
-            names = sorted(os.listdir(d))
-        except OSError:
-            continue
-        for name in names:
-            if pattern.match(name) and os.path.isfile(os.path.join(d, name)):
-                return os.path.join(d, name)
-    return None
 
 def known_failures_path():
     path = os.environ.get("KNOWN_FAILURES")

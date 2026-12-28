@@ -49,6 +49,10 @@ alone and every frame hash of every demo matched the reference.
 (`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
 IR. The own back end has levels -O0 and -O1 only; the default is -O0.
 
+`--backend llvm-library` builds every object of ours with hcc through the
+LLVM library (`hcc -c`, PLAN.md step 21) and links ours with
+`hcc --llvm-driver=library --link`, with no Clang on hcc's PATH.
+
 Env: CC_UNDER_TEST, CLANG, DOOMGENERIC_ROOT, DOOM_WAD (one WAD instead of
 the two Freedoom WADs; a relative path is taken from the current directory).
 """
@@ -68,6 +72,9 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import llvm_library  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
@@ -91,6 +98,9 @@ TIMED = re.compile(r"timed (\d+) gametics")
 # `--backend own`: hcc's own back end writes each object (`--backend=own
 # -c`) at -O0 or -O1. The default path still emits IR for Clang to compile.
 OWN_BACKEND = False
+# `--backend llvm-library`: hcc writes and links each object through the
+# LLVM library (PLAN.md step 21).
+LLVM_LIBRARY = False
 
 
 def wad_demos(wad: Path) -> list[str]:
@@ -148,6 +158,9 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
     if OWN_BACKEND:
         cmd = [str(COMPILER), "-std=gnu11", "--backend=own", f"-{opt}", "-c",
                *DEFINES, "-I", str(SRC), str(src), "-o", str(obj)]
+    elif LLVM_LIBRARY:
+        cmd = [str(COMPILER), "-std=gnu11", *llvm_library.object_flags(opt),
+               *DEFINES, "-I", str(SRC), str(src), "-o", str(obj)]
     else:
         cmd = [str(COMPILER), "-std=gnu11", *DEFINES, "-I", str(SRC), str(src), "-o", str(ll)]
     rc, err, front = run(cmd, 300)
@@ -162,7 +175,7 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
             status = "reject"
         result.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
         return result
-    if OWN_BACKEND:
+    if OWN_BACKEND or LLVM_LIBRARY:
         # The whole compile is hcc's; frontend_seconds covers it.
         result.update(status="ok", stderr="")
         return result
@@ -175,8 +188,9 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
     return result
 
 
-def link(objs: list[Path], exe: Path) -> tuple[int, str]:
-    rc, err, _ = run([CLANG, "-o", str(exe), *map(str, objs), "-lm"], 300)
+def link(objs: list[Path], exe: Path, ours: bool = False) -> tuple[int, str]:
+    driver = llvm_library.link_driver(COMPILER) if ours and LLVM_LIBRARY else [CLANG]
+    rc, err, _ = run([*driver, "-o", str(exe), *map(str, objs), "-lm"], 300)
     return rc, err
 
 
@@ -267,7 +281,7 @@ def level(
     result["build"] = "mixed" if mixed else "full"
     objs = [obj_for(ref_dir if s.name in failed else our_dir, s) for s in files]
     exe = our_dir / "doom"
-    rc, err = link(objs, exe)
+    rc, err = link(objs, exe, ours=True)
     result["link_ok"] = rc == 0
     if rc != 0:
         result["link_stderr"] = err[-2000:]
@@ -380,6 +394,8 @@ def summary(res: dict) -> str:
         )
         if d.get("run_stderr"):
             lines.append(f"      run exited {d.get('run_rc')}: {d['run_stderr'].strip()[-300:]}")
+    if res.get("link_stderr"):
+        lines.append("    link: " + res["link_stderr"].strip().replace("\n", "\n    "))
     for f in res["files"]:
         if f["status"] != "ok":
             first = (f.get("stderr") or "").strip().splitlines()
@@ -408,7 +424,7 @@ def metadata() -> dict:
         "doomgeneric_pin": pin.read_text().strip() if pin.is_file() else "",
         "wads": [{"wad": w.name, "sha256": sha256(w)} for w in WADS],
         "clang": out([CLANG, "--version"]).splitlines()[0] if out([CLANG, "--version"]) else "",
-        "backend": "own" if OWN_BACKEND else "llvm",
+        "backend": llvm_library.BACKEND if LLVM_LIBRARY else "own" if OWN_BACKEND else "llvm",
     }
 
 
@@ -443,7 +459,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
             else f"- Some demos stopped at the frame cap of {payload['frames']}: prefix only, not a full demo"
         ),
         f"- Reference: {meta.get('clang', 'clang')}, `-std=gnu11`, same optimisation level",
-        f"- Back end: {'hcc --backend=own (-O1 keeps values in registers)' if meta.get('backend', 'llvm') == 'own' else 'hcc IR compiled by Clang'}",
+        f"- Back end: {'hcc --backend=own (-O1 keeps values in registers)' if meta.get('backend', 'llvm') == 'own' else llvm_library.SCORECARD if meta.get('backend') == llvm_library.BACKEND else 'hcc IR compiled by Clang'}",
         f"- Frame cap per demo: {payload['frames']}; translation units: {total}; compile jobs: {payload.get('jobs', '')};"
         f" demo runs at once: {payload.get('play_jobs', 1)}",
         "",
@@ -471,6 +487,10 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
             "Compile time is the sum over all files of this compiler's own back end "
             "writing each object, against Clang compiling the C directly."
             if meta.get("backend", "llvm") == "own"
+            else
+            "Compile time is the sum over all files of this compiler writing each "
+            "object through the LLVM library, against Clang compiling the C directly."
+            if meta.get("backend") == llvm_library.BACKEND
             else
             "Compile time is the sum over all files of this compiler plus Clang turning "
             "its IR into an object, against Clang compiling the C directly."
@@ -559,6 +579,7 @@ def parse_plan(specs: list[str] | None) -> list[tuple[str, list[tuple[Path, str]
 
 
 def main() -> int:
+    global COMPILER
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument(
         "--opt",
@@ -586,9 +607,10 @@ def main() -> int:
     ap.add_argument("--from-json", type=Path, help="render --scorecard from saved results; do not run")
     ap.add_argument(
         "--backend",
-        choices=["llvm", "own"],
+        choices=["llvm", "own", llvm_library.BACKEND],
         default="llvm",
-        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; levels O0 and O1, default O0 only)",
+        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; levels O0 and O1, default O0 only); "
+        + llvm_library.HELP,
     )
     args = ap.parse_args()
     notes = args.notes.read_text() if args.notes else ""
@@ -610,8 +632,11 @@ def main() -> int:
         print(f"missing {COMPILER}. Run make first.", file=sys.stderr)
         return 2
 
-    global OWN_BACKEND
+    global OWN_BACKEND, LLVM_LIBRARY
     OWN_BACKEND = args.backend == "own"
+    LLVM_LIBRARY = args.backend == llvm_library.BACKEND
+    if LLVM_LIBRARY:
+        COMPILER = llvm_library.isolate(COMPILER, CLANG)
     if OWN_BACKEND and any(
         (spec.partition(":")[0] not in ("O0", "O1", "O2")) for spec in (args.opt or [])
     ):

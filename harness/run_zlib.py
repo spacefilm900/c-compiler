@@ -27,6 +27,10 @@ objects, test/example.c and test/minigzip.c. For each optimisation level:
 Exit status is 0 only when every level built with this compiler alone and
 every comparison matched.
 
+`--backend llvm-library` builds every object of ours with hcc through the
+LLVM library (`hcc -c`, PLAN.md step 21) and links ours with
+`hcc --llvm-driver=library --link`, with no Clang on hcc's PATH.
+
 Env: CC_UNDER_TEST, CLANG, ZLIB_ROOT (default tests/external/zlib).
 """
 
@@ -44,6 +48,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import llvm_library  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 CLANG = os.environ.get("CLANG", "clang")
@@ -53,6 +60,9 @@ SRC = ZLIB_ROOT / f"zlib-{VERSION}"
 STD = "gnu11"
 # `--backend own`: hcc's own native back end writes each object (`--backend=own -c`).
 OWN_BACKEND = False
+# `--backend llvm-library`: hcc writes and links each object through the
+# LLVM library (PLAN.md step 21).
+LLVM_LIBRARY = False
 FLAGS = ["-D_LARGEFILE64_SOURCE=1", "-DHAVE_HIDDEN"]
 LIB = ["adler32", "crc32", "deflate", "infback", "inffast", "inflate", "inftrees", "trees", "zutil",
        "compress", "uncompr", "gzclose", "gzlib", "gzread", "gzwrite"]
@@ -90,6 +100,9 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
     if OWN_BACKEND:
         res = run([str(COMPILER), f"-std={STD}", "--backend=own", f"-{opt}", "-c", *FLAGS, "-I", str(SRC),
                    str(src), "-o", str(obj)], 300)
+    elif LLVM_LIBRARY:
+        res = run([str(COMPILER), f"-std={STD}", *llvm_library.object_flags(opt), *FLAGS, "-I", str(SRC),
+                   str(src), "-o", str(obj)], 300)
     else:
         res = run([str(COMPILER), f"-std={STD}", *FLAGS, "-I", str(SRC), str(src), "-o", str(ll)], 300)
     out = {"file": src.name, "frontend_seconds": res["seconds"], "backend_seconds": 0.0}
@@ -103,7 +116,7 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
             status = "reject"
         out.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
         return out
-    if OWN_BACKEND:
+    if OWN_BACKEND or LLVM_LIBRARY:
         # The whole compile is hcc's; frontend_seconds covers it.
         out.update(status="ok", stderr="")
         return out
@@ -134,7 +147,8 @@ def build(opt: str, out: Path, jobs: int) -> dict:
     for kind, d in dirs.items():
         for exe in PROGRAMS:
             objs = [(dirs["ref"] if kind == "ours" and names[n] in failed else d) / f"{n}.o" for n in LIB + [exe]]
-            res = run([CLANG, "-o", str(d / exe), *map(str, objs)], 300)
+            driver = llvm_library.link_driver(COMPILER) if kind == "ours" and LLVM_LIBRARY else [CLANG]
+            res = run([*driver, "-o", str(d / exe), *map(str, objs)], 300)
             if res["rc"] != 0:
                 if kind == "ref":
                     raise SystemExit(f"clang reference {exe} failed to link:\n{text(res)}")
@@ -235,6 +249,8 @@ def summary(res: dict) -> str:
     lines = [f"{res['opt']}: full={'yes' if res['full'] else 'no'} match={'yes' if res['match'] else 'no'}",
              f"    build: {b['build']}, {total - len(b['failed_files'])}/{total} files, link={'ok' if b['link_ok'] else 'FAIL'};"
              f" compile ours {b['ours_compile_seconds']:.1f}s clang {b['clang_compile_seconds']:.1f}s"]
+    if b.get("link_stderr"):
+        lines.append("      link: " + b["link_stderr"].strip().replace("\n", "\n      "))
     for f in b["files"]:
         if f["status"] != "ok":
             first = (f.get("stderr") or "").strip().splitlines()
@@ -255,20 +271,23 @@ def verdict(levels: list[dict]) -> tuple[bool, str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--opt", action="append", choices=["O0", "O1", "O2", "O3"], help="levels (default O0 and O2)")
-    ap.add_argument("--backend", choices=["llvm", "own"], default="llvm",
-                    help="own: build this compiler's objects with hcc's own native back end")
+    ap.add_argument("--backend", choices=["llvm", "own", llvm_library.BACKEND], default="llvm",
+                    help="own: build this compiler's objects with hcc's own native back end; " + llvm_library.HELP)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "zlib")
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
-    global OWN_BACKEND
+    global OWN_BACKEND, LLVM_LIBRARY, COMPILER
     OWN_BACKEND = args.backend == "own"
+    LLVM_LIBRARY = args.backend == llvm_library.BACKEND
     if not (SRC / "zlib.h").is_file():
         print(f"zlib sources not found under {SRC}; run scripts/fetch_zlib.sh", file=sys.stderr)
         return 2
     # The tests run from temporary directories, so a relative --out would
     # no longer find the executables.
     args.out = args.out.resolve()
+    if LLVM_LIBRARY:
+        COMPILER = llvm_library.isolate(COMPILER, CLANG)
     args.out.mkdir(parents=True, exist_ok=True)
     levels = []
     for opt in args.opt or ["O0", "O2"]:
@@ -280,6 +299,8 @@ def main() -> int:
         meta = {"version": VERSION, "levels": levels}
         if OWN_BACKEND:
             meta["backend"] = "own"
+        elif LLVM_LIBRARY:
+            meta["backend"] = llvm_library.BACKEND
         args.json.write_text(json.dumps(meta, indent=2, default=str))
     print(line)
     return 0 if ok else 1

@@ -284,6 +284,88 @@ fn static_and_thread_programs_link() {
     assert_eq!(run(&stat).0, Some(7));
 }
 
+/// A shared library that calls back into the program loading it.
+const PLUGIN: &str = "int host_base(void);\n\
+int plugin_count = 2;\n\
+static _Thread_local int plugin_tls = 3;\n\
+int plugin_value(void) { return host_base() + plugin_count + plugin_tls; }\n";
+
+/// A program that loads the shared library named by `PLUGIN_PATH`.
+const LOADER: &str = "void *dlopen(const char *, int);\n\
+void *dlsym(void *, const char *);\n\
+int host_base(void) { return 30; }\n\
+int main(void) {\n\
+  void *lib = dlopen(PLUGIN_PATH, 2);\n\
+  if (!lib) return 1;\n\
+  int (*value)(void) = (int (*)(void))dlsym(lib, \"plugin_value\");\n\
+  return value ? value() : 2;\n\
+}\n";
+
+/// Checks that `file` is a shared library: an ELF shared object with no
+/// program interpreter.
+fn assert_shared(file: &str, (_, machine, loader): (&str, u16, &str)) {
+    let bytes = assert_elf(file, machine);
+    assert_eq!(u16::from_le_bytes([bytes[16], bytes[17]]), 3, "{file}");
+    assert!(
+        !bytes
+            .windows(loader.len())
+            .any(|window| window == loader.as_bytes()),
+        "{file} names {loader}"
+    );
+}
+
+#[test]
+fn shared_libraries_load_into_exporting_programs() {
+    let dir = Dir::new("shared");
+    if !available(&dir) {
+        return;
+    }
+    let plugin = dir.write("plugin.c", PLUGIN);
+    let loader = dir.write("loader.c", LOADER);
+    let lib = dir.name("libplugin.so");
+    let define = format!("-DPLUGIN_PATH=\"{lib}\"");
+    let prog = dir.name("loader");
+    for level in ["-O0", "-O2"] {
+        ok(&dir, &["--link", level, "-shared", &plugin, "-o", &lib]);
+        assert_shared(&lib, HOST);
+        ok(
+            &dir,
+            &[
+                "--link",
+                level,
+                &define,
+                &loader,
+                "-ldl",
+                "-rdynamic",
+                "-o",
+                &prog,
+            ],
+        );
+        assert_program(&prog, HOST);
+        assert_eq!(run(&prog).0, Some(35), "{level}");
+    }
+    let obj = dir.name("plugin.o");
+    ok(&dir, &["-c", "-O2", &plugin, "-o", &obj]);
+    ok(&dir, &["--link", "-shared", &obj, "-o", &lib]);
+    assert_shared(&lib, HOST);
+    assert_eq!(run(&prog).0, Some(35));
+
+    let out = hcc(
+        &dir,
+        &[
+            "--llvm-driver=library",
+            "--link",
+            "-shared",
+            "-static",
+            &obj,
+            "-o",
+            &lib,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be combined"));
+}
+
 #[test]
 fn reports_bad_ir_and_link_errors() {
     let dir = Dir::new("errors");
@@ -469,4 +551,13 @@ fn cross_compiles_for_the_other_linux_architecture() {
     link(&["-static", &main, &pre, "-lm", "-o", &prog]);
     assert_elf(&prog, machine);
     assert_eq!(emulate(&prog), expected);
+
+    let plugin = dir.write("plugin.c", PLUGIN);
+    let loader = dir.write("loader.c", LOADER);
+    let lib = dir.name("libplugin.so");
+    let define = format!("-DPLUGIN_PATH=\"{lib}\"");
+    link(&["-O2", "-shared", &plugin, "-o", &lib]);
+    assert_shared(&lib, OTHER);
+    link(&["-O2", &define, &loader, "-ldl", "-rdynamic", "-o", &prog]);
+    assert_eq!(emulate(&prog).0, Some(35));
 }

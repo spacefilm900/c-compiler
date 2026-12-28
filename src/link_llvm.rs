@@ -239,6 +239,10 @@ struct UserLink {
     items: Vec<OsString>,
     pthread: bool,
     static_link: bool,
+    /// `-shared`: a shared library instead of an executable.
+    shared: bool,
+    /// `-rdynamic`: every symbol goes into the dynamic symbol table.
+    export_dynamic: bool,
 }
 
 impl UserLink {
@@ -259,6 +263,10 @@ impl UserLink {
             self.pthread = true;
         } else if first == "-static" {
             self.static_link = true;
+        } else if first == "-shared" {
+            self.shared = true;
+        } else if first == "-rdynamic" {
+            self.export_dynamic = true;
         }
         // -O levels were read by level_of.
     }
@@ -334,6 +342,17 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
     };
     let mut user = UserLink::default();
     let mut uses_threads = false;
+    let given = |flag: &str| {
+        options
+            .link_line
+            .iter()
+            .any(|item| matches!(item, LinkArg::Option(option) if option[0] == flag))
+    };
+    if given("-shared") && given("-static") {
+        return Err(fail(
+            "-shared and -static cannot be combined through the LLVM library",
+        ));
+    }
     for (index, item) in options.link_line.iter().enumerate() {
         let input = match item {
             LinkArg::Option(option) => {
@@ -543,7 +562,7 @@ impl Toolchain {
         })
     }
 
-    /// The linker's command line for a Linux executable.
+    /// The linker's command line for a Linux executable or shared library.
     fn link_args(&self, user: &UserLink, output: &str) -> Vec<OsString> {
         let mut args: Vec<OsString> = Vec::new();
         let mut push = |arg: &str| args.push(arg.into());
@@ -552,7 +571,12 @@ impl Toolchain {
         push("--eh-frame-hdr");
         push("-m");
         push(emulation(self.arch));
-        if user.static_link {
+        if user.export_dynamic {
+            push("--export-dynamic");
+        }
+        if user.shared {
+            push("-shared");
+        } else if user.static_link {
             push("-static");
         } else {
             push("-pie");
@@ -567,7 +591,10 @@ impl Toolchain {
         } else {
             "Scrt1.o"
         };
-        args.push(self.crt.join(start).into());
+        // A shared library has no program entry point.
+        if !user.shared {
+            args.push(self.crt.join(start).into());
+        }
         args.push(self.crt.join("crti.o").into());
         let (begin, end) = match &self.runtime {
             Runtime::Libgcc(dir) if user.static_link => {
@@ -870,6 +897,35 @@ mod tests {
                 "/crt/crtn.o"
             ]
         );
+    }
+
+    #[test]
+    fn shared_and_export_dynamic_link_line() {
+        let mut user = UserLink::default();
+        user.option(&option(&["-shared"]));
+        user.option(&option(&["-rdynamic"]));
+        user.items.push("a.o".into());
+        let args = strings(toolchain(Runtime::Libgcc("/gcc".into())).link_args(&user, "liba.so"));
+        assert_eq!(
+            &args[5..12],
+            [
+                "--export-dynamic",
+                "-shared",
+                "-o",
+                "liba.so",
+                "/crt/crti.o",
+                "/gcc/crtbeginS.o",
+                "-L/gcc",
+            ]
+        );
+        assert!(!args.contains(&"-pie".to_string()));
+        assert!(!args.contains(&"-dynamic-linker".to_string()));
+        assert_eq!(&args[args.len() - 2..], ["/gcc/crtendS.o", "/crt/crtn.o"]);
+
+        let mut user = UserLink::default();
+        user.option(&option(&["-rdynamic"]));
+        let args = strings(toolchain(Runtime::Libgcc("/gcc".into())).link_args(&user, "prog"));
+        assert_eq!(&args[5..7], ["--export-dynamic", "-pie"]);
     }
 
     #[test]

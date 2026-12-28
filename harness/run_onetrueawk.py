@@ -7,6 +7,11 @@ The test is the upstream testdir plus bugs-fixed. testdir compares two
 awk binaries. bugs-fixed compares each program's output. CI fails when
 the two builds disagree, or when this compiler cannot build awk.
 
+`--backend llvm-library --opt LEVEL` builds this compiler's awk through the
+LLVM library (`hcc -c` and `hcc --llvm-driver=library --link`, PLAN.md
+step 21), with no Clang on hcc's PATH; the Clang reference uses the same
+level.
+
 Env: CC_UNDER_TEST, CLANG, OTAWK_ROOT, OTAWK_REGRESS_TIMEOUT (seconds for
 one testdir run, default 180; raise it under an emulator such as qemu).
 """
@@ -21,13 +26,16 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import llvm_library  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 SRC = Path(os.environ.get("OTAWK_ROOT", ROOT / "tests" / "external" / "onetrueawk"))
 BUILD = ROOT / "scripts" / "build_onetrueawk.sh"
 REGRESS_TIMEOUT = float(os.environ.get("OTAWK_REGRESS_TIMEOUT", "180"))
 
 
-def build(mode: str, dest: Path) -> subprocess.CompletedProcess[str]:
+def build(mode: str, dest: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -39,6 +47,7 @@ def build(mode: str, dest: Path) -> subprocess.CompletedProcess[str]:
             stdin=subprocess.DEVNULL,
             timeout=300,
             check=False,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
@@ -109,18 +118,26 @@ def testdir_compare(clang_awk: Path, our_awk: Path) -> tuple[int, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build One True AWK with this compiler and with Clang, then compare.")
-    parser.add_argument("--backend", choices=["llvm", "own"], default="llvm",
-                        help="own: build this compiler's awk with hcc's own native back end")
+    parser.add_argument("--backend", choices=["llvm", "own", llvm_library.BACKEND], default="llvm",
+                        help="own: build this compiler's awk with hcc's own native back end; " + llvm_library.HELP)
+    parser.add_argument("--opt", choices=["O0", "O1", "O2"], default=None,
+                        help="with --backend llvm-library: the -O level (default O0); the Clang reference uses the same level")
     parser.add_argument("--own-opt", choices=["O0", "O1", "O2"], default=None,
                         help="with --backend own: the -O level (default O0); the Clang reference uses the same level")
     args = parser.parse_args()
     if args.own_opt and args.backend != "own":
         parser.error("--own-opt needs --backend own")
-    if args.backend == "own" and args.own_opt in ("O1", "O2"):
-        clang_mode = f"clang-{args.own_opt}"
+    library = args.backend == llvm_library.BACKEND
+    if args.opt and not library:
+        parser.error("--opt needs --backend llvm-library")
+    level = (args.opt if library else args.own_opt) or "O0"
+    clang_mode = "clang" if level == "O0" else f"clang-{level}"
+    if library:
+        our_mode = f"library-{level}"
+    elif args.backend == "own":
+        our_mode = f"own-{level}"
     else:
-        clang_mode = "clang"
-    our_mode = f"own-{args.own_opt or 'O0'}" if args.backend == "own" else "ccomp"
+        our_mode = "ccomp"
     if not SRC.is_dir():
         sys.exit(f"One True AWK not found: {SRC}. Run scripts/fetch_onetrueawk.sh first.")
     if not (ROOT / "build" / "hcc").is_file() and not os.environ.get("CC_UNDER_TEST"):
@@ -135,7 +152,12 @@ def main() -> int:
             sys.stdout.write(clang.stdout)
             sys.stderr.write(clang.stderr)
             sys.exit("clang failed to build One True AWK")
-        ours = build(our_mode, our_dir)
+        env = None
+        if library:
+            compiler = Path(os.environ.get("CC_UNDER_TEST") or ROOT / "build" / "hcc")
+            wrapper = llvm_library.isolate(compiler, os.environ.get("CLANG") or "clang")
+            env = {**os.environ, "CC_UNDER_TEST": str(wrapper)}
+        ours = build(our_mode, our_dir, env)
         sys.stdout.write(ours.stdout)
         sys.stderr.write(ours.stderr)
         if ours.returncode != 0:

@@ -13,6 +13,8 @@ hcc --link -O2 main.c util.c -lm -o prog   # a program
 hcc -c -O2 util.c -o util.o                # an object file
 hcc -S -O1 util.c -o util.s                # assembly
 hcc --link main.c util.o -o prog
+hcc --link -shared plugin.c -o libplugin.so # a shared library
+hcc --link -rdynamic host.c -ldl -o host   # exports host's symbols
 ```
 
 On x86-64 and AArch64 Linux, `--link` for the host's own architecture uses
@@ -74,9 +76,13 @@ libLLVM built without the target's architecture cannot be used for it.
   position-independent executable (or a static one with `-static`), the
   start-up files, the user's `-L` directories before the system's, the
   inputs and `-l`/`-Wl,` options in command-line order, then the runtime
-  and the C library. `-pthread` adds `-lpthread`. The linker's emulation
-  is `elf_x86_64` or `aarch64linux`, and the program interpreter is
-  `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`.
+  and the C library. `-pthread` adds `-lpthread`. `-shared` links a
+  shared library instead: `-shared` replaces `-pie`, and the program
+  interpreter and `Scrt1.o` are left out. `-rdynamic` passes
+  `--export-dynamic`, so a library the program loads can call back into
+  it. `-shared` with `-static` is an error on this path. The linker's
+  emulation is `elf_x86_64` or `aarch64linux`, and the program interpreter
+  is `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`.
 - `.ll` and `.bc` inputs are compiled by the LLVM library. `.s` inputs go
   to the assembler, and `.S` inputs are preprocessed by hcc first, keeping
   `#` comment lines and unmatched quotes as text. Other inputs go to the
@@ -118,6 +124,48 @@ way with Clang's, using the libLLVM of that Clang's release unless
 unoptimised oracle is accepted only when Clang compiling the same IR at
 the same level gives that result and the `-O0` library build agrees with
 the oracle.
+
+### Large programs
+
+`harness/run_lua.py`, `run_sqlite.py`, `run_quickjs.py`, `run_doom.py`,
+`run_zlib.py` and `run_onetrueawk.py` take `--backend llvm-library`.
+hcc then writes each object with `hcc -c` and links its programs with
+`hcc --llvm-driver=library --link`, with a `PATH` that holds only the
+linker and the assembler. Clang builds only the reference programs, at
+the same level. `run_onetrueawk.py` takes the level from `--opt`
+(default `O0`). Unless `HCC_LLVM` is set, hcc uses the libLLVM of
+Clang's release. For a cross build, `CC_UNDER_TEST` and `CLANG` name
+wrappers that add the target, and the programs need an emulator. These
+runs are not part of CI, whose large-program jobs still have Clang
+compile hcc's IR.
+
+```sh
+python3 harness/run_zlib.py --backend llvm-library --opt O0 --opt O2
+python3 harness/run_onetrueawk.py --backend llvm-library --opt O2
+```
+
+On 2026-12-28 all six programs were built this way at `-O0` and `-O2`
+with libLLVM 19, natively on x86-64 Linux and cross-built for AArch64
+Linux and run under qemu-aarch64. Every build used only hcc's objects,
+and every build gives the same results as Clang at the same level:
+
+| Program | Files | Checked at each level and on each architecture |
+| --- | --- | --- |
+| Lua 5.4.7 | 34 + 34 | the three test-suite modes, 9 workloads, 42/42 `luac` outputs |
+| SQLite 3.54.1 | 2 | 10 shell workloads, with identical output and database files |
+| QuickJS 2026-06-04 | 12 | 15/15 `qjsc` outputs, 11 tests with its two shared modules, test262 |
+| DOOM (doomgeneric) | 82 | 8 Freedoom demos, 39,209 frame hashes |
+| zlib 1.3.1 | 17 | `example`, `minigzip`, 60/60 round trips |
+| One True AWK | 9 | `testdir`, 31 `bugs-fixed` programs, 528 POSIX challenge cases, the volume test |
+
+QuickJS needed `-shared` and `-rdynamic`, which were added for it.
+In test262, hcc's and Clang's builds fail the same tests: 58 at `-O2`
+and 60 at `-O0`, on both architectures. The POSIX challenge and volume
+tests come from `harness/run_awk_extra.py` on binaries built by
+`scripts/build_onetrueawk.sh library-O0` and `library-O2`. Under
+qemu-aarch64 at `-O0`, the volume test's default three runs exceeded its
+180-second limit for both builds, so that one case used a single run
+(`RUNS=1`).
 
 ## Later stages
 

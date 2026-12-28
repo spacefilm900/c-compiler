@@ -209,7 +209,9 @@ standard output (or `-o FILE.i`).
 
 With `--link` only, these go to the back end and linker: `-O0`, `-O1`,
 `-O2`, `-O3`, `-Os`, `-Oz`, `-l NAME`, `-lNAME`, `-L DIR`, `-LDIR`,
-`-Wl,ARGS`, `-pthread` and `-static`. The `-O` levels also work with `-c`
+`-Wl,ARGS`, `-pthread`, `-static`, `-shared` and `-rdynamic`. `-shared`
+links a shared library, and `-rdynamic` exports the program's symbols to
+libraries it loads. The `-O` levels also work with `-c`
 and `-S`. Otherwise they are an error, because there is nothing to pass
 them to. Inputs and these options reach the linker in the order you wrote
 them, so `-Wl,--whole-archive lib.a -Wl,--no-whole-archive` works.
