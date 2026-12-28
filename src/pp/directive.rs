@@ -1273,10 +1273,33 @@ fn parse_pack_constant(s: &str) -> Option<u32> {
         (10, s)
     };
     let digits = rest.trim_end_matches(['u', 'U', 'l', 'L']);
-    let suffix = rest[digits.len()..].to_ascii_lowercase();
+    // C11 6.4.4.1: `ll` and `LL` are suffixes, but `lL` and `Ll` are not.
+    // Check the original spelling rather than a lowercased copy.
+    let suffix = &rest[digits.len()..];
     if !matches!(
-        suffix.as_str(),
-        "" | "u" | "l" | "ul" | "lu" | "ll" | "ull" | "llu"
+        suffix,
+        "" | "u"
+            | "U"
+            | "l"
+            | "L"
+            | "ul"
+            | "uL"
+            | "Ul"
+            | "UL"
+            | "lu"
+            | "lU"
+            | "Lu"
+            | "LU"
+            | "ll"
+            | "LL"
+            | "ull"
+            | "uLL"
+            | "Ull"
+            | "ULL"
+            | "llu"
+            | "llU"
+            | "LLu"
+            | "LLU"
     ) {
         return None;
     }

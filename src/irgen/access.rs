@@ -144,7 +144,9 @@ impl Gen {
         container_off: u64,
         first: u64,
         bytes: u32,
+        volatile: bool,
     ) -> String {
+        let vol = if volatile { " volatile" } else { "" };
         let mut acc: Option<String> = None;
         for i in 0..bytes {
             let at = first + u64::from(i);
@@ -155,7 +157,7 @@ impl Gen {
             };
             self.unaligned.insert(ptr.clone());
             let byte = self.fresh();
-            self.emit(&format!("  {byte} = load i8, ptr {ptr}, align 1"));
+            self.emit(&format!("  {byte} = load{vol} i8, ptr {ptr}, align 1"));
             let wide = self.fresh();
             self.emit(&format!("  {wide} = zext i8 {byte} to i128"));
             let placed = if i == 0 {
@@ -184,7 +186,9 @@ impl Gen {
         first: u64,
         bytes: u32,
         value: &str,
+        volatile: bool,
     ) {
+        let vol = if volatile { " volatile" } else { "" };
         for i in 0..bytes {
             let at = first + u64::from(i);
             let ptr = if at == container_off {
@@ -202,7 +206,7 @@ impl Gen {
             };
             let byte = self.fresh();
             self.emit(&format!("  {byte} = trunc i128 {piece} to i8"));
-            self.emit(&format!("  store i8 {byte}, ptr {ptr}, align 1"));
+            self.emit(&format!("  store{vol} i8 {byte}, ptr {ptr}, align 1"));
         }
     }
 
@@ -218,7 +222,8 @@ impl Gen {
         let first = abs_bit / 8;
         let shift = (abs_bit % 8) as u32;
         let bytes = (shift + info.width).div_ceil(8);
-        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes);
+        let volatile = expr.ty().is_some_and(|ty| ty.is_volatile());
+        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes, volatile);
         let declared_ty = CType::from_name(info.declared);
         let as_declared = self.convert(value, from, &declared_ty);
         let wide_ty = CType::from_name(TypeName::UInt128);
@@ -238,7 +243,7 @@ impl Gen {
         self.emit(&format!("  {cleared} = and i128 {raw}, {clear}"));
         let merged = self.fresh();
         self.emit(&format!("  {merged} = or i128 {cleared}, {placed}"));
-        self.store_bytes_i128(addr, info.container_off, first, bytes, &merged);
+        self.store_bytes_i128(addr, info.container_off, first, bytes, &merged, volatile);
         let container = container_type(
             info.container_bits,
             info.signed_field,
@@ -253,7 +258,9 @@ impl Gen {
         let first = info.abs_bit / 8;
         let shift = (info.abs_bit % 8) as u32;
         let bytes = (shift + info.width).div_ceil(8);
-        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes);
+        // Initializers are not volatile accesses, even when the object is
+        // volatile: the container path writes them with plain loads and stores.
+        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes, false);
         let wide_ty = CType::from_name(TypeName::UInt128);
         let wide = self.convert(value, value_ty, &wide_ty);
         let mask = width_mask_u128(info.width);
@@ -271,7 +278,7 @@ impl Gen {
         self.emit(&format!("  {cleared} = and i128 {raw}, {clear}"));
         let merged = self.fresh();
         self.emit(&format!("  {merged} = or i128 {cleared}, {placed}"));
-        self.store_bytes_i128(addr, info.container_off, first, bytes, &merged);
+        self.store_bytes_i128(addr, info.container_off, first, bytes, &merged, false);
     }
 
     fn load_bitfield_bytes(&mut self, addr: &str, info: &BitInfo, expr: &Expr) -> String {
@@ -279,7 +286,8 @@ impl Gen {
         let first = abs_bit / 8;
         let shift = (abs_bit % 8) as u32;
         let bytes = (shift + info.width).div_ceil(8);
-        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes);
+        let volatile = expr.ty().is_some_and(|ty| ty.is_volatile());
+        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes, volatile);
         let shifted = if shift == 0 {
             raw
         } else {

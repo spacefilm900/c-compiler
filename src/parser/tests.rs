@@ -1813,4 +1813,33 @@ _Static_assert(__builtin_offsetof(struct PackedBits, tail) == 5, "packed bit-fie
         "{:?}",
         parse_pp(spellings).err()
     );
+    // C11 allows `ll` and `LL`, not `lL` or `Ll`. A malformed suffix is not
+    // a pack value, so the previous cap stays in effect.
+    let suffixes = r#"
+#pragma pack(4)
+#pragma pack(1lL)
+struct MixedA { char a; unsigned int b; };
+_Static_assert(sizeof(struct MixedA) == 8, "pack(1lL) is ignored");
+#pragma pack(4)
+#pragma pack(1Ll)
+struct MixedB { char a; unsigned int b; };
+_Static_assert(sizeof(struct MixedB) == 8, "pack(1Ll) is ignored");
+#pragma pack(4)
+#pragma pack(1LL)
+struct LongLong { char a; unsigned int b; };
+_Static_assert(sizeof(struct LongLong) == 5, "pack(1LL)");
+#pragma pack(4)
+#pragma pack(1ll)
+struct LongLongLower { char a; unsigned int b; };
+_Static_assert(sizeof(struct LongLongLower) == 5, "pack(1ll)");
+#pragma pack(4)
+#pragma pack(1uLL)
+struct UnsignedLongLong { char a; unsigned int b; };
+_Static_assert(sizeof(struct UnsignedLongLong) == 5, "pack(1uLL)");
+#pragma pack(4)
+#pragma pack(1LLU)
+struct LongLongUnsigned { char a; unsigned int b; };
+_Static_assert(sizeof(struct LongLongUnsigned) == 5, "pack(1LLU)");
+"#;
+    assert!(parse_pp(suffixes).is_ok(), "{:?}", parse_pp(suffixes).err());
 }
