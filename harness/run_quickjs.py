@@ -47,6 +47,10 @@ position-independent code, so with `--backend own` both builds use Clang's
 module objects; the summary lists them as Clang-built. qjsc, qjs and
 run-test262 are this compiler's alone.
 
+`--backend llvm-library` builds every object of ours with hcc through the
+LLVM library (`hcc -c`, PLAN.md step 21) and links ours with
+`hcc --llvm-driver=library --link`, with no Clang on hcc's PATH.
+
 Env: CC_UNDER_TEST, CLANG, QUICKJS_ROOT (default tests/external/quickjs).
 """
 
@@ -63,11 +67,17 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import llvm_library  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 # `--backend own`: hcc's own back end writes each object (`--backend=own
 # -c`, PLAN.md step 18) instead of Clang compiling hcc's IR.
 OWN_BACKEND = False
+# `--backend llvm-library`: hcc writes and links each object through the
+# LLVM library (PLAN.md step 21).
+LLVM_LIBRARY = False
 CLANG = os.environ.get("CLANG", "clang")
 VERSION = "2026-06-04"
 QJS_ROOT = Path(os.environ.get("QUICKJS_ROOT", ROOT / "tests" / "external" / "quickjs"))
@@ -132,6 +142,9 @@ def ours_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
     if OWN_BACKEND:
         cmd = [str(COMPILER), f"-std={STD}", "--backend=own", f"-{opt}", "-c", *unit_flags(pic), str(src),
                "-o", str(obj)]
+    elif LLVM_LIBRARY:
+        cmd = [str(COMPILER), f"-std={STD}", *llvm_library.object_flags(opt), *unit_flags(pic), str(src),
+               "-o", str(obj)]
     else:
         cmd = [str(COMPILER), f"-std={STD}", *unit_flags(pic), str(src), "-o", str(ll)]
     res = run(cmd, 600)
@@ -146,7 +159,7 @@ def ours_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
             status = "reject"
         out.update(status=status, stderr=err.replace(f"{ROOT}/", "")[-2000:])
         return out
-    if OWN_BACKEND:
+    if OWN_BACKEND or LLVM_LIBRARY:
         # The whole compile is hcc's; frontend_seconds covers it.
         out.update(status="ok", stderr="")
         return out
@@ -156,8 +169,9 @@ def ours_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
     return out
 
 
-def link(objs: list[Path], exe: Path, shared: bool = False) -> dict:
-    return run([CLANG, *(["-shared"] if shared else []), "-o", str(exe), *map(str, objs), *LIBS], 300)
+def link(objs: list[Path], exe: Path, shared: bool = False, ours: bool = False) -> dict:
+    driver = llvm_library.link_driver(COMPILER) if ours and LLVM_LIBRARY else [CLANG]
+    return run([*driver, *(["-shared"] if shared else []), "-o", str(exe), *map(str, objs), *LIBS], 300)
 
 
 def build(opt: str, out: Path, jobs: int) -> dict:
@@ -201,7 +215,7 @@ def build(opt: str, out: Path, jobs: int) -> dict:
     failed = [r["file"] for r in ours if r["status"] != "ok"]
     result: dict = {
         "opt": opt, "files": ours, "failed_files": failed, "build": "mixed" if failed else "full",
-        "backend": "own" if OWN_BACKEND else "llvm",
+        "backend": llvm_library.BACKEND if LLVM_LIBRARY else "own" if OWN_BACKEND else "llvm",
         "clang_modules": [f"{name}.so" for _, name, _ in clang_modules],
         "dirs": {k: str(v) for k, v in dirs.items()},
         "clang_compile_seconds": sum(r["seconds"] for r in ref),
@@ -217,14 +231,14 @@ def build(opt: str, out: Path, jobs: int) -> dict:
     link_ok = True
     for kind in ("ref", "ours"):
         for exe, stems in PROGRAMS.items():
-            res = link([obj(kind, s) for s in stems], dirs[kind] / exe)
+            res = link([obj(kind, s) for s in stems], dirs[kind] / exe, ours=kind == "ours")
             if res["rc"] != 0:
                 if kind == "ref":
                     raise SystemExit(f"clang reference {exe} failed to link:\n{text(res)}")
                 link_ok = False
                 result["link_stderr"] = result.get("link_stderr", "") + text(res)[-2000:]
         for name in MODULES:
-            res = link([obj(kind, name)], dirs[kind] / f"{name}.so", shared=True)
+            res = link([obj(kind, name)], dirs[kind] / f"{name}.so", shared=True, ours=kind == "ours")
             if res["rc"] != 0:
                 if kind == "ref":
                     raise SystemExit(f"clang reference {name}.so failed to link:\n{text(res)}")
@@ -374,6 +388,8 @@ def summary(res: dict) -> str:
     ]
     if b.get("clang_modules"):
         lines.append(f"    back end: own; native test modules built by Clang: {', '.join(b['clang_modules'])}")
+    if b.get("link_stderr"):
+        lines.append("      link: " + b["link_stderr"].strip().replace("\n", "\n      "))
     for f in b["files"]:
         if f["status"] != "ok":
             first = (f.get("stderr") or "").strip().splitlines()
@@ -410,9 +426,9 @@ def verdict(levels: list[dict]) -> tuple[bool, str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--opt", action="append", choices=["O0", "O1", "O2", "O3"], help="levels (default O0 and O2)")
-    ap.add_argument("--backend", choices=["llvm", "own"], default="llvm",
+    ap.add_argument("--backend", choices=["llvm", "own", llvm_library.BACKEND], default="llvm",
                     help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; levels O0 and O1, "
-                    "default O0 only)")
+                    "default O0 only); " + llvm_library.HELP)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="parallel compiles")
     ap.add_argument("--test262", action="append", choices=["O0", "O1", "O2", "O3"], default=[],
                     help="also run test262 with both builds at this level (repeatable)")
@@ -422,8 +438,9 @@ def main() -> int:
     args = ap.parse_args()
     # Child processes run with cwd=SRC, so every path under --out must be absolute.
     args.out = args.out.resolve()
-    global OWN_BACKEND
+    global OWN_BACKEND, LLVM_LIBRARY, COMPILER
     OWN_BACKEND = args.backend == "own"
+    LLVM_LIBRARY = args.backend == llvm_library.BACKEND
     if OWN_BACKEND and any(opt not in ("O0", "O1", "O2") for opt in args.opt or []):
         ap.error("--backend own has levels O0, O1 and O2 only; use --opt O0, --opt O1, --opt O2 or no --opt")
     opts = args.opt or (["O0"] if OWN_BACKEND else ["O0", "O2"])
@@ -436,6 +453,8 @@ def main() -> int:
     if args.test262 and not (SRC / "test262" / "harness" / "assert.js").is_file():
         print("test262 not found; run scripts/fetch_quickjs.sh without QUICKJS_NO_TEST262", file=sys.stderr)
         return 2
+    if LLVM_LIBRARY:
+        COMPILER = llvm_library.isolate(COMPILER, CLANG)
     args.out.mkdir(parents=True, exist_ok=True)
     levels = []
     for opt in opts:

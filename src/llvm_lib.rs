@@ -146,11 +146,6 @@ api! {
     LLVMSetTarget: fn(Ref, *const c_char);
     LLVMGetDataLayoutStr: fn(Ref) -> *const c_char;
     LLVMSetModuleDataLayout: fn(Ref, Ref);
-    LLVMInitializeX86TargetInfo: fn();
-    LLVMInitializeX86Target: fn();
-    LLVMInitializeX86TargetMC: fn();
-    LLVMInitializeX86AsmPrinter: fn();
-    LLVMInitializeX86AsmParser: fn();
     LLVMGetTargetFromTriple: fn(*const c_char, *mut Ref, *mut *mut c_char) -> c_int;
     LLVMCreateTargetMachine: fn(Ref, *const c_char, *const c_char, *const c_char, c_uint, c_uint, c_uint) -> Ref;
     LLVMDisposeTargetMachine: fn(Ref);
@@ -242,9 +237,76 @@ impl Library {
     }
 }
 
+/// An architecture the LLVM library generates code for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    const ALL: [Arch; 2] = [Arch::X86_64, Arch::Aarch64];
+
+    /// The architecture of an LLVM target triple.
+    fn of_triple(triple: &str) -> Option<Arch> {
+        match triple.split('-').next()? {
+            "x86_64" => Some(Arch::X86_64),
+            "aarch64" => Some(Arch::Aarch64),
+            _ => None,
+        }
+    }
+
+    /// The name in LLVM's `LLVMInitialize<Name>Target` functions.
+    fn llvm_name(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "X86",
+            Arch::Aarch64 => "AArch64",
+        }
+    }
+
+    /// The baseline CPU: the generic x86-64 or Armv8-A processor.
+    fn cpu(self) -> &'static CStr {
+        match self {
+            Arch::X86_64 => c"x86-64",
+            Arch::Aarch64 => c"generic",
+        }
+    }
+}
+
+/// Registers `arch` with LLVM. False when this libLLVM was built without
+/// it.
+fn initialise(library: &Library, arch: Arch) -> bool {
+    let mut initialisers = Vec::new();
+    for part in [
+        "TargetInfo",
+        "Target",
+        "TargetMC",
+        "AsmPrinter",
+        "AsmParser",
+    ] {
+        let name = format!("LLVMInitialize{}{part}\0", arch.llvm_name());
+        match library.symbol(&name) {
+            Ok(symbol) => initialisers.push(symbol),
+            Err(_) => return false,
+        }
+    }
+    for symbol in initialisers {
+        // SAFETY: each symbol is an LLVM-C target initialiser, which takes
+        // no arguments and returns nothing. They run once per library,
+        // inside `llvm`'s OnceLock, before any target is used.
+        unsafe {
+            let initialise = std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(symbol);
+            initialise();
+        }
+    }
+    true
+}
+
 /// The loaded LLVM library.
 pub(crate) struct Llvm {
     api: Api,
+    /// The architectures this library can generate code for.
+    archs: Vec<Arch>,
     /// The library's path, as it was opened.
     pub(crate) path: PathBuf,
     /// Major, minor and patch version.
@@ -293,17 +355,13 @@ fn open(name: &str) -> Result<Llvm, String> {
             "LLVM {major}.{minor}.{patch} is too old; {MIN_LLVM_MAJOR} or newer is needed"
         ));
     }
-    // SAFETY: these take no arguments and run once, inside `llvm`'s
-    // OnceLock, before any target is used.
-    unsafe {
-        (api.LLVMInitializeX86TargetInfo)();
-        (api.LLVMInitializeX86Target)();
-        (api.LLVMInitializeX86TargetMC)();
-        (api.LLVMInitializeX86AsmPrinter)();
-        (api.LLVMInitializeX86AsmParser)();
-    }
+    let archs = Arch::ALL
+        .into_iter()
+        .filter(|&arch| initialise(&library, arch))
+        .collect();
     Ok(Llvm {
         api,
+        archs,
         path: PathBuf::from(name),
         version: (major, minor, patch),
     })
@@ -315,9 +373,11 @@ fn search_dirs() -> Vec<PathBuf> {
         .map(|list| std::env::split_paths(&list).collect())
         .unwrap_or_default();
     dirs.retain(|dir| !dir.as_os_str().is_empty());
+    // libLLVM runs in this process, so it is the host's architecture.
+    let multiarch = format!("{}-linux-gnu", std::env::consts::ARCH);
+    dirs.push(format!("/usr/lib/{multiarch}").into());
+    dirs.push(format!("/lib/{multiarch}").into());
     for dir in [
-        "/usr/lib/x86_64-linux-gnu",
-        "/lib/x86_64-linux-gnu",
         "/usr/local/lib",
         "/usr/local/lib64",
         "/usr/lib64",
@@ -459,6 +519,19 @@ impl Drop for Session<'_> {
 }
 
 impl Llvm {
+    /// An error naming the library when it was built without `arch`.
+    pub(crate) fn require(&self, arch: Arch) -> Result<(), String> {
+        if self.archs.contains(&arch) {
+            Ok(())
+        } else {
+            Err(format!(
+                "libLLVM at {} was built without the {} back end; set HCC_LLVM to one that has it",
+                self.path.display(),
+                arch.llvm_name()
+            ))
+        }
+    }
+
     /// Compiles LLVM IR (text or bitcode) named `name` for `triple` into
     /// an object file or assembly.
     pub(crate) fn compile(
@@ -472,6 +545,9 @@ impl Llvm {
         let api = &self.api;
         let c_name = CString::new(name).unwrap_or_else(|_| c"input".to_owned());
         let c_triple = CString::new(triple).map_err(|_| "invalid target triple".to_string())?;
+        let arch = Arch::of_triple(triple)
+            .ok_or_else(|| format!("the LLVM library path cannot generate code for {triple}"))?;
+        self.require(arch)?;
         // SAFETY: every call below follows the LLVM-C API contract: handles
         // are checked before use, strings are NUL-terminated and outlive the
         // calls, and each allocation is freed exactly once (by `Session` or
@@ -519,7 +595,7 @@ impl Llvm {
             let machine = (api.LLVMCreateTargetMachine)(
                 target,
                 c_triple.as_ptr(),
-                c"x86-64".as_ptr(),
+                arch.cpu().as_ptr(),
                 c"".as_ptr(),
                 level.codegen(),
                 RELOC_PIC,
@@ -637,8 +713,23 @@ mod tests {
     }
 
     #[test]
+    fn architectures_and_cpus() {
+        assert_eq!(Arch::of_triple("x86_64-pc-linux-gnu"), Some(Arch::X86_64));
+        assert_eq!(
+            Arch::of_triple("aarch64-unknown-linux-gnu"),
+            Some(Arch::Aarch64)
+        );
+        assert_eq!(Arch::of_triple("riscv64-linux-gnu"), None);
+        assert_eq!(Arch::X86_64.cpu(), c"x86-64");
+        assert_eq!(Arch::Aarch64.cpu(), c"generic");
+    }
+
+    #[test]
     fn compiles_a_module_when_installed() {
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        if !cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
             return;
         }
         let Ok(llvm) = llvm() else {
@@ -646,17 +737,25 @@ mod tests {
         };
         assert!(llvm.version.0 >= MIN_LLVM_MAJOR);
         let ir = b"define i32 @f(i32 %x) {\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n";
-        let triple = "x86_64-pc-linux-gnu";
-        let object = llvm
-            .compile(ir, "f", triple, Level::O2, FileType::Object)
-            .unwrap();
-        assert_eq!(&object[..4], b"\x7fELF");
-        let asm = llvm
-            .compile(ir, "f", triple, Level::O0, FileType::Assembly)
-            .unwrap();
-        assert!(String::from_utf8(asm).unwrap().contains("f:"));
-        assert!(llvm
-            .compile(b"nonsense", "bad", triple, Level::O0, FileType::Object)
-            .is_err());
+        for (arch, triple, machine) in [
+            (Arch::X86_64, "x86_64-pc-linux-gnu", 62u16),
+            (Arch::Aarch64, "aarch64-unknown-linux-gnu", 183u16),
+        ] {
+            if llvm.require(arch).is_err() {
+                continue;
+            }
+            let object = llvm
+                .compile(ir, "f", triple, Level::O2, FileType::Object)
+                .unwrap();
+            assert_eq!(&object[..4], b"\x7fELF");
+            assert_eq!(u16::from_le_bytes([object[18], object[19]]), machine);
+            let asm = llvm
+                .compile(ir, "f", triple, Level::O0, FileType::Assembly)
+                .unwrap();
+            assert!(String::from_utf8(asm).unwrap().contains("f:"));
+            assert!(llvm
+                .compile(b"nonsense", "bad", triple, Level::O0, FileType::Object)
+                .is_err());
+        }
     }
 }

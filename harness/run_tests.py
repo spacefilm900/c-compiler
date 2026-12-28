@@ -60,6 +60,11 @@ compiler's programs are built by hcc itself through the LLVM library
 default is O0), and its side of each tests/xabi pair with `hcc -c`.
 Unless `HCC_LLVM` is set, it uses the libLLVM of the oracle Clang's
 release, because LLVM releases differ in one `__int128` calling detail.
+A program whose result depends on optimisation (for example one that reads
+floating-point exception flags, which LLVM may drop or move) can differ
+from the unoptimised oracle at a level above O0. Such a result is accepted
+only when Clang, compiling the same IR at the same level, gives it too and
+the O0 library build gives the oracle's result.
 
 With --backend own (PLAN.md step 18, docs/BACKEND_DESIGN.md section 13),
 this compiler's programs are built with `hcc --backend=own --link` (and
@@ -83,6 +88,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
 from target_arch import arch_of, clang_triple  # noqa: E402
+from llvm_library import library_for as llvm_library_for  # noqa: E402
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 OWN_BACKEND = False
 # --backend llvm-library: build hcc's programs with hcc --link through the
@@ -113,28 +119,6 @@ def clang_major():
         return None, False
     m = re.search(r"version (\d+)", out)
     return (int(m.group(1)) if m else None), "Apple clang" in out
-
-def llvm_library_for(major):
-    """The libLLVM of the oracle Clang's major version, or None.
-
-    LLVM releases differ in where an argument after a stacked __int128 goes
-    (LLVM 20 moved it to %r9, as GCC has it), so the tests/xabi pairs must
-    use the same LLVM release on both sides.
-    """
-    dirs = [d for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
-    dirs += ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/local/lib",
-             "/usr/local/lib64", "/usr/lib64", "/usr/lib", f"/usr/lib/llvm-{major}/lib",
-             f"/usr/lib64/llvm{major}/lib64", f"/usr/lib/llvm{major}/lib", f"/opt/llvm-{major}/lib"]
-    pattern = re.compile(rf"libLLVM(\.so\.{major}(\.[0-9]+)*|-{major}(\.[0-9]+)*\.so(\.[0-9]+)*)$")
-    for d in dirs:
-        try:
-            names = sorted(os.listdir(d))
-        except OSError:
-            continue
-        for name in names:
-            if pattern.match(name) and os.path.isfile(os.path.join(d, name)):
-                return os.path.join(d, name)
-    return None
 
 def known_failures_path():
     path = os.environ.get("KNOWN_FAILURES")
@@ -257,11 +241,34 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
     reason = incomplete(got)
     if reason:
         return f"this compiler's program did not complete ({reason})"
-    if got != exp:
+    if got != exp and not (LLVM_LIBRARY and OWN_OPT != "O0" and
+                           optimisation_explains(ours, [src, *extra_srcs], extras, tmp, got, exp)):
         return f"mismatch: got exit={got[0]} out={got[1][:100]!r}, expected exit={exp[0]} out={exp[1][:100]!r}"
     if uses_c11_threads(src) and got[0] != 0:
         return f"ours run failed (exit {got[0]}, expected 0)"
     return None
+
+def optimisation_explains(ours, srcs, extras, tmp, got, exp):
+    """Whether a mismatch of an optimised --backend llvm-library build comes
+    from LLVM's optimiser alone: Clang compiling the same IR at the same
+    level gives the same result, and the O0 library build gives the
+    oracle's."""
+    name = srcs[0].stem
+    lls = []
+    for i, s in enumerate(srcs):
+        ll = tmp / f"{name}.opt{i}.ll"
+        rc, _, _ = run(ours + [str(s), "-o", str(ll)])
+        if rc != 0:
+            return False
+        lls.append(str(ll))
+    same_level = tmp / f"{name}.opt"
+    rc, _, _ = run([CLANG, "-w", f"-{OWN_OPT}", *lls, "-o", str(same_level)] + extras)
+    if rc != 0 or run([str(same_level)]) != got:
+        return False
+    plain = tmp / f"{name}.o0"
+    rc, _, _ = run(ours + ["--llvm-driver=library", "-O0", "--link", *map(str, srcs),
+                           "-o", str(plain)] + extras)
+    return rc == 0 and run([str(plain)]) == exp
 
 def test_gnu(src, tmp):
     """GNU C: differential at -std=gnu11, and rejected in strict C11."""

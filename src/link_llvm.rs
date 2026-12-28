@@ -1,11 +1,15 @@
-//! `--link`, `-c` and `-S` through the LLVM library on x86-64 Linux
-//! (PLAN.md step 21, docs/LLVM_LIBRARY.md).
+//! `--link`, `-c` and `-S` through the LLVM library on x86-64 and AArch64
+//! Linux (PLAN.md step 21, docs/LLVM_LIBRARY.md).
 //!
 //! hcc compiles each C source to IR, the LLVM library (`llvm_lib`) turns
 //! the IR into an object file, and hcc then runs the system ELF linker
 //! (`$HCC_LD`, else `ld`) itself, with the C library's start-up files and
 //! the compiler runtime (libgcc, else compiler-rt). Assembly inputs are
 //! assembled by `$HCC_AS`, else `as`. Clang is not run.
+//!
+//! This is the default for the host's own architecture. Building for the
+//! other Linux architecture uses the cross linker, assembler and
+//! libraries, and only when asked for with `--llvm-driver=library`.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -17,7 +21,7 @@ use crate::link::{
     declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, runtime_ir,
     threads_runtime, Scratch,
 };
-use crate::llvm_lib::{llvm, FileType, Level, Llvm};
+use crate::llvm_lib::{llvm, Arch, FileType, Level, Llvm};
 use crate::pp::{preprocess_assembly, CliMacro};
 use crate::target::Target;
 
@@ -33,9 +37,43 @@ pub(crate) enum LlvmDriver {
     Clang,
 }
 
+/// The architecture of a target the LLVM library path covers.
+pub(crate) fn arch_of(target: Target) -> Option<Arch> {
+    match target {
+        Target::X86_64Linux => Some(Arch::X86_64),
+        Target::Aarch64Linux => Some(Arch::Aarch64),
+        _ => None,
+    }
+}
+
 /// Whether this host and `target` have the LLVM library path.
 pub(crate) fn supported(target: Target) -> bool {
-    target == Target::X86_64Linux && Target::host() == Target::X86_64Linux
+    arch_of(target).is_some() && arch_of(Target::host()).is_some()
+}
+
+/// The architecture's name in Linux triples and directory names.
+fn arch_name(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "x86_64",
+        Arch::Aarch64 => "aarch64",
+    }
+}
+
+/// The default name of a binutils tool: `ld`, or `aarch64-linux-gnu-ld`
+/// when building for another architecture.
+fn binutil(arch: Arch, cross: bool, name: &str) -> String {
+    if cross {
+        format!("{}-linux-gnu-{name}", arch_name(arch))
+    } else {
+        name.to_string()
+    }
+}
+
+/// The library, loaded and able to generate code for `arch`.
+fn library_for(arch: Arch) -> Result<&'static Llvm, String> {
+    let llvm = llvm().map_err(str::to_string)?;
+    llvm.require(arch)?;
+    Ok(llvm)
 }
 
 /// The library and the link tools for `--link`, when the LLVM library
@@ -46,24 +84,29 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
         LlvmDriver::Clang => return Ok(None),
         LlvmDriver::Library => true,
         LlvmDriver::Auto => {
-            if !supported(target) || std::env::var_os("HCC_CLANG").is_some() {
+            if !supported(target)
+                || target != Target::host()
+                || std::env::var_os("HCC_CLANG").is_some()
+            {
                 return Ok(None);
             }
             // A library the user named is used or reported, never skipped.
             std::env::var_os("HCC_LLVM").is_some_and(|path| !path.is_empty())
         }
     };
-    if !supported(target) {
-        return Err(fail(&format!(
-            "the LLVM library path supports only x86_64-linux-gnu on an x86-64 Linux host, \
-             not {} on {}",
-            target.name(),
-            Target::host().name()
-        )));
-    }
-    let found = llvm()
-        .map_err(str::to_string)
-        .and_then(|llvm| Ok((llvm, Toolchain::find(llvm)?)));
+    let arch = match arch_of(target) {
+        Some(arch) if supported(target) => arch,
+        _ => {
+            return Err(fail(&format!(
+                "the LLVM library path supports only x86_64-linux-gnu and aarch64-linux-gnu \
+                 on an x86-64 or AArch64 Linux host, not {} on {}",
+                target.name(),
+                Target::host().name()
+            )))
+        }
+    };
+    let cross = target != Target::host();
+    let found = library_for(arch).and_then(|llvm| Ok((llvm, Toolchain::find(llvm, arch, cross)?)));
     match found {
         Ok(found) => Ok(Some(found)),
         Err(message) if forced => Err(fail(&message)),
@@ -121,15 +164,18 @@ pub(crate) fn level_of(link_line: &[LinkArg]) -> Level {
 /// `-c` or `-S`: writes the object file or assembly for one module's IR.
 pub(crate) fn write_output(options: &Options, input: &str, ir: &str, output: &str) -> i32 {
     let target = options.pp.target;
-    if !supported(target) {
-        return fail(&format!(
-            "-c and -S through the LLVM library need an x86-64 Linux host, not {}",
-            Target::host().name()
-        ));
-    }
-    let llvm = match llvm() {
+    let arch = match arch_of(target) {
+        Some(arch) if supported(target) => arch,
+        _ => {
+            return fail(&format!(
+                "-c and -S through the LLVM library need an x86-64 or AArch64 Linux host, not {}",
+                Target::host().name()
+            ))
+        }
+    };
+    let llvm = match library_for(arch) {
         Ok(llvm) => llvm,
-        Err(message) => return fail(message),
+        Err(message) => return fail(&message),
     };
     let file_type = if options.wants_assembly() {
         FileType::Assembly
@@ -193,6 +239,10 @@ struct UserLink {
     items: Vec<OsString>,
     pthread: bool,
     static_link: bool,
+    /// `-shared`: a shared library instead of an executable.
+    shared: bool,
+    /// `-rdynamic`: every symbol goes into the dynamic symbol table.
+    export_dynamic: bool,
 }
 
 impl UserLink {
@@ -213,6 +263,10 @@ impl UserLink {
             self.pthread = true;
         } else if first == "-static" {
             self.static_link = true;
+        } else if first == "-shared" {
+            self.shared = true;
+        } else if first == "-rdynamic" {
+            self.export_dynamic = true;
         }
         // -O levels were read by level_of.
     }
@@ -221,6 +275,8 @@ impl UserLink {
 /// Compiles modules into objects in a scratch directory.
 struct Builder<'a> {
     llvm: &'a Llvm,
+    arch: Arch,
+    cross: bool,
     triple: String,
     level: Level,
     scratch: Scratch,
@@ -240,13 +296,12 @@ impl Builder<'_> {
 
     fn assemble(&self, index: usize, name: &str, source: &Path) -> Result<PathBuf, i32> {
         let path = self.scratch.path_with(index, name, "o");
-        let assembler = tool("HCC_AS", "as");
-        let status = Command::new(&assembler)
-            .arg("--64")
-            .arg(source)
-            .arg("-o")
-            .arg(&path)
-            .status();
+        let assembler = tool("HCC_AS", &binutil(self.arch, self.cross, "as"));
+        let mut command = Command::new(&assembler);
+        if self.arch == Arch::X86_64 {
+            command.arg("--64");
+        }
+        let status = command.arg(source).arg("-o").arg(&path).status();
         match status {
             Ok(status) if status.success() => Ok(path),
             Ok(status) => Err(fail_at(
@@ -279,12 +334,25 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
     })?;
     let builder = Builder {
         llvm,
+        arch: toolchain.arch,
+        cross: toolchain.cross,
         triple: target.triple(),
         level: level_of(&options.link_line),
         scratch,
     };
     let mut user = UserLink::default();
     let mut uses_threads = false;
+    let given = |flag: &str| {
+        options
+            .link_line
+            .iter()
+            .any(|item| matches!(item, LinkArg::Option(option) if option[0] == flag))
+    };
+    if given("-shared") && given("-static") {
+        return Err(fail(
+            "-shared and -static cannot be combined through the LLVM library",
+        ));
+    }
     for (index, item) in options.link_line.iter().enumerate() {
         let input = match item {
             LinkArg::Option(option) => {
@@ -386,6 +454,9 @@ enum Runtime {
 /// The linker, start-up files and libraries of this Linux system.
 #[derive(Debug, Clone)]
 pub(crate) struct Toolchain {
+    arch: Arch,
+    /// Whether `arch` is not the host's.
+    cross: bool,
     linker: String,
     /// The directory with `Scrt1.o`, `crti.o` and `crtn.o`.
     crt: PathBuf,
@@ -393,28 +464,71 @@ pub(crate) struct Toolchain {
     runtime: Runtime,
 }
 
-const LIB_DIRS: [&str; 6] = [
-    "/lib/x86_64-linux-gnu",
-    "/lib64",
-    "/usr/lib/x86_64-linux-gnu",
-    "/usr/lib64",
-    "/lib",
-    "/usr/lib",
-];
+/// Where the C library's files for `arch` are installed, in search order.
+fn library_dirs(arch: Arch, cross: bool) -> Vec<String> {
+    let triple = format!("{}-linux-gnu", arch_name(arch));
+    if cross {
+        // The host's /usr/lib holds the host's libraries, so a cross link
+        // searches only the target's own directories: multiarch ones and
+        // the Debian/Ubuntu cross libraries (/usr/aarch64-linux-gnu/lib).
+        return vec![
+            format!("/lib/{triple}"),
+            format!("/usr/lib/{triple}"),
+            format!("/usr/{triple}/lib"),
+        ];
+    }
+    vec![
+        format!("/lib/{triple}"),
+        "/lib64".to_string(),
+        format!("/usr/lib/{triple}"),
+        "/usr/lib64".to_string(),
+        "/lib".to_string(),
+        "/usr/lib".to_string(),
+    ]
+}
 
-const DYNAMIC_LINKER: &str = "/lib64/ld-linux-x86-64.so.2";
+/// Where GCC's runtime directories for `arch` are installed.
+fn gcc_roots(cross: bool) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if cross {
+        roots.push(PathBuf::from("/usr/lib/gcc-cross"));
+    }
+    roots.extend(["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"].map(PathBuf::from));
+    roots
+}
+
+/// GNU ld's emulation for `arch`.
+fn emulation(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "elf_x86_64",
+        Arch::Aarch64 => "aarch64linux",
+    }
+}
+
+/// The program interpreter of a dynamically linked executable.
+fn dynamic_linker(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "/lib64/ld-linux-x86-64.so.2",
+        Arch::Aarch64 => "/lib/ld-linux-aarch64.so.1",
+    }
+}
 
 impl Toolchain {
-    fn find(llvm: &Llvm) -> Result<Toolchain, String> {
-        let linker = tool("HCC_LD", "ld");
+    fn find(llvm: &Llvm, arch: Arch, cross: bool) -> Result<Toolchain, String> {
+        let linker = tool("HCC_LD", &binutil(arch, cross, "ld"));
         if on_path(&linker).is_none() {
+            let package = if cross {
+                format!("the {}-linux-gnu cross binutils or LLD", arch_name(arch))
+            } else {
+                "GNU binutils or LLD".to_string()
+            };
             return Err(format!(
-                "cannot find the linker '{linker}'; install GNU binutils or LLD, or set HCC_LD \
+                "cannot find the linker '{linker}'; install {package}, or set HCC_LD \
                  to a linker's path"
             ));
         }
-        let lib_dirs: Vec<PathBuf> = LIB_DIRS
-            .iter()
+        let lib_dirs: Vec<PathBuf> = library_dirs(arch, cross)
+            .into_iter()
             .map(PathBuf::from)
             .filter(|dir| dir.is_dir())
             .collect();
@@ -431,15 +545,16 @@ impl Toolchain {
                  install the C library's development files (libc6-dev or glibc-devel)"
                     .to_string()
             })?;
-        let roots = ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"].map(PathBuf::from);
-        let runtime = find_libgcc(&roots)
-            .or_else(|| find_compiler_rt(llvm))
+        let runtime = find_libgcc(&gcc_roots(cross), arch)
+            .or_else(|| find_compiler_rt(llvm, arch))
             .ok_or_else(|| {
                 "cannot find a compiler runtime (libgcc with crtbeginS.o, or compiler-rt); \
                  install libgcc-dev or libclang-rt"
                     .to_string()
             })?;
         Ok(Toolchain {
+            arch,
+            cross,
             linker,
             crt,
             lib_dirs,
@@ -447,7 +562,7 @@ impl Toolchain {
         })
     }
 
-    /// The linker's command line for an x86-64 Linux executable.
+    /// The linker's command line for a Linux executable or shared library.
     fn link_args(&self, user: &UserLink, output: &str) -> Vec<OsString> {
         let mut args: Vec<OsString> = Vec::new();
         let mut push = |arg: &str| args.push(arg.into());
@@ -455,13 +570,18 @@ impl Toolchain {
         push("--build-id");
         push("--eh-frame-hdr");
         push("-m");
-        push("elf_x86_64");
-        if user.static_link {
+        push(emulation(self.arch));
+        if user.export_dynamic {
+            push("--export-dynamic");
+        }
+        if user.shared {
+            push("-shared");
+        } else if user.static_link {
             push("-static");
         } else {
             push("-pie");
             push("-dynamic-linker");
-            push(DYNAMIC_LINKER);
+            push(dynamic_linker(self.arch));
         }
         push("-o");
         push(output);
@@ -471,7 +591,10 @@ impl Toolchain {
         } else {
             "Scrt1.o"
         };
-        args.push(self.crt.join(start).into());
+        // A shared library has no program entry point.
+        if !user.shared {
+            args.push(self.crt.join(start).into());
+        }
         args.push(self.crt.join("crti.o").into());
         let (begin, end) = match &self.runtime {
             Runtime::Libgcc(dir) if user.static_link => {
@@ -588,14 +711,23 @@ fn version_key(dir: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// The newest GCC runtime for x86-64 Linux under `roots`
-/// (`ROOT/x86_64-*-linux*/VERSION`).
-fn find_libgcc(roots: &[PathBuf]) -> Option<Runtime> {
+/// Whether a runtime directory name is a Linux triple for `arch`.
+fn is_linux_triple(name: &str, arch: Arch) -> bool {
+    name.strip_prefix(arch_name(arch))
+        .is_some_and(|rest| rest.starts_with('-'))
+        && name.contains("linux")
+        && !name.contains("x32")
+        && !name.contains("ilp32")
+}
+
+/// The newest GCC runtime for `arch` Linux under `roots`
+/// (`ROOT/ARCH-*-linux*/VERSION`).
+fn find_libgcc(roots: &[PathBuf], arch: Arch) -> Option<Runtime> {
     let mut best: Option<(Vec<u32>, PathBuf)> = None;
     for root in roots {
         for triple in subdirs(root) {
             let name = triple.file_name()?.to_str()?;
-            if !name.starts_with("x86_64-") || !name.contains("linux") || name.contains("x32") {
+            if !is_linux_triple(name, arch) {
                 continue;
             }
             for dir in subdirs(&triple) {
@@ -619,7 +751,7 @@ fn find_libgcc(roots: &[PathBuf]) -> Option<Runtime> {
 }
 
 /// compiler-rt installed beside the LLVM library in use.
-fn find_compiler_rt(llvm: &Llvm) -> Option<Runtime> {
+fn find_compiler_rt(llvm: &Llvm, arch: Arch) -> Option<Runtime> {
     let major = llvm.version.0;
     let mut clang_dirs = Vec::new();
     if let Some(lib) = llvm.path.parent() {
@@ -636,7 +768,7 @@ fn find_compiler_rt(llvm: &Llvm) -> Option<Runtime> {
         let mut versions = subdirs(&clang);
         versions.sort_by_key(|dir| std::cmp::Reverse(version_key(dir)));
         for version in versions {
-            if let Some(runtime) = compiler_rt_in(&version.join("lib")) {
+            if let Some(runtime) = compiler_rt_in(&version.join("lib"), arch) {
                 return Some(runtime);
             }
         }
@@ -645,12 +777,12 @@ fn find_compiler_rt(llvm: &Llvm) -> Option<Runtime> {
 }
 
 /// compiler-rt's files in `lib`, in either of its two layouts.
-fn compiler_rt_in(lib: &Path) -> Option<Runtime> {
-    let mut layouts = vec![(lib.join("linux"), "-x86_64")];
+fn compiler_rt_in(lib: &Path, arch: Arch) -> Option<Runtime> {
+    let mut layouts = vec![(lib.join("linux"), format!("-{}", arch_name(arch)))];
     for dir in subdirs(lib) {
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with("x86_64-") && name.contains("linux") {
-            layouts.push((dir, ""));
+        if is_linux_triple(name, arch) {
+            layouts.push((dir, String::new()));
         }
     }
     layouts.into_iter().find_map(|(dir, suffix)| {
@@ -671,6 +803,8 @@ mod tests {
 
     fn toolchain(runtime: Runtime) -> Toolchain {
         Toolchain {
+            arch: Arch::X86_64,
+            cross: false,
             linker: "ld".into(),
             crt: "/crt".into(),
             lib_dirs: vec!["/usr/lib".into()],
@@ -712,7 +846,7 @@ mod tests {
                 "elf_x86_64",
                 "-pie",
                 "-dynamic-linker",
-                DYNAMIC_LINKER,
+                "/lib64/ld-linux-x86-64.so.2",
                 "-o",
                 "prog",
                 "/crt/Scrt1.o",
@@ -763,6 +897,35 @@ mod tests {
                 "/crt/crtn.o"
             ]
         );
+    }
+
+    #[test]
+    fn shared_and_export_dynamic_link_line() {
+        let mut user = UserLink::default();
+        user.option(&option(&["-shared"]));
+        user.option(&option(&["-rdynamic"]));
+        user.items.push("a.o".into());
+        let args = strings(toolchain(Runtime::Libgcc("/gcc".into())).link_args(&user, "liba.so"));
+        assert_eq!(
+            &args[5..12],
+            [
+                "--export-dynamic",
+                "-shared",
+                "-o",
+                "liba.so",
+                "/crt/crti.o",
+                "/gcc/crtbeginS.o",
+                "-L/gcc",
+            ]
+        );
+        assert!(!args.contains(&"-pie".to_string()));
+        assert!(!args.contains(&"-dynamic-linker".to_string()));
+        assert_eq!(&args[args.len() - 2..], ["/gcc/crtendS.o", "/crt/crtn.o"]);
+
+        let mut user = UserLink::default();
+        user.option(&option(&["-rdynamic"]));
+        let args = strings(toolchain(Runtime::Libgcc("/gcc".into())).link_args(&user, "prog"));
+        assert_eq!(&args[5..7], ["--export-dynamic", "-pie"]);
     }
 
     #[test]
@@ -861,11 +1024,109 @@ mod tests {
                 std::fs::write(dir.join(file), b"").unwrap();
             }
         }
-        let found = find_libgcc(std::slice::from_ref(&root));
+        let found = find_libgcc(std::slice::from_ref(&root), Arch::X86_64);
+        let other = find_libgcc(std::slice::from_ref(&root), Arch::Aarch64);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(
             found,
             Some(Runtime::Libgcc(root.join("x86_64-linux-gnu/14")))
+        );
+        assert_eq!(other, None);
+    }
+
+    #[test]
+    fn aarch64_link_line() {
+        let user = UserLink {
+            items: vec!["a.o".into()],
+            ..UserLink::default()
+        };
+        let x86 = toolchain(Runtime::Libgcc("/gcc".into()));
+        let arm = Toolchain {
+            arch: Arch::Aarch64,
+            ..x86.clone()
+        };
+        let mut expected = strings(x86.link_args(&user, "prog"));
+        expected[4] = "aarch64linux".into();
+        expected[7] = "/lib/ld-linux-aarch64.so.1".into();
+        assert_eq!(strings(arm.link_args(&user, "prog")), expected);
+    }
+
+    #[test]
+    fn native_and_cross_tools() {
+        assert_eq!(arch_of(Target::X86_64Linux), Some(Arch::X86_64));
+        assert_eq!(arch_of(Target::Aarch64Linux), Some(Arch::Aarch64));
+        assert_eq!(arch_of(Target::parse("arm64-apple-macos").unwrap()), None);
+        assert_eq!(binutil(Arch::Aarch64, false, "ld"), "ld");
+        assert_eq!(binutil(Arch::Aarch64, true, "ld"), "aarch64-linux-gnu-ld");
+        assert_eq!(binutil(Arch::X86_64, true, "as"), "x86_64-linux-gnu-as");
+        assert_eq!(
+            library_dirs(Arch::Aarch64, false),
+            [
+                "/lib/aarch64-linux-gnu",
+                "/lib64",
+                "/usr/lib/aarch64-linux-gnu",
+                "/usr/lib64",
+                "/lib",
+                "/usr/lib"
+            ]
+        );
+        let cross = library_dirs(Arch::Aarch64, true);
+        assert!(cross.contains(&"/usr/aarch64-linux-gnu/lib".to_string()));
+        assert!(cross.iter().all(|dir| dir.contains("aarch64-linux-gnu")));
+        assert_eq!(gcc_roots(true)[0], PathBuf::from("/usr/lib/gcc-cross"));
+        assert_eq!(gcc_roots(false)[0], PathBuf::from("/usr/lib/gcc"));
+    }
+
+    #[test]
+    fn runtime_triples() {
+        assert!(is_linux_triple("aarch64-linux-gnu", Arch::Aarch64));
+        assert!(is_linux_triple("aarch64-redhat-linux", Arch::Aarch64));
+        assert!(!is_linux_triple("aarch64_be-linux-gnu", Arch::Aarch64));
+        assert!(!is_linux_triple("aarch64-linux-gnu_ilp32", Arch::Aarch64));
+        assert!(!is_linux_triple("x86_64-linux-gnux32", Arch::X86_64));
+        assert!(!is_linux_triple("x86_64-w64-mingw32", Arch::X86_64));
+    }
+
+    #[test]
+    fn compiler_rt_layouts() {
+        let lib = std::env::temp_dir().join(format!("hcc-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        let linux = lib.join("linux");
+        std::fs::create_dir_all(&linux).unwrap();
+        for file in [
+            "clang_rt.crtbegin-aarch64.o",
+            "clang_rt.crtend-aarch64.o",
+            "libclang_rt.builtins-aarch64.a",
+        ] {
+            std::fs::write(linux.join(file), b"").unwrap();
+        }
+        let per_target = lib.join("x86_64-unknown-linux-gnu");
+        std::fs::create_dir_all(&per_target).unwrap();
+        for file in [
+            "clang_rt.crtbegin.o",
+            "clang_rt.crtend.o",
+            "libclang_rt.builtins.a",
+        ] {
+            std::fs::write(per_target.join(file), b"").unwrap();
+        }
+        let arm = compiler_rt_in(&lib, Arch::Aarch64);
+        let x86 = compiler_rt_in(&lib, Arch::X86_64);
+        let _ = std::fs::remove_dir_all(&lib);
+        assert_eq!(
+            arm,
+            Some(Runtime::CompilerRt {
+                begin: linux.join("clang_rt.crtbegin-aarch64.o"),
+                end: linux.join("clang_rt.crtend-aarch64.o"),
+                builtins: linux.join("libclang_rt.builtins-aarch64.a"),
+            })
+        );
+        assert_eq!(
+            x86,
+            Some(Runtime::CompilerRt {
+                begin: per_target.join("clang_rt.crtbegin.o"),
+                end: per_target.join("clang_rt.crtend.o"),
+                builtins: per_target.join("libclang_rt.builtins.a"),
+            })
         );
     }
 }

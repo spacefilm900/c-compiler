@@ -11,6 +11,14 @@ for each target.
 
 ### Added
 
+- Step 21, second milestone: on AArch64 Linux, `hcc --link`, `hcc -c` and
+  `hcc -S` build programs, object files and assembly through the LLVM
+  library and the system linker, without Clang, as on x86-64 Linux.
+  Between x86-64 and AArch64 Linux, `-c` and `-S` can write code for the
+  other architecture, and `--llvm-driver=library` cross-links with the
+  cross linker and libraries. A plain cross `--link` still uses Clang.
+  See [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md).
+
 - Step 21, first milestone: on x86-64 Linux, `hcc --link` builds programs
   through the LLVM library (`libLLVM` 18 or newer, loaded at run time) and
   the system linker `ld`, without Clang. `hcc -c` writes an object file and

@@ -44,6 +44,10 @@ alone and every comparison matched.
 (`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
 IR, at -O0 (the default) or -O1, which runs its optimisations.
 
+`--backend llvm-library` builds every object of ours with hcc through the
+LLVM library (`hcc -c`, PLAN.md step 21) and links ours with
+`hcc --llvm-driver=library --link`, with no Clang on hcc's PATH.
+
 Env: CC_UNDER_TEST, CLANG, SQLITE_ROOT (default tests/external/sqlite).
 """
 
@@ -61,12 +65,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import llvm_library  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 CLANG = os.environ.get("CLANG", "clang")
 # `--backend own`: hcc's own back end writes each object (`--backend=own
 # -c`, PLAN.md step 18) instead of Clang compiling hcc's IR.
 OWN_BACKEND = False
+# `--backend llvm-library`: hcc writes and links each object through the
+# LLVM library (PLAN.md step 21).
+LLVM_LIBRARY = False
 VERSION = "3.54.1"
 AMALGAMATION = "sqlite-amalgamation-3540100"
 SQLITE_ROOT = Path(os.environ.get("SQLITE_ROOT", ROOT / "tests" / "external" / "sqlite"))
@@ -215,8 +225,9 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, ll: Path) -> dict:
         "backend_seconds": 0.0,
         "backend_max_rss_kb": 0,
     }
-    if OWN_BACKEND:
-        cmd = [str(COMPILER), f"-std={std}", "--backend=own", f"-{opt}", "-c", *flags(), str(src), "-o", str(obj)]
+    if OWN_BACKEND or LLVM_LIBRARY:
+        mode = ["--backend=own", f"-{opt}", "-c"] if OWN_BACKEND else llvm_library.object_flags(opt)
+        cmd = [str(COMPILER), f"-std={std}", *mode, *flags(), str(src), "-o", str(obj)]
         rc, err, front, rss, timed_out = run_text(cmd, COMPILE_TIMEOUT)
         result["frontend_seconds"] = front
         result["frontend_max_rss_kb"] = rss
@@ -256,8 +267,9 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, ll: Path) -> dict:
     return result
 
 
-def link(objs: list[Path], exe: Path) -> tuple[int, str]:
-    rc, err, _, _, _ = run_text([CLANG, "-o", str(exe), *map(str, objs), *LIBS], 300)
+def link(objs: list[Path], exe: Path, ours: bool = False) -> tuple[int, str]:
+    driver = llvm_library.link_driver(COMPILER) if ours and LLVM_LIBRARY else [CLANG]
+    rc, err, _, _, _ = run_text([*driver, "-o", str(exe), *map(str, objs), *LIBS], 300)
     return rc, err
 
 
@@ -320,7 +332,7 @@ def build(opt: str, std: str, out: Path, jobs: int, ir_dir: Path, ours_first: bo
     objs = [(ref_dir if f"{s}" in failed else our_dir) / f"{Path(s).stem}.o" for s in SOURCES]
     # failed holds 'sqlite3.c' style names
     objs = [(ref_dir if name in failed else our_dir) / f"{Path(name).stem}.o" for name in SOURCES]
-    rc, err = link(objs, our_dir / "sqlite3")
+    rc, err = link(objs, our_dir / "sqlite3", ours=True)
     result["link_ok"] = rc == 0
     if rc != 0:
         result["link_stderr"] = err[-2000:]
@@ -478,6 +490,8 @@ def summary(res: dict) -> str:
         f" (frontend {b['ours_frontend_seconds']:.1f}s, peak {b['ours_frontend_max_rss_kb']} KB)"
         f" clang {b['clang_compile_seconds']:.1f}s (peak {b['clang_max_rss_kb']} KB)",
     ]
+    if b.get("link_stderr"):
+        lines.append("      link: " + b["link_stderr"].strip().replace("\n", "\n      "))
     for f in b["files"]:
         if f["status"] != "ok":
             first = (f.get("stderr") or "").strip().splitlines()
@@ -519,7 +533,7 @@ def metadata(std: str) -> dict:
         "zip_sha3_256": parts[2] if len(parts) > 2 else "",
         "std": std,
         "defines": " ".join(DEFINES),
-        "backend": "own" if OWN_BACKEND else "llvm",
+        "backend": llvm_library.BACKEND if LLVM_LIBRARY else "own" if OWN_BACKEND else "llvm",
         "clang": version.splitlines()[0] if version else "",
     }
 
@@ -584,7 +598,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
         f" `{meta.get('defines', '')}`, linked with `-lm -ldl -lpthread`, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
-        f"- Back end: {'hcc --backend=own (O1 folds constants and removes dead code)' if own else 'hcc IR compiled by Clang'}",
+        f"- Back end: {'hcc --backend=own (O1 folds constants and removes dead code)' if own else llvm_library.SCORECARD if meta.get('backend') == llvm_library.BACKEND else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}",
         "",
         f"| | {head} |",
@@ -606,6 +620,12 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
                 "the C directly. Run times",
             ]
             if own
+            else [
+                "Compile time is this compiler writing each object through the LLVM",
+                "library (`hcc -c`, at the level shown), against Clang compiling",
+                "the C directly. Run times",
+            ]
+            if meta.get("backend") == llvm_library.BACKEND
             else [
                 "Compile time is this compiler producing LLVM IR plus Clang turning that",
                 "IR into an object, against Clang compiling the C directly. The frontend",
@@ -703,14 +723,16 @@ def strip_dirs(payload: dict) -> None:
 
 
 def main() -> int:
+    global COMPILER
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--opt", action="append", choices=["O0", "O1", "O2", "O3"], help="repeatable; default O0 and O2")
     ap.add_argument("--std", default="gnu11", choices=["c11", "gnu11"], help="language mode for both compilers")
     ap.add_argument(
         "--backend",
-        choices=["llvm", "own"],
+        choices=["llvm", "own", llvm_library.BACKEND],
         default="llvm",
-        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; levels O0 and O1, default O0 only)",
+        help="hcc's IR compiled by Clang (llvm), or hcc's own back end (own; levels O0 and O1, default O0 only); "
+        + llvm_library.HELP,
     )
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "sqlite")
@@ -747,8 +769,11 @@ def main() -> int:
         print(f"missing workloads in {WORKLOADS}", file=sys.stderr)
         return 2
 
-    global OWN_BACKEND
+    global OWN_BACKEND, LLVM_LIBRARY
     OWN_BACKEND = args.backend == "own"
+    LLVM_LIBRARY = args.backend == llvm_library.BACKEND
+    if LLVM_LIBRARY:
+        COMPILER = llvm_library.isolate(COMPILER, CLANG)
     if OWN_BACKEND and any(opt not in ("O0", "O1", "O2") for opt in args.opt or []):
         ap.error("--backend own has levels O0, O1 and O2 only; use --opt O0, --opt O1, --opt O2 or no --opt")
     opts = args.opt or (["O0"] if args.ci or OWN_BACKEND else ["O0", "O2"])
