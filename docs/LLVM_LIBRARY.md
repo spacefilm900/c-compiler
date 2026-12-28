@@ -215,6 +215,13 @@ Xcode releases `/usr/bin/as` is a driver that runs Clang's assembler, so
 assembling those inputs still uses a part of Clang; C sources, IR, objects
 and libraries do not.
 
+The workflow `.github/workflows/step21-macos.yml` runs on real Apple
+Silicon and Intel macOS runners. On both, it runs `tests/llvm_library.rs`
+with no Clang on PATH, and the core harness and Lua, SQLite, QuickJS,
+DOOM, zlib and One True AWK through `--backend llvm-library` at `-O0`,
+`-O1` and `-O2`. The core harness allows only the platform's listed known
+failures; the six programs are compared with Clang at the same level.
+
 ## Later stages
 
 Windows x64 follows. Each

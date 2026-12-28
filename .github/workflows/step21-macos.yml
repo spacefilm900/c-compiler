@@ -4,8 +4,8 @@
 # Runs on pull requests and pushes that touch the own-backend branch, and
 # by hand. macOS minutes cost about ten times Linux minutes, so each job
 # is kept to the step 21 checks: tests/llvm_library.rs with no Clang on
-# PATH, the core harness at -O0 and -O2 through --backend llvm-library,
-# and the six large programs through --backend llvm-library at -O0 and -O2.
+# PATH, the core harness at -O0, -O1 and -O2 through --backend llvm-library,
+# and the six large programs through --backend llvm-library at -O0, -O1 and -O2.
 
 name: step21-macos
 
@@ -113,7 +113,7 @@ jobs:
           fi
           cat build/step21/missing.log
 
-      - name: Core harness through the LLVM library at -O0 and -O2
+      - name: Core harness through the LLVM library at -O0, -O1 and -O2
         if: success() || failure()
         env:
           KNOWN_FAILURES: ${{ matrix.name == 'x86_64' && 'harness/macos_x86_64_known_failures.txt' || 'harness/macos_known_failures.txt' }}
@@ -121,6 +121,8 @@ jobs:
           set -uo pipefail
           rc=0
           python3 harness/run_tests.py --backend llvm-library 2>&1 | tee build/step21/harness-O0.log | tail -n 15
+          test "${PIPESTATUS[0]}" = 0 || rc=1
+          python3 harness/run_tests.py --backend llvm-library --opt O1 2>&1 | tee build/step21/harness-O1.log | tail -n 15
           test "${PIPESTATUS[0]}" = 0 || rc=1
           python3 harness/run_tests.py --backend llvm-library --opt O2 2>&1 | tee build/step21/harness-O2.log | tail -n 15
           test "${PIPESTATUS[0]}" = 0 || rc=1
@@ -131,7 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/fetch_lua.sh
-          python3 harness/run_lua.py --backend llvm-library --opt O0 --opt O2 --run-jobs "${JOBS}" \
+          python3 harness/run_lua.py --backend llvm-library --opt O0 --opt O1 --opt O2 --run-jobs "${JOBS}" \
             --json build/step21/lua.json --scorecard build/step21/lua.md --title "Lua on macOS through the LLVM library"
 
       - name: SQLite through the LLVM library
@@ -139,7 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/fetch_sqlite.sh
-          python3 harness/run_sqlite.py --backend llvm-library --opt O0 --opt O2 \
+          python3 harness/run_sqlite.py --backend llvm-library --opt O0 --opt O1 --opt O2 \
             --json build/step21/sqlite.json --scorecard build/step21/sqlite.md --title "SQLite on macOS through the LLVM library"
 
       - name: QuickJS through the LLVM library
@@ -147,7 +149,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/fetch_quickjs.sh
-          python3 harness/run_quickjs.py --backend llvm-library --opt O0 --opt O2 \
+          python3 harness/run_quickjs.py --backend llvm-library --opt O0 --opt O1 --opt O2 \
             --json build/step21/quickjs.json
 
       - name: DOOM through the LLVM library
@@ -156,7 +158,7 @@ jobs:
           set -euo pipefail
           scripts/fetch_doomgeneric.sh
           scripts/fetch_freedoom.sh
-          python3 harness/run_doom.py --backend llvm-library --opt O0 --opt O2 --play-jobs "${JOBS}" \
+          python3 harness/run_doom.py --backend llvm-library --opt O0 --opt O1 --opt O2 --play-jobs "${JOBS}" \
             --json build/step21/doom.json --scorecard build/step21/doom.md --title "DOOM on macOS through the LLVM library"
 
       - name: zlib through the LLVM library
@@ -164,16 +166,20 @@ jobs:
         run: |
           set -euo pipefail
           scripts/fetch_zlib.sh
-          python3 harness/run_zlib.py --backend llvm-library --opt O0 --opt O2 \
+          python3 harness/run_zlib.py --backend llvm-library --opt O0 --opt O1 --opt O2 \
             --json build/step21/zlib.json
 
       - name: One True AWK through the LLVM library
         if: success() || failure()
         run: |
-          set -euo pipefail
-          scripts/fetch_onetrueawk.sh
-          python3 harness/run_onetrueawk.py --backend llvm-library --opt O0
-          python3 harness/run_onetrueawk.py --backend llvm-library --opt O2
+          set -uo pipefail
+          scripts/fetch_onetrueawk.sh || exit 1
+          rc=0
+          for level in O0 O1 O2; do
+            python3 harness/run_onetrueawk.py --backend llvm-library --opt "$level" 2>&1 | tee "build/step21/onetrueawk-$level.log"
+            test "${PIPESTATUS[0]}" = 0 || rc=1
+          done
+          exit "$rc"
 
       - name: Upload the reports
         if: always()
