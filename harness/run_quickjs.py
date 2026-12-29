@@ -319,14 +319,20 @@ def test262(exe: Path, tag: str, threads: int) -> dict:
     """run-test262 -a over the whole configured tree. The errors file it
     writes (-u) lists every failing test; the config file must sit in the
     source tree because its paths are relative to it."""
-    errors = Path(tempfile.mkdtemp(prefix="t262-")) / "errors.txt"
+    if llvm_library.WINDOWS:
+        # run-test262 knows only paths that start with '/' as absolute.
+        named = f"test262-hcc-{tag}-errors.txt"
+        errors = SRC / named
+    else:
+        errors = Path(tempfile.mkdtemp(prefix="t262-")) / "errors.txt"
+        named = str(errors)
     shutil.copy(SRC / "test262_errors.txt", errors)
     # The copy seeds the known failures. Its mtime is set to the epoch, so
     # only a run that rewrote the file (-u) counts as completed.
     os.utime(errors, (0, 0))
     conf = SRC / f"test262-hcc-{tag}.conf"
     conf.write_text(
-        "".join(f"errorfile={errors}\n" if line.startswith("errorfile=") else line
+        "".join(f"errorfile={named}\n" if line.startswith("errorfile=") else line
                 for line in (SRC / "test262.conf").read_text().splitlines(keepends=True))
     )
     try:
@@ -337,7 +343,10 @@ def test262(exe: Path, tag: str, threads: int) -> dict:
     summary = next((ln for ln in reversed(lines) if ln.startswith("Result:")), lines[-1] if lines else "")
     rewritten = errors.is_file() and errors.stat().st_mtime_ns > 0
     failing = sorted(set(errors.read_text().splitlines())) if errors.is_file() else []
-    shutil.rmtree(errors.parent, ignore_errors=True)
+    if llvm_library.WINDOWS:
+        errors.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(errors.parent, ignore_errors=True)
     return {"rc": res["rc"], "summary": summary, "failing": failing, "seconds": res["seconds"],
             "timed_out": res["timed_out"],
             "completed": test262_completed(res, summary, rewritten)}

@@ -255,6 +255,62 @@ impl Parser<'_> {
         let mut decls = Vec::new();
         while self.current().kind != TokenKind::Eof {
             self.file_decl_index = u32::try_from(decls.len()).unwrap_or(u32::MAX);
+            // TEMPORARY PROBE: removed again before this pull request is ready.
+            if std::env::var_os("HCC_PROBE").is_some() {
+                let start = self.index;
+                match self.parse_external() {
+                    Ok(found) => decls.extend(found),
+                    Err(err) => {
+                        let stop = (self.index.max(start) + 6).min(self.tokens.len());
+                        let from = self.index.saturating_sub(14).max(start);
+                        let near: Vec<&str> = self.tokens[from..stop]
+                            .iter()
+                            .map(|t| &*t.spelling)
+                            .collect();
+                        eprintln!(
+                            "PROBE {}:{}: {} || {}",
+                            err.filename,
+                            err.line,
+                            err.message,
+                            near.join(" ")
+                        );
+                        while self.tags.len() > 1 {
+                            self.pop_tags();
+                        }
+                        self.param_depth = 0;
+                        self.stmt_expr_depth = 0;
+                        self.param_array_quals_ok = false;
+                        self.defining.clear();
+                        self.shadow_decl = None;
+                        self.attr_sink.clear();
+                        let mut depth = 0i32;
+                        self.index = start;
+                        loop {
+                            match self.current().kind {
+                                TokenKind::Eof => break,
+                                TokenKind::LBrace => depth += 1,
+                                TokenKind::RBrace => {
+                                    depth -= 1;
+                                    if depth == 0
+                                        && self.lookahead() != TokenKind::Semi
+                                        && self.lookahead() != TokenKind::Ident
+                                    {
+                                        self.index += 1;
+                                        break;
+                                    }
+                                }
+                                TokenKind::Semi if depth <= 0 => {
+                                    self.index += 1;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            self.index += 1;
+                        }
+                    }
+                }
+                continue;
+            }
             decls.extend(self.parse_external()?);
         }
         self.pop_tags();

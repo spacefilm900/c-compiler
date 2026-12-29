@@ -166,6 +166,20 @@ jobs:
           bash scripts/ci-windows-library.sh fetch lua
           bash scripts/ci-windows-library.sh levels lua python harness/run_lua.py --backend llvm-library --run-jobs "$JOBS"
 
+      - name: Temporary header probe
+        if: matrix.name == 'MSVC' && matrix.part == 'programs' && (success() || failure())
+        continue-on-error: true
+        run: |
+          bash scripts/ci-windows-library.sh fetch sqlite
+          for f in tests/external/lua/*/src/loadlib.c tests/external/sqlite/*/sqlite3.c tests/external/sqlite/*/shell.c; do
+            echo "== $f"
+            HCC_PROBE=1 timeout 300 build/hcc.exe -target $HCC_WINDOWS_TARGET -std=gnu11 -DSQLITE_OMIT_SEH -DSQLITE_DISABLE_INTRINSIC -D_CRT_SECURE_NO_WARNINGS "$f" -o probe.ll 2> build/step21/probe-$(basename $f).log || true
+            grep -v "expected a type, found\|undeclared\|unknown type" "build/step21/probe-$(basename $f).log" | head -80
+            grep "^PROBE" "build/step21/probe-$(basename $f).log" | head -15
+            tail -4 "build/step21/probe-$(basename $f).log"
+          done
+          build/hcc.exe -E -target $HCC_WINDOWS_TARGET -std=gnu11 tests/external/lua/*/src/lua.c > /dev/null
+
       - name: SQLite through the LLVM library
         if: matrix.part == 'programs' && (success() || failure())
         run: |
