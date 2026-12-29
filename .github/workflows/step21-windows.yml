@@ -146,6 +146,14 @@ jobs:
             echo "a missing HCC_LLVM library was accepted" >&2; exit 1
           fi
           cat missing.log
+          # That default is the library path: it looks for HCC_LD's linker.
+          if HCC_LD='C:\nonexistent\ld.exe' ../hcc.exe $t --link answer.c -o x.exe 2> ld.log; then
+            echo "the default --link did not use the library path" >&2; exit 1
+          fi
+          grep -F HCC_LD ld.log
+          # With no library named and no linker, the default falls back to Clang.
+          env -u HCC_LLVM -C found HCC_LD='C:\nonexistent\ld.exe' ../found/hcc.exe $t --link ../answer.c -o ../fallback.exe
+          check fallback
           rm -rf found
 
       - name: Core harness through the LLVM library at -O0, -O1 and -O2

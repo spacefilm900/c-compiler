@@ -9,6 +9,12 @@
 #include <string.h>
 #include <malloc.h>
 
+void *dg_malloc(size_t size);
+void *dg_calloc(size_t count, size_t size);
+void *dg_realloc(void *p, size_t size);
+void dg_free(void *p);
+char *dg_strdup(const char *s);
+
 #undef malloc
 #undef calloc
 #undef realloc

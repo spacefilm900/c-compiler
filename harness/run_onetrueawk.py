@@ -19,7 +19,8 @@ With HCC_WINDOWS_TARGET and --backend llvm-library (see
 windows_library.py) both builds use the small POSIX layer in
 harness/onetrueawk_windows/. testdir's shell drivers need Unix, so this
 script runs the t.* and p.* programs as Compare.t and Compare.p do;
-T.* and tt.* are not run. The generated parser and proctab.c must already
+The tt.* timing programs run over an input made the way Compare.tt makes
+it. T.*, a set of Unix shell scripts, is not run. The generated parser and proctab.c must already
 be in the source tree.
 """
 
@@ -152,7 +153,7 @@ def build_windows(compile_cmd: list[str], link_cmd: list[str], dest: Path) -> su
     if failed:
         return subprocess.CompletedProcess(compile_cmd, 1, "", "".join(d.stderr for d in failed))
     return subprocess.run([*link_cmd, "-o", str(dest / "awk"), *[str(dest / (u.stem + ".o")) for u in units],
-                           "-lm"], capture_output=True, text=True, errors="replace", timeout=300, check=False)
+                           *([] if llvm_library.WINDOWS_MSVC else ["-lm"])], capture_output=True, text=True, errors="replace", timeout=300, check=False)
 
 
 def run_windows(binary: Path, args: list[str], cwd: Path) -> tuple[int, bytes, bytes]:
@@ -165,6 +166,18 @@ def run_windows(binary: Path, args: list[str], cwd: Path) -> tuple[int, bytes, b
     stderr = proc.stderr.replace(os.fsencode(binary), b"awk").replace(
         os.fsencode(f"{binary}.exe").replace(b"/", b"\\"), b"awk").replace(b"Z:awk", b"awk")
     return proc.returncode, proc.stdout, stderr
+
+
+def timing_input(testdir: Path) -> bytes:
+    """Compare.tt's input: td.1 twice, without its first 24 columns, in
+    three and in two columns, then bib."""
+    td, bib = (testdir / "td.1").read_bytes(), (testdir / "bib").read_bytes()
+    lines = td.splitlines()
+    trimmed = b"".join(line[24:] + b"\n" for line in lines)
+    three = b"".join(b"\t".join([line] * 3) + b"\n" for line in lines)
+    half = (len(lines) + 1) // 2
+    two = b"".join(b"\t".join(lines[i::half]) + b"\n" for i in range(half))
+    return td + td + trimmed + three + two + bib
 
 
 def windows_main(level: str) -> int:
@@ -184,13 +197,17 @@ def windows_main(level: str) -> int:
         if built.returncode != 0:
             print(f"One True AWK did not build with this compiler:\n{built.stdout}{built.stderr}")
             return 1
-        cases: dict[str, list] = {"testdir t.*": [], "testdir p.*": [], "bugs-fixed": []}
+        cases: dict[str, list] = {}
         # Each side gets its own copy, since some programs write files.
         dirs = [work / "t-clang", work / "t-ccomp"]
         for d in dirs:
             shutil.copytree(src / "testdir", d)
-        for pat, data in (("t.*", ["test.data"]), ("p.*", ["test.countries", "test.countries"])):
-            cases[f"testdir {pat}"] = [(p.name, ["-f", p.name, *data], dirs) for p in sorted(dirs[0].glob(pat))]
+            (d / "hcc.td").write_bytes(timing_input(d))
+        # Compare prefixes rather than glob: Windows would also take T.* for t.*.
+        for pat, data in (("t.*", ["test.data"]), ("p.*", ["test.countries", "test.countries"]),
+                          ("tt.*", ["hcc.td"])):
+            cases[f"testdir {pat}"] = [(p.name, ["-f", p.name, *data], dirs) for p in sorted(dirs[0].iterdir()) if p.name.startswith(pat[:-1])]
+        cases["bugs-fixed"] = []
         for p in sorted((src / "bugs-fixed").glob("*.awk")):
             data = [str(p.with_suffix(".in"))] if p.with_suffix(".in").is_file() else []
             cases["bugs-fixed"].append((p.name, ["-f", str(p), *data], [work / "t-clang2", work / "t-ccomp2"]))

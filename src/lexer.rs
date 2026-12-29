@@ -620,6 +620,25 @@ impl Lexer<'_> {
         while matches!(self.peek(), Some(b'u' | b'U' | b'l' | b'L')) {
             self.bump();
         }
+        // Microsoft's `i64` and `ui64` suffixes, which the macros of the
+        // MSVC target's headers (INT64_MAX, for one) expand to.
+        if matches!(self.peek(), Some(b'i' | b'I'))
+            && self.peek_at(1) == Some(b'6')
+            && self.peek_at(2) == Some(b'4')
+            && crate::target::current().is_msvc()
+        {
+            let suffix = match &self.source[start..self.index] {
+                "" => Some(Suffix::Ll),
+                "u" | "U" => Some(Suffix::Ull),
+                _ => None,
+            };
+            if let Some(suffix) = suffix {
+                for _ in 0..3 {
+                    self.bump();
+                }
+                return Ok(suffix);
+            }
+        }
         if self.index == start {
             return Ok(Suffix::None);
         }

@@ -719,6 +719,43 @@ mod headers {
     }
 
     #[test]
+    fn microsoft_literal_suffixes_and_forward_array_parameters() {
+        let dir = Dir::new("ms-forms");
+        let header = "typedef struct later Later;\n\
+                      void take(int n, const Later items[]);\n\
+                      struct vt { int (*get)(Later items[4]); };\n\
+                      struct later { int v; };\n#define BIG 9223372036854775807i64\n";
+        dir.write("root/include/sys_under_test.h", header);
+        accepted(compile(
+            &dir,
+            MSVC,
+            "-std=c11",
+            "_Static_assert(sizeof(BIG) == 8 && BIG > 0, \"i64\");\n\
+             _Static_assert(_Generic(1ui64, unsigned long long: 1, default: 0), \"ui64\");\n\
+             _Static_assert(0x10UI64 + 010I64 == 24, \"bases\");\n\
+             #if BIG < 1 || 0ui64 - 1 < 0\n#error if\n#endif\n\
+             void f(Later *l, struct vt *v) { take(1, l); v->get(l); }\n",
+        ));
+        let own = "struct other; void g(struct other items[]);\n";
+        let out = compile(&dir, MSVC, "-std=c11", own);
+        assert!(
+            stderr(&out).contains("incomplete element type"),
+            "{}",
+            stderr(&out)
+        );
+        dir.write("root/include/sys_under_test.h", "");
+        let out = compile(&dir, GNU, "-std=gnu11", "long long x = 1i64;\n");
+        assert!(!out.status.success());
+        dir.write("root/usr/include/sys_under_test.h", header);
+        let out = compile(&dir, "x86_64-linux-gnu", "-std=gnu11", "");
+        assert!(
+            stderr(&out).contains("incomplete element type"),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    #[test]
     fn microsoft_anonymous_members() {
         let dir = Dir::new("anon");
         dir.write(

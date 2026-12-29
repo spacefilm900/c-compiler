@@ -113,9 +113,6 @@ SUITES = (
     ("portable", "release", "_port=true"),
     ("internal", "ltests", "_port=true"),
 )
-if llvm_library.WINDOWS:
-    # "user" exercises Unix features; Lua documents _port for other systems.
-    SUITES = SUITES[1:]
 FINAL_OK = "final OK !!!"
 FILE_LINE = re.compile(r"\*\*\*\*\* FILE '([^']+)'\*\*\*\*\*")
 
@@ -294,13 +291,17 @@ def run_suite(exe: Path, setting: str, timeout: float) -> dict:
     try:
         shutil.copytree(TESTS, work / "t")
         if llvm_library.WINDOWS:
-            # files.lua's file tests expect Unix I/O behaviour. In this copy
-            # take the skip that files.lua provides when temporary files
-            # cannot be created; its checks before that point still run.
+            # files.lua expects, even under _port, a C library error message
+            # when a write-only stream is read. In this copy take the skip
+            # that files.lua provides when temporary files cannot be created;
+            # its checks outside that block still run, and later files get
+            # os.tmpname back.
             with (work / "t" / "files.lua").open("rb+") as f:
                 body = f.read()
                 f.seek(0)
-                f.write(b'os.tmpname = function() return "no-such-dir/x" end\n' + body)
+                f.write(b'local hcc_tmpname = os.tmpname\n'
+                        b'os.tmpname = function() return "no-such-dir/x" end\n' + body
+                        + b'\nos.tmpname = hcc_tmpname\n')
             # msvcrt's tmpnam names files in the root of the drive, which may
             # not be writable. Name them in this run's private directory.
             setting += '; local n = 0; os.tmpname = function() n = n + 1; return "luatmp" .. n end'
