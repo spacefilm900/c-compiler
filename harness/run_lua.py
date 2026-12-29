@@ -98,6 +98,16 @@ MACOS = sys.platform == "darwin"
 DEFINES = ["-DLUA_COMPAT_5_3", "-DLUA_USE_MACOSX" if MACOS else "-DLUA_USE_LINUX"]
 LTESTS_DEFINES = ['-DLUA_USER_H="ltests.h"']
 LIBS = ["-lm"] if MACOS else ["-lm", "-ldl", "-Wl,-E"]
+# On Windows Lua selects its own Windows configuration from _WIN32, as
+# src/Makefile's mingw target does.
+if llvm_library.WINDOWS:
+    # Lua assumes a C89 runtime there; luaconf.h lets a build supply the
+    # %a conversion, which MinGW-w64's C99 printf and UCRT both have.
+    DEFINES, LIBS = ["-DLUA_COMPAT_5_3", '-Dlua_number2strx(L,b,sz,f,n)=((void)(L), snprintf(b, sz, f, n))'], []
+    if llvm_library.WINDOWS_MSVC:
+        DEFINES += ["-D_CRT_SECURE_NO_WARNINGS"]
+    else:
+        DEFINES.append("-D__USE_MINGW_ANSI_STDIO=1")
 SUITES = (
     ("user", "release", "_U=true"),
     ("portable", "release", "_port=true"),
@@ -280,6 +290,21 @@ def run_suite(exe: Path, setting: str, timeout: float) -> dict:
     work = Path(tempfile.mkdtemp(prefix="lua-tests-"))
     try:
         shutil.copytree(TESTS, work / "t")
+        if llvm_library.WINDOWS:
+            # files.lua expects, even under _port, a C library error message
+            # when a write-only stream is read. In this copy take the skip
+            # that files.lua provides when temporary files cannot be created;
+            # its checks outside that block still run, and later files get
+            # os.tmpname back.
+            with (work / "t" / "files.lua").open("rb+") as f:
+                body = f.read()
+                f.seek(0)
+                f.write(b'local hcc_tmpname = os.tmpname\n'
+                        b'os.tmpname = function() return "no-such-dir/x" end\n' + body
+                        + b'\nos.tmpname = hcc_tmpname\n')
+            # msvcrt's tmpnam names files in the root of the drive, which may
+            # not be writable. Name them in this run's private directory.
+            setting += '; local n = 0; os.tmpname = function() n = n + 1; return "luatmp" .. n end'
         res = run_bytes([str(exe), "-e", setting, "all.lua"], timeout, cwd=work / "t")
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -333,7 +358,8 @@ def level(opt: str, std: str, out: Path, jobs: int, run_jobs: int, suites: list[
             continue
         ref = done[(name, "ref")]
         if not ref["final_ok"]:
-            raise SystemExit(f"clang reference failed the {name} suite at {opt}:\n{ref['tail']}")
+            status = f" (exit status {ref['rc']})" if llvm_library.WINDOWS else ""
+            raise SystemExit(f"clang reference failed the {name} suite at {opt}{status}:\n{ref['tail']}")
         ours = done.get((name, "ours"))
         row = {"suite": name, "config": config, "setting": setting, "ref": ref, "ours": ours}
         row["match"] = bool(ours) and ours["final_ok"] and ours["files"] == ref["files"]
@@ -356,6 +382,8 @@ def level(opt: str, std: str, out: Path, jobs: int, run_jobs: int, suites: list[
             "rc": ref["rc"],
             "first": "ours" if ours_first else "clang",
         }
+        if llvm_library.WINDOWS and (ref["rc"] != 0 or ref["timed_out"]):
+            raise SystemExit(f"clang reference failed {script.name}:\n" + ref["stderr"].decode("utf-8", "replace"))
         if rel["link_ok"]:
             if not ours_first:
                 ours = run_bytes([str(our_lua), script.name], 600, cwd=WORKLOADS)

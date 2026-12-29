@@ -11,6 +11,11 @@ for each target.
 
 ### Added
 
+- Step 21, fourth milestone: on Windows x64, `hcc --link`, `hcc -c` and
+  `hcc -S` build programs, COFF objects and assembly through the LLVM
+  library (`LLVM-C.dll`) without Clang, for MinGW-w64 and MSVC. Windows
+  headers accept redefined macros and Microsoft anonymous members, and
+  MinGW-w64's `<windows.h>` compiles in `-std=gnu11`.
 - Step 21, third milestone: on macOS (Apple Silicon and Intel), `hcc --link`,
   `hcc -c` and `hcc -S` build programs, Mach-O object files and assembly
   through the LLVM library (`libLLVM.dylib`, usually from Homebrew) and the

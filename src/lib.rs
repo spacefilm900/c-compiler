@@ -20,6 +20,7 @@ pub(crate) mod fxhash;
 pub mod irgen;
 pub mod lexer;
 mod link;
+mod link_coff;
 mod link_llvm;
 mod link_macho;
 mod link_own;
@@ -180,6 +181,7 @@ fn compile_impl(
     }
     let start = Instant::now();
     let ir = irgen::render(&unit, filename).map_err(|diag| in_source_file(diag, &tokens))?;
+    parser::skipped::check_reach(&ir, filename, &tokens)?;
     times.irgen = start.elapsed();
     if leak {
         std::mem::forget(unit);

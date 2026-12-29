@@ -742,9 +742,10 @@ impl CType {
                 }
                 if handle.is_union() {
                     handle.fields_ref().is_some_and(|fields| {
-                        fields
-                            .iter()
-                            .any(|field| field.bit_width.is_none() && field.ty.flexible_carrier())
+                        fields.iter().any(|field| {
+                            field.is_flexible()
+                                || (field.bit_width.is_none() && field.ty.flexible_carrier())
+                        })
                     })
                 } else {
                     handle.has_flexible_member()

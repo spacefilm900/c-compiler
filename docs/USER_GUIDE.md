@@ -169,7 +169,8 @@ compiles the IR with the LLVM library (`libLLVM` 18 or newer) and links with
 the system linker `ld`, without Clang
 ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). There, `hcc -c FILE.c -o FILE.o`
 writes an object file and `hcc -S FILE.c -o FILE.s` writes assembly; both
-require libLLVM. Elsewhere, for a target other than the host's, when
+require libLLVM. Windows x64 has the same path, with MinGW-w64's `ld` or
+Microsoft's `link.exe`. Elsewhere, for a target other than the host's, when
 libLLVM is missing, or with
 `--llvm-driver=clang`, `--link` runs
 `$HCC_CLANG` if it is set, else `clang` from `PATH`, with the target's LLVM
@@ -190,7 +191,7 @@ standard output (or `-o FILE.i`).
 | --- | --- |
 | `-o FILE` | Output file: IR, preprocessed text, a dump, or with `--link` the program |
 | `--link` | Compile, then link a program (section 3) |
-| `-c`, `-S` | Write an object file or assembly through the LLVM library (x86-64 and AArch64 Linux, and macOS) |
+| `-c`, `-S` | Write an object file or assembly through the LLVM library (x86-64 and AArch64 Linux, macOS and Windows x64) |
 | `--llvm-driver=library`, `--llvm-driver=clang` | Choose what `--link` uses (section 3); `library` also cross-links between x86-64 and AArch64 Linux |
 | `-E`, `--dump-pp` | Preprocess only |
 | `--dump-tokens`, `--dump-ast`, `--dump-sema`, `--dump-ir` | Stop after that stage and print it (see [DEBUGGING.md](DEBUGGING.md)) |
@@ -395,7 +396,7 @@ file is not created.
 
 | Problem | What to do |
 | --- | --- |
-| `'stdio.h' file not found` | hcc uses the target's C library headers. Linux: install `libc6-dev` (`build-essential`). macOS: `xcode-select --install`, or pass `-isysroot "$(xcrun --show-sdk-path)"`. Windows (MSVC): run from a Visual Studio developer prompt. Cross targets: install that target's headers or pass `-isysroot`. |
+| `'stdio.h' file not found` | hcc uses the target's C library headers. Linux: install `libc6-dev` (`build-essential`). macOS: `xcode-select --install`, or pass `-isysroot "$(xcrun --show-sdk-path)"`. Windows: install the Visual Studio C++ tools (MSVC) or MinGW-w64. Cross targets: install that target's headers or pass `-isysroot`. |
 | `cannot find libLLVM 18 or newer` | Install the LLVM shared library (Debian/Ubuntu: `libllvm18` or newer), or set `HCC_LLVM` to its path. |
 | `cannot run 'clang' to link` | Install Clang 18 or newer, or set `HCC_CLANG` to its full path. |
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |

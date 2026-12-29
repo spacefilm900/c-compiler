@@ -89,6 +89,8 @@ impl Parser<'_> {
         let word = kind.word();
         let pack = self.pack_at(self.index);
         let handle = self.record_being_defined(kind, tag, line, column)?;
+        let msvc_header = crate::target::current().is_msvc()
+            && crate::target::in_windows_system_header(&self.current().filename);
         self.expect_skip(TokenKind::LBrace, "'{'")?;
         let id = handle.id();
         self.defining.insert(id);
@@ -101,8 +103,19 @@ impl Parser<'_> {
         if fields.is_empty() {
             return Err(self.error_at(line, column, format!("{word} '{label}' has no members")));
         }
-        self.check_flexible_members(kind, &fields, line, column)?;
-        let natural_spec = natural_layout_spec(&fields);
+        self.check_flexible_members(kind, &fields, msvc_header, line, column)?;
+        let mut natural_spec = natural_layout_spec(&fields);
+        // Microsoft's compiler lays out an unsized array in a union as if
+        // it held one element. This rule was measured from cl (MSVC 14.52);
+        // CI compares it with cl. check_flexible_members admits such
+        // arrays only in MSVC system headers.
+        if msvc_header && kind == RecordKind::Union {
+            for (member, field) in natural_spec.iter_mut().zip(&fields) {
+                if field.is_flexible() {
+                    member.size = field.ty.array_elem().and_then(CType::size).unwrap_or(0);
+                }
+            }
+        }
         let packed = attrs.iter().any(|attr| attr.name == "packed");
         let record_align = self.attrs_align(&attrs)?;
         let mut spec = attributed_layout_spec(&natural_spec, &member_attrs, packed, true);
@@ -588,7 +601,20 @@ impl Parser<'_> {
             }
             let specs = self.parse_specs(SpecPlace::Member)?;
             if self.current().kind == TokenKind::Semi {
-                if specs.anon_record {
+                // Microsoft's extension "Anonymous Structures" (and GCC's
+                // -fms-extensions): a member with no declarator whose type is
+                // any struct or union, tagged or named by a typedef, is an
+                // anonymous member. The Windows headers use it.
+                let microsoft = !specs.anon_record
+                    && crate::target::current().is_windows()
+                    && specs
+                        .ty
+                        .struct_ref()
+                        .is_some_and(|handle| handle.is_complete())
+                    && (self.dialect.gnu()
+                        || crate::target::current().is_msvc()
+                        || crate::target::in_windows_system_header(&self.current().filename));
+                if specs.anon_record || microsoft {
                     let ty = specs.ty.clone();
                     let mut promoted = Vec::new();
                     Self::promoted_names_of(&ty, &mut promoted);
@@ -1007,6 +1033,7 @@ impl Parser<'_> {
         &self,
         kind: RecordKind,
         fields: &[StructField],
+        msvc_header: bool,
         line: usize,
         column: usize,
     ) -> Result<(), Diagnostic> {
@@ -1016,6 +1043,15 @@ impl Parser<'_> {
             .filter(|(_, field)| field.is_flexible())
             .map(|(index, _)| index)
             .collect();
+        // As an extension inside system headers of the MSVC target, a union
+        // may hold unsized arrays, even as its only members. Microsoft's
+        // public Win32 declarations use that form (STORAGE_DEPENDENCY_INFO
+        // in virtdisk.h), and warning C4200 calls a zero-sized array in a
+        // struct or union a nonstandard extension. define_record gives the
+        // array the layout of one element.
+        if msvc_header && kind == RecordKind::Union && !flexible.is_empty() {
+            return Ok(());
+        }
         if kind == RecordKind::Union && !flexible.is_empty() {
             return Err(self.error_at(
                 line,
@@ -1055,7 +1091,15 @@ impl Parser<'_> {
             // GCC documents a struct ending in a flexible array member as a
             // member of another struct as an extension ("Arrays of Length
             // Zero"); QuickJS nests its allocator block header that way.
-            if kind == RecordKind::Struct && field.ty.flexible_carrier() && !self.dialect.gnu() {
+            if kind == RecordKind::Struct
+                && field.ty.flexible_carrier()
+                && !self.dialect.gnu()
+                && !(msvc_header
+                    && field
+                        .ty
+                        .struct_ref()
+                        .is_some_and(|handle| handle.is_union() && handle.has_flexible_member()))
+            {
                 return Err(self.error_at(
                     line,
                     column,

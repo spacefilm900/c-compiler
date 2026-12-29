@@ -91,6 +91,12 @@ DEFINES = [
     "-DSQLITE_ENABLE_MATH_FUNCTIONS",
 ]
 LIBS = ["-lm", "-ldl", "-lpthread"]
+if llvm_library.WINDOWS:
+    DEFINES, LIBS = DEFINES[1:], []
+if llvm_library.WINDOWS_MSVC:
+    # SQLite's own switches for its portable C paths, in place of Microsoft's
+    # structured exception handling and compiler intrinsics.
+    DEFINES += ["-DSQLITE_OMIT_SEH", "-DSQLITE_DISABLE_INTRINSIC"]
 COMPILE_TIMEOUT = 1800
 WORKLOAD_TIMEOUT = 180
 
@@ -164,6 +170,8 @@ def run_wait4(cmd: list[str], timeout: float, cwd: Path | None = None) -> dict:
     The fork happens in a fresh helper process so it is safe when this
     module is used from a multithreaded test or compile pool.
     """
+    if llvm_library.WINDOWS:
+        return llvm_library.windows_library.run_plain(cmd, timeout, cwd)
     out_fd, out_path = tempfile.mkstemp(prefix="cc-sq-out-")
     err_fd, err_path = tempfile.mkstemp(prefix="cc-sq-err-")
     os.close(out_fd)
@@ -221,9 +229,9 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, ll: Path) -> dict:
     result = {
         "file": src.name,
         "frontend_seconds": 0.0,
-        "frontend_max_rss_kb": 0,
+        "frontend_max_rss_kb": None if llvm_library.WINDOWS else 0,
         "backend_seconds": 0.0,
-        "backend_max_rss_kb": 0,
+        "backend_max_rss_kb": None if llvm_library.WINDOWS else 0,
     }
     if OWN_BACKEND or LLVM_LIBRARY:
         mode = ["--backend=own", f"-{opt}", "-c"] if OWN_BACKEND else llvm_library.object_flags(opt)
@@ -317,11 +325,11 @@ def build(opt: str, std: str, out: Path, jobs: int, ir_dir: Path, ours_first: bo
         "failed_files": failed,
         "build": "mixed" if failed else "full",
         "clang_compile_seconds": sum(r["seconds"] for r in ref),
-        "clang_max_rss_kb": max((r["max_rss_kb"] for r in ref), default=0),
+        "clang_max_rss_kb": peak(r["max_rss_kb"] for r in ref),
         "ours_frontend_seconds": sum(r["frontend_seconds"] for r in ours),
-        "ours_frontend_max_rss_kb": max((r["frontend_max_rss_kb"] for r in ours), default=0),
+        "ours_frontend_max_rss_kb": peak(r["frontend_max_rss_kb"] for r in ours),
         "ours_compile_seconds": sum(r["frontend_seconds"] + r["backend_seconds"] for r in ours),
-        "ours_max_rss_kb": max((max(r["frontend_max_rss_kb"], r["backend_max_rss_kb"]) for r in ours), default=0),
+        "ours_max_rss_kb": peak(r[k] for r in ours for k in ("frontend_max_rss_kb", "backend_max_rss_kb")),
         "first": "ours" if ours_first else "clang",
         "ref_dir": str(ref_dir),
         "our_dir": str(our_dir),
@@ -371,7 +379,7 @@ def run_workload(exe: Path, script: Path, scratch: Path, timeout: float) -> dict
     # Also drop leftover journal/wal files from a previous interrupted run.
     for extra in (str(db) + "-journal", str(db) + "-wal", str(db) + "-shm"):
         Path(extra).unlink(missing_ok=True)
-    cmd = [str(exe), "-batch", "-init", os.devnull, "-bail", str(db)]
+    cmd = [str(exe), "-batch", "-init", "NUL" if llvm_library.WINDOWS else os.devnull, "-bail", str(db)]
     # SQL on stdin, so a leftover .sqliterc cannot interfere (-init /dev/null).
     start = time.perf_counter()
     timed_out = False
@@ -478,6 +486,15 @@ def verdict(levels: list[dict]) -> tuple[bool, str]:
     ok = bool(levels) and all(lvl["full"] and lvl["match"] for lvl in levels)
     return ok, "SQLITE: PASS" if ok else "SQLITE: FAIL"
 
+def peak(values) -> int | None:
+    """The largest measurement, or None when any is unavailable."""
+    values = list(values)
+    return None if None in values else max(values, default=0)
+
+
+def rough_kb(n: int | None) -> str:
+    return "n/a" if n is None else f"{n} KB"
+
 
 def summary(res: dict) -> str:
     b = res["build"]
@@ -487,8 +504,8 @@ def summary(res: dict) -> str:
         f" first={b['first']}",
         f"    build: {b['build']}, {total - len(b['failed_files'])}/{total} files,"
         f" link={'ok' if b['link_ok'] else 'FAIL'}; compile ours {b['ours_compile_seconds']:.1f}s"
-        f" (frontend {b['ours_frontend_seconds']:.1f}s, peak {b['ours_frontend_max_rss_kb']} KB)"
-        f" clang {b['clang_compile_seconds']:.1f}s (peak {b['clang_max_rss_kb']} KB)",
+        f" (frontend {b['ours_frontend_seconds']:.1f}s, peak {rough_kb(b['ours_frontend_max_rss_kb'])})"
+        f" clang {b['clang_compile_seconds']:.1f}s (peak {rough_kb(b['clang_max_rss_kb'])})",
     ]
     if b.get("link_stderr"):
         lines.append("      link: " + b["link_stderr"].strip().replace("\n", "\n      "))
@@ -499,11 +516,11 @@ def summary(res: dict) -> str:
         else:
             lines.append(
                 f"      ok: {f['file']}: frontend {f['frontend_seconds']:.2f}s"
-                f" {f['frontend_max_rss_kb']} KB, backend {f['backend_seconds']:.2f}s"
-                f" {f['backend_max_rss_kb']} KB"
+                f" {rough_kb(f['frontend_max_rss_kb'])}, backend {f['backend_seconds']:.2f}s"
+                f" {rough_kb(f['backend_max_rss_kb'])}"
             )
     for c in b["clang_files"]:
-        lines.append(f"      clang: {c['file']}: {c['seconds']:.2f}s {c['max_rss_kb']} KB")
+        lines.append(f"      clang: {c['file']}: {c['seconds']:.2f}s {rough_kb(c['max_rss_kb'])}")
     for w in res["workloads"]:
         extra = f" {w['first_difference']}" if w.get("first_difference") else ""
         db = " db=yes" if w.get("db_match") else " db=no"
@@ -533,6 +550,7 @@ def metadata(std: str) -> dict:
         "zip_sha3_256": parts[2] if len(parts) > 2 else "",
         "std": std,
         "defines": " ".join(DEFINES),
+        "libs": " ".join(LIBS),
         "backend": llvm_library.BACKEND if LLVM_LIBRARY else "own" if OWN_BACKEND else "llvm",
         "clang": version.splitlines()[0] if version else "",
     }
@@ -546,7 +564,9 @@ def ratio(ours: float, theirs: float) -> str:
     return f"{ours:.2f} s vs {theirs:.2f} s ({ours / theirs:.2f}x)" if theirs else "n/a"
 
 
-def kb(n: int) -> str:
+def kb(n: int | None) -> str:
+    if n is None:
+        return "n/a"
     if n >= 1024:
         return f"{n / 1024:.1f} MiB"
     return f"{n} KiB"
@@ -556,6 +576,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
     meta = payload.get("meta", {})
     # A payload from before the backend field is an LLVM result.
     own = meta.get("backend", "llvm") == "own"
+    libs = meta.get("libs", "-lm -ldl -lpthread")  # what every older payload used
     levels = payload["levels"]
     head = " | ".join(lvl["opt"] for lvl in levels)
     rule = " | ".join("---" for _ in levels)
@@ -596,7 +617,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f" (`{AMALGAMATION}.zip` SHA-256 `{meta.get('zip_sha256', '')}`,"
         f" SHA3-256 `{meta.get('zip_sha3_256', '')}`)",
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
-        f" `{meta.get('defines', '')}`, linked with `-lm -ldl -lpthread`, no readline",
+        f" `{meta.get('defines', '')}`, linked with {f'`{libs}`' if libs else 'no extra libraries'}, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
         f"- Back end: {'hcc --backend=own (O1 folds constants and removes dead code)' if own else llvm_library.SCORECARD if meta.get('backend') == llvm_library.BACKEND else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}",

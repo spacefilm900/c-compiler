@@ -1,0 +1,211 @@
+# Step 21 on real Windows x64: hcc builds programs through LLVM-C.dll and
+# each toolchain's linker, without Clang.
+#
+# Runs on pull requests and pushes that touch the own-backend branch, and
+# by hand. For MinGW-w64 and for MSVC: tests/llvm_library_windows.rs with
+# no Clang on PATH, the default driver and fallback, the core harness and
+# the large programs through --backend llvm-library at -O0, -O1 and -O2.
+
+name: step21-windows
+
+on:
+  pull_request:
+    branches: [own-backend]
+  push:
+    branches: [own-backend]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: step21-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Windows x64 LLVM library inputs (step 21)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch LLVM-C.dll and generate the AWK parser
+        run: bash scripts/ci-windows-library.sh prepare
+
+      - name: Upload the inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: step21-windows-inputs
+          path: build/step21-inputs
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  library:
+    name: Windows x64 ${{ matrix.name }} LLVM library, ${{ matrix.part }} (step 21)
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: MinGW-w64, target: x86_64-w64-windows-gnu, part: core }
+          - { name: MinGW-w64, target: x86_64-w64-windows-gnu, part: programs }
+          - { name: MSVC, target: x86_64-pc-windows-msvc, part: core }
+          - { name: MSVC, target: x86_64-pc-windows-msvc, part: programs }
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      HCC_WINDOWS_TARGET: ${{ matrix.target }}
+      PYTHONUTF8: "1"
+      # Keep the fetched sources' line endings.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: step21-windows-inputs
+          path: build/step21-inputs
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Build
+        run: |
+          cargo build --release --offline
+          cp target/release/hcc.exe build/hcc.exe
+
+      # The Visual Studio developer environment, as in windows.yml.
+      - name: MSVC environment
+        if: matrix.name == 'MSVC'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^(INCLUDE|LIB|LIBPATH|PATH|VCToolsInstallDir|WindowsSdkDir|UCRTVersion)=(.*)$') {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Toolchain
+        run: bash scripts/ci-windows-library.sh setup
+
+      - name: tests/llvm_library_windows.rs with no Clang on PATH
+        if: matrix.part == 'core'
+        env:
+          HCC_REQUIRE_WINDOWS: "1"
+        run: cargo test --offline --release --test llvm_library_windows -- --nocapture
+
+      - name: The same tests with LLD as the linker
+        if: matrix.part == 'core' && (success() || failure())
+        env:
+          HCC_REQUIRE_WINDOWS: "1"
+        run: |
+          lld=ld.lld.exe
+          [ "$HCC_WINDOWS_TARGET" = x86_64-pc-windows-msvc ] && lld=lld-link.exe
+          HCC_WINDOWS_LD="$LLD_DIR/$lld" cargo test --offline --release --test llvm_library_windows
+
+      - name: Default driver and fallback
+        if: matrix.part == 'core' && (success() || failure())
+        run: |
+          cd build/step21
+          printf 'int main(void) { return 42; }\n' > answer.c
+          check() { rc=0; "./$1.exe" || rc=$?; echo "$1 exit $rc"; test "$rc" = 42; }
+          t="-target $HCC_WINDOWS_TARGET"
+          # The default --link finds the toolchain itself.
+          ../hcc.exe $t --link answer.c -o default.exe; check default
+          # Outside a developer prompt, hcc finds Visual Studio itself.
+          printf '#include <stdio.h>\nint main(void) { return puts("discovery") < 0 ? 1 : 42; }\n' > hosted.c
+          env -u INCLUDE -u LIB -u WindowsSdkDir ../hcc.exe $t --llvm-driver=library --link hosted.c -o outside.exe
+          check outside
+          # Without HCC_LLVM, a copy of hcc finds the LLVM-C.dll beside it.
+          mkdir found
+          cp ../hcc.exe found/hcc.exe
+          cp "$(cygpath -u "$HCC_LLVM")" found/
+          env -u HCC_LLVM -C found ../found/hcc.exe $t --link ../answer.c -o ../found.exe; check found
+          # --llvm-driver=clang keeps the Clang driver.
+          HCC_CLANG="$CLANG" ../hcc.exe $t --llvm-driver=clang --link answer.c -o clang.exe; check clang
+          # A library that cannot be loaded is an error when it was named.
+          if HCC_LLVM='C:\nonexistent\LLVM-C.dll' ../hcc.exe $t --link answer.c -o x.exe 2> missing.log; then
+            echo "a missing HCC_LLVM library was accepted" >&2; exit 1
+          fi
+          cat missing.log
+          # That default is the library path: it looks for HCC_LD's linker.
+          if HCC_LD='C:\nonexistent\ld.exe' ../hcc.exe $t --link answer.c -o x.exe 2> ld.log; then
+            echo "the default --link did not use the library path" >&2; exit 1
+          fi
+          grep -F HCC_LD ld.log
+          # With no library named and no linker, the default falls back to Clang.
+          env -u HCC_LLVM -C found HCC_LD='C:\nonexistent\ld.exe' ../found/hcc.exe $t --link ../answer.c -o ../fallback.exe
+          check fallback
+          rm -rf found
+
+      - name: Core harness through the LLVM library at -O0, -O1 and -O2
+        if: matrix.part == 'core' && (success() || failure())
+        run: bash scripts/ci-windows-library.sh levels core python harness/run_cross.py --target "${{ matrix.target }}" --backend llvm-library
+
+      - name: Layout of unions with unsized arrays against Microsoft's compiler
+        if: matrix.name == 'MSVC' && matrix.part == 'core' && (success() || failure())
+        run: bash scripts/ci-windows-library.sh layout
+
+      - name: Lua through the LLVM library
+        if: matrix.part == 'programs' && (success() || failure())
+        run: |
+          bash scripts/ci-windows-library.sh fetch lua
+          bash scripts/ci-windows-library.sh levels lua python harness/run_lua.py --backend llvm-library --run-jobs "$JOBS"
+
+      - name: SQLite through the LLVM library
+        if: matrix.part == 'programs' && (success() || failure())
+        run: |
+          bash scripts/ci-windows-library.sh fetch sqlite
+          bash scripts/ci-windows-library.sh levels sqlite python harness/run_sqlite.py --backend llvm-library
+
+      - name: QuickJS through the LLVM library (upstream supports only MinGW-w64)
+        if: matrix.name == 'MinGW-w64' && matrix.part == 'programs' && (success() || failure())
+        run: |
+          QUICKJS_NO_TEST262=1 bash scripts/ci-windows-library.sh fetch quickjs
+          bash scripts/ci-windows-library.sh levels quickjs python harness/run_quickjs.py --backend llvm-library
+
+      - name: DOOM through the LLVM library
+        if: matrix.part == 'programs' && (success() || failure())
+        run: |
+          bash scripts/ci-windows-library.sh fetch doomgeneric
+          bash scripts/ci-windows-library.sh fetch freedoom
+          bash scripts/ci-windows-library.sh levels doom python harness/run_doom.py --backend llvm-library --play-jobs "$JOBS"
+
+      - name: zlib through the LLVM library
+        if: matrix.part == 'programs' && (success() || failure())
+        run: |
+          bash scripts/ci-windows-library.sh fetch zlib
+          bash scripts/ci-windows-library.sh levels zlib python harness/run_zlib.py --backend llvm-library
+
+      - name: One True AWK through the LLVM library
+        if: matrix.part == 'programs' && (success() || failure())
+        run: |
+          bash scripts/ci-windows-library.sh fetch onetrueawk
+          tar -xzf build/step21-inputs/awk-generated.tgz -C tests/external/onetrueawk
+          bash scripts/ci-windows-library.sh levels onetrueawk python harness/run_onetrueawk.py --backend llvm-library
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: step21-windows-${{ matrix.name }}-${{ matrix.part }}
+          path: build/step21
+          if-no-files-found: warn

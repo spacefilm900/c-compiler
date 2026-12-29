@@ -244,12 +244,52 @@ impl Gen {
         sig: &FnSig,
         rendered: &[String],
     ) -> Option<String> {
-        let arglist = rendered.join(", ");
+        let mut arglist = rendered.join(", ");
         let callee = if resolved.indirect {
             self.gen_val(callee)
         } else {
             llvm_global(renamed(&resolved.name, &self.renames))
         };
+        // Two of Microsoft's documented compiler intrinsics, which the
+        // Windows SDK declares as functions and maps InterlockedIncrement
+        // and MemoryBarrier to. Only a call of the documented shape counts.
+        if !resolved.indirect
+            && !resolved.variadic
+            && crate::target::current().is_msvc()
+            && renamed(&resolved.name, &self.renames) == resolved.name
+        {
+            match (resolved.name.as_str(), rendered) {
+                ("_InterlockedIncrement", [arg]) if sig.ret_type == "i32" => {
+                    if let Some(addr) = arg.strip_prefix("ptr ") {
+                        let old = self.fresh();
+                        let new = self.fresh();
+                        self.emit(&format!(
+                            "  {old} = atomicrmw volatile add ptr {addr}, i32 1 seq_cst"
+                        ));
+                        self.emit(&format!("  {new} = add i32 {old}, 1"));
+                        return Some(new);
+                    }
+                }
+                ("__faststorefence", []) if sig.ret_type == "void" => {
+                    self.emit("  fence seq_cst");
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        if !resolved.indirect
+            && !resolved.variadic
+            && rendered.len() == 1
+            && arglist.starts_with("ptr ")
+            && super::module::msvc_setjmp(renamed(&resolved.name, &self.renames))
+        {
+            self.intrinsic("declare ptr @llvm.frameaddress.p0(i32)");
+            let frame = self.fresh();
+            self.emit(&format!(
+                "  {frame} = call ptr @llvm.frameaddress.p0(i32 0)"
+            ));
+            arglist = format!("{arglist}, ptr {frame}");
+        }
         // A variadic call names the function type, including `...`
         // (`call i32 (ptr, ...) @printf(...)`). Other calls name only the
         // return type, which is what the existing tests match.
@@ -634,6 +674,9 @@ impl Gen {
         }
         if let Some(inline) = crate::builtins::Inline::from_name(&resolved.name) {
             return self.gen_inline_builtin(inline, args);
+        }
+        if let Some(op) = crate::builtins::SyncOp::from_name(&resolved.name) {
+            return self.gen_sync_builtin(op, args);
         }
         if let Some(op) = crate::builtins::AtomicOp::from_name(&resolved.name) {
             return self.gen_atomic_builtin(op, args);

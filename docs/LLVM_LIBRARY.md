@@ -3,8 +3,8 @@
 PLAN.md step 21 lets hcc write object files and finished programs itself
 by calling LLVM as a library, so Clang is not needed to finish a build.
 It covers x86-64 Linux (`x86_64-linux-gnu`), AArch64 Linux
-(`aarch64-linux-gnu`) and macOS on Apple Silicon (`arm64-apple-darwin`) and
-Intel (`x86_64-apple-darwin`). The Windows targets still link through Clang.
+(`aarch64-linux-gnu`), macOS on Apple Silicon (`arm64-apple-darwin`) and
+Intel (`x86_64-apple-darwin`), and Windows x64 with MinGW-w64 and MSVC.
 
 ## Using it
 
@@ -17,7 +17,7 @@ hcc --link -shared plugin.c -o libplugin.so # a shared library
 hcc --link -rdynamic host.c -ldl -o host   # exports host's symbols
 ```
 
-On x86-64 and AArch64 Linux and on macOS, `--link` for the host's own architecture uses
+On x86-64 and AArch64 Linux, macOS and Windows, `--link` for the host's own architecture uses
 the LLVM library whenever libLLVM 18 or newer, a linker and the C runtime
 files are installed. Otherwise it falls
 back to Clang, as before. `--llvm-driver=library` requires the library
@@ -222,8 +222,207 @@ DOOM, zlib and One True AWK through `--backend llvm-library` at `-O0`,
 `-O1` and `-O2`. The core harness allows only the platform's listed known
 failures; the six programs are compared with Clang at the same level.
 
-## Later stages
+## Windows x64 (MinGW-w64 and MSVC)
 
-Windows x64 follows. Each
-needs its target's code generation settings and its platform's linker
-command line.
+hcc covers both Windows x64 targets: MinGW-w64 (`x86_64-w64-windows-gnu`)
+and MSVC (`x86_64-pc-windows-msvc`). On Windows, a plain `--link` for
+either target uses the LLVM library when the library, a linker and the C
+runtime are found, and otherwise falls back to Clang. From a Linux host
+`-c` and `-S` work for both, and `--llvm-driver=library --link`
+cross-links. Name the output with an `.exe` or `.dll` suffix.
+
+```sh
+hcc --link -O2 main.c -o main.exe
+hcc -target x86_64-w64-windows-gnu --link main.c -o main.exe
+```
+
+On Windows, hcc loads the library with `LoadLibraryExW`. It takes
+`$HCC_LLVM`, else looks in hcc's own directory, the absolute directories on
+`PATH`, `%ProgramFiles%\LLVM\bin` and MSYS2's `bin` directories, for
+`LLVM-C.dll` (the official LLVM build), `libLLVM-N.dll` (MSYS2),
+`LLVM.dll` or `libLLVM.dll`. hcc does not bundle LLVM.
+
+`src/link_coff.rs` finds the linker and writes its command line. `$HCC_LD`
+overrides the linker.
+
+**MinGW-w64.** The toolchain comes from `-isysroot`, else from the
+installation of `$HCC_LD` or of `gcc`/`ld` on `PATH`, else from
+`C:\msys64\{mingw64,ucrt64,clang64}` or `C:\mingw64` on Windows and
+`/usr/x86_64-w64-mingw32` on Linux. The same search finds the headers. The
+linker is that installation's `ld`, else `ld.lld`. GCC's static `libgcc`
+supplies the compiler runtime; without it (llvm-mingw), compiler-rt does.
+
+```text
+ld -m i386pep -Bdynamic|-Bstatic
+   [--shared -e DllMainCRTStartup --enable-auto-image-base]
+   [--export-all-symbols] -o OUTPUT crt2.o|dllcrt2.o crtbegin.o -L...
+   INPUTS [-lpthread] --start-group -lmingw32 -lgcc [-lgcc_eh] -lmoldname
+   -lmingwex -lmsvcrt -lkernel32 -ladvapi32 -lshell32 -luser32 --end-group
+   crtend.o
+```
+
+**MSVC.** The libraries come from `-isysroot DIR` (`DIR\lib`), else from
+`$LIB` as a Visual Studio developer prompt sets it. Outside such a prompt
+hcc locates the newest Visual Studio C++ tools with `vswhere.exe` and the
+newest Windows SDK, for both headers and libraries. The linker is
+Microsoft's `link.exe`, else `lld-link`.
+
+```text
+link /NOLOGO /MACHINE:X64 /OUT:OUTPUT /INCREMENTAL:NO /DEFAULTLIB:libcmt
+     /DEFAULTLIB:oldnames /DEFAULTLIB:legacy_stdio_definitions
+     /DEFAULTLIB:kernel32 [/DLL] /LIBPATH:... INPUTS [compiler-rt]
+```
+
+Programs use the static C runtime. `-lNAME` becomes `NAME.lib` and `-lm`
+is dropped. `-Wl,` options are passed in `link.exe` syntax. compiler-rt's
+`clang_rt.builtins` is added when an LLVM installation has it. `-rdynamic`
+is an error: export symbols of an MSVC DLL with `-Wl,/EXPORT:NAME`.
+
+For both targets, the LLVM library's own assembler handles `.s` and `.S`
+inputs unless `$HCC_AS` names an assembler. The C11 threads runtime needs
+no extra library. Output that a linker writes to standard output, as
+`link.exe` does for errors, is passed on to standard error.
+
+### Support for the Windows headers
+
+Real programs on Windows include `<windows.h>`. For the Windows targets
+only:
+
+- `setjmp` and its Windows variants are declared `returns_twice`, so
+  optimised code keeps `volatile` locals across `longjmp`.
+- MSVC: a one-argument call of `_setjmp` also passes the caller's frame
+  address, which the x64 runtime expects. `__STDC__` is left undefined, as
+  Microsoft's compiler and Clang leave it, so the UCRT declares its POSIX
+  names such as `read`. `_MSC_EXTENSIONS` is defined, so the SDK declares
+  its anonymous members. The integer suffixes `i8`, `i16`, `i32` and
+  `i64` and their `ui` forms are accepted, as is `$` in identifiers, which
+  those headers contain (Microsoft documents this under "Identifiers").
+  In `.S` sources `$` still starts an immediate operand.
+  `inline` and `static` functions
+  of system headers that the program does not reach are left out of the
+  object file.
+- MSVC: direct calls of two of Microsoft's documented compiler
+  intrinsics, which the SDK uses for `InterlockedIncrement` and
+  `MemoryBarrier`, are compiled inline. `_InterlockedIncrement` adds one
+  atomically and returns the new value; `__faststorefence` is a full
+  memory barrier. Other Microsoft intrinsics are not provided, and
+  neither is taking the address of these two.
+- Inside a system header on MSVC, a union may have unsized array members,
+  even as its only members, and that union may sit inside a struct.
+  Microsoft's public Win32 declarations use this form
+  (`STORAGE_DEPENDENCY_INFO`), and its warning C4200 calls a zero-sized
+  array in a struct or union a nonstandard extension. For layout, each
+  such array counts as a single element of its type, so a union of only
+  `char a[]` has size 1 and one of only `double a[]` has size 8.
+  `#pragma pack` and alignment attributes apply as they would to that
+  element. The member's type is still an unsized array. Outside MSVC
+  system headers an unsized array in a union remains an error.
+
+  *Decision on this layout rule.* Microsoft's documentation does not give
+  the sizes. hcc follows the rule measured from Microsoft's compiler
+  (`cl` 14.52, which behaves the same with `/std:c11`, `/std:c17` and
+  `/TC`). Clang lays these unions out differently. On 2026-12-29 the
+  owner, Keith Haviland, approved following the measured rule so that Lua
+  and SQLite can be built for MSVC. The approval covers this one rule,
+  in MSVC system headers only, and waives the requirement for public
+  documentation for it alone. Every other feature still needs that
+  documentation.
+
+  The MSVC job in CI compares hcc's sizes, alignments and offsets with
+  `cl` for 30 test shapes (`harness/msvc_layout/`), including mixed
+  unions, large elements, packing and alignment attributes, and for four
+  types of the installed Windows SDK: `STORAGE_DEPENDENCY_INFO`,
+  `STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE`, `WNODE_ALL_DATA` and
+  `WNODE_EVENT_REFERENCE`. A scan of the SDK 10.0.26100 headers found one
+  more, `CLUSPROP_SECURITY_DESCRIPTOR`. It is not compared, because hcc
+  stops earlier in `<clusapi.h>` at an unrelated struct whose only member
+  is an unsized array.
+- One translation unit may expand 5,000,000 macros rather than 100,000,
+  because the Windows SDK's `<windows.h>` needs more.
+- A macro redefined inside a system header replaces the earlier definition.
+- Inside a system header, an array parameter whose element is a struct or
+  union that is not yet defined is accepted as the pointer it becomes.
+- A member with no name whose type is any struct or union is an anonymous
+  member (Microsoft's "Anonymous Structures"), in `-std=gnu11`, on MSVC,
+  and in system headers.
+- MinGW-w64, `-std=gnu11`: GNU's `__sync_*` builtins and the `_n` and
+  arithmetic forms of `__atomic_*` work on integer and pointer objects, as
+  sequentially consistent operations. As GNU specifies, arithmetic and
+  bitwise operations treat a pointer as a `uintptr_t`, so offsets count
+  bytes. `nand`, `__atomic_test_and_set`, `__atomic_clear`
+  and the generic `__atomic_load` forms are not provided. The x86 fence
+  and `pause` builtins are available on MinGW-w64. When a system header
+  includes a missing x86 intrinsic header, hcc supplies a small stand-in
+  without SIMD.
+- An inline function in a system header whose body uses `asm` operands is
+  kept as a declaration only. A program that refers to it, or reaches it
+  through other functions or initialisers in those headers, gets a
+  compile-time error (`src/parser/skipped.rs`).
+
+### Testing on Windows
+
+`tests/llvm_library_windows.rs` runs hcc with an empty `PATH`. On Windows,
+`run_cross.py --target T --backend llvm-library --opt LEVEL` and the
+large-program harnesses with `HCC_WINDOWS_TARGET=T` do the same, naming the
+linker in `HCC_LD`; `harness/windows_library.py` routes their commands. On
+Linux the same tests cross-build for MinGW-w64 and use Wine.
+
+The workflow `.github/workflows/step21-windows.yml` runs these on a real
+Windows runner at `-O0`, `-O1` and `-O2`.
+
+### What the large programs cover on Windows
+
+Both builds of each program get the same flags and shims, and both are
+built at the same level. The programs use their upstream Windows
+configurations. On MSVC every executable is linked with an 8 MiB stack,
+the usual Linux default, since Lua's tests overflow 1 MiB at `-O0`.
+
+- **Core harness.** The 227 tests that `run_cross.py` has always run for
+  Windows. Compared with `run_tests.py` on Linux it leaves out the two
+  `tests/posix` thread tests, which are written for glibc, and the two
+  front-end checks `lex/ucn_constraints` and `pp/source_date_epoch`.
+  The known failures, mostly tests that assume a 64-bit `long`, are listed
+  with their reasons in `harness/cross_known_failures.txt`. Two were
+  added with this stage, and hcc writes the same IR for both as before it.
+  `39_unsigned.c` shifts a 32-bit `unsigned long` by 40 bits, which is
+  undefined, so optimised builds may give any result; it is excused only
+  above `-O0` under Wine. `160_constant_forms.c` declares `printf` by
+  hand and prints a `long double` with `%Lg`. On native MinGW-w64 the
+  runtime then reads a pointer as a `double`, so that one value varies
+  from run to run. It already failed this way on `main`.
+- **Lua.** All three suite modes, 9 workloads and 42 `luac` outputs.
+  `files.lua` skips its file I/O block, which expects a C library error
+  message when a write-only stream is read, through the skip that file
+  itself provides. Temporary files go in the run's own directory.
+- **SQLite.** All 10 workloads. The MSVC build uses
+  `-DSQLITE_OMIT_SEH -DSQLITE_DISABLE_INTRINSIC`, SQLite's own switches
+  for its portable code in place of structured exception handling and
+  compiler intrinsics. Peak compile memory is not measured on Windows.
+- **QuickJS.** MinGW-w64 only: upstream QuickJS supports Windows through
+  MinGW alone and needs `<sys/time.h>`, `<unistd.h>` and `<pthread.h>`,
+  which MSVC lacks. The 7 tests are those of upstream's `CONFIG_WIN32`
+  `make test`; `test_std`, `test_rw_handler` and the two native-module
+  tests are left out there. The Windows build is linked statically.
+  The workflow leaves out `--test262`, as on macOS. In a separate run
+  on 2026-12-29 ([run 52541043209](https://github.com/spacefilm900/c-compiler/actions/runs/52541043209)),
+  on a `windows-2025` runner with the compiler code of commit `1ec25eb`,
+  hcc's and Clang's MinGW-w64 builds failed the same tests out of 83,558:
+  64 at `-O0`, and 62 at `-O1` and at `-O2`.
+- **DOOM.** All 8 demos. Allocator calls are renamed to
+  `harness/doom/dg_alloc.c`'s functions, and `-DLINUX` is dropped so that
+  doomgeneric takes its Windows paths.
+- **zlib.** The full test.
+- **One True AWK.** `harness/onetrueawk_windows/` supplies `random`,
+  `srandom`, `<sys/wait.h>` and, on MSVC, `<strings.h>`; close-on-exec is
+  ignored. The `t.*`, `p.*`, `tt.*` and `bugs-fixed` programs run. The
+  `T.*` Unix shell scripts do not. CI generates the parser on Linux.
+  On MSVC the shim also turns off Bison's use of `alloca`.
+- **Extra AWK suites.** `run_awk_extra.py` is not run on Windows. Its
+  runners expect a Unix host and compare output byte for byte, and a
+  Windows build writes CR LF line endings. MinGW-w64 builds at `-O2`
+  run under Wine without any adjustment pass 5 of the 528 POSIX cases,
+  and the volume script does not recognise them as working. With CR
+  removed from standard output, both builds pass the volume test and 482
+  of the 528 cases, and agree on all 528. Many of the remaining failures
+  are in files the programs write and in standard error, which that
+  adjustment does not touch.

@@ -26,7 +26,9 @@ import run_lua  # noqa: E402
 import run_onetrueawk  # noqa: E402
 import run_quickjs  # noqa: E402
 import run_sqlite  # noqa: E402
+import run_cross  # noqa: E402
 import run_zlib  # noqa: E402
+import windows_library  # noqa: E402
 
 LINK = ["--llvm-driver=library", "--link"]
 
@@ -200,6 +202,76 @@ class Isolation(unittest.TestCase):
                     self.assertRaises(SystemExit) as stop:
                 llvm_library.isolate(Path("/x/hcc"), "clang")
             self.assertIn("supports only", str(stop.exception.code))
+
+
+class Windows(unittest.TestCase):
+    def adapter(self, target, **kw):
+        ours, theirs = ["-target", target], ["-target", target]
+        return windows_library.Adapter("/w/hcc", "/b/hcc", ours, {"PATH": "/e"}, "clang", theirs, **kw)
+
+    def test_routes_compilers_and_programs(self):
+        a = self.adapter(windows_library.GNU, link_reference="gcc", runner=["wine"])
+        self.assertEqual(a.rewrite(["/w/hcc", "-c", "a.c", "-o", "a.o"], None),
+                         (["/b/hcc", "-target", windows_library.GNU, "-c", "a.c", "-o", "a.o"], {"PATH": "/e"}))
+        self.assertEqual(a.rewrite(["clang", "-c", "a.c"], None)[0], ["clang", "-target", windows_library.GNU, "-c", "a.c"])
+        self.assertEqual(a.rewrite(["clang", "--version"], None)[0], ["clang", "--version"])
+        self.assertEqual(a.rewrite(["clang", "-o", "/w/p", "a.o"], None)[0], ["gcc", "-o", "/w/p.exe", "a.o"])
+        cmd, env = a.rewrite([Path("/w/p"), "x"], {"K": "1"})
+        self.assertEqual(cmd, ["wine", "/w/p.exe", "x"])
+        self.assertEqual(env["K"], "1")
+        self.assertEqual(a.rewrite(["git"], None), (["git"], None))
+
+    def test_msvc_reference_link(self):
+        a = self.adapter(windows_library.MSVC)
+        self.assertEqual(a.rewrite(["clang", "a.o", "-o", "p"], None)[0][-3:], ["p.exe", "-Wl,/STACK:8388608", "-llegacy_stdio_definitions"])
+        self.assertEqual(a.rewrite(["/w/hcc", "--link", "a.o", "-o", "p"], None)[0][-3:], ["-o", "p.exe", "-Wl,/STACK:8388608"])
+        self.assertEqual(a.rewrite(["p"], None), (["p.exe"], None))
+
+    def test_isolated_environment(self):
+        with mock.patch.dict(os.environ, {"HCC_CLANG": "clang", "HCC_LD": "x", "KEEP": "1"}):
+            env = windows_library.compiler_env("/e", "/lib", "/ld")
+        self.assertEqual((env["PATH"], env["HCC_LLVM"], env["HCC_LD"], env["KEEP"]), ("/e", "/lib", "/ld", "1"))
+        self.assertNotIn("HCC_CLANG", env)
+
+    def test_toolchain_flags_and_library_names(self):
+        with mock.patch.dict(os.environ, {"MINGW_SYSROOT": "R"}):
+            self.assertEqual(windows_library.toolchain_flags(windows_library.GNU, native=True),
+                             (["-target", windows_library.GNU, "-isysroot", "R"],
+                              ["-target", windows_library.GNU, "--sysroot=R"]))
+        with self.assertRaises(SystemExit):
+            windows_library.toolchain_flags(windows_library.MSVC, native=False)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PATH": d}):
+            (Path(d) / "LTO.dll").touch()
+            self.assertIsNone(windows_library.llvm_dll("no-such-clang"))
+            (Path(d) / "libLLVM-22.dll").touch()
+            self.assertEqual(windows_library.llvm_dll("no-such-clang"), os.path.join(d, "libLLVM-22.dll"))
+
+    def test_run_plain_and_exit_status(self):
+        res = windows_library.run_plain([sys.executable, "-c", "print('hi')"], 30)
+        self.assertEqual((res["rc"], res["stdout"].strip()), (0, b"hi"))
+        res = windows_library.run_plain([sys.executable, "-c", "import time; time.sleep(30)"], 0.2)
+        self.assertEqual((res["rc"], res["timed_out"]), (124, True))
+        with mock.patch.object(windows_library, "ACTIVE", True):
+            self.assertEqual(windows_library.exit_status(4294967295), 255)
+
+    def test_core_harness_levels(self):
+        target = windows_library.GNU
+        self.assertNotIn("39_unsigned.c", run_cross.known_failures(target))
+        with mock.patch.object(run_cross.win, "NATIVE", False):
+            self.assertIn("39_unsigned.c", run_cross.known_failures(target, "O2"))
+        tc = run_cross.Toolchain(target, Path("/w"))
+        tc.library_env, tc.level = {"PATH": "/e"}, ["-O2"]
+        with mock.patch.object(run_cross, "run", return_value=(0, b"", b"")) as run:
+            run_cross.build_ours(tc, Path("a.c"), Path("a"), "c11")
+            run_cross.build_ref(tc, Path("a.c"), Path("a"), "c11")
+            tc.link(["a.o"], "a.ours")
+            tc.link(["a.o"], "a.refbin")
+        ours, ref, link, ref_link = [c.args[0] for c in run.call_args_list]
+        self.assertIn("-O2", ours)
+        self.assertIn("-c", ours)
+        self.assertNotIn("-O2", ref)
+        self.assertIn("--llvm-driver=library", link)
+        self.assertNotIn("--llvm-driver=library", ref_link)
 
 
 if __name__ == "__main__":

@@ -71,8 +71,15 @@ pub fn system_dirs_for(target: Target, sysroot: Option<&Path>) -> Vec<PathBuf> {
             // A MinGW-w64 sysroot keeps its headers in `include`; Debian and
             // Ubuntu install the cross headers (mingw-w64-x86-64-dev) at
             // /usr/x86_64-w64-mingw32.
+            // On a Windows host, the installed MinGW-w64 toolchain.
             let root = sysroot
-                .map(Path::to_path_buf)
+                .map(crate::link_coff::mingw_headers_in)
+                .or_else(|| {
+                    Target::host()
+                        .is_windows()
+                        .then(crate::link_coff::default_mingw_headers)
+                        .flatten()
+                })
                 .unwrap_or_else(|| "/usr/x86_64-w64-mingw32".into());
             library.push(root.join("include"));
         }
@@ -89,6 +96,9 @@ pub fn system_dirs_for(target: Target, sysroot: Option<&Path>) -> Vec<PathBuf> {
                         .filter(|dir| !dir.is_empty())
                         .map(PathBuf::from),
                 );
+            } else if let Some(vs) = crate::link_coff::VisualStudio::find() {
+                // A Windows host outside a developer prompt.
+                library.extend(vs.include_dirs());
             }
         }
     }
@@ -304,7 +314,7 @@ fn data_model_macros(target: Target, out: &mut Vec<(&'static str, &'static str)>
 /// the triple (observed as a black box). The Microsoft calling-convention
 /// keywords become GNU attributes, which this compiler accepts and, on
 /// x86-64 where there is one convention, ignores.
-fn mingw_macros() -> [(&'static str, &'static str); 22] {
+fn mingw_macros() -> [(&'static str, &'static str); 26] {
     [
         ("__MINGW32__", "1"),
         ("__MINGW64__", "1"),
@@ -328,8 +338,140 @@ fn mingw_macros() -> [(&'static str, &'static str); 22] {
         ("_thiscall", "__attribute__((__thiscall__))"),
         ("_pascal", "__attribute__((__pascal__))"),
         ("__GXX_TYPEINFO_EQUALITY_INLINE", "0"),
+        // x86 builtins (GCC manual, "x86 Built-in Functions") that the
+        // inline functions of <windows.h> call. A sequentially consistent
+        // fence orders at least as much as a load or a store fence.
+        ("__builtin_ia32_mfence()", "__hcc_atomic_thread_fence(5)"),
+        ("__builtin_ia32_sfence()", "__hcc_atomic_thread_fence(5)"),
+        ("__builtin_ia32_lfence()", "__hcc_atomic_thread_fence(5)"),
+        ("__builtin_ia32_pause()", "__asm__ __volatile__(\"pause\")"),
     ]
 }
+
+/// GNU's atomic builtins (GCC manual, "Legacy `__sync` Built-in Functions
+/// for Atomic Memory Access" and "Built-in Functions for Memory Model Aware
+/// Atomic Operations") for `-std=gnu11` on the MinGW-w64 target. The
+/// Interlocked functions of MinGW-w64's headers are written with them. Each
+/// names one of this compiler's [`crate::builtins::SyncOp`] operations,
+/// which are sequentially consistent: at least as strong as the builtins
+/// require.
+pub(super) const MINGW_SYNC_MACROS: [(&str, &str); 37] = [
+    ("__sync_synchronize()", "__hcc_sync_fence(5)"),
+    (
+        "__sync_fetch_and_add(p, v)",
+        "__hcc_sync_fetch_add((p), (v), 5)",
+    ),
+    (
+        "__sync_add_and_fetch(p, v)",
+        "__hcc_sync_add_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_sub(p, v)",
+        "__hcc_sync_fetch_sub((p), (v), 5)",
+    ),
+    (
+        "__sync_sub_and_fetch(p, v)",
+        "__hcc_sync_sub_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_and(p, v)",
+        "__hcc_sync_fetch_and((p), (v), 5)",
+    ),
+    (
+        "__sync_and_and_fetch(p, v)",
+        "__hcc_sync_and_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_or(p, v)",
+        "__hcc_sync_fetch_or((p), (v), 5)",
+    ),
+    (
+        "__sync_or_and_fetch(p, v)",
+        "__hcc_sync_or_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_xor(p, v)",
+        "__hcc_sync_fetch_xor((p), (v), 5)",
+    ),
+    (
+        "__sync_xor_and_fetch(p, v)",
+        "__hcc_sync_xor_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_lock_test_and_set(p, v)",
+        "__hcc_sync_exchange((p), (v), 5)",
+    ),
+    ("__sync_lock_release(p)", "__hcc_sync_store((p), 0, 5)"),
+    (
+        "__sync_val_compare_and_swap(p, o, n)",
+        "__hcc_sync_swap_val((p), (o), (n))",
+    ),
+    (
+        "__sync_bool_compare_and_swap(p, o, n)",
+        "__hcc_sync_swap_bool((p), (o), (n))",
+    ),
+    ("__ATOMIC_RELAXED", "0"),
+    ("__ATOMIC_CONSUME", "1"),
+    ("__ATOMIC_ACQUIRE", "2"),
+    ("__ATOMIC_RELEASE", "3"),
+    ("__ATOMIC_ACQ_REL", "4"),
+    ("__ATOMIC_SEQ_CST", "5"),
+    ("__atomic_thread_fence(o)", "__hcc_sync_fence((o))"),
+    ("__atomic_signal_fence(o)", "__hcc_sync_signal_fence((o))"),
+    ("__atomic_load_n(p, o)", "__hcc_sync_load((p), (o))"),
+    (
+        "__atomic_store_n(p, v, o)",
+        "__hcc_sync_store((p), (v), (o))",
+    ),
+    (
+        "__atomic_exchange_n(p, v, o)",
+        "__hcc_sync_exchange((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_add(p, v, o)",
+        "__hcc_sync_fetch_add((p), (v), (o))",
+    ),
+    (
+        "__atomic_add_fetch(p, v, o)",
+        "__hcc_sync_add_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_sub(p, v, o)",
+        "__hcc_sync_fetch_sub((p), (v), (o))",
+    ),
+    (
+        "__atomic_sub_fetch(p, v, o)",
+        "__hcc_sync_sub_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_and(p, v, o)",
+        "__hcc_sync_fetch_and((p), (v), (o))",
+    ),
+    (
+        "__atomic_and_fetch(p, v, o)",
+        "__hcc_sync_and_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_or(p, v, o)",
+        "__hcc_sync_fetch_or((p), (v), (o))",
+    ),
+    (
+        "__atomic_or_fetch(p, v, o)",
+        "__hcc_sync_or_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_xor(p, v, o)",
+        "__hcc_sync_fetch_xor((p), (v), (o))",
+    ),
+    (
+        "__atomic_xor_fetch(p, v, o)",
+        "__hcc_sync_xor_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_compare_exchange_n(p, e, d, w, s, f)",
+        "__hcc_sync_compare_exchange((p), (e), (d), (w), (s), (f))",
+    ),
+];
 
 /// MSVC (`x86_64-pc-windows-msvc`): the identification macros Clang
 /// predefines for the triple (observed as a black box). `_MSC_VER` 1933 is
@@ -339,6 +481,9 @@ fn msvc_macros() -> Vec<(&'static str, &'static str)> {
         ("_MSC_VER", "1933"),
         ("_MSC_FULL_VER", "193300000"),
         ("_MSC_BUILD", "1"),
+        // Microsoft's extensions are on (/Ze is the default). Without it
+        // the Windows SDK names the members it otherwise makes anonymous.
+        ("_MSC_EXTENSIONS", "1"),
         ("_M_X64", "100"),
         ("_M_AMD64", "100"),
         ("_INTEGRAL_MAX_BITS", "64"),

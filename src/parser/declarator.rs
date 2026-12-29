@@ -589,6 +589,25 @@ impl Parser<'_> {
                             ));
                         }
                     }
+                    // The Windows SDK's prototypes write `T items[]` before
+                    // struct T is defined. Such a parameter is adjusted to a
+                    // pointer to T (C11 6.7.6.3p7), which needs no layout,
+                    // so give it that type now.
+                    if !ty.is_complete()
+                        && self.param_array_quals_ok
+                        && ty.struct_ref().is_some()
+                        && matches!(**inner, RawDecl::Named(..) | RawDecl::Abstract(..))
+                        && crate::target::current().is_windows()
+                        && crate::target::in_windows_system_header(self.file_at(line, column))
+                        && match len {
+                            ArrayBound::Unspecified => true,
+                            ArrayBound::Expr(expr) => fold_array_bound(expr, self.env()).is_ok(),
+                            ArrayBound::Star => false,
+                        }
+                    {
+                        let ptr = CType::pointer(ty);
+                        return self.derive_layer(Layer::Object(ptr), inner, line, column);
+                    }
                     let arr = self.make_array(ty, len, line, column)?;
                     self.derive_layer(Layer::Object(arr), inner, line, column)
                 }

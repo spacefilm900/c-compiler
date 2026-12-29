@@ -37,6 +37,10 @@ pub(super) fn render_module(unit: &TranslationUnit, filename: &str) -> Result<St
     if wrote_prelude {
         out.push('\n');
     }
+    if target.is_windows() {
+        crate::parser::skipped::resolve_symbols(unit, &renames);
+        crate::parser::skipped::drop_unreached(&out, &mut functions);
+    }
     for text in functions {
         out.push_str(&text);
         out.push_str("\n\n");
@@ -402,6 +406,17 @@ pub(super) fn render_string(literal: &StrConst) -> String {
     )
 }
 
+/// Whether `name` is a setjmp function of the x64 Microsoft C runtime,
+/// whose header declares one parameter but whose implementation takes a
+/// second: the caller's frame address, which `longjmp` unwinds to.
+pub(super) fn msvc_setjmp(name: &str) -> bool {
+    crate::target::current().is_msvc()
+        && matches!(
+            name,
+            "setjmp" | "_setjmp" | "_setjmpex" | "__intrinsic_setjmp" | "__intrinsic_setjmpex"
+        )
+}
+
 pub(super) fn render_declare(decl: &IrFunc, attrs: Option<&FnAttrs>) -> String {
     // An unused prototype whose aggregate is still incomplete, or whose
     // return would use `%st0`, has no callable signature yet. The symbol
@@ -409,14 +424,34 @@ pub(super) fn render_declare(decl: &IrFunc, attrs: Option<&FnAttrs>) -> String {
     let Ok(sig) = function_sig(&decl.ret, &decl.params) else {
         return format!("declare void {}()", llvm_global(&decl.name));
     };
-    let params = sig_params(&sig, decl.variadic, None);
+    let mut params = sig_params(&sig, decl.variadic, None);
+    if msvc_setjmp(&decl.name) && params == "ptr" {
+        params.push_str(", ptr");
+    }
     let weak = if attrs.is_some_and(|attrs| attrs.weak) {
         "extern_weak "
     } else {
         ""
     };
+    // On Windows, setjmp's functions are marked as returning twice (LLVM
+    // LangRef "Function Attributes"). Without it the optimiser may keep a
+    // volatile local in a register across longjmp, or tail-call _setjmp.
+    let twice = if crate::target::current().is_windows()
+        && matches!(
+            decl.name.as_str(),
+            "setjmp"
+                | "_setjmp"
+                | "_setjmpex"
+                | "_setjmp3"
+                | "__intrinsic_setjmp"
+                | "__intrinsic_setjmpex"
+        ) {
+        " returns_twice"
+    } else {
+        ""
+    };
     format!(
-        "declare {weak}{}{} {}({params}){}",
+        "declare {weak}{}{} {}({params}){twice}{}",
         sig.ret_prefix,
         sig.ret_type,
         llvm_global(&decl.name),

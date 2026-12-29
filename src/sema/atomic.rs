@@ -507,3 +507,150 @@ fn atomic_object_ty(sema: &Sema<'_>, arg: &Expr, name: &str) -> Result<CType, Di
     }
     Ok(inner.clone())
 }
+
+impl Sema<'_> {
+    /// The `__hcc_sync_*` builtins behind GNU's atomic builtins on MinGW-w64.
+    pub(super) fn check_sync_builtin(
+        &mut self,
+        expr: &mut Expr,
+        name: &str,
+        op: crate::builtins::SyncOp,
+    ) -> Result<(), Diagnostic> {
+        use crate::builtins::SyncOp;
+        let Expr::Call {
+            args, line, column, ..
+        } = expr
+        else {
+            unreachable!("atomic builtin");
+        };
+        let (line, column) = (*line, *column);
+        if args.len() != op.arity() {
+            return self.err(
+                line,
+                column,
+                format!(
+                    "function '{name}' expects {} arguments, found {}",
+                    op.arity(),
+                    args.len()
+                ),
+            );
+        }
+        for arg in args.iter_mut() {
+            self.check_expr(arg)?;
+            self.decay(arg)?;
+        }
+        let orders = match op {
+            SyncOp::Fence { .. } => 0,
+            SyncOp::Load => 1,
+            SyncOp::Swap { .. } => 3,
+            SyncOp::CompareExchange => {
+                // The `weak` flag is a `bool`, not a memory order.
+                self.can_assign(&CType::from_name(TypeName::Bool), &args[3])?;
+                4
+            }
+            _ => 2,
+        };
+        for order in &args[orders..] {
+            require_order_ty(self, order)?;
+        }
+        let ret = if matches!(op, SyncOp::Fence { .. }) {
+            CType::Void
+        } else {
+            let object = args[0].ty().and_then(|ty| ty.pointee().cloned());
+            let Some(object) = object else {
+                return self.err(
+                    line,
+                    column,
+                    format!("argument of {name} must be a pointer"),
+                );
+            };
+            let dest = object.unqualified();
+            if !(dest.is_integer() || dest.is_pointer())
+                || !dest.size().is_some_and(CType::is_lock_free_atomic_size)
+            {
+                return self.err(
+                    line,
+                    column,
+                    format!(
+                        "{name} needs an integer or pointer object, not '{}'",
+                        dest.display()
+                    ),
+                );
+            }
+            if op != SyncOp::Load && object.is_const() {
+                return self.err(
+                    line,
+                    column,
+                    format!("argument of {name} must not point to a const object"),
+                );
+            }
+            match op {
+                SyncOp::Fence { .. } | SyncOp::Load => dest,
+                SyncOp::Store => {
+                    self.can_assign(&dest, &args[1])?;
+                    CType::Void
+                }
+                SyncOp::Exchange => {
+                    self.can_assign(&dest, &args[1])?;
+                    dest
+                }
+                SyncOp::Rmw { .. } => {
+                    // GNU allows pointers for every operation, treating
+                    // them as `uintptr_t` values.
+                    if dest.as_integer() == Some(TypeName::Bool) {
+                        return self.err(
+                            line,
+                            column,
+                            format!("{name} is not applicable to '{}'", dest.display()),
+                        );
+                    }
+                    if !args[1].ty().is_some_and(|ty| ty.is_integer()) {
+                        return self.err(
+                            line,
+                            column,
+                            format!("the operand of {name} must be an integer"),
+                        );
+                    }
+                    dest
+                }
+                SyncOp::Swap { old_value } => {
+                    self.can_assign(&dest, &args[1])?;
+                    self.can_assign(&dest, &args[2])?;
+                    if old_value {
+                        dest
+                    } else {
+                        CType::from_name(TypeName::Bool)
+                    }
+                }
+                SyncOp::CompareExchange => {
+                    let expected = args[1].ty().and_then(|ty| ty.pointee().cloned());
+                    if !expected.is_some_and(|ty| {
+                        !ty.is_const() && !ty.is_atomic() && compatible(&ty.unqualified(), &dest)
+                    }) {
+                        return self.err(
+                            line,
+                            column,
+                            format!(
+                                "expected-value argument of {name} must be a pointer to '{}'",
+                                dest.display()
+                            ),
+                        );
+                    }
+                    self.can_assign(&dest, &args[2])?;
+                    CType::from_name(TypeName::Bool)
+                }
+            }
+        };
+        if let Expr::Call { resolved, .. } = expr {
+            *resolved = Some(CallRes {
+                name: name.to_string(),
+                ret: ret.clone(),
+                params: Vec::new(),
+                variadic: false,
+                indirect: false,
+            });
+        }
+        expr.set_ty(ret);
+        Ok(())
+    }
+}

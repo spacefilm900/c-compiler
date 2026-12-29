@@ -57,7 +57,8 @@ Output:
                   (types, conversions, constants, record layouts)
   --dump-ir       print the LLVM IR (to standard output unless -o is given)
 
-LLVM library (x86_64-linux-gnu and aarch64-linux-gnu on Linux;
+LLVM library (x86_64-linux-gnu and aarch64-linux-gnu on Linux, macOS
+targets on macOS, Windows x64 targets on Windows and Linux;
 docs/LLVM_LIBRARY.md):
   -c              write an object file
   -S              write assembly
@@ -68,7 +69,10 @@ docs/LLVM_LIBRARY.md):
                   --link uses clang
                   HCC_LLVM names libLLVM, HCC_LD the linker (default ld)
                   and HCC_AS the assembler for .s inputs (default as);
-                  cross builds default to TRIPLE-ld and TRIPLE-as
+                  cross builds default to TRIPLE-ld and TRIPLE-as.
+                  For Windows targets the linker defaults to MinGW-w64's
+                  ld or to link.exe (else LLD), and LLVM assembles .s
+                  inputs
 
 Linking (with --link only, except -O with -c or -S):
   -O0, -O1, -O2, -O3, -Os, -Oz

@@ -39,6 +39,8 @@ pub use predefined::*;
 use scan::*;
 
 const MAX_EXPANSIONS: u32 = 100_000;
+/// The Windows SDK's <windows.h> alone comes close to or passes that.
+const MAX_EXPANSIONS_WINDOWS: u32 = 5_000_000;
 const DEFAULT_INCLUDE_DEPTH: usize = 200;
 
 /// One `-D` or `-U` from the command line, in the order they appeared.
@@ -131,6 +133,13 @@ fn assembly_mode() -> bool {
     ASSEMBLY.with(std::cell::Cell::get)
 }
 
+/// Whether `$` is an identifier character while preprocessing. In an
+/// assembly source (`.S`) it stays separate, because it starts an x86
+/// immediate operand such as `$SCALE`.
+fn dollar_in_identifiers(byte: u8) -> bool {
+    crate::target::dollar_in_identifiers(byte) && !assembly_mode()
+}
+
 /// Preprocess an assembly source (`.S`). A `#` line that names no
 /// directive is kept as text, since `#` starts an assembler comment, and
 /// a quote with no closing quote on its line is kept as a character.
@@ -209,6 +218,9 @@ pub fn preprocess_tokens_with_packs(
 fn run(source: &str, filename: &str, options: &PpOptions) -> Result<Vec<PpToken>, Diagnostic> {
     let _spellings = Spellings::scope();
     crate::target::set(options.target);
+    if options.target.is_windows() {
+        crate::target::forget_windows_system_headers();
+    }
     let mut processor = Processor::new(options)?;
     processor.push_main(filename);
     let source = processor.phase_one(source);
@@ -528,6 +540,7 @@ struct Processor {
     pack_marks: Vec<PpToken>,
     cond: Vec<Cond>,
     expansions: u32,
+    max_expansions: u32,
     /// Free slots `splice` last put in front of the cursor when it rebuilt
     /// the token vector.
     headroom: usize,
@@ -554,6 +567,11 @@ impl Processor {
             pack_marks: Vec::new(),
             cond: Vec::new(),
             expansions: 0,
+            max_expansions: if options.target.is_windows() {
+                MAX_EXPANSIONS_WINDOWS
+            } else {
+                MAX_EXPANSIONS
+            },
             headroom: 0,
             include_dirs: options.include_dirs.clone(),
             system_dirs: options.system_dirs.clone(),
@@ -562,8 +580,22 @@ impl Processor {
             trigraphs: options.trigraphs_enabled(),
         };
         processor.install_builtins()?;
+        if options.target.is_msvc() {
+            // Microsoft's compiler defines __STDC__ only with /Za, and the
+            // UCRT hides its POSIX names (read, unlink, O_RDONLY) when it
+            // is defined. Clang for MSVC leaves it undefined too.
+            processor.apply_cli(&CliMacro::Undef("__STDC__".to_string()))?;
+        }
         if options.gnu {
             processor.apply_cli(&CliMacro::Undef("__STRICT_ANSI__".to_string()))?;
+            if options.target == crate::target::WINDOWS_GNU {
+                for (name, body) in MINGW_SYNC_MACROS {
+                    processor.apply_cli(&CliMacro::Define {
+                        name: name.to_string(),
+                        replacement: Some(body.to_string()),
+                    })?;
+                }
+            }
         }
         if options.gnu89_inline {
             processor.apply_cli(&CliMacro::Undef("__GNUC_STDC_INLINE__".to_string()))?;

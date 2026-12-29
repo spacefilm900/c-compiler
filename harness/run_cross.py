@@ -57,10 +57,19 @@ Wine, as harness/windows_x64.py describes: MinGW-w64 is real (its headers,
 COFF objects, its C runtime), and the MSVC target is a stand-in that reads
 the MinGW-w64 headers. The AArch64 tests are not run for them.
 
+--backend llvm-library (Windows x64 targets natively, and MinGW-w64 under
+Wine) has hcc write its objects through the LLVM library and link them
+itself with `--llvm-driver=library --link`, with nothing on its PATH.
+--opt sets hcc's optimisation level (default O0). As in run_tests.py, a
+result that differs above O0 from the unoptimised oracle is accepted only
+when Clang, compiling the same IR at the same level, gives it too and the
+O0 library build gives the oracle's result.
+
 harness/cross_known_failures.txt lists expected failures as
 "TARGET LABEL [native|standin] [oracle]  # reason" (the optional where
 limits a Windows entry to the native runner or the Wine stand-in; "oracle"
-limits it to a failure of the Clang oracle). A listed test
+limits it to a failure of the Clang oracle; O1, O2 and O3 limit it to
+--backend llvm-library at those levels). A listed test
 that passes is reported so the line can be removed. An unlisted failure
 fails the run, and so does a compiler crash on a listed test.
 
@@ -78,6 +87,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
 import intel_mac_proxy as intel  # noqa: E402
 import windows_x64 as win  # noqa: E402
+import windows_library as winlib  # noqa: E402
 from run_gcc_torture import dg_flags  # noqa: E402
 import run_gcc_torture  # noqa: E402
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
@@ -95,9 +105,9 @@ CLANG_APPLE_FIXUPS = ["-U__nonnull", "-U__nullable", "-U__null_unspecified"]
 SHIMMED = re.compile(r"@(printf|fprintf|sprintf|snprintf|vprintf|vfprintf|vsprintf|vsnprintf|nanl)\b")
 
 
-def run(cmd, cwd=None):
+def run(cmd, cwd=None, env=None):
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=TIMEOUT, cwd=cwd)
+        p = subprocess.run(cmd, capture_output=True, timeout=TIMEOUT, cwd=cwd, env=env)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return "timeout", b"", b""
@@ -118,6 +128,9 @@ class Toolchain:
         self.tmp = tmp
         self.shims = []
         self.llc = self.opt = None
+        # --backend llvm-library: hcc's environment and optimisation level.
+        self.library_env = None
+        self.level = []
         if self.apple:
             sysroot = tmp / "sysroot"
             (sysroot / "usr").mkdir(parents=True)
@@ -157,7 +170,7 @@ class Toolchain:
         self.shims = [str(shim_a), str(shim_l)]
         return None
 
-    def ours(self, src, ll, std, extra=()):
+    def ours(self, src, ll, std, extra=(), mode=None):
         cmd = [str(COMPILER), "-target", self.target, *extra]
         if self.windows:
             cmd += win.ours_flags(self.target)
@@ -168,14 +181,47 @@ class Toolchain:
         if self.apple:
             # The glibc stand-in sysroot: see intel_mac_proxy.OURS_FLAGS.
             cmd.append("-D_GCC_LIMITS_H_")
+        if mode is not None:
+            cmd += mode
+        elif self.library_env is not None:
+            cmd += ["-c", *self.level]
         if std != "c11":
             cmd.append(f"-std={std}")
-        return run(cmd + [str(src), "-o", str(ll)])
+        return run(cmd + [str(src), "-o", str(ll)], env=self.library_env)
+
+    def use_library(self, opt):
+        """Sets up --backend llvm-library. Returns an error string or None."""
+        if not self.windows or (self.target == win.MSVC and not win.NATIVE):
+            return "--backend llvm-library needs a Windows x64 target (MSVC only on Windows)"
+        library = os.environ.get("HCC_LLVM")
+        if not library and win.NATIVE:
+            library = winlib.llvm_dll(CLANG)
+        elif not library:
+            import llvm_library
+            release = re.search(rb"version (\d+)", run([CLANG, "--version"])[1])
+            library = release and llvm_library.library_for(int(release.group(1)))
+        if not library:
+            return "no LLVM library found; set HCC_LLVM to its path"
+        library = os.path.abspath(library)
+        try:
+            linker = winlib.linker(self.target, library)
+        except SystemExit as err:
+            return str(err)
+        empty = self.tmp / "empty-path"
+        empty.mkdir()
+        self.library_env = winlib.compiler_env(str(empty), library, linker)
+        self.level = [f"-{opt}"]
+        print(f"LLVM library: {library} (-{opt}; hcc's PATH is empty; linker {linker})", flush=True)
+        return None
 
     def oracle_obj(self, src, obj, std, extra=()):
         """Clang's object for one translation unit."""
         extra = list(extra)
         if self.windows:
+            if self.target == win.MSVC and win.NATIVE and std == "c11":
+                # Clang leaves trigraphs off for MSVC even with -std=c11;
+                # C11 5.2.1.1 requires them.
+                extra.append("-ftrigraphs")
             return run([CLANG, "-target", self.target, *win.clang_flags(self.target), "-w",
                         f"-std={std}", *extra, "-c", str(src), "-o", str(obj)])
         if self.intel:
@@ -218,6 +264,10 @@ class Toolchain:
         return run(LINK + ["-w", "-c", str(ll), "-o", str(obj)])
 
     def link(self, objs, out, pthread=False):
+        if self.library_env is not None and not str(out).endswith(".refbin"):
+            return run([str(COMPILER), "-target", self.target, *win.ours_flags(self.target),
+                        "--llvm-driver=library", "--link", *[str(o) for o in objs], "-o", f"{out}.exe"],
+                       env=self.library_env)
         if self.windows:
             # The MSVC linker reports on standard output.
             rc, so, se = run(win.link_command(objs, f"{out}.exe", self.target))
@@ -239,6 +289,11 @@ class Toolchain:
 
 def build_ours(tc, src, base, std, extra=()):
     ll, obj = base.with_suffix(".ll"), base.with_suffix(".o")
+    if tc.library_env is not None:
+        rc, _, err = tc.ours(src, obj, std, extra)
+        if rc != 0:
+            return None, compiler_crash(rc, err) or f"compiler failed ({rc}): {short(err)}"
+        return obj, None
     rc, _, err = tc.ours(src, ll, std, extra)
     if rc != 0:
         return None, compiler_crash(rc, err) or f"compiler failed ({rc}): {short(err)}"
@@ -338,10 +393,30 @@ def test(tc, src, work, std="c11"):
             return f"ours run failed (exit {got[0]}, expected 0)"
         return err
     if got != exp:
-        return mismatch(got, exp)
+        srcs = [src, THREADS_RUNTIME] if len(ours_objs) > 1 else [src]
+        if not (tc.level not in ([], ["-O0"]) and optimisation_explains(tc, srcs, base, std, got, exp)):
+            return mismatch(got, exp)
     if uses_c11_threads(src) and got[0] != 0:
         return f"ours run failed (exit {got[0]}, expected 0)"
     return None
+
+
+def optimisation_explains(tc, srcs, base, std, got, exp):
+    """Whether a mismatch above O0 comes from LLVM's optimiser alone (see
+    the module docstring)."""
+    same, plain = [], []
+    for i, src in enumerate(srcs):
+        stem = f"{base}.opt{i}"
+        if tc.ours(src, f"{stem}.ll", std, mode=[])[0] != 0:
+            return False
+        if run([CLANG, "-target", tc.target, "-w", *tc.level, "-c", f"{stem}.ll", "-o", f"{stem}.o"])[0] != 0:
+            return False
+        if tc.ours(src, f"{stem}.o0.o", std, mode=["-c", "-O0"])[0] != 0:
+            return False
+        same.append(f"{stem}.o")
+        plain.append(f"{stem}.o0.o")
+    return (tc.link(same, f"{base}.refbin")[0] == 0 and tc.execute(f"{base}.refbin") == got
+            and tc.link(plain, f"{base}.o0")[0] == 0 and tc.execute(f"{base}.o0") == exp)
 
 
 def not_run(result, who):
@@ -448,7 +523,10 @@ def check_ours_pair(tc, ours, binary):
     return None
 
 
-def known_failures(target):
+LEVELS = ("O1", "O2", "O3")
+
+
+def known_failures(target, level="O0"):
     """Map label -> (reason, side).
 
     side is None (any non-crash failure), "oracle" (only an oracle
@@ -456,7 +534,8 @@ def known_failures(target):
     An optional "native" or "standin" field limits an entry to that
     Windows where; an optional "oracle" field (alone or after the where)
     limits it to a failure reported as the oracle's, so a failure of this
-    compiler stays unexpected.
+    compiler stays unexpected. An optional level (O1, O2, O3, or several)
+    limits an entry to --backend llvm-library at that level.
     """
     known = {}
     if not KNOWN.is_file():
@@ -469,6 +548,10 @@ def known_failures(target):
             continue
         side = None
         extra = parts[2:]
+        levels = [t for t in extra if t in LEVELS]
+        if levels and level not in levels:
+            continue
+        extra = [t for t in extra if t not in LEVELS]
         wheres = [t for t in extra if t in ("native", "standin")]
         if len(extra) > 2 or len(wheres) > 1 or extra.count("oracle") > 1:
             continue
@@ -601,7 +684,15 @@ def main():
     parser.add_argument("--torture", action="store_true",
                         help="instead, run gcc.c-torture/execute (a gate for x86_64-apple-macos, "
                              "a report for the AArch64 targets; see torture())")
+    parser.add_argument("--backend", choices=["llvm", "llvm-library"], default="llvm",
+                        help="Windows targets: hcc compiles and links through the LLVM library")
+    parser.add_argument("--opt", choices=["O0", "O1", "O2", "O3"],
+                        help="hcc's optimisation level (--backend llvm-library)")
     args = parser.parse_args()
+    if args.opt and args.backend != "llvm-library":
+        parser.error("--opt needs --backend llvm-library")
+    if args.torture and args.backend != "llvm":
+        parser.error("--torture is not available with --backend llvm-library")
     if args.torture:
         return torture(args.target, args.filter)
 
@@ -627,11 +718,13 @@ def main():
         jobs.append((f"arm64/xabi/{t.name[: -len('_def.c')]}", test_cross, (t, use)))
     jobs = [j for j in jobs if args.filter in j[0]]
 
-    known = known_failures(args.target)
+    known = known_failures(args.target, args.opt or "O0")
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         tc = Toolchain(args.target, tmp)
         setup_err = tc.setup()
+        if not setup_err and args.backend == "llvm-library":
+            setup_err = tc.use_library(args.opt or "O0")
         if setup_err:
             print(f"FAIL setup: {setup_err}")
             return 1
