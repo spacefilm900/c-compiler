@@ -87,5 +87,6 @@ system.
    the job summaries.
 
 To try one platform locally: `python3 scripts/bundle_llvm.py linux-x86_64 STAGE`.
-This needs `curl` and `zstd` or `xz`, and for Linux and macOS a C compiler, `make`
-and `pkg-config`.
+This needs `curl`. Linux and macOS bundles also need `zstd`, `xz`, a C
+compiler, `make` and `pkg-config`; the Windows bundle needs `xz`. After a
+failed attempt, remove `STAGE/lib/llvm` before trying again.
