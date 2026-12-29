@@ -575,15 +575,61 @@ fn reports_errors_and_keeps_the_clang_driver() {
     .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("no-such-llvm"));
+}
 
-    if NATIVE {
-        // On Windows itself the library is the default.
-        let prog = dir.name("default.exe");
-        let out = command(&dir, &tools, &["--link", &src, "-o", &prog])
+#[test]
+fn default_link_uses_the_library() {
+    // On Windows itself and when cross-building from Linux.
+    let dir = Dir::new("default");
+    let Some(tools) = tools(&dir) else { return };
+    let src = dir.write("a.c", "int main(void) { return 6; }\n");
+    let prog = dir.name("default.exe");
+    let mut plain = command(&dir, &tools, &["--link", &src, "-o", &prog]);
+    if !NATIVE {
+        plain.env_remove("HCC_LLVM");
+        let probe = command(&dir, &tools, &["-c", &src, "-o", &dir.name("probe2.o")])
+            .env_remove("HCC_LLVM")
             .output()
             .unwrap();
+        if !probe.status.success() {
+            eprintln!("skipped: no libLLVM without HCC_LLVM");
+            return;
+        }
+    }
+    let out = plain.output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(run(&prog).0, Some(6));
+}
+
+/// The library a release archive ships in `lib\llvm\bin`, beside `bin`.
+#[cfg(windows)]
+#[test]
+fn bundled_library_comes_before_installed_ones() {
+    let dir = Dir::new("bundled");
+    let bundled = dir.write("prefix/lib/llvm/bin/LLVM-C.dll", "not a library");
+    let src = dir.write("prefix/bin/a.c", "int f(void) { return 1; }\n");
+    let exe = dir.name("prefix/bin/hcc.exe");
+    std::fs::copy(HCC, &exe).unwrap();
+    let compile = |named: Option<&str>| {
+        let mut command = Command::new(&exe);
+        command
+            .args(["-c", &src, "-o", &dir.name("a.obj")])
+            .env("PATH", dir.0.join("empty"))
+            .env_remove("HCC_LLVM");
+        if let Some(named) = named {
+            command.env("HCC_LLVM", named);
+        }
+        command.output().expect("run hcc")
+    };
+    let out = compile(None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("lib\\llvm\\bin"), "{}", stderr(&out));
+    let out = compile(Some("C:\\no-such-llvm.dll"));
+    assert!(stderr(&out).contains("no-such-llvm"), "{}", stderr(&out));
+    if let Some(real) = env("HCC_LLVM") {
+        std::fs::copy(real, &bundled).unwrap();
+        let out = compile(None);
         assert!(out.status.success(), "{}", stderr(&out));
-        assert_eq!(run(&prog).0, Some(6));
     }
 }
 

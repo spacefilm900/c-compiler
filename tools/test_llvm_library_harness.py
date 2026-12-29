@@ -26,6 +26,7 @@ import run_lua  # noqa: E402
 import run_onetrueawk  # noqa: E402
 import run_quickjs  # noqa: E402
 import run_sqlite  # noqa: E402
+import run_tests  # noqa: E402
 import run_cross  # noqa: E402
 import run_zlib  # noqa: E402
 import windows_library  # noqa: E402
@@ -272,6 +273,46 @@ class Windows(unittest.TestCase):
         self.assertNotIn("-O2", ref)
         self.assertIn("--llvm-driver=library", link)
         self.assertNotIn("--llvm-driver=library", ref_link)
+
+class QuietComparison(unittest.TestCase):
+    NAME = "04_fp_compare_macros.c"
+    QUIET = (0, b"1 1 0 2 50 14\n", b"")
+    RAISED = (1, b"", b"")
+
+    def cross(self, got, exp, target="aarch64-linux-gnu"):
+        tc = run_cross.Toolchain(target, Path("/w"))
+        results = {".mine": got, ".refbin": exp}
+        with mock.patch.object(run_cross, "build_ours", return_value=("a.o", None)), \
+                mock.patch.object(run_cross, "build_ref", return_value=("b.o", None)), \
+                mock.patch.object(tc, "link", return_value=(0, b"", b"")), \
+                mock.patch.object(tc, "execute", side_effect=lambda b: results[Path(b).suffix]):
+            return run_cross.test(tc, Path(self.NAME), Path("/w"))
+
+    def native(self, got, exp, triple="aarch64-unknown-linux-gnu"):
+        def fake(cmd):
+            if len(cmd) > 1:
+                return (0, b"", b"")
+            return got if cmd[0].endswith(".mine") else exp
+        with mock.patch.object(run_tests, "TRIPLE", triple), \
+                mock.patch.object(run_tests, "run", side_effect=fake):
+            return run_tests.test(Path(self.NAME), Path("/w"))
+
+    def test_c11_result_is_required_on_aarch64_linux(self):
+        for check in (self.cross, self.native):
+            self.assertIsNone(check(self.QUIET, self.RAISED))
+            self.assertIsNone(check(self.QUIET, self.QUIET))
+            self.assertIn("mismatch", check(self.RAISED, self.RAISED))
+            self.assertIn("mismatch", check(self.RAISED, self.QUIET))
+            self.assertIn("mismatch", check(self.QUIET, (2, b"", b"")))
+            self.assertIn("mismatch", check((0, b"other\n", b""), self.RAISED))
+
+    def test_other_targets_and_tests_follow_the_oracle(self):
+        self.assertIsNone(self.native(self.RAISED, self.RAISED, "x86_64-pc-linux-gnu"))
+        self.assertIsNone(self.native(self.RAISED, self.RAISED, "arm64-apple-darwin"))
+        self.assertIn("mismatch", self.native(self.QUIET, self.RAISED, "x86_64-pc-linux-gnu"))
+        self.assertEqual(
+            run_cross.expected_result("aarch64-linux-gnu", "01_math_macros.c", self.RAISED),
+            self.RAISED)
 
 
 if __name__ == "__main__":

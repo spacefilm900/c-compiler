@@ -145,8 +145,9 @@ impl Gen {
     }
 
     /// A C11 7.12.14 comparison builtin. Both operands are converted to
-    /// their common real type and compared with one quiet `fcmp`; the
-    /// `i1` result widens to an `int` 0 or 1.
+    /// their common real type and compared with one quiet `fcmp`, except
+    /// for the ordered relations on binary128; the `i1` result widens to
+    /// an `int` 0 or 1.
     pub(super) fn gen_fp_compare(&mut self, name: &str, args: &[Expr]) -> Option<String> {
         let pred = crate::float::fp_compare_predicate(name)?;
         let left_ty = args[0].ty().expect("typed");
@@ -156,14 +157,69 @@ impl Gen {
         let left = self.convert(&left, &left_ty, &common);
         let right = self.gen_val(&args[1]);
         let right = self.convert(&right, &right_ty, &common);
-        let cmp = self.fresh();
-        self.emit(&format!(
-            "  {cmp} = fcmp {pred} {} {left}, {right}",
-            common.ir_type()
-        ));
+        let cmp = if common.ir_type() == "fp128" && pred != "uno" {
+            self.gen_quiet_quad_compare(pred, &left, &right)
+        } else {
+            let cmp = self.fresh();
+            self.emit(&format!(
+                "  {cmp} = fcmp {pred} {} {left}, {right}",
+                common.ir_type()
+            ));
+            cmp
+        };
         let out = self.fresh();
         self.emit(&format!("  {out} = zext i1 {cmp} to i32"));
         Some(out)
+    }
+
+    /// An ordered quiet comparison of two binary128 values, as an `i1`.
+    ///
+    /// LLVM lowers an ordering `fcmp` on `fp128` to a call of `__gttf2`,
+    /// `__getf2`, `__lttf2` or `__letf2`, the routines behind the
+    /// relational operators, and libgcc's versions raise "invalid" for a
+    /// quiet NaN. Only the NaN test stays an `fcmp` (`ord`, which calls
+    /// the quiet `__unordtf2` and still reports a signalling NaN). The
+    /// order itself is taken from the bit patterns, so that no optimiser
+    /// can turn a guarded `fcmp` back into an ordering one.
+    fn gen_quiet_quad_compare(&mut self, pred: &str, left: &str, right: &str) -> String {
+        let relation = match pred {
+            "ogt" => "sgt",
+            "oge" => "sge",
+            "olt" => "slt",
+            "ole" => "sle",
+            "one" => "ne",
+            _ => unreachable!("ordered comparison predicate"),
+        };
+        let ordered = self.fresh();
+        self.emit(&format!("  {ordered} = fcmp ord fp128 {left}, {right}"));
+        let left = self.gen_quad_order_key(left);
+        let right = self.gen_quad_order_key(right);
+        let holds = self.fresh();
+        self.emit(&format!("  {holds} = icmp {relation} i128 {left}, {right}"));
+        let cmp = self.fresh();
+        self.emit(&format!("  {cmp} = and i1 {ordered}, {holds}"));
+        cmp
+    }
+
+    /// A signed `i128` whose order matches that of the binary128 value
+    /// when it is not a NaN. The bits below the sign grow with the
+    /// magnitude, so negating them for a negative value gives that order
+    /// and makes -0 equal to +0.
+    fn gen_quad_order_key(&mut self, value: &str) -> String {
+        let mask = i128::MAX;
+        let bits = self.fresh();
+        self.emit(&format!("  {bits} = bitcast fp128 {value} to i128"));
+        let magnitude = self.fresh();
+        self.emit(&format!("  {magnitude} = and i128 {bits}, {mask}"));
+        let negated = self.fresh();
+        self.emit(&format!("  {negated} = sub i128 0, {magnitude}"));
+        let negative = self.fresh();
+        self.emit(&format!("  {negative} = icmp slt i128 {bits}, 0"));
+        let key = self.fresh();
+        self.emit(&format!(
+            "  {key} = select i1 {negative}, i128 {negated}, i128 {magnitude}"
+        ));
+        key
     }
 
     pub(super) fn gen_lib_nan(&mut self, name: &str, kind: FloatKind, tag: &Expr) -> String {

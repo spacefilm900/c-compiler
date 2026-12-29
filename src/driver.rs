@@ -42,11 +42,13 @@ turns the IR into machine code; --link, -c and -S do that step for you.
 Output:
   -o FILE         write the result to FILE
   --link          compile each .c input to IR, then link the IR and any
-                  other inputs (.ll, .o, .a, ...) into an executable. On
-                  x86-64 and AArch64 Linux hcc uses the LLVM library
-                  (libLLVM) and the system linker ld; elsewhere, for a
-                  target other than the host's, or when libLLVM is missing,
-                  clang ($HCC_CLANG, else clang on PATH). When the program
+                  other inputs (.ll, .o, .a, ...) into an executable. For
+                  x86-64 and AArch64 Linux targets on a Linux host, macOS
+                  targets on a Mac, and Windows x64 targets on Windows or
+                  Linux, hcc uses the LLVM library (libLLVM) and the system
+                  linker, including for a target other than the host's;
+                  otherwise, or when libLLVM is missing, it uses clang
+                  ($HCC_CLANG, else clang on PATH). When the program
                   uses <threads.h>, adds -pthread on POSIX targets and
                   compiles and links lib/threads.c where the C library has
                   no <threads.h> (macOS, Windows, older Linux)
@@ -64,7 +66,8 @@ docs/LLVM_LIBRARY.md):
   -S              write assembly
   --llvm-driver=library
                   --link uses the LLVM library, or fails if it is missing;
-                  for the other Linux target it uses the cross tools
+                  for a supported target other than the host's it uses the
+                  cross tools
   --llvm-driver=clang
                   --link uses clang
                   HCC_LLVM names libLLVM, HCC_LD the linker (default ld)

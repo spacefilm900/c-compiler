@@ -533,6 +533,87 @@ fn runtime_helpers_and_thread_locals_link() {
     }
 }
 
+/// The C11 7.12.14 comparison builtins on `long double`: every pair of
+/// ordered values gives the right relations, and a quiet NaN leaves
+/// `FE_INVALID` clear. Exit 1 means the flag was raised, 2 or 3 a wrong
+/// result. This is not a differential test, because Clang's own builtins
+/// raise the flag for binary128 when linked with libgcc.
+const QUIET_COMPARE: &str = r#"#include <fenv.h>
+#include <float.h>
+
+/* Bit 5 gt, 4 ge, 3 lt, 2 le, 1 lg, 0 unordered. */
+int relations(long double a, long double b) {
+    return __builtin_isgreater(a, b) << 5 | __builtin_isgreaterequal(a, b) << 4
+        | __builtin_isless(a, b) << 3 | __builtin_islessequal(a, b) << 2
+        | __builtin_islessgreater(a, b) << 1 | __builtin_isunordered(a, b);
+}
+
+int branchy(long double a, long double b) {
+    int r = 0;
+    if (__builtin_isgreater(a, b)) r |= 32;
+    if (__builtin_isgreaterequal(a, b)) r |= 16;
+    if (__builtin_isless(a, b)) r |= 8;
+    if (__builtin_islessequal(a, b)) r |= 4;
+    if (__builtin_islessgreater(a, b)) r |= 2;
+    if (__builtin_isunordered(a, b)) r |= 1;
+    return r;
+}
+
+volatile long double values[] = {
+    -__builtin_infl(), -LDBL_MAX, -2.0L, -1.0L - LDBL_EPSILON, -1.0L, -LDBL_MIN,
+    -LDBL_TRUE_MIN, -0.0L, 0.0L, LDBL_TRUE_MIN, LDBL_MIN, 1.0L, 1.0L + LDBL_EPSILON,
+    2.0L, LDBL_MAX, __builtin_infl(),
+};
+volatile long double nans[] = { __builtin_nanl(""), -__builtin_nanl(""), __builtin_nanl("1") };
+volatile double dnan = __builtin_nan("");
+volatile float fnan = __builtin_nanf("");
+volatile int sink;
+
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+int main(void) {
+    int i, j;
+    for (i = 0; i < COUNT(values); i++)
+        for (j = 0; j < COUNT(values); j++) {
+            /* Indexes 7 and 8 are -0 and +0. */
+            int x = i > 7 ? i - 1 : i, y = j > 7 ? j - 1 : j;
+            int want = x > y ? 0x32 : x < y ? 0x0e : 0x14;
+            if (relations(values[i], values[j]) != want || branchy(values[i], values[j]) != want)
+                return 2;
+        }
+    feclearexcept(FE_ALL_EXCEPT);
+    for (i = 0; i < COUNT(nans); i++) {
+        for (j = 0; j < COUNT(values); j++)
+            if (relations(nans[i], values[j]) != 1 || relations(values[j], nans[i]) != 1
+                || branchy(nans[i], values[j]) != 1 || branchy(values[j], nans[i]) != 1)
+                return 3;
+        if (relations(nans[i], nans[0]) != 1 || branchy(nans[i], nans[2]) != 1)
+            return 3;
+        sink = __builtin_isgreater(nans[i], 1) + __builtin_islessequal(0.5, nans[i]);
+        if (sink)
+            return 3;
+    }
+    sink = __builtin_isless(dnan, values[3]) + __builtin_isgreaterequal(values[3], fnan);
+    if (sink)
+        return 3;
+    return fetestexcept(FE_INVALID) ? 1 : 0;
+}
+"#;
+
+#[test]
+fn comparison_builtins_are_quiet_for_nan() {
+    let dir = Dir::new("quiet");
+    if !available(&dir) {
+        return;
+    }
+    let src = dir.write("quiet.c", QUIET_COMPARE);
+    let prog = dir.name("quiet");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        ok(&dir, &["--link", level, &src, "-lm", "-o", &prog]);
+        assert_eq!(run(&prog).0, Some(0), "{level}");
+    }
+}
+
 #[test]
 fn cross_compiles_for_the_other_linux_architecture() {
     if MACOS {
@@ -547,10 +628,31 @@ fn cross_compiles_for_the_other_linux_architecture() {
     let main = dir.write("main.c", MAIN);
     let twice = dir.write("twice.c", TWICE);
 
-    // Without --llvm-driver=library, a cross --link still goes to Clang.
-    let out = hcc(&dir, &[&target, "--link", &main, "-o", &dir.name("a")]);
+    // Without the cross tools, a plain cross --link falls back to Clang,
+    // and with no Clang either it says what the library path lacks.
+    let fake = dir.path("fake-bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    let clang = fake.join("clang");
+    std::fs::write(&clang, "#!/bin/sh\necho stand-in-clang >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&clang, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let plain = |path: &Path| {
+        Command::new(HCC)
+            .args([target.as_str(), "--link", &main, "-o", &dir.name("a")])
+            .env("PATH", path)
+            .env_remove("HCC_LLVM")
+            .env_remove("HCC_CLANG")
+            .env_remove("HCC_LD")
+            .env_remove("HCC_AS")
+            .output()
+            .expect("run hcc")
+    };
+    let out = plain(&fake);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stand-in-clang"));
+    let out = plain(&bare_path(&dir));
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot run 'clang'"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("cannot run 'clang'"), "{err}");
 
     let obj = dir.name("twice.o");
     let out = hcc(&dir, &[&target, "-c", "-O2", &twice, "-o", &obj]);
@@ -617,6 +719,41 @@ fn cross_compiles_for_the_other_linux_architecture() {
     link(&["-O2", &main, &twice, "-lm", "-o", &prog]);
     assert_program(&prog, OTHER);
     assert_eq!(emulate(&prog), expected);
+    // With the cross tools installed, that is the default too, provided
+    // hcc finds a library without HCC_LLVM.
+    let unforced = |path: &Path, args: &[&str]| {
+        Command::new(HCC)
+            .arg(&target)
+            .args(args)
+            .env("PATH", path)
+            .env_remove("HCC_LLVM")
+            .env_remove("HCC_CLANG")
+            .env_remove("HCC_LD")
+            .env_remove("HCC_AS")
+            .output()
+            .expect("run hcc")
+    };
+    if unforced(&bin, &["-c", &twice, "-o", &dir.name("probe2.o")])
+        .status
+        .success()
+    {
+        let default = dir.name("default");
+        let out = unforced(&bin, &["--link", &main, &twice, "-lm", "-o", &default]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_program(&default, OTHER);
+        assert_eq!(emulate(&default), expected);
+        // Assembly that needs a missing cross assembler goes to Clang.
+        std::os::unix::fs::symlink(bin.join(&ld), fake.join(&ld)).unwrap();
+        let out = unforced(&fake, &["--link", &asm, &obj, "-o", &dir.name("b")]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("stand-in-clang"), "{err}");
+    } else {
+        eprintln!("skipped the default cross link: no libLLVM without HCC_LLVM");
+    }
     link(&[&asm, &obj, "-lm", "-o", &prog]);
     assert_eq!(emulate(&prog), expected);
     let pre = dir.write("twice.S", twice_assembly(arch));
@@ -632,4 +769,85 @@ fn cross_compiles_for_the_other_linux_architecture() {
     assert_shared(&lib, OTHER);
     link(&["-O2", &define, &loader, "-ldl", "-rdynamic", "-o", &prog]);
     assert_eq!(emulate(&prog).0, Some(35));
+
+    let quiet = dir.write("quiet.c", QUIET_COMPARE);
+    for level in ["-O0", "-O2"] {
+        link(&[level, &quiet, "-lm", "-o", &prog]);
+        assert_eq!(emulate(&prog).0, Some(0), "{level}");
+    }
+}
+
+/// The library a release archive ships in `lib/llvm/lib`, beside `bin`.
+#[test]
+fn bundled_library_comes_before_installed_ones() {
+    let dir = Dir::new("bundled");
+    let prefix = dir.path("prefix");
+    let lib = prefix.join("lib/llvm/lib");
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    let exe = prefix.join("bin/hcc");
+    // A hard link, because writing an executable while other tests start
+    // processes can leave it busy. Copy only across file systems.
+    if std::fs::hard_link(HCC, &exe).is_err() {
+        std::fs::copy(HCC, &exe).unwrap();
+    }
+    let bundled = lib.join(if MACOS { "libLLVM.dylib" } else { "libLLVM.so" });
+    std::fs::write(&bundled, "not a library").unwrap();
+    let link = dir.path("hcc-link");
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    let src = dir.write("a.c", "int f(void) { return 1; }\n");
+    let compile = |program: &Path, named: Option<&str>| {
+        let mut command = Command::new(program);
+        command
+            .args(["-c", &src, "-o", &dir.name("a.o")])
+            .env_remove("HCC_LLVM");
+        if let Some(named) = named {
+            command.env("HCC_LLVM", named);
+        }
+        run_copy(&mut command)
+    };
+    // The bundled library is chosen, also through a symbolic link to hcc,
+    // and a broken one is reported instead of being passed over.
+    for program in [&exe, &link] {
+        let out = compile(program, None);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("lib/llvm/lib/libLLVM"), "{err}");
+    }
+    // A plain --link reports it too, even with a Clang to fall back on.
+    let fake = dir.path("fake-bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("clang"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        fake.join("clang"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let out = run_copy(
+        Command::new(&exe)
+            .args(["--link", &src, "-o", &dir.name("a")])
+            .env("PATH", &fake)
+            .env_remove("HCC_LLVM")
+            .env_remove("HCC_CLANG"),
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("bundled libLLVM"), "{err}");
+    // HCC_LLVM overrides it.
+    let out = compile(&exe, Some("/nonexistent/libLLVM.so"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("HCC_LLVM=/nonexistent/libLLVM.so"), "{err}");
+}
+
+/// Runs a copied executable. ETXTBSY means another test's child still
+/// holds the copy open for writing.
+fn run_copy(command: &mut Command) -> Output {
+    loop {
+        match command.output() {
+            Err(err) if err.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result.expect("run hcc"),
+        }
+    }
 }

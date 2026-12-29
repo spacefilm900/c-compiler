@@ -3561,3 +3561,20 @@ int use(struct A *a, BT *b) { return a->v[0] + (b == 0); }
     let with = format!("{source}_Atomic int counter;\n");
     crate::compile_to_ir(&with, "t.c").unwrap();
 }
+
+#[test]
+fn vla_sizes_keep_their_order() {
+    // Later stages walk this list, so its order must not depend on hashing.
+    let mut source = String::from("void f(int n) {\n");
+    for i in 0..24 {
+        source.push_str(&format!("int a{i}[n + {i}];\n"));
+    }
+    source.push_str("}\n");
+    let tokens = lex(&source, "vla.c").unwrap();
+    let mut unit = parse(&tokens, "vla.c").unwrap();
+    let parsed: Vec<u32> = unit.vla_sizes.iter().map(|bound| bound.id.0).collect();
+    assert_eq!(parsed.len(), 24);
+    analyze(&mut unit, "vla.c").unwrap();
+    let checked: Vec<u32> = unit.vla_sizes.iter().map(|bound| bound.id.0).collect();
+    assert_eq!(checked, parsed);
+}

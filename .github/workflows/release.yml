@@ -8,15 +8,22 @@
 #   release is created by hand from the bundle (docs/RELEASING.md).
 # - Actions > release > Run workflow (or `gh workflow run release.yml`)
 #   builds the same archives as workflow artifacts, with no release.
-# - A pull request that changes this file does the same dry run, so the
-#   workflow is checked before it is needed. Nothing else triggers it.
+# - A pull request that changes this file or the packaging scripts does
+#   the same dry run, so the workflow is checked before it is needed.
+#   Nothing else triggers it.
 #
 # Estimated cost per run (private repo; GitHub's per-minute prices, Nov
 # 2026; jobs rounded up to whole minutes): Linux x86-64 4 min x $0.006,
 # Linux arm64 4 min x $0.005, macOS 4 min x $0.062, Windows 6 min x $0.010,
 # checksums 1 min x $0.006: about $0.37 a run.
 #
-# Linux binaries are static (musl), so they run on any distribution. The
+# Every archive carries the LLVM library pinned in scripts/llvm_bundle.json
+# (scripts/bundle_llvm.py), and the smoke test (scripts/release_smoke.sh)
+# builds programs through it after the runner's own LLVM is removed.
+#
+# Linux binaries are ordinary glibc builds, because a static musl binary
+# cannot load libLLVM. They are built, and smoke tested a second time, in
+# an Ubuntu 22.04 container (scripts/release-linux-container.sh). The
 # Windows binary is built with the MSVC toolchain and targets
 # x86_64-pc-windows-msvc by default; -target x86_64-w64-windows-gnu
 # selects MinGW-w64.
@@ -27,7 +34,12 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: ['.github/workflows/release.yml']
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/bundle_llvm.py'
+      - 'scripts/llvm_bundle.json'
+      - 'scripts/release_smoke.sh'
+      - 'scripts/release-linux-container.sh'
   workflow_dispatch:
 
 permissions:
@@ -38,21 +50,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The large Windows LLVM release archive is unpacked here on Linux.
+  windows-llvm:
+    name: LLVM library for windows-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Bundle
+        run: |
+          set -euo pipefail
+          python3 scripts/bundle_llvm.py windows-x86_64 build/windows-llvm
+          tar -cf windows-llvm.tar -C build/windows-llvm lib
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-llvm
+          path: windows-llvm.tar
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     name: build ${{ matrix.name }}
+    needs: windows-llvm
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-x86_64
             os: ubuntu-24.04
-            rust_target: x86_64-unknown-linux-musl
+            rust_target: x86_64-unknown-linux-gnu
             exe: hcc
           - name: linux-arm64
             os: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-musl
+            rust_target: aarch64-unknown-linux-gnu
             exe: hcc
           - name: macos-arm64
             os: macos-26
@@ -93,12 +131,26 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ runner.os }}" = Linux ]; then
-            # Static musl binaries (rustc ships the musl C runtime), and
-            # Clang 18 or newer for the smoke test.
-            scripts/ci-apt-install.sh clang musl-tools
+            bash scripts/release-linux-container.sh build "${{ matrix.name }}" "${{ matrix.rust_target }}" \
+              "dist/hcc-${{ steps.version.outputs.version }}-${{ matrix.name }}"
+            exit 0
+          elif [ "${{ runner.os }}" = Windows ]; then
+            # No Visual C++ redistributable is needed, which a MinGW-w64
+            # user may not have.
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          elif [ "${{ runner.os }}" = macOS ]; then
+            command -v zstd > /dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
+            command -v pkg-config > /dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
           fi
           # The dist profile (Cargo.toml): release plus fat LTO and one codegen unit.
           cargo build --profile dist --locked --target "${{ matrix.rust_target }}"
+
+      - name: Download the Windows LLVM library
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-llvm
+          path: build
 
       - name: Package
         id: package
@@ -110,10 +162,17 @@ jobs:
           cp "target/${{ matrix.rust_target }}/dist/${{ matrix.exe }}" "${stage}/bin/"
           cp -R include "${stage}/include"
           cp lib/threads.c "${stage}/lib/"
+          case "${{ runner.os }}" in
+            Windows) tar -xf build/windows-llvm.tar -C "${stage}" ;;
+            macOS) python3 scripts/bundle_llvm.py "${{ matrix.name }}" "${stage}" ;;
+          esac
+          if [ "${{ runner.os }}" != Windows ]; then
+            python3 scripts/bundle_llvm.py --check-minimum "${{ matrix.name }}" "${stage}"
+          fi
           cp LICENSE README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md "${stage}/"
           # The user guide and the documents it links to.
           cp docs/USER_GUIDE.md docs/USER_GUIDE_MACOS.md docs/LANGUAGE.md \
-            docs/DEBUGGING.md "${stage}/docs/"
+            docs/DEBUGGING.md docs/LLVM_LIBRARY.md "${stage}/docs/"
           cp "docs/release-notes/v${{ steps.version.outputs.version }}.md" "${stage}/RELEASE_NOTES.md"
           cd dist
           if [ "${{ runner.os }}" = Windows ]; then
@@ -129,8 +188,9 @@ jobs:
             shasum -a 256 "${archive}" > "${archive}.sha256"
           fi
           cat "${archive}.sha256"
+          echo "${archive}: $(wc -c < "${archive}") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "archive=${archive}" >> "$GITHUB_OUTPUT"
-          echo "stage=${stage}" >> "$GITHUB_OUTPUT"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
 
       # The Visual Studio developer environment (INCLUDE, LIB, PATH), as
       # vcvars64.bat sets it: the MSVC target's headers and linker.
@@ -146,25 +206,48 @@ jobs:
             }
           }
 
-      - name: Smoke test the packaged compiler
+      # For the MinGW-w64 part of the smoke test.
+      - name: MinGW-w64 toolchain
+        if: runner.os == 'Windows'
+        run: /c/msys64/usr/bin/pacman -S --noconfirm --needed mingw-w64-x86_64-gcc
+
+      # The smoke test must not be able to lean on the runner's LLVM.
+      - name: Remove the runner's LLVM
         run: |
           set -euo pipefail
-          hcc="${{ steps.package.outputs.stage }}/bin/${{ matrix.exe }}"
-          "${hcc}" --version
-          "${hcc}" --version | grep -q "hcc ${{ steps.version.outputs.version }}"
-          work="$(mktemp -d)"
-          printf '#include <stdio.h>\nint main(void) { printf("hello from hcc\\n"); return 0; }\n' > "${work}/hello.c"
-          "${hcc}" "${work}/hello.c" -o "${work}/hello.ll"
-          grep -q 'define i32 @main' "${work}/hello.ll"
-          clang --version | head -n 1
-          "${hcc}" --link "${work}/hello.c" -O2 -o "${work}/hello${{ runner.os == 'Windows' && '.exe' || '' }}"
-          "${work}/hello${{ runner.os == 'Windows' && '.exe' || '' }}" | tee "${work}/out.txt"
-          grep -q 'hello from hcc' "${work}/out.txt"
-          # <threads.h>: the C library's on Linux, lib/threads.c from the
-          # archive on macOS and Windows.
-          cp tests/hosted/08_threads.c "${work}/threads.c"
-          "${hcc}" --link "${work}/threads.c" -o "${work}/threads${{ runner.os == 'Windows' && '.exe' || '' }}"
-          "${work}/threads${{ runner.os == 'Windows' && '.exe' || '' }}"
+          case "${{ runner.os }}" in
+            Linux)
+              sudo rm -rf /usr/lib/llvm-* /usr/local/lib/libLLVM*
+              sudo find /usr/lib /lib/ -name 'libLLVM*' -delete
+              sudo ldconfig
+              ;;
+            macOS)
+              sudo rm -rf /opt/homebrew/opt/llvm* /opt/homebrew/Cellar/llvm* /opt/homebrew/lib/libLLVM* \
+                /usr/local/opt/llvm* /usr/local/lib/libLLVM*
+              ;;
+            Windows)
+              if [ -d "/c/Program Files/LLVM" ]; then mv "/c/Program Files/LLVM" "/c/Program Files/LLVM-hidden"; fi
+              ;;
+          esac
+
+      - name: Smoke test the unpacked archive
+        run: |
+          set -euo pipefail
+          # Unpack somewhere else, to show that the bundle is relocatable.
+          unpacked="$(mktemp -d)"
+          archive="dist/${{ steps.package.outputs.archive }}"
+          if [ "${{ runner.os }}" = Windows ]; then
+            7z x -bd "-o$(cygpath -w "$unpacked")" "$archive" > /dev/null
+          else
+            tar -xzf "$archive" -C "$unpacked"
+          fi
+          rm -rf "dist/${{ steps.package.outputs.name }}"
+          bash scripts/release_smoke.sh "$unpacked/${{ steps.package.outputs.name }}" \
+            "${{ steps.version.outputs.version }}" tests/hosted/08_threads.c
+          if [ "${{ runner.os }}" = Linux ]; then
+            bash scripts/release-linux-container.sh smoke "$unpacked/${{ steps.package.outputs.name }}" \
+              "${{ steps.version.outputs.version }}" tests/hosted/08_threads.c
+          fi
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

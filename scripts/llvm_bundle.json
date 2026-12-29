@@ -1,0 +1,248 @@
+{
+  "llvm_version": "22.1.8",
+  "notices": [
+    {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/llvm/lib/Support/COPYRIGHT.regex",
+      "sha256": "0424e57d4303164dc59a8509c20dae0518b853692e5c2b0e98b11816fdbc97c7",
+      "dest": "llvm/COPYRIGHT.regex"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/llvm/lib/Support/BLAKE3/LICENSE",
+      "sha256": "6a94bedb8b707ed97f6e310d0d015ab14e0683ffa0a612b02958581b9cc9fc0e",
+      "dest": "llvm/BLAKE3-LICENSE"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/CREDITS.TXT",
+      "sha256": "a9901f47a089da41e4690682d00ce4cedaa2baf41fedbe79beee366d43ac2461",
+      "dest": "compiler-rt/CREDITS.TXT"
+    }
+  ],
+  "platforms": {
+    "linux-x86_64": {
+      "os": "linux",
+      "components": [
+        {
+          "name": "llvm",
+          "version": "22.1.8",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/linux-64/libllvm22-22.1.8-h1f54d52_4.conda",
+          "sha256": "766cd4b73adb9370c086a084bc11e6d0f52a5aa05df489d6f93810e24f0470d9",
+          "files": {
+            "lib/libLLVM.so.22.1": "lib/libLLVM.so.22.1"
+          }
+        },
+        {
+          "name": "compiler-rt",
+          "version": "22.1.8",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt22_linux-64-22.1.8-h0e38de2_2.conda",
+          "sha256": "904e27f8b3b546bea397e2c68d5c82c6f0a24dbe24def9a7dee714e0b679c586",
+          "files": {
+            "lib/clang/22/lib/linux/clang_rt.crtbegin-x86_64.o": "lib/clang/22/lib/linux/clang_rt.crtbegin-x86_64.o",
+            "lib/clang/22/lib/linux/clang_rt.crtend-x86_64.o": "lib/clang/22/lib/linux/clang_rt.crtend-x86_64.o",
+            "lib/clang/22/lib/linux/libclang_rt.builtins-x86_64.a": "lib/clang/22/lib/linux/libclang_rt.builtins-x86_64.a"
+          }
+        },
+        {
+          "name": "zlib",
+          "version": "1.3.2",
+          "license": "Zlib",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/linux-64/libzlib-1.3.2-hc0fcb76_4.conda",
+          "sha256": "0b0ff174da9faea7d76cbb844cc6bc566a1bb2ab7a03d1d4d2959ea984d247c3",
+          "files": {
+            "lib/libz.so.1.3.2": "lib/libz.so.1"
+          }
+        },
+        {
+          "name": "zstd",
+          "version": "1.6.0",
+          "license": "BSD-3-Clause",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/linux-64/zstd-1.6.0-h5c3369b_0.conda",
+          "sha256": "9be09472e95d66a2785b4cea74e7705b3da1e31202d5fcf6127aaa4d8557eb61",
+          "files": {
+            "lib/libzstd.so.1.6.0": "lib/libzstd.so.1"
+          }
+        },
+        {
+          "name": "libxml2",
+          "version": "2.15.4",
+          "license": "MIT",
+          "kind": "libxml2-source",
+          "url": "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz",
+          "sha256": "98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821",
+          "dest": "lib/libxml2.so.16"
+        }
+      ]
+    },
+    "linux-arm64": {
+      "os": "linux",
+      "components": [
+        {
+          "name": "llvm",
+          "version": "22.1.8",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/linux-aarch64/libllvm22-22.1.8-default_h9890b49_5.conda",
+          "sha256": "18bcec5964839555ea11c73d95f47c52238438cf9f2a10cb069df55ed673d968",
+          "files": {
+            "lib/libLLVM.so.22.1": "lib/libLLVM.so.22.1"
+          }
+        },
+        {
+          "name": "compiler-rt",
+          "version": "22.1.8",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt22_linux-aarch64-22.1.8-hde6636f_2.conda",
+          "sha256": "d64de80ff45218af7682ae6537025d60bf541d3a12bb1826efd4459ebde400c1",
+          "files": {
+            "lib/clang/22/lib/linux/clang_rt.crtbegin-aarch64.o": "lib/clang/22/lib/linux/clang_rt.crtbegin-aarch64.o",
+            "lib/clang/22/lib/linux/clang_rt.crtend-aarch64.o": "lib/clang/22/lib/linux/clang_rt.crtend-aarch64.o",
+            "lib/clang/22/lib/linux/libclang_rt.builtins-aarch64.a": "lib/clang/22/lib/linux/libclang_rt.builtins-aarch64.a"
+          }
+        },
+        {
+          "name": "zlib",
+          "version": "1.3.2",
+          "license": "Zlib",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/linux-aarch64/libzlib-1.3.2-hef77f89_4.conda",
+          "sha256": "faeb5886b73b781af423464b431bdcf30aa2c59cda04f9861a7c404b5d1769bf",
+          "files": {
+            "lib/libz.so.1.3.2": "lib/libz.so.1"
+          }
+        },
+        {
+          "name": "zstd",
+          "version": "1.6.0",
+          "license": "BSD-3-Clause",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/linux-aarch64/zstd-1.6.0-hb4c5c4e_0.conda",
+          "sha256": "83e2fd368c85e72a3adf112eb048c1fca00c50596149e2b614ab8fa12a043f4c",
+          "files": {
+            "lib/libzstd.so.1.6.0": "lib/libzstd.so.1"
+          }
+        },
+        {
+          "name": "libxml2",
+          "version": "2.15.4",
+          "license": "MIT",
+          "kind": "libxml2-source",
+          "url": "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz",
+          "sha256": "98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821",
+          "dest": "lib/libxml2.so.16"
+        }
+      ]
+    },
+    "macos-arm64": {
+      "os": "macos",
+      "components": [
+        {
+          "name": "llvm",
+          "version": "22.1.8",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/osx-arm64/libllvm22-22.1.8-default_hbd96000_5.conda",
+          "sha256": "6573395f8cf8c6d08f33ef702b74d043aae3d0e96510b0600df254b4f518e77a",
+          "files": {
+            "lib/libLLVM.22.1.dylib": "lib/libLLVM.22.1.dylib"
+          }
+        },
+        {
+          "name": "compiler-rt",
+          "version": "22.1.8",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt22_osx-arm64-22.1.8-hb8825d9_2.conda",
+          "sha256": "016121f654e8052edf0e9912ab2f430c2d6ac93adc8cfd484318de6a656cd0c9",
+          "files": {
+            "lib/clang/22/lib/darwin/libclang_rt.osx.a": "lib/clang/22/lib/darwin/libclang_rt.osx.a"
+          }
+        },
+        {
+          "name": "zlib",
+          "version": "1.3.2",
+          "license": "Zlib",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/osx-arm64/libzlib-1.3.2-hd9a3630_4.conda",
+          "sha256": "0e4f1c06ab6a229b88e87ae0bb0359303cd6ee0d61e26bdeb93fd63e4c321d6e",
+          "files": {
+            "lib/libz.1.3.2.dylib": "lib/libz.1.dylib"
+          }
+        },
+        {
+          "name": "zstd",
+          "version": "1.6.0",
+          "license": "BSD-3-Clause",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda",
+          "sha256": "b16003e36dbfc224fc06e0e789e70a8d17e97872d5b0f2dae9092d3a5394a875",
+          "files": {
+            "lib/libzstd.1.6.0.dylib": "lib/libzstd.1.dylib"
+          }
+        },
+        {
+          "name": "libcxx",
+          "version": "22.1.8",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "kind": "conda",
+          "url": "https://conda.anaconda.org/conda-forge/osx-arm64/libcxx-22.1.8-h55c6f16_1.conda",
+          "sha256": "03966d2a3b8e314421fc775af491b8c844ae0288532191cd89d0603f7a22381b",
+          "files": {
+            "lib/libc++.1.0.dylib": "lib/libc++.1.dylib"
+          },
+          "notices": [
+            {
+              "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/libcxx/CREDITS.TXT",
+              "sha256": "054e099bf5954c8821b880f5751d2fbf221bf43cf7c57ac1c2c5ff6263d6d9c3",
+              "dest": "libcxx/CREDITS.TXT"
+            }
+          ]
+        },
+        {
+          "name": "libxml2",
+          "version": "2.15.4",
+          "license": "MIT",
+          "kind": "libxml2-source",
+          "url": "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz",
+          "sha256": "98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821",
+          "dest": "lib/libxml2.16.dylib"
+        }
+      ]
+    },
+    "windows-x86_64": {
+      "os": "windows",
+      "components": [
+        {
+          "name": "llvm",
+          "version": "22.1.8",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "kind": "tar.xz",
+          "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang+llvm-22.1.8-x86_64-pc-windows-msvc.tar.xz",
+          "sha256": "d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234",
+          "prefix": "clang+llvm-22.1.8-x86_64-pc-windows-msvc/",
+          "files": {
+            "bin/LLVM-C.dll": "bin/LLVM-C.dll",
+            "lib/clang/22/lib/windows/clang_rt.builtins-x86_64.lib": "lib/clang/22/lib/windows/clang_rt.builtins-x86_64.lib"
+          },
+          "notices": [
+            {
+              "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/llvm/LICENSE.TXT",
+              "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
+              "dest": "llvm/LICENSE.TXT"
+            },
+            {
+              "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/LICENSE.TXT",
+              "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+              "dest": "compiler-rt/LICENSE.TXT"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

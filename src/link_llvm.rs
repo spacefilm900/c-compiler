@@ -7,9 +7,9 @@
 //! the compiler runtime (libgcc, else compiler-rt). Assembly inputs are
 //! assembled by `$HCC_AS`, else `as`. Clang is not run.
 //!
-//! This is the default for the host's own architecture. Building for the
-//! other Linux architecture uses the cross linker, assembler and
-//! libraries, and only when asked for with `--llvm-driver=library`.
+//! This is the default wherever the library and the link tools are found.
+//! Building for the other Linux architecture uses the cross linker,
+//! assembler and libraries.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -130,7 +130,7 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
         LlvmDriver::Clang => return Ok(None),
         LlvmDriver::Library => true,
         LlvmDriver::Auto => {
-            if !supported(target) || is_cross(target) || std::env::var_os("HCC_CLANG").is_some() {
+            if !supported(target) || std::env::var_os("HCC_CLANG").is_some() {
                 return Ok(None);
             }
             // A library the user named is used or reported, never skipped.
@@ -151,6 +151,21 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
     };
     let cross = is_cross(target);
     let found = library_for(arch).and_then(|llvm| {
+        // A cross link with assembly inputs also needs the cross assembler.
+        if !forced && cross && is_linux(target) {
+            let assembles = options.link_line.iter().any(|item| {
+                matches!(item, LinkArg::File(input)
+                    if matches!(input_kind(input), Input::Assembly | Input::PreprocessedAssembly))
+            });
+            let assembler = tool("HCC_AS", &default_assembler(arch, cross, false));
+            if assembles && on_path(&assembler).is_none() {
+                return Err(format!(
+                    "cannot find the assembler '{assembler}'; install the {}-linux-gnu cross \
+                     binutils, or set HCC_AS to an assembler's path",
+                    arch_name(arch)
+                ));
+            }
+        }
         let toolchain = if crate::link_macho::apple_target(target).is_some() {
             Toolchain::Darwin(crate::link_macho::Darwin::find(
                 &llvm.path,
@@ -171,6 +186,10 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
     match found {
         Ok(found) => Ok(Some(found)),
         Err(message) if forced => Err(fail(&message)),
+        // A damaged release archive is reported, as a named library is.
+        Err(message) if llvm().is_err() && crate::llvm_lib::bundled_library().is_some() => {
+            Err(fail(&message))
+        }
         Err(message) => {
             // Without Clang either, the library's reason is the useful one.
             if on_path("clang").is_none() {

@@ -1,11 +1,19 @@
 # Step 21 on real macOS: hcc builds programs through the LLVM library
-# (Homebrew's libLLVM.dylib) and the system linker, without Clang.
+# and the system linker, without Clang. Apple Silicon uses the library that
+# release archives bundle (scripts/llvm_bundle.json).
 #
-# Runs on pull requests and pushes that touch the own-backend branch, and
-# by hand. macOS minutes cost about ten times Linux minutes, so each job
-# is kept to the step 21 checks: tests/llvm_library.rs with no Clang on
-# PATH, the core harness at -O0, -O1 and -O2 through --backend llvm-library,
-# and the six large programs through --backend llvm-library at -O0, -O1 and -O2.
+# How much runs (scripts/ci-library-mode.sh):
+# - Documentation-only changes run nothing.
+# - The full suite runs after each code merge into own-backend, by hand,
+#   and on pull requests that change the LLVM library path, its tests,
+#   its harnesses or these workflows.
+# - Other pull requests get a quick check: the step 21 tests, the default
+#   driver and the core harness at -O0
+#   on Apple Silicon only.
+# The full suite, on Apple Silicon and Intel: tests/llvm_library.rs with no
+# Clang on PATH, the core harness at -O0, -O1 and -O2 through
+# --backend llvm-library, and the six large programs through
+# --backend llvm-library at -O0, -O1 and -O2.
 
 name: step21-macos
 
@@ -20,26 +28,51 @@ permissions:
   contents: read
 
 concurrency:
-  group: step21-macos-${{ github.event.pull_request.number || github.ref }}
+  group: step21-macos-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
+  mode:
+    name: choose the step 21 checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Choose skip, quick or full
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          mode="$(bash scripts/ci-library-mode.sh "$EVENT_NAME" "$BASE_SHA")"
+          echo "mode: $mode"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
   library:
     name: macOS ${{ matrix.name }} LLVM library (step 21)
+    needs: mode
+    if: needs.mode.outputs.mode != 'skip'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: arm64
-            runner: macos-26
-          - name: x86_64
-            runner: macos-26-intel
+        # The quick check runs on Apple Silicon only.
+        include: ${{ fromJSON(needs.mode.outputs.mode == 'full' && '[{"name":"arm64","runner":"macos-26","other":"x86_64"},{"name":"x86_64","runner":"macos-26-intel","other":"arm64"}]' || '[{"name":"arm64","runner":"macos-26","other":"x86_64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       CLANG: /usr/bin/clang
+      MODE: ${{ needs.mode.outputs.mode }}
+      OTHER_ARCH: ${{ matrix.other }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,9 +105,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.name }}" = "arm64" ]; then
-            brew install llvm
-            ls -l "$(brew --prefix llvm)/lib/" | grep -i libllvm || true
-            HCC_LLVM="$(brew --prefix llvm)/lib/libLLVM.dylib"
+            command -v zstd > /dev/null || brew install zstd
+            command -v pkg-config > /dev/null || brew install pkgconf
+            python3 scripts/bundle_llvm.py macos-arm64 build/bundled
+            HCC_LLVM="$(find "$PWD/build/bundled/lib/llvm/lib" -maxdepth 1 -name 'libLLVM*')"
           else
             # Homebrew no longer ships Intel macOS bottles for llvm; fetch a
             # prebuilt x86_64 libLLVM.dylib (LLVM 20) from conda-forge.
@@ -112,8 +146,16 @@ jobs:
             echo "a missing HCC_LLVM library was accepted" >&2; exit 1
           fi
           cat build/step21/missing.log
+          # A plain --link for the other Mac architecture uses the library
+          # too: with no Clang on PATH it links a program for that
+          # architecture.
+          mkdir -p build/step21/no-clang
+          ln -s /usr/bin/ld build/step21/no-clang/ld
+          PATH="$PWD/build/step21/no-clang" build/hcc -target "${OTHER_ARCH}-apple-macos" --link build/step21/answer.c -o build/step21/cross
+          lipo -archs build/step21/cross | tee build/step21/cross.txt
+          grep -qx "${OTHER_ARCH}" build/step21/cross.txt
 
-      - name: Core harness through the LLVM library at -O0, -O1 and -O2
+      - name: Core harness through the LLVM library
         if: success() || failure()
         env:
           KNOWN_FAILURES: ${{ matrix.name == 'x86_64' && 'harness/macos_x86_64_known_failures.txt' || 'harness/macos_known_failures.txt' }}
@@ -124,6 +166,7 @@ jobs:
           rc=0
           python3 harness/run_tests.py --backend llvm-library 2>&1 | tee build/step21/harness-O0.log | tail -n 15
           test "${PIPESTATUS[0]}" = 0 || rc=1
+          if [ "$MODE" = quick ]; then exit "$rc"; fi
           python3 harness/run_tests.py --backend llvm-library --opt O1 2>&1 | tee build/step21/harness-O1.log | tail -n 15
           test "${PIPESTATUS[0]}" = 0 || rc=1
           python3 harness/run_tests.py --backend llvm-library --opt O2 2>&1 | tee build/step21/harness-O2.log | tail -n 15
@@ -131,7 +174,7 @@ jobs:
           exit "${rc}"
 
       - name: Lua through the LLVM library
-        if: success() || failure()
+        if: (success() || failure()) && needs.mode.outputs.mode == 'full'
         run: |
           set -euo pipefail
           scripts/fetch_lua.sh
@@ -139,7 +182,7 @@ jobs:
             --json build/step21/lua.json --scorecard build/step21/lua.md --title "Lua on macOS through the LLVM library"
 
       - name: SQLite through the LLVM library
-        if: success() || failure()
+        if: (success() || failure()) && needs.mode.outputs.mode == 'full'
         run: |
           set -euo pipefail
           scripts/fetch_sqlite.sh
@@ -147,7 +190,7 @@ jobs:
             --json build/step21/sqlite.json --scorecard build/step21/sqlite.md --title "SQLite on macOS through the LLVM library"
 
       - name: QuickJS through the LLVM library
-        if: success() || failure()
+        if: (success() || failure()) && needs.mode.outputs.mode == 'full'
         run: |
           set -euo pipefail
           scripts/fetch_quickjs.sh
@@ -155,7 +198,7 @@ jobs:
             --json build/step21/quickjs.json
 
       - name: DOOM through the LLVM library
-        if: success() || failure()
+        if: (success() || failure()) && needs.mode.outputs.mode == 'full'
         run: |
           set -euo pipefail
           scripts/fetch_doomgeneric.sh
@@ -164,7 +207,7 @@ jobs:
             --json build/step21/doom.json --scorecard build/step21/doom.md --title "DOOM on macOS through the LLVM library"
 
       - name: zlib through the LLVM library
-        if: success() || failure()
+        if: (success() || failure()) && needs.mode.outputs.mode == 'full'
         run: |
           set -euo pipefail
           scripts/fetch_zlib.sh
@@ -172,7 +215,7 @@ jobs:
             --json build/step21/zlib.json
 
       - name: One True AWK through the LLVM library
-        if: success() || failure()
+        if: (success() || failure()) && needs.mode.outputs.mode == 'full'
         run: |
           # GitHub starts the step with -e; disable it so every level runs
           # and the step fails at the end if any level failed.

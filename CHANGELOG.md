@@ -11,6 +11,11 @@ for each target.
 
 ### Added
 
+- Release archives bundle LLVM 22.1.8 and its compiler runtime in
+  `lib/llvm`, with their licences, so `hcc --link`, `-c` and `-S` need no
+  separate LLVM or Clang installation. `HCC_LLVM` still overrides the
+  bundled library. See [docs/RELEASING.md](docs/RELEASING.md).
+
 - Step 21, fourth milestone: on Windows x64, `hcc --link`, `hcc -c` and
   `hcc -S` build programs, COFF objects and assembly through the LLVM
   library (`LLVM-C.dll`) without Clang, for MinGW-w64 and MSVC. Windows
@@ -81,6 +86,16 @@ for each target.
   gates).
 
 ### Changed
+
+- A plain `--link` for a supported cross target (between x86-64 and
+  AArch64 Linux, from Linux to Windows x64, and between the two Mac
+  architectures) uses the LLVM library when the cross tools are found.
+- The Linux release binaries are glibc builds instead of static musl
+  builds, so that they can load the LLVM library. They need glibc 2.35
+  and the libstdc++ of GCC 12 (Ubuntu 22.04, Debian 12) or later.
+- CI builds the large programs on Linux through the LLVM library, and runs
+  the full macOS and Windows library suites only after merges and for
+  relevant changes.
 
 - `-O2` repeating-pattern array fills, conditional moves for simple choices,
   and direct `%rip`-relative access to external globals (M59,
@@ -398,6 +413,11 @@ for each target.
 
 ### Fixed
 
+- On AArch64 Linux, `isgreater`, `isgreaterequal`, `isless`,
+  `islessequal` and their `__builtin_` forms no longer raise
+  `FE_INVALID` when a `long double` operand is a quiet NaN.
+- hcc writes the same IR on every run for programs with several
+  variable-length arrays.
 - At own `-O1` and `-O2`, a function that calls `setjmp` no longer keeps
   block-local values in a frame region shared between blocks, where another
   block could overwrite a local's address (such as a variable-length

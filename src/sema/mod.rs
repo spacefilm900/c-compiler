@@ -165,6 +165,9 @@ pub fn analyze_dialect(
             integer: integers.get(&id).copied().unwrap_or(false),
         })
         .collect();
+    // The order of a hash map changes from run to run, and later stages
+    // walk this list; ids follow the order of the source.
+    unit.vla_sizes.sort_by_key(|bound| bound.id.0);
     Ok(sema.warnings.into_inner())
 }
 
