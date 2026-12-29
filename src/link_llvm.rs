@@ -7,9 +7,9 @@
 //! the compiler runtime (libgcc, else compiler-rt). Assembly inputs are
 //! assembled by `$HCC_AS`, else `as`. Clang is not run.
 //!
-//! This is the default for the host's own architecture. Building for the
-//! other Linux architecture uses the cross linker, assembler and
-//! libraries, and only when asked for with `--llvm-driver=library`.
+//! This is the default wherever the library and the link tools are found.
+//! Building for the other Linux architecture uses the cross linker,
+//! assembler and libraries.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -130,7 +130,7 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
         LlvmDriver::Clang => return Ok(None),
         LlvmDriver::Library => true,
         LlvmDriver::Auto => {
-            if !supported(target) || is_cross(target) || std::env::var_os("HCC_CLANG").is_some() {
+            if !supported(target) || std::env::var_os("HCC_CLANG").is_some() {
                 return Ok(None);
             }
             // A library the user named is used or reported, never skipped.

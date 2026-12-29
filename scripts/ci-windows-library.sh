@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Setup for .github/workflows/step21-windows.yml.
 #
-#   ci-windows-library.sh prepare    on Linux: write build/step21-inputs
+#   ci-windows-library.sh prepare [quick|full]
+#                                    on Linux: write build/step21-inputs
 #   ci-windows-library.sh setup      on Windows: install those inputs and the
 #                                    toolchain for TARGET; export the settings
 #   ci-windows-library.sh layout     on Windows: compare hcc's layout of unions
 #                                    with unsized arrays, in test shapes and
 #                                    in real SDK types, with Microsoft's cl
 #   ci-windows-library.sh levels NAME CMD...
-#                                    run CMD --opt LEVEL for each level,
+#                                    run CMD --opt LEVEL for each of $LEVELS,
 #                                    failing at the end if any level failed
 set -euo pipefail
 
@@ -27,6 +28,9 @@ prepare() {
         "$LLVM_DIST/bin/LLVM-C.dll" "$LLVM_DIST/bin/lld.exe" "$LLVM_DIST/$LLVM_RT"
     tar -czf "$INPUTS/llvm.tgz" -C build/llvm-dist .
 
+    if [ "${1:-full}" = quick ]; then
+        return 0
+    fi
     # The AWK parser needs bison and a host C compiler.
     scripts/fetch_onetrueawk.sh
     (cd tests/external/onetrueawk && bison -d awkgram.y && cc maketab.c -o maketab &&
@@ -121,7 +125,7 @@ layout() {
 levels() {
     local name=$1 level rc=0
     shift
-    for level in O0 O1 O2; do
+    for level in ${LEVELS:-O0 O1 O2}; do
         echo "::group::$name -$level"
         local start=$SECONDS status=0
         "$@" --opt "$level" > "build/step21/$name-$level.log" 2>&1 || status=$?

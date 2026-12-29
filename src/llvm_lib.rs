@@ -419,6 +419,11 @@ fn load() -> Result<Llvm, String> {
         return open(&path)
             .map_err(|err| format!("cannot use libLLVM from HCC_LLVM={path}: {err}"));
     }
+    if let Some(path) = bundled_library() {
+        // An archive's own library is used or reported, so a damaged
+        // installation does not quietly run on another LLVM.
+        return open(&path).map_err(|err| format!("cannot use the bundled libLLVM {path}: {err}"));
+    }
     let mut seen = Vec::new();
     #[cfg(windows)]
     let mut candidates = candidates(&windows_search_dirs());
@@ -450,6 +455,26 @@ fn load() -> Result<Llvm, String> {
         "cannot find libLLVM {MIN_LLVM_MAJOR} or newer{detail}; install the LLVM shared \
          library (for example libllvm{MIN_LLVM_MAJOR}, or Homebrew's llvm on macOS)          or set HCC_LLVM to its path"
     ))
+}
+
+/// The libLLVM that a release archive ships in `lib/llvm` beside the
+/// `bin` directory holding hcc (`scripts/bundle_llvm.py`). It keeps
+/// LLVM's own layout, so its compiler-rt is found under `lib/clang`.
+fn bundled_library() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    // macOS reports the path hcc was started by, which may be a link.
+    let exe = if cfg!(windows) {
+        exe
+    } else {
+        std::fs::canonicalize(&exe).unwrap_or(exe)
+    };
+    let bin = exe.parent()?;
+    if !bin.file_name()?.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let sub = if cfg!(windows) { "bin" } else { "lib" };
+    let dir = bin.parent()?.join("lib").join("llvm").join(sub);
+    candidates(&[dir]).into_iter().next()
 }
 
 fn open(name: &str) -> Result<Llvm, String> {

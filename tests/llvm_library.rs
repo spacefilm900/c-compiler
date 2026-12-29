@@ -547,10 +547,31 @@ fn cross_compiles_for_the_other_linux_architecture() {
     let main = dir.write("main.c", MAIN);
     let twice = dir.write("twice.c", TWICE);
 
-    // Without --llvm-driver=library, a cross --link still goes to Clang.
-    let out = hcc(&dir, &[&target, "--link", &main, "-o", &dir.name("a")]);
+    // Without the cross tools, a plain cross --link falls back to Clang,
+    // and with no Clang either it says what the library path lacks.
+    let fake = dir.path("fake-bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    let clang = fake.join("clang");
+    std::fs::write(&clang, "#!/bin/sh\necho stand-in-clang >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&clang, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let plain = |path: &Path| {
+        Command::new(HCC)
+            .args([target.as_str(), "--link", &main, "-o", &dir.name("a")])
+            .env("PATH", path)
+            .env_remove("HCC_LLVM")
+            .env_remove("HCC_CLANG")
+            .env_remove("HCC_LD")
+            .env_remove("HCC_AS")
+            .output()
+            .expect("run hcc")
+    };
+    let out = plain(&fake);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stand-in-clang"));
+    let out = plain(&bare_path(&dir));
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot run 'clang'"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("cannot run 'clang'"), "{err}");
 
     let obj = dir.name("twice.o");
     let out = hcc(&dir, &[&target, "-c", "-O2", &twice, "-o", &obj]);
@@ -617,6 +638,32 @@ fn cross_compiles_for_the_other_linux_architecture() {
     link(&["-O2", &main, &twice, "-lm", "-o", &prog]);
     assert_program(&prog, OTHER);
     assert_eq!(emulate(&prog), expected);
+    // With the cross tools installed, that is the default too.
+    let default = dir.name("default");
+    let out = Command::new(HCC)
+        .args([
+            target.as_str(),
+            "--link",
+            &main,
+            &twice,
+            "-lm",
+            "-o",
+            &default,
+        ])
+        .env("PATH", &bin)
+        .env_remove("HCC_LLVM")
+        .env_remove("HCC_CLANG")
+        .env_remove("HCC_LD")
+        .env_remove("HCC_AS")
+        .output()
+        .expect("run hcc");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_program(&default, OTHER);
+    assert_eq!(emulate(&default), expected);
     link(&[&asm, &obj, "-lm", "-o", &prog]);
     assert_eq!(emulate(&prog), expected);
     let pre = dir.write("twice.S", twice_assembly(arch));
@@ -632,4 +679,66 @@ fn cross_compiles_for_the_other_linux_architecture() {
     assert_shared(&lib, OTHER);
     link(&["-O2", &define, &loader, "-ldl", "-rdynamic", "-o", &prog]);
     assert_eq!(emulate(&prog).0, Some(35));
+}
+
+/// The library a release archive ships in `lib/llvm/lib`, beside `bin`.
+#[test]
+fn bundled_library_comes_before_installed_ones() {
+    let dir = Dir::new("bundled");
+    let usable = available(&dir);
+    let prefix = dir.path("prefix");
+    let lib = prefix.join("lib/llvm/lib");
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    let exe = prefix.join("bin/hcc");
+    // A hard link, because writing an executable while other tests start
+    // processes can leave it busy. Copy only across file systems.
+    if std::fs::hard_link(HCC, &exe).is_err() {
+        std::fs::copy(HCC, &exe).unwrap();
+    }
+    let bundled = lib.join(if MACOS { "libLLVM.dylib" } else { "libLLVM.so" });
+    std::fs::write(&bundled, "not a library").unwrap();
+    let link = dir.path("hcc-link");
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    let src = dir.write("a.c", "int f(void) { return 1; }\n");
+    let compile = |program: &Path, named: Option<&str>| {
+        let mut command = Command::new(program);
+        command
+            .args(["-c", &src, "-o", &dir.name("a.o")])
+            .env_remove("HCC_LLVM");
+        if let Some(named) = named {
+            command.env("HCC_LLVM", named);
+        }
+        loop {
+            match command.output() {
+                // ETXTBSY: another test's child still holds the copy open.
+                Err(err) if err.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => break result.expect("run hcc"),
+            }
+        }
+    };
+    // The bundled library is chosen, also through a symbolic link to hcc,
+    // and a broken one is reported instead of being passed over.
+    for program in [&exe, &link] {
+        let out = compile(program, None);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("lib/llvm/lib/libLLVM"), "{err}");
+    }
+    // HCC_LLVM overrides it.
+    let out = compile(&exe, Some("/nonexistent/libLLVM.so"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("HCC_LLVM=/nonexistent/libLLVM.so"), "{err}");
+    if let (true, Some(real)) = (usable, std::env::var_os("HCC_LLVM")) {
+        std::fs::remove_file(&bundled).unwrap();
+        std::os::unix::fs::symlink(std::path::absolute(real).unwrap(), &bundled).unwrap();
+        let out = compile(&exe, None);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

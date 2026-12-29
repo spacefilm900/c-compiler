@@ -224,17 +224,17 @@ jobs:
               gcc-torture)
                 scripts/fetch_gcc_torture.sh && python3 harness/run_gcc_torture.py ;;
               onetrueawk)
-                scripts/fetch_onetrueawk.sh && python3 harness/run_onetrueawk.py ;;
+                scripts/fetch_onetrueawk.sh && python3 harness/run_onetrueawk.py --backend llvm-library ;;
               lua)
                 scripts/fetch_lua.sh &&
-                  python3 harness/run_lua.py --opt O0 --opt O2 --run-jobs "$(nproc)" ;;
+                  python3 harness/run_lua.py --backend llvm-library --opt O0 --opt O2 --run-jobs "$(nproc)" ;;
               sqlite)
                 scripts/fetch_sqlite.sh &&
-                  python3 harness/run_sqlite.py --opt O0 --opt O2 &&
+                  python3 harness/run_sqlite.py --backend llvm-library --opt O0 --opt O2 &&
                   python3 tools/perf_guard.py ;;
               doom)
                 scripts/fetch_doomgeneric.sh && scripts/fetch_freedoom.sh &&
-                  python3 harness/run_doom.py --opt O0 --opt O2 --play-jobs "$(nproc)" ;;
+                  python3 harness/run_doom.py --backend llvm-library --opt O0 --opt O2 --play-jobs "$(nproc)" ;;
               perf)
                 scripts/fetch_onetrueawk.sh && python3 harness/perf.py ;;
               *)
@@ -281,7 +281,7 @@ jobs:
           set -euo pipefail
           scripts/fetch_onetrueawk.sh
           scripts/build_onetrueawk.sh clang build/otawk-clang
-          scripts/build_onetrueawk.sh ccomp build/otawk-ccomp
+          scripts/build_onetrueawk.sh library-O0 build/otawk-ccomp
           AWK_CLANG="$PWD/build/otawk-clang/awk" \
             AWK_CCOMP="$PWD/build/otawk-ccomp/awk" \
             python3 harness/run_awk_extra.py
