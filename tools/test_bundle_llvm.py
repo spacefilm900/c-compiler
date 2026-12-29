@@ -29,7 +29,7 @@ class Manifest(unittest.TestCase):
                 self.assertTrue(c["license"])
                 if c["name"] in ("llvm", "compiler-rt"):
                     self.assertEqual(c["version"], manifest["llvm_version"], name)
-                if c["kind"] == "tar.zst":
+                if c["kind"] in ("tar.zst", "tar.xz"):
                     self.assertTrue(c["notices"])
                 files += list(c.get("files", {}).values()) + ([c["dest"]] if "dest" in c else [])
             self.assertEqual(len(files), len(set(files)))

@@ -35,7 +35,8 @@ links with `$HCC_CC` or `cc`.
 On an x86-64 or AArch64 Linux host, `-c` and `-S` also write code for the
 other Linux architecture when `-target` names it. A cross `--link` uses the LLVM library by default
 too, with the cross tools, when the library, the cross linker and the
-cross runtime are found, and otherwise uses Clang.
+cross runtime are found (and the cross assembler, for `.s` and `.S`
+inputs), and otherwise uses Clang.
 `--llvm-driver=library` requires the library path:
 
 ```sh
@@ -65,7 +66,7 @@ Every release archive built after 1.0.1 carries a pinned LLVM library in
 `lib/llvm`, with compiler-rt's builtins and the libraries it depends on.
 After `HCC_LLVM`, hcc uses that library, found from the `bin` directory
 it runs from, before any installed one. If the bundled library cannot be
-loaded, hcc reports that. The components keep their own licences, listed
+loaded, hcc reports that instead of falling back to Clang. The components keep their own licences, listed
 in `lib/llvm/NOTICE.txt`; hcc remains under the MIT licence.
 `docs/RELEASING.md` in the repository describes the packaging.
 

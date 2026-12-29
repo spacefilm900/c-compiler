@@ -87,12 +87,14 @@ def copy_stream(source, dest, mode=0o644):
     os.chmod(dest, mode)
 
 
-def extract_zst(archive, wanted, prefix="", licences=None):
+def extract_zst(archive, wanted, prefix="", licences=None, xz=False):
     """Copy the regular files WANTED ({name in archive: destination}) out of
-    a zstd-compressed tar, and every file under info/licenses/ to LICENCES."""
+    a zstd- or xz-compressed tar, and every file under info/licenses/ to
+    LICENCES."""
     missing = set(wanted)
     found_licence = False
-    with subprocess.Popen(["zstd", "-dcq", "--long=31", str(archive)], stdout=subprocess.PIPE) as proc:
+    unpack = ["xz", "-dcT0"] if xz else ["zstd", "-dcq", "--long=31"]
+    with subprocess.Popen([*unpack, str(archive)], stdout=subprocess.PIPE) as proc:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
             for member in tar:
                 name = member.name.removeprefix("./")
@@ -319,9 +321,9 @@ def bundle(platform, stage, cache, manifest):
             work = Path(tmp).resolve()
             if c["kind"] == "conda":
                 add_conda(c, archive, root, work)
-            elif c["kind"] == "tar.zst":
+            elif c["kind"] in ("tar.zst", "tar.xz"):
                 wanted = {src: inside(root, dst) for src, dst in c["files"].items()}
-                extract_zst(archive, wanted, prefix=c["prefix"])
+                extract_zst(archive, wanted, prefix=c["prefix"], xz=c["kind"] == "tar.xz")
             elif c["kind"] == "libxml2-source":
                 add_libxml2(c, archive, root, work, spec["os"])
             else:

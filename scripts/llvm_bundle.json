@@ -1,13 +1,13 @@
 {
-  "llvm_version": "23.1.7",
+  "llvm_version": "22.1.8",
   "notices": [
     {
-      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/llvm/lib/Support/COPYRIGHT.regex",
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/llvm/lib/Support/COPYRIGHT.regex",
       "sha256": "0424e57d4303164dc59a8509c20dae0518b853692e5c2b0e98b11816fdbc97c7",
       "dest": "llvm/COPYRIGHT.regex"
     },
     {
-      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/llvm/lib/Support/BLAKE3/LICENSE",
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/llvm/lib/Support/BLAKE3/LICENSE",
       "sha256": "6a94bedb8b707ed97f6e310d0d015ab14e0683ffa0a612b02958581b9cc9fc0e",
       "dest": "llvm/BLAKE3-LICENSE"
     }
@@ -18,26 +18,26 @@
       "components": [
         {
           "name": "llvm",
-          "version": "23.1.7",
+          "version": "22.1.8",
           "license": "Apache-2.0 WITH LLVM-exception",
           "kind": "conda",
-          "url": "https://conda.anaconda.org/conda-forge/linux-64/libllvm23-23.1.7-h1f54d52_0.conda",
-          "sha256": "6c7244d99465f1591697277273c606da8de77fded803fa2619d4c373aa707068",
+          "url": "https://conda.anaconda.org/conda-forge/linux-64/libllvm22-22.1.8-h1f54d52_4.conda",
+          "sha256": "766cd4b73adb9370c086a084bc11e6d0f52a5aa05df489d6f93810e24f0470d9",
           "files": {
-            "lib/libLLVM.so.23.1": "lib/libLLVM.so.23.1"
+            "lib/libLLVM.so.22.1": "lib/libLLVM.so.22.1"
           }
         },
         {
           "name": "compiler-rt",
-          "version": "23.1.7",
+          "version": "22.1.8",
           "license": "Apache-2.0 WITH LLVM-exception",
           "kind": "conda",
-          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt23_linux-64-23.1.7-h0e38de2_1.conda",
-          "sha256": "2bf144ee2a957b04bd48de42fd56b6731e4f04f96f758b459a4dcf2203eab520",
+          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt22_linux-64-22.1.8-h0e38de2_2.conda",
+          "sha256": "904e27f8b3b546bea397e2c68d5c82c6f0a24dbe24def9a7dee714e0b679c586",
           "files": {
-            "lib/clang/23/lib/linux/clang_rt.crtbegin-x86_64.o": "lib/clang/23/lib/linux/clang_rt.crtbegin-x86_64.o",
-            "lib/clang/23/lib/linux/clang_rt.crtend-x86_64.o": "lib/clang/23/lib/linux/clang_rt.crtend-x86_64.o",
-            "lib/clang/23/lib/linux/libclang_rt.builtins-x86_64.a": "lib/clang/23/lib/linux/libclang_rt.builtins-x86_64.a"
+            "lib/clang/22/lib/linux/clang_rt.crtbegin-x86_64.o": "lib/clang/22/lib/linux/clang_rt.crtbegin-x86_64.o",
+            "lib/clang/22/lib/linux/clang_rt.crtend-x86_64.o": "lib/clang/22/lib/linux/clang_rt.crtend-x86_64.o",
+            "lib/clang/22/lib/linux/libclang_rt.builtins-x86_64.a": "lib/clang/22/lib/linux/libclang_rt.builtins-x86_64.a"
           }
         },
         {
@@ -78,26 +78,26 @@
       "components": [
         {
           "name": "llvm",
-          "version": "23.1.7",
+          "version": "22.1.8",
           "license": "Apache-2.0 WITH LLVM-exception",
           "kind": "conda",
-          "url": "https://conda.anaconda.org/conda-forge/linux-aarch64/libllvm23-23.1.7-haeebe5a_0.conda",
-          "sha256": "ee0bbd68e53903b48080c67f7d880731320140f8a60f675c81faf4f3211e6499",
+          "url": "https://conda.anaconda.org/conda-forge/linux-aarch64/libllvm22-22.1.8-default_h9890b49_5.conda",
+          "sha256": "18bcec5964839555ea11c73d95f47c52238438cf9f2a10cb069df55ed673d968",
           "files": {
-            "lib/libLLVM.so.23.1": "lib/libLLVM.so.23.1"
+            "lib/libLLVM.so.22.1": "lib/libLLVM.so.22.1"
           }
         },
         {
           "name": "compiler-rt",
-          "version": "23.1.7",
+          "version": "22.1.8",
           "license": "Apache-2.0 WITH LLVM-exception",
           "kind": "conda",
-          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt23_linux-aarch64-23.1.7-hde6636f_1.conda",
-          "sha256": "609498b70dabcc2df15e0f861c64bead0b9d8e62e8794d94f3ed4730a801dbf4",
+          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt22_linux-aarch64-22.1.8-hde6636f_2.conda",
+          "sha256": "d64de80ff45218af7682ae6537025d60bf541d3a12bb1826efd4459ebde400c1",
           "files": {
-            "lib/clang/23/lib/linux/clang_rt.crtbegin-aarch64.o": "lib/clang/23/lib/linux/clang_rt.crtbegin-aarch64.o",
-            "lib/clang/23/lib/linux/clang_rt.crtend-aarch64.o": "lib/clang/23/lib/linux/clang_rt.crtend-aarch64.o",
-            "lib/clang/23/lib/linux/libclang_rt.builtins-aarch64.a": "lib/clang/23/lib/linux/libclang_rt.builtins-aarch64.a"
+            "lib/clang/22/lib/linux/clang_rt.crtbegin-aarch64.o": "lib/clang/22/lib/linux/clang_rt.crtbegin-aarch64.o",
+            "lib/clang/22/lib/linux/clang_rt.crtend-aarch64.o": "lib/clang/22/lib/linux/clang_rt.crtend-aarch64.o",
+            "lib/clang/22/lib/linux/libclang_rt.builtins-aarch64.a": "lib/clang/22/lib/linux/libclang_rt.builtins-aarch64.a"
           }
         },
         {
@@ -138,24 +138,24 @@
       "components": [
         {
           "name": "llvm",
-          "version": "23.1.7",
+          "version": "22.1.8",
           "license": "Apache-2.0 WITH LLVM-exception",
           "kind": "conda",
-          "url": "https://conda.anaconda.org/conda-forge/osx-arm64/libllvm23-23.1.7-hf2e99a3_0.conda",
-          "sha256": "536cfc9c3a2150feefdf673d8218461ef33cd319d044f3e10cfecd2198617f7b",
+          "url": "https://conda.anaconda.org/conda-forge/osx-arm64/libllvm22-22.1.8-default_hbd96000_5.conda",
+          "sha256": "6573395f8cf8c6d08f33ef702b74d043aae3d0e96510b0600df254b4f518e77a",
           "files": {
-            "lib/libLLVM.23.1.dylib": "lib/libLLVM.23.1.dylib"
+            "lib/libLLVM.22.1.dylib": "lib/libLLVM.22.1.dylib"
           }
         },
         {
           "name": "compiler-rt",
-          "version": "23.1.7",
+          "version": "22.1.8",
           "license": "Apache-2.0 WITH LLVM-exception",
           "kind": "conda",
-          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt23_osx-arm64-23.1.7-hf777676_1.conda",
-          "sha256": "7a584c49351a700b0472493f0063edeaefaff1975e3ca3e92287db4c26451083",
+          "url": "https://conda.anaconda.org/conda-forge/noarch/compiler-rt22_osx-arm64-22.1.8-hb8825d9_2.conda",
+          "sha256": "016121f654e8052edf0e9912ab2f430c2d6ac93adc8cfd484318de6a656cd0c9",
           "files": {
-            "lib/clang/23/lib/darwin/libclang_rt.osx.a": "lib/clang/23/lib/darwin/libclang_rt.osx.a"
+            "lib/clang/22/lib/darwin/libclang_rt.osx.a": "lib/clang/22/lib/darwin/libclang_rt.osx.a"
           }
         },
         {
@@ -207,24 +207,24 @@
       "components": [
         {
           "name": "llvm",
-          "version": "23.1.7",
+          "version": "22.1.8",
           "license": "Apache-2.0 WITH LLVM-exception",
-          "kind": "tar.zst",
-          "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.zst",
-          "sha256": "525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322",
-          "prefix": "clang+llvm-23.1.7-x86_64-pc-windows-msvc/",
+          "kind": "tar.xz",
+          "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang+llvm-22.1.8-x86_64-pc-windows-msvc.tar.xz",
+          "sha256": "d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234",
+          "prefix": "clang+llvm-22.1.8-x86_64-pc-windows-msvc/",
           "files": {
             "bin/LLVM-C.dll": "bin/LLVM-C.dll",
-            "lib/clang/23/lib/windows/clang_rt.builtins-x86_64.lib": "lib/clang/23/lib/windows/clang_rt.builtins-x86_64.lib"
+            "lib/clang/22/lib/windows/clang_rt.builtins-x86_64.lib": "lib/clang/22/lib/windows/clang_rt.builtins-x86_64.lib"
           },
           "notices": [
             {
-              "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/llvm/LICENSE.TXT",
+              "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/llvm/LICENSE.TXT",
               "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
               "dest": "llvm/LICENSE.TXT"
             },
             {
-              "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/compiler-rt/LICENSE.TXT",
+              "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/LICENSE.TXT",
               "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
               "dest": "compiler-rt/LICENSE.TXT"
             }

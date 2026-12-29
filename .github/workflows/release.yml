@@ -48,7 +48,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The Windows LLVM release is a zstd archive, unpacked here on Linux.
+  # The large Windows LLVM release archive is unpacked here on Linux.
   windows-llvm:
     name: LLVM library for windows-x86_64
     runs-on: ubuntu-24.04

@@ -587,6 +587,14 @@ fn default_link_uses_the_library() {
     let mut plain = command(&dir, &tools, &["--link", &src, "-o", &prog]);
     if !NATIVE {
         plain.env_remove("HCC_LLVM");
+        let probe = command(&dir, &tools, &["-c", &src, "-o", &dir.name("probe2.o")])
+            .env_remove("HCC_LLVM")
+            .output()
+            .unwrap();
+        if !probe.status.success() {
+            eprintln!("skipped: no libLLVM without HCC_LLVM");
+            return;
+        }
     }
     let out = plain.output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));

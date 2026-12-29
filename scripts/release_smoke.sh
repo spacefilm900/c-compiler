@@ -81,7 +81,9 @@ case "$system" in
         LD_DEBUG=libs run_hcc -c "$work/hello.c" -o "$work/hello.o" 2> "$work/trace"
         grep 'calling init' "$work/trace" > "$work/loaded" || true ;;
     macos)
-        DYLD_PRINT_LIBRARIES=1 run_hcc -c "$work/hello.c" -o "$work/hello.o" 2> "$work/loaded" ;;
+        DYLD_PRINT_LIBRARIES=1 run_hcc -c "$work/hello.c" -o "$work/hello.o" 2> "$work/trace"
+        # Keep the loaded paths outside the operating system's own.
+        grep ' /' "$work/trace" | grep -Ev ' (/usr/lib|/System)/' > "$work/loaded" || true ;;
     windows)
         run_hcc -c "$work/hello.c" -o "$work/hello.o" ;;
 esac
@@ -119,6 +121,7 @@ for how in library default; do
     grep -q 'hello from hcc' "$work/out.txt"
 done
 run_hcc --llvm-driver=library --link "$work/hello.o" -o "$work/hello2$exe"
+run_hcc --llvm-driver=library --link "$work/hello.s" -o "$work/hello2$exe"
 "$work/hello2$exe" > "$work/out2.txt"
 grep -q 'hello from hcc' "$work/out2.txt"
 

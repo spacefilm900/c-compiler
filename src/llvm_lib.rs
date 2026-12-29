@@ -460,7 +460,7 @@ fn load() -> Result<Llvm, String> {
 /// The libLLVM that a release archive ships in `lib/llvm` beside the
 /// `bin` directory holding hcc (`scripts/bundle_llvm.py`). It keeps
 /// LLVM's own layout, so its compiler-rt is found under `lib/clang`.
-fn bundled_library() -> Option<String> {
+pub(crate) fn bundled_library() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     // macOS reports the path hcc was started by, which may be a link.
     let exe = if cfg!(windows) {

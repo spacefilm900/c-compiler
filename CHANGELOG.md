@@ -11,7 +11,7 @@ for each target.
 
 ### Added
 
-- Release archives bundle LLVM 23.1.7 and its compiler runtime in
+- Release archives bundle LLVM 22.1.8 and its compiler runtime in
   `lib/llvm`, with their licences, so `hcc --link`, `-c` and `-S` need no
   separate LLVM or Clang installation. `HCC_LLVM` still overrides the
   bundled library. See [docs/RELEASING.md](docs/RELEASING.md).

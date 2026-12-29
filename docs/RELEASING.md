@@ -65,7 +65,9 @@ system.
 ### Updating the pinned version
 
 1. Choose an LLVM release that both conda-forge and the official Windows
-   release provide.
+   release provide, and whose `-S` output the system assembler accepts.
+   LLVM 23 writes the `.prefalign` directive, which GNU `as` 2.42 to 2.44
+   reject, so 22.1.8 is pinned.
 2. In `scripts/llvm_bundle.json`, set `llvm_version` and replace each
    component's `version`, `url`, `sha256` and file names. Conda-forge
    packages are listed at
@@ -85,5 +87,5 @@ system.
    the job summaries.
 
 To try one platform locally: `python3 scripts/bundle_llvm.py linux-x86_64 STAGE`.
-This needs `curl` and `zstd`, and for Linux and macOS a C compiler, `make`
+This needs `curl` and `zstd` or `xz`, and for Linux and macOS a C compiler, `make`
 and `pkg-config`.
