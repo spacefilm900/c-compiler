@@ -10,6 +10,11 @@
       "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/llvm/lib/Support/BLAKE3/LICENSE",
       "sha256": "6a94bedb8b707ed97f6e310d0d015ab14e0683ffa0a612b02958581b9cc9fc0e",
       "dest": "llvm/BLAKE3-LICENSE"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/CREDITS.TXT",
+      "sha256": "a9901f47a089da41e4690682d00ce4cedaa2baf41fedbe79beee366d43ac2461",
+      "dest": "compiler-rt/CREDITS.TXT"
     }
   ],
   "platforms": {
@@ -189,7 +194,14 @@
           "sha256": "03966d2a3b8e314421fc775af491b8c844ae0288532191cd89d0603f7a22381b",
           "files": {
             "lib/libc++.1.0.dylib": "lib/libc++.1.dylib"
-          }
+          },
+          "notices": [
+            {
+              "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/libcxx/CREDITS.TXT",
+              "sha256": "054e099bf5954c8821b880f5751d2fbf221bf43cf7c57ac1c2c5ff6263d6d9c3",
+              "dest": "libcxx/CREDITS.TXT"
+            }
+          ]
         },
         {
           "name": "libxml2",

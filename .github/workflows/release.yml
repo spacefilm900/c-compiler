@@ -22,7 +22,8 @@
 # builds programs through it after the runner's own LLVM is removed.
 #
 # Linux binaries are ordinary glibc builds, because a static musl binary
-# cannot load libLLVM. The
+# cannot load libLLVM. They are built, and smoke tested a second time, in
+# an Ubuntu 22.04 container (scripts/release-linux-container.sh). The
 # Windows binary is built with the MSVC toolchain and targets
 # x86_64-pc-windows-msvc by default; -target x86_64-w64-windows-gnu
 # selects MinGW-w64.
@@ -38,6 +39,7 @@ on:
       - 'scripts/bundle_llvm.py'
       - 'scripts/llvm_bundle.json'
       - 'scripts/release_smoke.sh'
+      - 'scripts/release-linux-container.sh'
   workflow_dispatch:
 
 permissions:
@@ -129,8 +131,13 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ runner.os }}" = Linux ]; then
-            # What building the bundled libxml2 needs.
-            scripts/ci-apt-install.sh gcc make pkg-config zstd xz-utils
+            bash scripts/release-linux-container.sh build "${{ matrix.name }}" "${{ matrix.rust_target }}" \
+              "dist/hcc-${{ steps.version.outputs.version }}-${{ matrix.name }}"
+            exit 0
+          elif [ "${{ runner.os }}" = Windows ]; then
+            # No Visual C++ redistributable is needed, which a MinGW-w64
+            # user may not have.
+            export RUSTFLAGS="-C target-feature=+crt-static"
           elif [ "${{ runner.os }}" = macOS ]; then
             command -v zstd > /dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
             command -v pkg-config > /dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
@@ -155,10 +162,12 @@ jobs:
           cp "target/${{ matrix.rust_target }}/dist/${{ matrix.exe }}" "${stage}/bin/"
           cp -R include "${stage}/include"
           cp lib/threads.c "${stage}/lib/"
-          if [ "${{ runner.os }}" = Windows ]; then
-            tar -xf build/windows-llvm.tar -C "${stage}"
-          else
-            python3 scripts/bundle_llvm.py "${{ matrix.name }}" "${stage}"
+          case "${{ runner.os }}" in
+            Windows) tar -xf build/windows-llvm.tar -C "${stage}" ;;
+            macOS) python3 scripts/bundle_llvm.py "${{ matrix.name }}" "${stage}" ;;
+          esac
+          if [ "${{ runner.os }}" != Windows ]; then
+            python3 scripts/bundle_llvm.py --check-minimum "${{ matrix.name }}" "${stage}"
           fi
           cp LICENSE README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md "${stage}/"
           # The user guide and the documents it links to.
@@ -230,6 +239,10 @@ jobs:
           rm -rf "dist/${{ steps.package.outputs.name }}"
           bash scripts/release_smoke.sh "$unpacked/${{ steps.package.outputs.name }}" \
             "${{ steps.version.outputs.version }}" tests/hosted/08_threads.c
+          if [ "${{ runner.os }}" = Linux ]; then
+            bash scripts/release-linux-container.sh smoke "$unpacked/${{ steps.package.outputs.name }}" \
+              "${{ steps.version.outputs.version }}" tests/hosted/08_threads.c
+          fi
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

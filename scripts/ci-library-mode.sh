@@ -37,6 +37,7 @@ while IFS= read -r file; do
         harness/onetrueawk_windows/* | harness/macos/* | harness/macos_x86_64/* | \
         harness/macos*known_failures.txt | harness/cross_known_failures.txt | \
         scripts/ci-windows-library.sh | scripts/ci-library-mode.sh | \
+        scripts/bundle_llvm.py | scripts/llvm_bundle.json | \
         .github/workflows/step21-*.yml)
             echo full
             exit 0

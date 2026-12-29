@@ -91,7 +91,8 @@ for each target.
   AArch64 Linux, from Linux to Windows x64, and between the two Mac
   architectures) uses the LLVM library when the cross tools are found.
 - The Linux release binaries are glibc builds instead of static musl
-  builds, so that they can load the LLVM library.
+  builds, so that they can load the LLVM library. They need glibc 2.35
+  and the libstdc++ of GCC 12 (Ubuntu 22.04, Debian 12) or later.
 - CI builds the large programs on Linux through the LLVM library, and runs
   the full macOS and Windows library suites only after merges and for
   relevant changes.

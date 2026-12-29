@@ -226,7 +226,8 @@ Job tokens have read-only access to the repository contents.
   most), plus one job each for the Windows stand-in under Wine, the
   Writing a C Compiler suite, Csmith, One True AWK, GCC torture,
   performance, DOOM, Lua, QuickJS, SQLite and zlib. The large-program jobs
-  build through the LLVM library.
+  build through the LLVM library, and two jobs test the bundled LLVM on
+  Linux x86-64 and arm64.
 - `linux-arm64.yml`: a quick native arm64 job on pull requests, and the
   full suites nightly after `main` changes.
 - `macos.yml` after merges to `main` and by hand; `windows.yml` by hand;

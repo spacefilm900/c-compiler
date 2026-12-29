@@ -36,6 +36,12 @@ LINUX_SYSTEM = re.compile(
 )
 WINDOWS_SYSTEM = re.compile(r"^(kernel32|advapi32|ntdll|shell32|ole32|user32|ws2_32|psapi)\.dll$")
 
+# The newest symbol versions a Linux release may require, and the newest
+# minimum macOS. Together the Linux limits are what Ubuntu 22.04 and
+# Debian 12 provide; GLIBCXX_3.4.30 and CXXABI_1.3.13 come with GCC 12.
+LINUX_LIMITS = {"GLIBC": "2.35", "GLIBCXX": "3.4.30", "CXXABI": "1.3.13"}
+MACOS_LIMIT = "11.0"
+
 
 class BundleError(Exception):
     pass
@@ -131,6 +137,14 @@ def add_conda(component, archive, root, work):
             extract_zst(inner, files, licences=licences)
 
 
+def leading_notice(text):
+    """The copyright comment that opens a C file."""
+    end = text.find("*/")
+    if not text.startswith("/*") or end < 0 or "Copyright" not in text[:end]:
+        raise BundleError("expected a copyright notice at the top of the file")
+    return text[:end + 2] + "\n"
+
+
 def add_libxml2(component, archive, root, work, system):
     """libxml2 built without iconv, ICU, zlib and loadable modules, so that
     it needs nothing but the C library."""
@@ -158,13 +172,18 @@ def add_libxml2(component, archive, root, work, system):
         copy_stream(f, dest, 0o755)
     with open(src / "Copyright", "rb") as f:
         copy_stream(f, root / "licenses" / component["name"] / "Copyright")
+    # These two files carry a notice of their own that must be reproduced.
+    for name in ("dict.c", "list.c"):
+        notice = leading_notice((src / name).read_text(encoding="utf-8"))
+        (root / "licenses" / component["name"] / f"{name}.notice").write_text(notice, encoding="utf-8")
     if system == "macos":
         subprocess.run(["install_name_tool", "-id", f"@rpath/{dest.name}", str(dest)], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", str(dest)], check=True)
 
 
-def elf_needs(data):
-    """(needed libraries, search path entries) of a 64-bit little-endian ELF."""
+def elf_dynamic(data):
+    """(dynamic entries, reader of the dynamic string table) of a 64-bit
+    little-endian ELF."""
     if data[:6] != b"\x7fELF\x02\x01":
         raise BundleError("not a 64-bit ELF file")
     phoff = struct.unpack_from("<Q", data, 0x20)[0]
@@ -190,9 +209,81 @@ def elf_needs(data):
     def text(i):
         return data[base + i:data.index(b"\0", base + i)].decode()
 
+    def offset(address):
+        return next(off + address - va for va, off, size in loads if va <= address < va + size)
+
+    return entries, text, offset
+
+
+def elf_needs(data):
+    """(needed libraries, search path entries) of a 64-bit little-endian ELF."""
+    entries, text, _ = elf_dynamic(data)
     needed = [text(v) for t, v in entries if t == 1]
     paths = [p for t, v in entries if t in (15, 29) for p in text(v).split(":") if p]
     return needed, paths
+
+
+def version_key(version):
+    return tuple(int(part) for part in version.split("."))
+
+
+def elf_versions(data):
+    """The newest version of each family (GLIBC, GLIBCXX, ...) that an ELF
+    file requires, leaving out weak requirements."""
+    entries, text, offset = elf_dynamic(data)
+    table = dict(entries)
+    newest = {}
+    if 0x6FFFFFFE not in table:  # DT_VERNEED
+        return newest
+    at = offset(table[0x6FFFFFFE])
+    for _ in range(table.get(0x6FFFFFFF, 0)):
+        _, count, _, aux, following = struct.unpack_from("<HHIII", data, at)
+        entry = at + aux
+        for _ in range(count):
+            _, flags, _, name, step = struct.unpack_from("<IHHII", data, entry)
+            found = re.fullmatch(r"([A-Z]+)_([0-9]+(?:\.[0-9]+)*)", text(name))
+            if found and not flags & 2:  # VER_FLG_WEAK
+                family, version = found.groups()
+                if family not in newest or version_key(version) > version_key(newest[family]):
+                    newest[family] = version
+            entry += step
+        at += following
+    return newest
+
+
+def macho_minimum(data):
+    """The oldest macOS a 64-bit Mach-O file runs on, as "MAJOR.MINOR"."""
+    count = struct.unpack_from("<I", data, 16)[0]
+    at = 32
+    for _ in range(count):
+        command, size = struct.unpack_from("<II", data, at)
+        if command in (0x32, 0x24):  # LC_BUILD_VERSION, LC_VERSION_MIN_MACOSX
+            value = struct.unpack_from("<I", data, at + (12 if command == 0x32 else 8))[0]
+            return f"{value >> 16}.{(value >> 8) & 0xFF}"
+        at += size
+    raise BundleError("Mach-O file without a minimum macOS version")
+
+
+def check_minimum(files, system):
+    """Report what FILES need of the system; fail above the limits."""
+    problems = []
+    for path in files:
+        data = Path(path).read_bytes()
+        if system == "linux":
+            needs, limits = elf_versions(data), LINUX_LIMITS
+        else:
+            needs, limits = {"macOS": macho_minimum(data)}, {"macOS": MACOS_LIMIT}
+        print(f"{Path(path).name} needs " + ", ".join(f"{k} {v}" for k, v in sorted(needs.items())))
+        problems += [f"{Path(path).name} needs {k} {v}, above {limits[k]}" for k, v in needs.items()
+                     if k in limits and version_key(v) > version_key(limits[k])]
+    if problems:
+        raise BundleError("system requirements too new:\n  " + "\n  ".join(problems))
+
+
+def strip_linux(root):
+    """Drop the local symbol tables, which loading the libraries never uses."""
+    for lib in sorted(p for p in (root / "lib").iterdir() if p.is_file()):
+        subprocess.run(["strip", "--strip-unneeded", str(lib)], check=True)
 
 
 def macho_needs(data):
@@ -289,7 +380,7 @@ def add_notices(notices, root, cache):
             copy_stream(f, inside(root / "licenses", notice["dest"]))
 
 
-def notice_text(manifest, components):
+def notice_text(manifest, components, system=None):
     lines = [
         f"LLVM {manifest['llvm_version']}, bundled with hcc",
         "",
@@ -301,7 +392,9 @@ def notice_text(manifest, components):
     ]
     for c in components:
         how = ("built from this source, without iconv, ICU, zlib or modules"
-               if c["kind"] == "libxml2-source" else "unmodified files from")
+               if c["kind"] == "libxml2-source" else "files from")
+        if system == "linux" and c["kind"] == "conda" and any("/clang/" not in f for f in c["files"]):
+            how = "files, with unneeded symbols stripped, from"
         lines += [f"{c['name']} {c['version']} ({c['license']})", f"  {how}: {c['url']}",
                   f"  SHA-256: {c['sha256']}", ""]
     return "\n".join(lines)
@@ -330,7 +423,9 @@ def bundle(platform, stage, cache, manifest):
                 raise BundleError(f"unknown kind {c['kind']}")
         add_notices(c.get("notices", []), root, cache)
     add_notices(manifest["notices"], root, cache)
-    (root / "NOTICE.txt").write_text(notice_text(manifest, spec["components"]), encoding="utf-8")
+    (root / "NOTICE.txt").write_text(notice_text(manifest, spec["components"], spec["os"]), encoding="utf-8")
+    if spec["os"] == "linux":
+        strip_linux(root)
     check_closure(root, spec["os"])
     print(f"bundled LLVM {manifest['llvm_version']} for {platform} in {root}")
 
@@ -340,9 +435,17 @@ def main(argv=None):
     parser.add_argument("platform")
     parser.add_argument("stage", type=Path)
     parser.add_argument("--cache", type=Path, default=Path("build/llvm-cache"))
+    parser.add_argument("--check-minimum", action="store_true",
+                        help="check the system requirements of the binaries in STAGE instead of bundling")
     args = parser.parse_args(argv)
     try:
-        bundle(args.platform, args.stage.resolve(), args.cache.resolve(), load_manifest())
+        manifest = load_manifest()
+        if args.check_minimum:
+            files = [*sorted((args.stage / "bin").iterdir()),
+                     *sorted(p for p in (args.stage / "lib" / "llvm" / "lib").iterdir() if p.is_file())]
+            check_minimum(files, manifest["platforms"][args.platform]["os"])
+        else:
+            bundle(args.platform, args.stage.resolve(), args.cache.resolve(), manifest)
     except (BundleError, subprocess.CalledProcessError) as err:
         print(f"bundle_llvm: {err}", file=sys.stderr)
         return 1

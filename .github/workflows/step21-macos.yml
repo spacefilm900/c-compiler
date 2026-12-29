@@ -1,5 +1,6 @@
 # Step 21 on real macOS: hcc builds programs through the LLVM library
-# (Homebrew's libLLVM.dylib) and the system linker, without Clang.
+# and the system linker, without Clang. Apple Silicon uses the library that
+# release archives bundle (scripts/llvm_bundle.json).
 #
 # How much runs (scripts/ci-library-mode.sh):
 # - Documentation-only changes run nothing.
@@ -104,9 +105,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.name }}" = "arm64" ]; then
-            brew install llvm
-            ls -l "$(brew --prefix llvm)/lib/" | grep -i libllvm || true
-            HCC_LLVM="$(brew --prefix llvm)/lib/libLLVM.dylib"
+            command -v zstd > /dev/null || brew install zstd
+            command -v pkg-config > /dev/null || brew install pkgconf
+            python3 scripts/bundle_llvm.py macos-arm64 build/bundled
+            HCC_LLVM="$(find "$PWD/build/bundled/lib/llvm/lib" -maxdepth 1 -name 'libLLVM*')"
           else
             # Homebrew no longer ships Intel macOS bottles for llvm; fetch a
             # prebuilt x86_64 libLLVM.dylib (LLVM 20) from conda-forge.

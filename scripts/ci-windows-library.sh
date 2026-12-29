@@ -13,19 +13,25 @@
 #                                    failing at the end if any level failed
 set -euo pipefail
 
-LLVM_RELEASE=23.1.7
-LLVM_DIST="clang+llvm-$LLVM_RELEASE-x86_64-pc-windows-msvc"
-LLVM_SHA256=525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322
-LLVM_RT=lib/clang/23/lib/windows/clang_rt.builtins-x86_64.lib
 INPUTS=build/step21-inputs
 
 prepare() {
     mkdir -p "$INPUTS" build/llvm-dist
-    curl -fsSL --retry 3 -o build/llvm.tar.zst \
-        "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_RELEASE/$LLVM_DIST.tar.zst"
-    echo "$LLVM_SHA256  build/llvm.tar.zst" | sha256sum -c -
-    zstd -dc --long=31 build/llvm.tar.zst | tar -x -C build/llvm-dist --strip-components=1 \
-        "$LLVM_DIST/bin/LLVM-C.dll" "$LLVM_DIST/bin/lld.exe" "$LLVM_DIST/$LLVM_RT"
+    # The LLVM-C.dll and compiler-rt that release archives bundle, and LLD
+    # from the same pinned download.
+    python3 - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import bundle_llvm
+c = bundle_llvm.load_manifest()["platforms"]["windows-x86_64"]["components"][0]
+root = Path("build/llvm-dist")
+wanted = {src: root / dst for src, dst in c["files"].items()}
+wanted["bin/lld.exe"] = root / "bin" / "lld.exe"
+archive = bundle_llvm.fetch(c["url"], c["sha256"], Path("build/llvm-cache"))
+bundle_llvm.extract_zst(archive, wanted, prefix=c["prefix"], xz=c["kind"] == "tar.xz")
+print(f"LLVM {c['version']} from {c['url']}")
+PY
     tar -czf "$INPUTS/llvm.tgz" -C build/llvm-dist .
 
     if [ "${1:-full}" = quick ]; then

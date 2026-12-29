@@ -30,6 +30,7 @@ fail() { echo "release smoke test: $*" >&2; exit 1; }
 
 test -s "$bundle/NOTICE.txt" || fail "no lib/llvm/NOTICE.txt"
 test -s "$bundle/licenses/llvm/COPYRIGHT.regex" || fail "no LLVM notices"
+test -s "$bundle/licenses/compiler-rt/CREDITS.TXT" || fail "no compiler-rt credits"
 find "$bundle/licenses" -name LICENSE.TXT | grep . > /dev/null || fail "no LLVM licence"
 find "$bundle/lib/clang" -type f | grep clang_rt > /dev/null || fail "no bundled compiler-rt"
 
@@ -151,6 +152,34 @@ if [ "$system" = macos ]; then
     chmod +x "$work/ld-log"
     HCC_LD="$work/ld-log" run_hcc --llvm-driver=library --link "$work/runtime.c" -o "$work/runtime2"
     grep -F "$bundle/lib/clang/" "$work/ld.args" > /dev/null || fail "the bundled compiler-rt was not linked"
+fi
+
+# The same Windows archive serves MinGW-w64 users, here with MSYS2's GCC
+# in its default place and no Visual Studio environment.
+if [ "$system" = windows ]; then
+    if grep -aqi 'vcruntime140' "$hcc"; then fail "hcc.exe needs the Visual C++ redistributable"; fi
+    test -f /c/msys64/mingw64/bin/gcc.exe || fail "no MSYS2 GCC in C:\msys64\mingw64"
+    cat > "$work/mingw.c" <<'SRC'
+#include <stdio.h>
+static _Thread_local int tls = 5;
+volatile unsigned long long big = 1000000007ULL;
+int main(void) {
+  unsigned __int128 n = (unsigned __int128)big * big * big;
+  long double x = (long double)(unsigned long long)(n / ((unsigned __int128)big * big)) / 3.0L;
+  if (sizeof(long double) != 16 || tls != 5) return 1;
+  return x > 333333335.0L && x < 333333336.0L ? puts("mingw ok") < 0 : 1;
+}
+SRC
+    for how in library default; do
+        driver=()
+        if [ "$how" = library ]; then driver=(--llvm-driver=library); fi
+        rm -f "$work/mingw.exe"
+        env -u INCLUDE -u LIB -u LIBPATH -u VCToolsInstallDir -u WindowsSdkDir -u UCRTVersion \
+            PATH=/usr/bin:/bin:/c/Windows/System32 "$hcc" -target x86_64-w64-windows-gnu \
+            ${driver[@]+"${driver[@]}"} --link -O2 "$work/mingw.c" -o "$work/mingw.exe"
+        "$work/mingw.exe" | tee "$work/mingw.txt"
+        grep -q 'mingw ok' "$work/mingw.txt"
+    done
 fi
 
 # <threads.h>: the C library's on Linux, lib/threads.c from the

@@ -68,7 +68,11 @@ After `HCC_LLVM`, hcc uses that library, found from the `bin` directory
 it runs from, before any installed one. If the bundled library cannot be
 loaded, hcc reports that instead of falling back to Clang. The components keep their own licences, listed
 in `lib/llvm/NOTICE.txt`; hcc remains under the MIT licence.
-`docs/RELEASING.md` in the repository describes the packaging.
+`docs/RELEASING.md` in the repository describes the packaging. The Linux
+archives need glibc 2.35 and the libstdc++ of GCC 12 or later, and the
+macOS archive macOS 11. On Windows the one archive serves both MSVC and
+MinGW-w64. CI runs the core harness through this pinned library on every
+platform that ships it.
 
 Without a bundled library, hcc looks for libLLVM in `LD_LIBRARY_PATH`, the usual library directories
 (`/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu` among them)
@@ -120,7 +124,9 @@ does not fit in the last free register and goes on the stack, LLVM 18 and
 19 put the next integer argument on the stack too, while LLVM 20 and later
 put it in that register, as GCC does. Code built with one release can
 disagree with code built with another in that case, whichever driver is
-used. Set `HCC_LLVM` to choose a release.
+used. Set `HCC_LLVM` to choose a release. The bundled LLVM 22 follows the
+ABI and GCC, so the difference shows only when its objects are mixed with
+objects from LLVM 18 or 19.
 
 ## Testing
 
@@ -235,7 +241,7 @@ assembling those inputs still uses a part of Clang; C sources, IR, objects
 and libraries do not.
 
 The workflow `.github/workflows/step21-macos.yml` runs on real Apple
-Silicon and Intel macOS runners. On both, it runs `tests/llvm_library.rs`
+Silicon and Intel macOS runners, with the bundled library on Apple Silicon. On both, it runs `tests/llvm_library.rs`
 with no Clang on PATH, and the core harness and Lua, SQLite, QuickJS,
 DOOM, zlib and One True AWK through `--backend llvm-library` at `-O0`,
 `-O1` and `-O2`. The core harness allows only the platform's listed known
@@ -394,8 +400,8 @@ large-program harnesses with `HCC_WINDOWS_TARGET=T` do the same, naming the
 linker in `HCC_LD`; `harness/windows_library.py` routes their commands. On
 Linux the same tests cross-build for MinGW-w64 and use Wine.
 
-The workflow `.github/workflows/step21-windows.yml` runs these on a real
-Windows runner at `-O0`, `-O1` and `-O2`, on the same schedule as the
+The workflow `.github/workflows/step21-windows.yml` runs these with the
+bundled library on a real Windows runner at `-O0`, `-O1` and `-O2`, on the same schedule as the
 macOS workflow; its quick check covers both toolchains. The Wine job of
 `ci.yml` checks that a plain `--link` from Linux to MinGW-w64 uses the
 library.

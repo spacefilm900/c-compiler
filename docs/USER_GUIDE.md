@@ -61,8 +61,8 @@ their checksums:
 
 | Archive | Runs on |
 | --- | --- |
-| `hcc-1.0.1-linux-x86_64.tar.gz` | 64-bit Intel/AMD Linux with glibc (built on Ubuntu 24.04) |
-| `hcc-1.0.1-linux-arm64.tar.gz` | 64-bit Arm Linux with glibc (built on Ubuntu 24.04) |
+| `hcc-1.0.1-linux-x86_64.tar.gz` | 64-bit Intel/AMD Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12) |
+| `hcc-1.0.1-linux-arm64.tar.gz` | 64-bit Arm Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12) |
 | `hcc-1.0.1-macos-arm64.tar.gz` | Macs with Apple Silicon (M1 or later), macOS 11 or later |
 | `hcc-1.0.1-windows-x86_64.zip` | 64-bit Windows 10 or later |
 
@@ -92,9 +92,12 @@ to its `bin/` directory.
 Archives built after 1.0.1 carry the LLVM library, so `hcc --link` needs
 no separate LLVM or Clang installation. You still need the platform's
 developer tools: on Linux the linker, the C library's development files
-and `libstdc++` (Debian/Ubuntu: `sudo apt install binutils libc6-dev`),
-on macOS the Xcode Command Line Tools, and on Windows the Visual Studio
-C++ build tools with the Windows SDK. The Linux binaries do not run on
+and `libstdc++` from GCC 12 or later (Debian/Ubuntu:
+`sudo apt install binutils libc6-dev`), and on macOS the Xcode Command
+Line Tools. On Windows, use either the Visual Studio C++ build tools with
+the Windows SDK, or MinGW-w64 (MSYS2 in `C:\msys64` with
+`mingw-w64-x86_64-gcc`) and add `-target x86_64-w64-windows-gnu` to each
+command. The Linux binaries do not run on
 musl distributions such as Alpine. The bundled components keep their own
 licences, listed in `lib/llvm/NOTICE.txt`.
 
