@@ -45,6 +45,8 @@ def library_for(major: int) -> str | None:
     (LLVM 20 moved it to %r9, as GCC has it), so both sides of a comparison
     must use the same LLVM release.
     """
+    if sys.platform == "darwin":
+        return macos_library()
     dirs = [d for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
     multiarch = f"{os.uname().machine}-linux-gnu"
     dirs += [f"/usr/lib/{multiarch}", f"/lib/{multiarch}", "/usr/local/lib", "/usr/local/lib64",
@@ -58,6 +60,28 @@ def library_for(major: int) -> str | None:
             continue
         for name in names:
             if pattern.match(name) and os.path.isfile(os.path.join(d, name)):
+                return os.path.join(d, name)
+    return None
+
+
+def macos_library() -> str | None:
+    """A libLLVM on macOS, or None.
+
+    Apple's Clang is numbered differently from LLVM, and Homebrew's
+    `libLLVM.dylib` carries no version in its name, so the release cannot be
+    matched by name. The first library found is used, in hcc's own search
+    order: Homebrew's `llvm`, then its versioned `llvm@N` formulas, newest
+    first, in the Apple Silicon and Intel prefixes.
+    """
+    dirs = [d for var in ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH")
+            for d in os.environ.get(var, "").split(":") if d]
+    for prefix in ("/opt/homebrew", "/usr/local"):
+        dirs.append(f"{prefix}/opt/llvm/lib")
+        dirs += [f"{prefix}/opt/llvm@{major}/lib" for major in range(40, 17, -1)]
+        dirs.append(f"{prefix}/lib")
+    for d in dirs:
+        for name in ("libLLVM.dylib",):
+            if os.path.isfile(os.path.join(d, name)):
                 return os.path.join(d, name)
     return None
 
@@ -78,9 +102,13 @@ def isolate(compiler: Path, clang: str) -> Path:
     triple = clang_triple(clang)
     target = arch_of(triple) or host
     supported = ("x86_64", "aarch64")
-    if (not sys.platform.startswith("linux") or host not in supported or target not in supported
-            or (triple and "linux" not in triple)):
-        raise SystemExit(f"--backend {BACKEND} supports only x86-64 and AArch64 Linux, "
+    linux = (sys.platform.startswith("linux") and host in supported and target in supported
+             and not (triple and "linux" not in triple))
+    # On macOS the oracle is Apple's Clang, whose triple is arm64-apple-darwin
+    # or x86_64-apple-darwin; hcc builds for the host, as the oracle does.
+    macos = sys.platform == "darwin" and host in supported and (not triple or "apple" in triple)
+    if not (linux or macos):
+        raise SystemExit(f"--backend {BACKEND} supports only x86-64 and AArch64 Linux and macOS, "
                          f"not {triple or host} on {sys.platform} {host}")
     env = dict(os.environ)
     if not env.get("HCC_LLVM"):
@@ -90,9 +118,12 @@ def isolate(compiler: Path, clang: str) -> Path:
         except (OSError, subprocess.TimeoutExpired):
             version = ""
         found = re.search(r"version (\d+)", version)
-        if not found:
+        if not found and not macos:
             raise SystemExit(f"cannot read the LLVM release from `{clang} --version`")
-        library = library_for(int(found.group(1)))
+        library = library_for(int(found.group(1)) if found else 0)
+        if library is None and macos:
+            raise SystemExit("no libLLVM.dylib found; install Homebrew's llvm (brew install llvm) "
+                             "or set HCC_LLVM to its path")
         if library is None:
             raise SystemExit(f"no libLLVM {found.group(1)} found for the oracle Clang's release; "
                              "install it or set HCC_LLVM to its path")

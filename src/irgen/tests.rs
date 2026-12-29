@@ -2338,3 +2338,49 @@ int f(int x, int *p) {
         "{ir}"
     );
 }
+
+#[test]
+fn packed_volatile_bit_field_byte_accesses_stay_volatile() {
+    // Under `#pragma pack`, a bit-field that leaves its declared storage
+    // unit is read and written one byte at a time. Those byte accesses
+    // keep `volatile` when the bit-field is volatile, as the container
+    // path does. Initializers are not volatile accesses.
+    let source = r#"
+#pragma pack(1)
+struct S {
+    unsigned char a : 3;
+    volatile unsigned int b : 30;
+};
+struct T {
+    unsigned char a : 3;
+    unsigned int b : 30;
+};
+unsigned int rd(struct S *s) { return s->b; }
+void wr(struct S *s, unsigned int v) { s->b = v; }
+unsigned int rd2(struct T *s) { return s->b; }
+int init(void) { struct S s = {1, 7}; return s.b; }
+"#;
+    let ir = crate::compile_to_ir(source, "t.c").unwrap();
+    let body = |name: &str| {
+        let start = ir
+            .find(&format!("@{name}("))
+            .unwrap_or_else(|| panic!("{name} missing\n{ir}"));
+        let rest = &ir[start..];
+        let end = rest.find("\n}").expect("function end");
+        rest[..end].to_string()
+    };
+    let rd = body("rd");
+    assert!(rd.contains("load volatile i8"), "{rd}");
+    assert!(!rd.contains("load i8"), "{rd}");
+    let wr = body("wr");
+    assert!(wr.contains("load volatile i8"), "{wr}");
+    assert!(wr.contains("store volatile i8"), "{wr}");
+    assert!(!wr.contains("load i8"), "{wr}");
+    assert!(!wr.contains("store i8"), "{wr}");
+    let rd2 = body("rd2");
+    assert!(rd2.contains("load i8"), "{rd2}");
+    assert!(!rd2.contains("volatile"), "{rd2}");
+    let init = body("init");
+    assert!(!init.contains("store volatile"), "{init}");
+    assert!(init.contains("load volatile i8"), "{init}");
+}

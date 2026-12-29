@@ -1718,3 +1718,128 @@ fn unit_records_whether_it_has_an_atomic_token() {
         "void f(void) { if (1) { struct { _Atomic int n; } s; (void)s; } }\n"
     ));
 }
+
+#[test]
+fn pragma_pack_controls_record_layout() {
+    let parse_pp = |source: &str| {
+        let (tokens, packs) = crate::pp::preprocess_tokens_with_packs(
+            source,
+            "t.c",
+            &crate::pp::PpOptions::default(),
+        )
+        .expect("preprocess");
+        parse_with_packs(&tokens, "t.c", Dialect::C11, false, packs)
+    };
+    let src = r#"
+#pragma pack(push, 4)
+struct MachLike {
+    unsigned int a;
+    unsigned long long b;
+    unsigned int c;
+};
+_Static_assert(sizeof(struct MachLike) == 16, "pack(4) size");
+_Static_assert(_Alignof(struct MachLike) == 4, "pack(4) align");
+#pragma pack(pop)
+
+struct Natural {
+    unsigned int a;
+    unsigned long long b;
+    unsigned int c;
+};
+_Static_assert(sizeof(struct Natural) == 24, "natural size");
+_Static_assert(_Alignof(struct Natural) == 8, "natural align");
+
+#define P2 2
+#pragma pack(push, outer, 4)
+#pragma pack(push, inner, P2)
+#pragma pack(,)
+struct Two { char a; unsigned int b; };
+_Static_assert(sizeof(struct Two) == 6, "pack(2) size and malformed pack(,) ignored");
+_Static_assert(_Alignof(struct Two) == 2, "pack(2) align");
+#pragma pack(pop, outer)
+struct BackToNatural { char a; unsigned int b; };
+_Static_assert(sizeof(struct BackToNatural) == 8, "named pop restores outer");
+
+#pragma pack(1)
+struct OverAlignedMember {
+    char a;
+    _Alignas(8) unsigned int b;
+};
+_Static_assert(sizeof(struct OverAlignedMember) == 5, "pack(1) caps _Alignas");
+_Static_assert(_Alignof(struct OverAlignedMember) == 1, "pack(1) caps _Alignas align");
+struct ZeroWidthBf {
+    char a;
+    int : 0;
+    char b;
+};
+_Static_assert(sizeof(struct ZeroWidthBf) == 5, "zero-width bit-field keeps natural align");
+_Static_assert(_Alignof(struct ZeroWidthBf) == 1, "zero-width bit-field struct align");
+#pragma pack(0)
+struct ResetByZero { char a; unsigned int b; };
+_Static_assert(sizeof(struct ResetByZero) == 8, "pack(0) resets");
+"#;
+    assert!(parse_pp(src).is_ok(), "{:?}", parse_pp(src).err());
+    // Preprocessed (-E) output preserves #pragma pack directives so
+    // compiling the preprocessed text produces the same layout.
+    let pp_text =
+        crate::pp::preprocess(src, "t.c", &crate::pp::PpOptions::default()).expect("preprocess -E");
+    assert!(pp_text.contains("#pragma pack(4)"), "{pp_text}");
+    assert!(pp_text.contains("#pragma pack()"), "{pp_text}");
+    assert!(parse_pp(&pp_text).is_ok(), "{:?}", parse_pp(&pp_text).err());
+    let spellings = r#"
+#pragma pack(4)
+#pragma pack(0x1)
+struct Hex { char a; unsigned int b; };
+_Static_assert(sizeof(struct Hex) == 5, "pack(0x1)");
+#pragma pack(4)
+#pragma pack(1U)
+struct Suf { char a; unsigned int b; };
+_Static_assert(sizeof(struct Suf) == 5, "pack(1U)");
+#pragma pack(4)
+#pragma pack(01)
+struct Oct { char a; unsigned int b; };
+_Static_assert(sizeof(struct Oct) == 5, "pack(01)");
+#pragma pack(2)
+struct PackedBits {
+    char a[3];
+    unsigned int b : 16;
+    char tail[4];
+};
+_Static_assert(sizeof(struct PackedBits) == 10, "packed bit-field size");
+_Static_assert(__builtin_offsetof(struct PackedBits, tail) == 5, "packed bit-field offset");
+"#;
+    assert!(
+        parse_pp(spellings).is_ok(),
+        "{:?}",
+        parse_pp(spellings).err()
+    );
+    // C11 allows `ll` and `LL`, not `lL` or `Ll`. A malformed suffix is not
+    // a pack value, so the previous cap stays in effect.
+    let suffixes = r#"
+#pragma pack(4)
+#pragma pack(1lL)
+struct MixedA { char a; unsigned int b; };
+_Static_assert(sizeof(struct MixedA) == 8, "pack(1lL) is ignored");
+#pragma pack(4)
+#pragma pack(1Ll)
+struct MixedB { char a; unsigned int b; };
+_Static_assert(sizeof(struct MixedB) == 8, "pack(1Ll) is ignored");
+#pragma pack(4)
+#pragma pack(1LL)
+struct LongLong { char a; unsigned int b; };
+_Static_assert(sizeof(struct LongLong) == 5, "pack(1LL)");
+#pragma pack(4)
+#pragma pack(1ll)
+struct LongLongLower { char a; unsigned int b; };
+_Static_assert(sizeof(struct LongLongLower) == 5, "pack(1ll)");
+#pragma pack(4)
+#pragma pack(1uLL)
+struct UnsignedLongLong { char a; unsigned int b; };
+_Static_assert(sizeof(struct UnsignedLongLong) == 5, "pack(1uLL)");
+#pragma pack(4)
+#pragma pack(1LLU)
+struct LongLongUnsigned { char a; unsigned int b; };
+_Static_assert(sizeof(struct LongLongUnsigned) == 5, "pack(1LLU)");
+"#;
+    assert!(parse_pp(suffixes).is_ok(), "{:?}", parse_pp(suffixes).err());
+}

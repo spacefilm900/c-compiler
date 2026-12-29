@@ -2,9 +2,9 @@
 
 PLAN.md step 21 lets hcc write object files and finished programs itself
 by calling LLVM as a library, so Clang is not needed to finish a build.
-It covers x86-64 Linux (`x86_64-linux-gnu`) and AArch64 Linux
-(`aarch64-linux-gnu`). The macOS and Windows targets still link through
-Clang.
+It covers x86-64 Linux (`x86_64-linux-gnu`), AArch64 Linux
+(`aarch64-linux-gnu`) and macOS on Apple Silicon (`arm64-apple-darwin`) and
+Intel (`x86_64-apple-darwin`). The Windows targets still link through Clang.
 
 ## Using it
 
@@ -17,7 +17,7 @@ hcc --link -shared plugin.c -o libplugin.so # a shared library
 hcc --link -rdynamic host.c -ldl -o host   # exports host's symbols
 ```
 
-On x86-64 and AArch64 Linux, `--link` for the host's own architecture uses
+On x86-64 and AArch64 Linux and on macOS, `--link` for the host's own architecture uses
 the LLVM library whenever libLLVM 18 or newer, a linker and the C runtime
 files are installed. Otherwise it falls
 back to Clang, as before. `--llvm-driver=library` requires the library
@@ -168,8 +168,62 @@ qemu-aarch64 at `-O0`, the volume test's default three runs exceeded its
 180-second limit for both builds, so that one case used a single run
 (`RUNS=1`).
 
+## macOS on Apple Silicon and Intel
+
+On a Mac, `--link` for a macOS target of the host's own architecture uses
+the LLVM library when `libLLVM.dylib` 18 or newer, the system linker `ld`
+and the macOS SDK are found, and otherwise falls back to Clang, as on
+Linux. `--llvm-driver=library`, `--llvm-driver=clang`, `$HCC_LLVM` and
+`$HCC_CLANG` work as on Linux. `-c` writes a Mach-O object and `-S`
+assembly. Building for the other Mac architecture keeps Clang for a plain
+`--link`; `--llvm-driver=library` links it with `ld -arch`.
+
+Apple's Xcode and Command Line Tools do not ship a public `libLLVM.dylib`,
+so hcc looks for one from Homebrew: `$HCC_LLVM`, then `DYLD_LIBRARY_PATH`
+and `DYLD_FALLBACK_LIBRARY_PATH`, then `/opt/homebrew/opt/llvm/lib` and
+`/opt/homebrew/opt/llvm@N/lib` (Apple Silicon), `/usr/local/opt/llvm/lib`
+and `/usr/local/opt/llvm@N/lib` (Intel), and `/opt/homebrew/lib` and
+`/usr/local/lib`. Last, it tries `libLLVM.dylib` through the dynamic
+linker's own search. `brew install llvm` provides a prebuilt bottle on
+Apple Silicon; on Intel Macs where Homebrew no longer ships an `llvm`
+bottle, a prebuilt `libLLVM.dylib` (for example `libllvm20` from
+conda-forge) can be named with `$HCC_LLVM`.
+
+The linker command line is:
+
+```text
+ld -arch arm64|x86_64 -syslibroot SDK -platform_version macos MIN SDKVER
+   [-dylib -undefined dynamic_lookup -install_name @rpath/NAME]
+   [-export_dynamic] -o OUTPUT [-L...] INPUTS [libclang_rt.osx.a] -lSystem
+```
+
+The SDK is `-isysroot`, else `$SDKROOT`, else what
+`xcrun --sdk macosx --show-sdk-path` prints, as for the headers. `MIN` is
+the minimum macOS version of the target (11.0 on Apple Silicon and 10.15
+on Intel by default; `-target` can change it), and `SDKVER` comes from the
+SDK's `SDKSettings.json`. `-shared` makes a dynamic library (`-dylib`)
+that, as on Linux, may call back into the program that loads it.
+`-rdynamic` passes `-export_dynamic`. `-pthread` needs nothing on macOS,
+where libSystem provides threads. `-static` is an error, because macOS has
+no static system libraries. The compiler runtime `libclang_rt.osx.a` is
+taken from the LLVM that provides libLLVM when it has one, else from Xcode
+or the Command Line Tools (`xcode-select -p`), and is left out when none
+is found; it supplies helpers such as 128-bit division.
+
+`.s` and `.S` inputs go to `$HCC_AS`, else `as`, with `-arch`. On recent
+Xcode releases `/usr/bin/as` is a driver that runs Clang's assembler, so
+assembling those inputs still uses a part of Clang; C sources, IR, objects
+and libraries do not.
+
+The workflow `.github/workflows/step21-macos.yml` runs on real Apple
+Silicon and Intel macOS runners. On both, it runs `tests/llvm_library.rs`
+with no Clang on PATH, and the core harness and Lua, SQLite, QuickJS,
+DOOM, zlib and One True AWK through `--backend llvm-library` at `-O0`,
+`-O1` and `-O2`. The core harness allows only the platform's listed known
+failures; the six programs are compared with Clang at the same level.
+
 ## Later stages
 
-macOS on Apple Silicon and Intel, and Windows x64 follow. Each
+Windows x64 follows. Each
 needs its target's code generation settings and its platform's linker
 command line.

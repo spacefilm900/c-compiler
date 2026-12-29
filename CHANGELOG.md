@@ -11,6 +11,18 @@ for each target.
 
 ### Added
 
+- Step 21, third milestone: on macOS (Apple Silicon and Intel), `hcc --link`,
+  `hcc -c` and `hcc -S` build programs, Mach-O object files and assembly
+  through the LLVM library (`libLLVM.dylib`, usually from Homebrew) and the
+  system linker `ld`, without Clang. The SDK comes from `-isysroot`,
+  `$SDKROOT` or `xcrun`, as before. `--llvm-driver=clang` or `HCC_CLANG`
+  keeps the Clang driver, which is also the fallback when libLLVM or the
+  SDK is missing. Added `#pragma pack` (`pack(n)`, `pack()`, `pack(0)`,
+  `push`/`pop` with optional identifiers, including integer-constant spellings such as `0x1` and `1U`, and packed bit-fields laid out as Clang lays them out) so macOS SDK headers such as
+  `<mach/message.h>` lay out packed structs as expected, and mapped `-Os`
+  and `-Oz` onto `default<O2>` with `optsize` / `minsize` function
+  attributes for LLVM 21+ compatibility. See [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md).
+
 - Step 21, second milestone: on AArch64 Linux, `hcc --link`, `hcc -c` and
   `hcc -S` build programs, object files and assembly through the LLVM
   library and the system linker, without Clang, as on x86-64 Linux.

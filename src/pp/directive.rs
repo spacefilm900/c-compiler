@@ -221,20 +221,115 @@ impl Processor {
     }
 
     /// Carry out a pragma, from a `#pragma` line or a `_Pragma` operator.
-    /// `once` is the only pragma this implementation acts on; every other
-    /// one, `STDC` pragmas included, is ignored (C11 6.10.6p1 lets an
-    /// implementation ignore the ones it does not recognize).
+    /// `once` and `pack` are acted on; every other pragma, `STDC` pragmas
+    /// included, is ignored (C11 6.10.6p1 lets an implementation ignore
+    /// the ones it does not recognize).
     pub(super) fn apply_pragma(
         &mut self,
         at: &PpToken,
         line: &[PpToken],
     ) -> Result<(), Diagnostic> {
+        if line.first().is_some_and(|tok| &*tok.spelling == "pack") {
+            return self.pack_pragma(at, &line[1..]);
+        }
         if line.first().is_some_and(|tok| &*tok.spelling == "once") {
             if line.len() != 1 {
                 return Err(error_at(&line[1], "extra tokens after #pragma once"));
             }
             let canonical = self.files[at.file_id as usize].canonical.clone();
             self.once.insert(canonical);
+        }
+        Ok(())
+    }
+
+    /// `#pragma pack(n)`, `#pragma pack()`, `#pragma pack(push[, id][, n])`,
+    /// `#pragma pack(pop[, id][, n])` (GCC manual, "Structure-Layout
+    /// Pragmas"). `n` caps the alignment of record members. Unknown forms
+    /// are ignored, as GCC ignores unknown pragmas.
+    fn pack_pragma(&mut self, at: &PpToken, rest: &[PpToken]) -> Result<(), Diagnostic> {
+        let expanded = self.expand_list(rest.to_vec())?;
+        let args: Vec<&str> = expanded
+            .iter()
+            .filter(|tok| !matches!(tok.kind, PpKind::Newline | PpKind::Placemarker))
+            .map(|tok| &*tok.spelling)
+            .collect();
+        if args.first() != Some(&"(") || args.last() != Some(&")") {
+            return Ok(());
+        }
+        let raw_inner = &args[1..args.len() - 1];
+        let inner: Vec<&str> = if raw_inner.is_empty() {
+            Vec::new()
+        } else {
+            let mut parts = Vec::new();
+            for group in raw_inner.split(|a| *a == ",") {
+                // Reject empty segments (e.g. `pack(,)` or `pack(4,)`) and
+                // multi-token segments (e.g. `pack(push 4)`).
+                if group.len() != 1 {
+                    return Ok(());
+                }
+                parts.push(group[0]);
+            }
+            parts
+        };
+        // `0` resets to default (None); powers of two up to 16 cap alignment.
+        // The argument is an integer constant, so `0x1`, `01`, `0b1`, `1U`
+        // and `1L` are the same value as `1`.
+        let parse_pack = |s: &str| -> Option<Option<u32>> {
+            let n = parse_pack_constant(s)?;
+            if n == 0 {
+                Some(None)
+            } else if n.is_power_of_two() && n <= 16 {
+                Some(Some(n))
+            } else {
+                None
+            }
+        };
+        let is_ident = |s: &str| {
+            let mut chars = s.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        let before = self.pack;
+        match inner.as_slice() {
+            [] => self.pack = None,
+            [n] if parse_pack(n).is_some() => self.pack = parse_pack(n).unwrap(),
+            ["push", tail @ ..] => {
+                let id = tail
+                    .first()
+                    .copied()
+                    .filter(|s| is_ident(s))
+                    .map(str::to_string);
+                self.pack_stack.push((id, self.pack));
+                if let Some(next) = tail.iter().rev().find_map(|a| parse_pack(a)) {
+                    self.pack = next;
+                }
+            }
+            ["pop", tail @ ..] => {
+                if let Some(id) = tail.first().copied().filter(|s| is_ident(s)) {
+                    if let Some(pos) = self
+                        .pack_stack
+                        .iter()
+                        .rposition(|(name, _)| name.as_deref() == Some(id))
+                    {
+                        self.pack = self.pack_stack[pos].1;
+                        self.pack_stack.truncate(pos);
+                    }
+                } else if let Some((_, saved)) = self.pack_stack.pop() {
+                    self.pack = saved;
+                }
+                if let Some(next) = tail.iter().rev().find_map(|a| parse_pack(a)) {
+                    self.pack = next;
+                }
+            }
+            _ => return Ok(()),
+        }
+        if self.pack != before {
+            let mut mark = at.clone();
+            mark.kind = PpKind::PackMark;
+            mark.spelling = Rc::from(self.pack.map(|n| n.to_string()).unwrap_or_default());
+            self.pack_marks.push(mark);
         }
         Ok(())
     }
@@ -1158,4 +1253,58 @@ pub(super) fn is_ident_text(text: &str) -> bool {
             }
     };
     chars.next().is_some_and(|ch| ok(ch, true)) && chars.all(|ch| ok(ch, false))
+}
+
+/// The value of a C integer constant used as a `#pragma pack` argument.
+/// Decimal, octal (`0`), hexadecimal (`0x`) and binary (`0b`) digits are
+/// accepted, with an optional `u`/`l` suffix. `None` if `s` is not such a
+/// constant or does not fit in `u32`.
+fn parse_pack_constant(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let (radix, rest) = if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (16, rest)
+    } else if let Some(rest) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        (2, rest)
+    } else if s.len() > 1 && s.starts_with('0') {
+        (8, &s[1..])
+    } else {
+        (10, s)
+    };
+    let digits = rest.trim_end_matches(['u', 'U', 'l', 'L']);
+    // C11 6.4.4.1: `ll` and `LL` are suffixes, but `lL` and `Ll` are not.
+    // Check the original spelling rather than a lowercased copy.
+    let suffix = &rest[digits.len()..];
+    if !matches!(
+        suffix,
+        "" | "u"
+            | "U"
+            | "l"
+            | "L"
+            | "ul"
+            | "uL"
+            | "Ul"
+            | "UL"
+            | "lu"
+            | "lU"
+            | "Lu"
+            | "LU"
+            | "ll"
+            | "LL"
+            | "ull"
+            | "uLL"
+            | "Ull"
+            | "ULL"
+            | "llu"
+            | "llU"
+            | "LLu"
+            | "LLU"
+    ) {
+        return None;
+    }
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    u32::from_str_radix(digits, radix).ok()
 }

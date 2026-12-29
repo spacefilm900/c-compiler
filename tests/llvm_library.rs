@@ -7,10 +7,16 @@
 //! toolchain and qemu, and is skipped without them unless
 //! `HCC_REQUIRE_CROSS` is set.
 
-#![cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#![cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos"
 ))]
+
+/// Whether the tests run on macOS, where the output is Mach-O.
+const MACOS: bool = cfg!(target_os = "macos");
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -31,6 +37,26 @@ const HOST: (&str, u16, &str) = ("aarch64", EM_AARCH64, "/lib/ld-linux-aarch64.s
 #[cfg(target_arch = "aarch64")]
 const OTHER: (&str, u16, &str) = ("x86_64", EM_X86_64, "/lib64/ld-linux-x86-64.so.2");
 
+/// Checks that `file` is a Mach-O file for this Mac's architecture.
+fn assert_macho(file: &str) -> Vec<u8> {
+    let bytes = std::fs::read(file).unwrap();
+    // MH_MAGIC_64, little-endian.
+    assert_eq!(&bytes[..4], b"\xcf\xfa\xed\xfe", "{file}");
+    let cpu = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let expected = if cfg!(target_arch = "aarch64") {
+        0x0100_000c // CPU_TYPE_ARM64
+    } else {
+        0x0100_0007 // CPU_TYPE_X86_64
+    };
+    assert_eq!(cpu, expected, "{file}");
+    bytes
+}
+
+/// The Mach-O file type (`filetype`) of a 64-bit Mach-O file.
+fn macho_filetype(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]])
+}
+
 /// Checks that `file` is an ELF file for `machine`.
 fn assert_elf(file: &str, machine: u16) -> Vec<u8> {
     let bytes = std::fs::read(file).unwrap();
@@ -43,8 +69,28 @@ fn assert_elf(file: &str, machine: u16) -> Vec<u8> {
     bytes
 }
 
+/// Checks that `file` is a relocatable object file for `machine`.
+fn assert_object(file: &str, machine: u16) {
+    if MACOS {
+        let bytes = assert_macho(file);
+        assert_eq!(macho_filetype(&bytes), 1, "{file} is not MH_OBJECT");
+        return;
+    }
+    let bytes = assert_elf(file, machine);
+    assert_eq!(
+        u16::from_le_bytes([bytes[16], bytes[17]]),
+        1,
+        "{file} is not ET_REL"
+    );
+}
+
 /// Checks that `file` is a dynamically linked program for an architecture.
 fn assert_program(file: &str, (_, machine, loader): (&str, u16, &str)) {
+    if MACOS {
+        let bytes = assert_macho(file);
+        assert_eq!(macho_filetype(&bytes), 2, "{file} is not MH_EXECUTE");
+        return;
+    }
     let bytes = assert_elf(file, machine);
     assert!(
         bytes
@@ -56,7 +102,11 @@ fn assert_program(file: &str, (_, machine, loader): (&str, u16, &str)) {
 
 /// `twice` in preprocessed assembly for `arch`.
 fn twice_assembly(arch: &str) -> &'static str {
-    if arch == "aarch64" {
+    if MACOS && arch == "aarch64" {
+        "// helper routine\n#define SCALE 1\n.text // don't\n.globl _twice\n.p2align 2\n_twice:\n  lsl w0, w0, #SCALE\n  ret\n"
+    } else if MACOS {
+        "# helper routine\n#define SCALE 2\n.text # don't\n.globl _twice\n_twice:\n  movl %edi, %eax\n  imull $SCALE, %eax\n  ret\n"
+    } else if arch == "aarch64" {
         "// helper routine\n#define SCALE 1\n.text // don't\n.globl twice\ntwice:\n  lsl w0, w0, #SCALE\n  ret\n\
          .section .note.GNU-stack,\"\",%progbits\n"
     } else {
@@ -199,7 +249,7 @@ fn writes_objects_and_assembly() {
     let twice = dir.write("twice.c", TWICE);
     let obj = dir.name("twice.o");
     ok(&dir, &["-c", "-O2", &twice, "-o", &obj]);
-    assert_elf(&obj, HOST.1);
+    assert_object(&obj, HOST.1);
     let asm = dir.name("main.s");
     ok(&dir, &["-S", "-O1", &main, "-o", &asm]);
     assert!(std::fs::read_to_string(&asm).unwrap().contains("main:"));
@@ -239,7 +289,11 @@ fn links_ir_archives_and_preprocessed_assembly() {
             "-ltwice",
             "-lm",
             "-pthread",
-            "-Wl,--as-needed",
+            if MACOS {
+                "-Wl,-dead_strip"
+            } else {
+                "-Wl,--as-needed"
+            },
             "-o",
             &prog,
         ],
@@ -279,6 +333,13 @@ fn static_and_thread_programs_link() {
     let prog = dir.name("t");
     ok(&dir, &["--link", &src, "-o", &prog]);
     assert_eq!(run(&prog).0, Some(7));
+    if MACOS {
+        // macOS has no static system libraries.
+        let out = hcc(&dir, &["--link", "-static", &src, "-o", &dir.name("s")]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("-static is not supported"));
+        return;
+    }
     let stat = dir.name("s");
     ok(&dir, &["--link", "-static", &src, "-o", &stat]);
     assert_eq!(run(&stat).0, Some(7));
@@ -304,6 +365,11 @@ int main(void) {\n\
 /// Checks that `file` is a shared library: an ELF shared object with no
 /// program interpreter.
 fn assert_shared(file: &str, (_, machine, loader): (&str, u16, &str)) {
+    if MACOS {
+        let bytes = assert_macho(file);
+        assert_eq!(macho_filetype(&bytes), 6, "{file} is not MH_DYLIB");
+        return;
+    }
     let bytes = assert_elf(file, machine);
     assert_eq!(u16::from_le_bytes([bytes[16], bytes[17]]), 3, "{file}");
     assert!(
@@ -458,6 +524,9 @@ fn runtime_helpers_and_thread_locals_link() {
         let prog = dir.name("r");
         ok(&dir, &["--link", level, &src, "-o", &prog]);
         assert_eq!(run(&prog).0, Some(5), "{level}");
+        if MACOS {
+            continue;
+        }
         ok(&dir, &["--link", level, "-static", &src, "-o", &prog]);
         assert_elf(&prog, HOST.1);
         assert_eq!(run(&prog).0, Some(5), "{level} -static");
@@ -466,6 +535,9 @@ fn runtime_helpers_and_thread_locals_link() {
 
 #[test]
 fn cross_compiles_for_the_other_linux_architecture() {
+    if MACOS {
+        return;
+    }
     let dir = Dir::new("cross");
     if !available(&dir) {
         return;
@@ -492,7 +564,7 @@ fn cross_compiles_for_the_other_linux_architecture() {
         eprintln!("skipped: {err}");
         return;
     }
-    assert_elf(&obj, machine);
+    assert_object(&obj, machine);
     let asm = dir.name("main.s");
     ok(&dir, &[&target, "-S", "-O1", &main, "-o", &asm]);
 

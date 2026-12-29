@@ -322,6 +322,8 @@ pr71494.c compile-error
 pr71626-1.c compile-error
 pr71626-2.c compile-error
 pr78726.c compile-error
+pr79737-1.c compile-error
+pr79737-2.c compile-error
 pr80421.c compile-error
 pr80692.c compile-error
 pr81588.c compile-error

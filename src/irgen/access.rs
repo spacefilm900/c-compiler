@@ -136,6 +136,191 @@ impl Gen {
         }
     }
 
+    /// Load the bytes that hold a bit-field which is not inside one
+    /// declared-size storage unit, least significant byte first.
+    fn load_bytes_i128(
+        &mut self,
+        addr: &str,
+        container_off: u64,
+        first: u64,
+        bytes: u32,
+        volatile: bool,
+    ) -> String {
+        let vol = if volatile { " volatile" } else { "" };
+        let mut acc: Option<String> = None;
+        for i in 0..bytes {
+            let at = first + u64::from(i);
+            let ptr = if at == container_off {
+                addr.to_string()
+            } else {
+                self.offset_ptr(addr, at - container_off)
+            };
+            self.unaligned.insert(ptr.clone());
+            let byte = self.fresh();
+            self.emit(&format!("  {byte} = load{vol} i8, ptr {ptr}, align 1"));
+            let wide = self.fresh();
+            self.emit(&format!("  {wide} = zext i8 {byte} to i128"));
+            let placed = if i == 0 {
+                wide
+            } else {
+                let shifted = self.fresh();
+                self.emit(&format!("  {shifted} = shl i128 {wide}, {}", i * 8));
+                shifted
+            };
+            acc = Some(match acc {
+                None => placed,
+                Some(prev) => {
+                    let merged = self.fresh();
+                    self.emit(&format!("  {merged} = or i128 {prev}, {placed}"));
+                    merged
+                }
+            });
+        }
+        acc.unwrap_or_else(|| "0".to_string())
+    }
+
+    fn store_bytes_i128(
+        &mut self,
+        addr: &str,
+        container_off: u64,
+        first: u64,
+        bytes: u32,
+        value: &str,
+        volatile: bool,
+    ) {
+        let vol = if volatile { " volatile" } else { "" };
+        for i in 0..bytes {
+            let at = first + u64::from(i);
+            let ptr = if at == container_off {
+                addr.to_string()
+            } else {
+                self.offset_ptr(addr, at - container_off)
+            };
+            self.unaligned.insert(ptr.clone());
+            let piece = if i == 0 {
+                value.to_string()
+            } else {
+                let shifted = self.fresh();
+                self.emit(&format!("  {shifted} = lshr i128 {value}, {}", i * 8));
+                shifted
+            };
+            let byte = self.fresh();
+            self.emit(&format!("  {byte} = trunc i128 {piece} to i8"));
+            self.emit(&format!("  store{vol} i8 {byte}, ptr {ptr}, align 1"));
+        }
+    }
+
+    fn store_bitfield_bytes(
+        &mut self,
+        addr: &str,
+        info: &BitInfo,
+        value: &str,
+        from: &CType,
+        expr: &Expr,
+    ) -> String {
+        let abs_bit = u64::from(info.abs_bit);
+        let first = abs_bit / 8;
+        let shift = (abs_bit % 8) as u32;
+        let bytes = (shift + info.width).div_ceil(8);
+        let volatile = expr.ty().is_some_and(|ty| ty.is_volatile());
+        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes, volatile);
+        let declared_ty = CType::from_name(info.declared);
+        let as_declared = self.convert(value, from, &declared_ty);
+        let wide_ty = CType::from_name(TypeName::UInt128);
+        let wide = self.convert(&as_declared, &declared_ty, &wide_ty);
+        let mask = width_mask_u128(info.width);
+        let masked = self.fresh();
+        self.emit(&format!("  {masked} = and i128 {wide}, {mask}"));
+        let placed = if shift == 0 {
+            masked.clone()
+        } else {
+            let tmp = self.fresh();
+            self.emit(&format!("  {tmp} = shl i128 {masked}, {shift}"));
+            tmp
+        };
+        let clear = !(mask << shift);
+        let cleared = self.fresh();
+        self.emit(&format!("  {cleared} = and i128 {raw}, {clear}"));
+        let merged = self.fresh();
+        self.emit(&format!("  {merged} = or i128 {cleared}, {placed}"));
+        self.store_bytes_i128(addr, info.container_off, first, bytes, &merged, volatile);
+        let container = container_type(
+            info.container_bits,
+            info.signed_field,
+            expr.ty().expect("typed").quals(),
+        );
+        let narrowed = self.convert(&masked, &wide_ty, &container);
+        let value_ty = expr.ty().expect("bit-field value type");
+        self.finish_bitfield(&narrowed, info, &container, &value_ty)
+    }
+
+    fn write_bits_bytes(&mut self, addr: &str, info: &BitStore, value_ty: &CType, value: &str) {
+        let first = info.abs_bit / 8;
+        let shift = (info.abs_bit % 8) as u32;
+        let bytes = (shift + info.width).div_ceil(8);
+        // Initializers are not volatile accesses, even when the object is
+        // volatile: the container path writes them with plain loads and stores.
+        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes, false);
+        let wide_ty = CType::from_name(TypeName::UInt128);
+        let wide = self.convert(value, value_ty, &wide_ty);
+        let mask = width_mask_u128(info.width);
+        let masked = self.fresh();
+        self.emit(&format!("  {masked} = and i128 {wide}, {mask}"));
+        let placed = if shift == 0 {
+            masked
+        } else {
+            let tmp = self.fresh();
+            self.emit(&format!("  {tmp} = shl i128 {masked}, {shift}"));
+            tmp
+        };
+        let clear = !(mask << shift);
+        let cleared = self.fresh();
+        self.emit(&format!("  {cleared} = and i128 {raw}, {clear}"));
+        let merged = self.fresh();
+        self.emit(&format!("  {merged} = or i128 {cleared}, {placed}"));
+        self.store_bytes_i128(addr, info.container_off, first, bytes, &merged, false);
+    }
+
+    fn load_bitfield_bytes(&mut self, addr: &str, info: &BitInfo, expr: &Expr) -> String {
+        let abs_bit = u64::from(info.abs_bit);
+        let first = abs_bit / 8;
+        let shift = (abs_bit % 8) as u32;
+        let bytes = (shift + info.width).div_ceil(8);
+        let volatile = expr.ty().is_some_and(|ty| ty.is_volatile());
+        let raw = self.load_bytes_i128(addr, info.container_off, first, bytes, volatile);
+        let shifted = if shift == 0 {
+            raw
+        } else {
+            let tmp = self.fresh();
+            self.emit(&format!("  {tmp} = lshr i128 {raw}, {shift}"));
+            tmp
+        };
+        let mask = width_mask_u128(info.width);
+        let masked = self.fresh();
+        self.emit(&format!("  {masked} = and i128 {shifted}, {mask}"));
+        let field = if info.signed_field && info.width < 128 {
+            let up = 128 - info.width;
+            let hi = self.fresh();
+            self.emit(&format!("  {hi} = shl i128 {masked}, {up}"));
+            let down = self.fresh();
+            self.emit(&format!("  {down} = ashr i128 {hi}, {up}"));
+            down
+        } else {
+            masked
+        };
+        let value_ty = expr.ty().expect("bit-field value type");
+        self.convert_i128(&field, info.signed_field, &value_ty)
+    }
+
+    fn convert_i128(&mut self, value: &str, signed_field: bool, to: &CType) -> String {
+        let from = CType::from_name(if signed_field {
+            TypeName::Int128
+        } else {
+            TypeName::UInt128
+        });
+        self.convert(value, &from, to)
+    }
+
     pub(super) fn load_bitfield(&mut self, expr: &Expr) -> String {
         let addr = self.gen_addr(expr);
         self.load_bitfield_at(&addr, expr)
@@ -148,6 +333,14 @@ impl Gen {
                 "bit-field load from an expression that is not a bit-field",
             );
         };
+        if !bitfield_in_container(
+            u64::from(info.abs_bit),
+            info.width,
+            info.container_off,
+            info.container_bits,
+        ) {
+            return self.load_bitfield_bytes(addr, &info, expr);
+        }
         let container = container_type(
             info.container_bits,
             info.signed_field,
@@ -209,10 +402,19 @@ impl Gen {
         value_ty: &CType,
         value: &str,
     ) {
+        if !bitfield_in_container(
+            info.abs_bit,
+            info.width,
+            info.container_off,
+            info.container_bits,
+        ) {
+            self.write_bits_bytes(addr, info, value_ty, value);
+            return;
+        }
         let container = container_type(info.container_bits, info.signed_field, value_ty.quals());
         let raw = self.load(&container, addr);
         let narrow = self.convert(value, value_ty, &container);
-        let shift = (info.abs_bit % u64::from(info.container_bits)) as u32;
+        let shift = (info.abs_bit - info.container_off.saturating_mul(8)) as u32;
         let mask = width_mask(info.width);
         let masked = self.int_binary("and", &container.ir_type(), &narrow, &mask.to_string());
         let placed = if shift == 0 {
@@ -247,6 +449,14 @@ impl Gen {
                 "bit-field store to an expression that is not a bit-field",
             );
         };
+        if !bitfield_in_container(
+            u64::from(info.abs_bit),
+            info.width,
+            info.container_off,
+            info.container_bits,
+        ) {
+            return self.store_bitfield_bytes(addr, &info, value, from, expr);
+        }
         let container = container_type(
             info.container_bits,
             info.signed_field,
@@ -450,6 +660,18 @@ impl Gen {
             self.convert(&value, &ty, &CType::pointer(CType::Void))
         }
     }
+}
+
+/// True when the bit-field lies entirely inside the storage unit that
+/// starts at `container_off`.
+fn bitfield_in_container(
+    abs_bit: u64,
+    width: u32,
+    container_off: u64,
+    container_bits: u32,
+) -> bool {
+    let start = container_off.saturating_mul(8);
+    abs_bit >= start && abs_bit - start + u64::from(width) <= u64::from(container_bits)
 }
 
 pub(super) struct BitInfo {

@@ -51,6 +51,18 @@ pub fn parse_with(
     dialect: Dialect,
     gnu89_inline: bool,
 ) -> Result<TranslationUnit, Diagnostic> {
+    parse_with_packs(tokens, filename, dialect, gnu89_inline, Vec::new())
+}
+
+/// Like [`parse_with`], carrying the `#pragma pack` changes recorded by
+/// [`crate::pp::preprocess_tokens_with_packs`].
+pub fn parse_with_packs(
+    tokens: &[Token],
+    filename: &str,
+    dialect: Dialect,
+    gnu89_inline: bool,
+    pack_changes: crate::pp::PackChanges,
+) -> Result<TranslationUnit, Diagnostic> {
     Parser {
         gnu89_inline,
         tokens,
@@ -80,6 +92,7 @@ pub fn parse_with(
         param_depth: 0,
         vla_next: 0,
         vla_sizes: Vec::new(),
+        pack_changes,
     }
     .parse_translation_unit()
 }
@@ -144,6 +157,8 @@ struct Parser<'a> {
     param_depth: usize,
     vla_next: u32,
     vla_sizes: Vec<VlaBound>,
+    /// `#pragma pack` changes in this translation unit: `(token index, cap)`.
+    pack_changes: crate::pp::PackChanges,
 }
 
 /// One GNU attribute, `name` or `name(args)` inside `__attribute__((...))`
@@ -807,3 +822,14 @@ fn unsupported(kind: TokenKind) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests;
+
+impl Parser<'_> {
+    /// The `#pragma pack` maximum member alignment in effect at token `index`.
+    pub(super) fn pack_at(&self, index: usize) -> Option<u32> {
+        self.pack_changes
+            .iter()
+            .take_while(|(at, _)| *at <= index)
+            .last()
+            .and_then(|(_, pack)| *pack)
+    }
+}

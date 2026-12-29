@@ -629,6 +629,7 @@ impl Sema<'_> {
                     abs_bit,
                     width,
                     container_bits: (field.ty.size().unwrap_or(1) * 8) as u32,
+                    container_off: base + field.offset,
                     signed_field: declared.is_signed(),
                     declared,
                 }),

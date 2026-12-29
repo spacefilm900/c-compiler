@@ -87,6 +87,7 @@ impl Parser<'_> {
         mut attrs: Vec<Attr>,
     ) -> Result<CType, Diagnostic> {
         let word = kind.word();
+        let pack = self.pack_at(self.index);
         let handle = self.record_being_defined(kind, tag, line, column)?;
         self.expect_skip(TokenKind::LBrace, "'{'")?;
         let id = handle.id();
@@ -104,7 +105,16 @@ impl Parser<'_> {
         let natural_spec = natural_layout_spec(&fields);
         let packed = attrs.iter().any(|attr| attr.name == "packed");
         let record_align = self.attrs_align(&attrs)?;
-        let spec = attributed_layout_spec(&natural_spec, &member_attrs, packed, true);
+        let mut spec = attributed_layout_spec(&natural_spec, &member_attrs, packed, true);
+        // `#pragma pack(n)` caps every member's alignment at `n` (including
+        // explicitly aligned members), except unnamed zero-width bit-fields.
+        if let (Some(pack), false) = (pack, packed) {
+            for (member, field) in spec.iter_mut().zip(&fields) {
+                if field.bit_width != Some(0) {
+                    member.align = member.align.min(pack);
+                }
+            }
+        }
         let union_layout = kind == RecordKind::Union;
         let too_large = || self.error_at(line, column, format!("{word} '{label}' is too large"));
         let natural = layout_members(&natural_spec, union_layout).ok_or_else(too_large)?;
@@ -119,8 +129,9 @@ impl Parser<'_> {
             union_layout,
         )
         .ok_or_else(too_large)?;
+        let pack_bits = pack.is_some() && !packed && !crate::target::current().ms_layout();
         let (places, mut size, mut align) =
-            layout_members(&spec, union_layout).ok_or_else(too_large)?;
+            layout_members_with(&spec, union_layout, pack_bits).ok_or_else(too_large)?;
         let unadjusted_align = align;
         if let Some(extra) = record_align {
             align = align.max(extra);
@@ -165,17 +176,30 @@ impl Parser<'_> {
                 .iter()
                 .zip(&fields)
                 .all(|(place, field)| match field.bit_width {
-                    Some(width) if width > 0 => place.offset + field.ty.size().unwrap_or(0) <= size,
+                    Some(width) if width > 0 => {
+                        let container_bits = field.ty.size().unwrap_or(0).saturating_mul(8);
+                        let start = place.offset.saturating_mul(8);
+                        let bit = u64::from(place.bit_offset);
+                        let contained =
+                            bit >= start && bit - start + u64::from(width) <= container_bits;
+                        if contained {
+                            place.offset + field.ty.size().unwrap_or(0) <= size
+                        } else {
+                            // Accessed byte by byte from the first bit.
+                            let first = bit / 8;
+                            let bytes = ((bit % 8) + u64::from(width)).div_ceil(8);
+                            first + bytes <= size
+                        }
+                    }
                     _ => true,
                 });
             let bitfield_moved =
-                places
-                    .iter()
-                    .zip(&unpacked.0)
-                    .zip(&fields)
-                    .any(|((place, unpack), field)| {
-                        field.bit_width.is_some_and(|w| w > 0) && place != unpack
-                    });
+                !pack_bits
+                    && places.iter().zip(&unpacked.0).zip(&fields).any(
+                        |((place, unpack), field)| {
+                            field.bit_width.is_some_and(|w| w > 0) && place != unpack
+                        },
+                    );
             if bitfield_moved || !fits {
                 return Err(self.error_at(
                     line,

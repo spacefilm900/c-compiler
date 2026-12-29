@@ -156,12 +156,30 @@ pub fn preprocess_tokens(
     filename: &str,
     options: &PpOptions,
 ) -> Result<Vec<Token>, Diagnostic> {
+    preprocess_tokens_with_packs(source, filename, options).map(|(tokens, _)| tokens)
+}
+
+/// `#pragma pack` changes in a translation unit: `(token_index, max_member_alignment)`.
+pub type PackChanges = Vec<(usize, Option<u32>)>;
+
+/// Preprocess `source` into parser tokens together with its `#pragma pack`
+/// changes as `(token_index, max_member_alignment)` pairs.
+pub fn preprocess_tokens_with_packs(
+    source: &str,
+    filename: &str,
+    options: &PpOptions,
+) -> Result<(Vec<Token>, PackChanges), Diagnostic> {
     let pp_tokens = run(source, filename, options)?;
     let mut out = Vec::new();
     let mut eof_file: Rc<str> = Rc::from(filename);
     let mut eof_line = 1usize;
     let mut eof_col = 1usize;
+    let mut packs = Vec::new();
     for tok in &pp_tokens {
+        if tok.kind == PpKind::PackMark {
+            packs.push((out.len(), tok.spelling.parse::<u32>().ok()));
+            continue;
+        }
         if tok.kind == PpKind::Newline || tok.kind == PpKind::Placemarker {
             eof_file = tok.display.clone();
             eof_line = tok.line;
@@ -185,7 +203,7 @@ pub fn preprocess_tokens(
         float_kind: None,
         bytes: None,
     });
-    Ok(out)
+    Ok((out, packs))
 }
 
 fn run(source: &str, filename: &str, options: &PpOptions) -> Result<Vec<PpToken>, Diagnostic> {
@@ -210,6 +228,17 @@ fn format_tokens(tokens: &[PpToken]) -> String {
             continue;
         }
         if tok.kind == PpKind::Placemarker {
+            continue;
+        }
+        if tok.kind == PpKind::PackMark {
+            if !at_bol {
+                out.push('\n');
+            }
+            out.push_str("#pragma pack(");
+            out.push_str(&tok.spelling);
+            out.push_str(")\n");
+            at_bol = true;
+            previous = Rc::from("");
             continue;
         }
         if !at_bol && (tok.leading_space || tokens_glue(&previous, &tok.spelling)) {
@@ -379,6 +408,11 @@ enum PpKind {
     Other,
     Newline,
     Placemarker,
+    /// A `#pragma pack` change, placed where it takes effect. The
+    /// spelling is the new maximum member alignment, or empty for none.
+    /// It is emitted as `#pragma pack(...)` in `-E` output and collected
+    /// into pack-change entries for the parser.
+    PackMark,
 }
 
 #[derive(Clone)]
@@ -486,6 +520,12 @@ struct Processor {
     macros: FxHashMap<String, MacroEntry>,
     files: Vec<FileInfo>,
     once: HashSet<PathBuf>,
+    /// `#pragma pack`: the current maximum member alignment, if any.
+    pack: Option<u32>,
+    /// Saved `(optional identifier, alignment)` entries for `#pragma pack(push...)`.
+    pack_stack: Vec<(Option<String>, Option<u32>)>,
+    /// `#pragma pack` changes not yet placed in the output.
+    pack_marks: Vec<PpToken>,
     cond: Vec<Cond>,
     expansions: u32,
     /// Free slots `splice` last put in front of the cursor when it rebuilt
@@ -509,6 +549,9 @@ impl Processor {
             macros: FxHashMap::default(),
             files: Vec::new(),
             once: HashSet::new(),
+            pack: None,
+            pack_stack: Vec::new(),
+            pack_marks: Vec::new(),
             cond: Vec::new(),
             expansions: 0,
             headroom: 0,
