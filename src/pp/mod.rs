@@ -133,6 +133,13 @@ fn assembly_mode() -> bool {
     ASSEMBLY.with(std::cell::Cell::get)
 }
 
+/// Whether `$` is an identifier character while preprocessing. In an
+/// assembly source (`.S`) it stays separate, because it starts an x86
+/// immediate operand such as `$SCALE`.
+fn dollar_in_identifiers(byte: u8) -> bool {
+    crate::target::dollar_in_identifiers(byte) && !assembly_mode()
+}
+
 /// Preprocess an assembly source (`.S`). A `#` line that names no
 /// directive is kept as text, since `#` starts an assembler comment, and
 /// a quote with no closing quote on its line is kept as a character.

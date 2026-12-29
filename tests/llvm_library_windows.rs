@@ -789,6 +789,57 @@ mod headers {
     }
 
     #[test]
+    fn unsized_arrays_in_msvc_system_header_unions() {
+        let dir = Dir::new("ms-union");
+        let header = r#"union first { int tail[]; char c; };
+union last { short s; double tail[]; };
+union both { char a[]; long long b; int c[]; };
+struct outer { int n; union { int v; char tail[]; } u; };
+"#;
+        dir.write("root/include/sys_under_test.h", header);
+        let user = r#"union first g1;
+union last g2;
+struct outer g3;
+_Static_assert(sizeof(union first) == 4 && _Alignof(union first) == 4, "first");
+_Static_assert(sizeof(union last) == 8 && _Alignof(union last) == 8, "last");
+_Static_assert(sizeof(union both) == 8, "both");
+_Static_assert(sizeof(struct outer) == 8, "outer");
+int f(union first *x, union last *y, struct outer *z, int i) {
+  g2 = *y;
+  return x->tail[i] + (int)y->tail[i] + z->u.tail[i] + (x->tail == (int *)x);
+}
+union first h(union first x) { return x; }
+"#;
+        accepted(compile(&dir, MSVC, "-std=gnu11", user));
+        let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
+        assert!(ir.contains("%union.first = type { [ 1 x i32 ] }"), "{ir}");
+        let out = compile(
+            &dir,
+            MSVC,
+            "-std=gnu11",
+            "union mine { int v; char t[]; };\n",
+        );
+        assert!(
+            stderr(&out).contains("not allowed in a union"),
+            "{}",
+            stderr(&out)
+        );
+        let out = compile(&dir, GNU, "-std=gnu11", "");
+        assert!(
+            stderr(&out).contains("not allowed in a union"),
+            "{}",
+            stderr(&out)
+        );
+        dir.write("root/usr/include/sys_under_test.h", header);
+        let out = compile(&dir, "x86_64-linux-gnu", "-std=gnu11", "");
+        assert!(
+            stderr(&out).contains("not allowed in a union"),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    #[test]
     fn microsoft_anonymous_members() {
         let dir = Dir::new("anon");
         dir.write(

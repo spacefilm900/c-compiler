@@ -1029,6 +1029,19 @@ impl Parser<'_> {
             .filter(|(_, field)| field.is_flexible())
             .map(|(index, _)| index)
             .collect();
+        // As an extension inside system headers of the MSVC target, a union
+        // may hold unsized arrays at any position; Microsoft describes a
+        // zero-sized array in a struct or union as a nonstandard extension
+        // (warning C4200). The array adds nothing to the union's size, and
+        // its element's alignment still counts.
+        let union_extension = kind == RecordKind::Union
+            && !flexible.is_empty()
+            && flexible.len() < fields.len()
+            && crate::target::current().is_msvc()
+            && crate::target::in_windows_system_header(self.file_at(line, column));
+        if union_extension {
+            return Ok(());
+        }
         if kind == RecordKind::Union && !flexible.is_empty() {
             return Err(self.error_at(
                 line,

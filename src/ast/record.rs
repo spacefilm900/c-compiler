@@ -328,6 +328,12 @@ impl StructRef {
 
     /// The last member is a flexible array (C11 6.7.2.1). `sizeof` excludes it.
     pub fn has_flexible_member(&self) -> bool {
+        if self.is_union() {
+            // Only an extension for MSVC system headers puts one here.
+            return self
+                .fields_ref()
+                .is_some_and(|fields| fields.iter().any(StructField::is_flexible));
+        }
         self.fields_ref()
             .is_some_and(|fields| fields.last().is_some_and(StructField::is_flexible))
     }
