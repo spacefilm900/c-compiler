@@ -248,7 +248,7 @@ pub(crate) fn write_output(options: &Options, input: &str, ir: &str, output: &st
         Some(arch) if supported(target) => arch,
         _ => {
             return fail(&format!(
-                "-c and -S through the LLVM library need a Linux target on an x86-64 or AArch64                  Linux host, or a macOS target on a macOS host, or a Windows x64 target on a Windows or Linux host, not {} for {}",
+                "-c and -S through the LLVM library need a Linux target on an x86-64 or AArch64 Linux host, a macOS target on a macOS host, or a Windows x64 target on a Windows or Linux host, not {} for {}",
                 target.name(),
                 Target::host().name()
             ))
@@ -569,7 +569,15 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
         }
     };
     let mut command = match toolchain {
-        Toolchain::Coff(coff) => coff.command(),
+        Toolchain::Coff(coff) => {
+            use std::io::Write;
+            let mut command = coff.command();
+            // link.exe reports its errors on standard output. Pass them on
+            // as diagnostics on standard error, as other linkers do.
+            let _ = std::io::stdout().flush();
+            command.stdout(std::io::stderr());
+            command
+        }
         _ => Command::new(linker),
     };
     match command.args(&args).status() {

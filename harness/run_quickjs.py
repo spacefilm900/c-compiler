@@ -106,6 +106,15 @@ TESTS = [
     ["tests/test_bjson.js"],
     ["examples/test_point.js"],
 ]
+if llvm_library.WINDOWS:
+    # Upstream's CONFIG_WIN32 configuration: no native modules, and the
+    # tests of Unix-only features and of those modules are left out.
+    DEFINES = [*DEFINES, "-D__USE_MINGW_ANSI_STDIO"]
+    # -static keeps winpthreads inside the executable.
+    LIBS = ["-static", "-lm", "-lpthread"]
+    MODULES = {}
+    TESTS = [t for t in TESTS if Path(t[-1]).stem not in
+             ("test_std", "test_rw_handler", "test_bjson", "test_point")]
 
 
 def run(cmd: list[str], timeout: float, cwd: Path | None = None) -> dict:
@@ -288,9 +297,9 @@ def run_test(exe: Path, modules: Path, args: list[str]) -> dict:
     work = Path(tempfile.mkdtemp(prefix="qjs-test-"))
     try:
         tree = work / "q"
-        shutil.copytree(SRC, tree, ignore=shutil.ignore_patterns("test262"), symlinks=True)
-        shutil.copy(modules / "bjson.so", tree / "tests" / "bjson.so")
-        shutil.copy(modules / "point.so", tree / "examples" / "point.so")
+        shutil.copytree(SRC, tree, ignore=shutil.ignore_patterns("test262"), symlinks=not llvm_library.WINDOWS)
+        for name, path in MODULES.items():
+            shutil.copy(modules / f"{name}.so", tree / Path(path).parent / f"{name}.so")
         return run([str(exe), *args], 600, cwd=tree)
     finally:
         shutil.rmtree(work, ignore_errors=True)

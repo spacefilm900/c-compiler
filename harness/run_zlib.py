@@ -64,6 +64,9 @@ OWN_BACKEND = False
 # LLVM library (PLAN.md step 21).
 LLVM_LIBRARY = False
 FLAGS = ["-D_LARGEFILE64_SOURCE=1", "-DHAVE_HIDDEN"]
+if llvm_library.WINDOWS:
+    # Upstream's win32/Makefile.gcc and win32/Makefile.msc configurations.
+    FLAGS = ["-D_CRT_SECURE_NO_DEPRECATE", "-D_CRT_NONSTDC_NO_DEPRECATE"] if llvm_library.WINDOWS_MSVC else []
 LIB = ["adler32", "crc32", "deflate", "infback", "inffast", "inflate", "inftrees", "trees", "zutil",
        "compress", "uncompr", "gzclose", "gzlib", "gzread", "gzwrite"]
 PROGRAMS = {"example": "test/example.c", "minigzip": "test/minigzip.c"}

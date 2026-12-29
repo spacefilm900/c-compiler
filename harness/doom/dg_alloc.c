@@ -22,14 +22,27 @@
  * here, which is what makes the frames repeatable. macOS has no
  * MAP_FIXED_NOREPLACE, so the address is passed as a hint and the result
  * checked: the arena is never mapped over anything already there.
+ *
+ * On Windows the C runtime's allocator cannot be replaced by defining
+ * the same names. The harness compiles every file with each name renamed
+ * (-Dmalloc=dg_malloc and so on, strdup included), and the region comes
+ * from VirtualAlloc, which does not replace an existing mapping.
  */
 
 #define _GNU_SOURCE
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef _WIN32
+void *VirtualAlloc(void *address, size_t size, unsigned long type, unsigned long protect);
+void ExitProcess(unsigned int code);
+#define MEM_COMMIT_RESERVE 0x3000ul
+#define PAGE_READWRITE 0x04ul
+#define memalign dg_memalign
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0
@@ -49,15 +62,25 @@ static unsigned char *arena_end;
 
 static void die(const char *msg, size_t len)
 {
+#ifdef _WIN32
+    (void)msg;
+    (void)len;
+    ExitProcess(3);
+#else
     ssize_t ignored = write(2, msg, len);
     (void)ignored;
     _exit(3);
+#endif
 }
 
 static void arena_init(void)
 {
+#ifdef _WIN32
+    void *p = VirtualAlloc((void *)ARENA_ADDR, ARENA_SIZE, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+#else
     void *p = mmap((void *)ARENA_ADDR, ARENA_SIZE, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | ARENA_FIXED, -1, 0);
+#endif
     if (p != (void *)ARENA_ADDR)
         die("dg_alloc: cannot map the fixed arena\n", 37);
     arena_top = p;
@@ -114,6 +137,14 @@ void *realloc(void *ptr, size_t size)
     return q;
 }
 
+#ifdef _WIN32
+/* strdup's copies must also have fixed addresses. */
+char *strdup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    return memcpy(malloc(n), s, n);
+}
+#else
 int posix_memalign(void **out, size_t align, size_t size)
 {
     void *p = memalign(align, size);
@@ -132,3 +163,4 @@ size_t malloc_usable_size(void *ptr)
 {
     return ptr == NULL ? 0 : ((size_t *)ptr)[-1];
 }
+#endif

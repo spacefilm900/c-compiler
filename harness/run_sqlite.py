@@ -91,6 +91,8 @@ DEFINES = [
     "-DSQLITE_ENABLE_MATH_FUNCTIONS",
 ]
 LIBS = ["-lm", "-ldl", "-lpthread"]
+if llvm_library.WINDOWS:
+    DEFINES, LIBS = DEFINES[1:], []
 COMPILE_TIMEOUT = 1800
 WORKLOAD_TIMEOUT = 180
 
@@ -164,6 +166,8 @@ def run_wait4(cmd: list[str], timeout: float, cwd: Path | None = None) -> dict:
     The fork happens in a fresh helper process so it is safe when this
     module is used from a multithreaded test or compile pool.
     """
+    if llvm_library.WINDOWS:
+        return llvm_library.windows_library.run_plain(cmd, timeout, cwd)
     out_fd, out_path = tempfile.mkstemp(prefix="cc-sq-out-")
     err_fd, err_path = tempfile.mkstemp(prefix="cc-sq-err-")
     os.close(out_fd)
@@ -371,7 +375,7 @@ def run_workload(exe: Path, script: Path, scratch: Path, timeout: float) -> dict
     # Also drop leftover journal/wal files from a previous interrupted run.
     for extra in (str(db) + "-journal", str(db) + "-wal", str(db) + "-shm"):
         Path(extra).unlink(missing_ok=True)
-    cmd = [str(exe), "-batch", "-init", os.devnull, "-bail", str(db)]
+    cmd = [str(exe), "-batch", "-init", "NUL" if llvm_library.WINDOWS else os.devnull, "-bail", str(db)]
     # SQL on stdin, so a leftover .sqliterc cannot interfere (-init /dev/null).
     start = time.perf_counter()
     timed_out = False
@@ -596,7 +600,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f" (`{AMALGAMATION}.zip` SHA-256 `{meta.get('zip_sha256', '')}`,"
         f" SHA3-256 `{meta.get('zip_sha3_256', '')}`)",
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
-        f" `{meta.get('defines', '')}`, linked with `-lm -ldl -lpthread`, no readline",
+        f" `{meta.get('defines', '')}`, linked with {'no extra libraries' if llvm_library.WINDOWS else '`-lm -ldl -lpthread`'}, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
         f"- Back end: {'hcc --backend=own (O1 folds constants and removes dead code)' if own else llvm_library.SCORECARD if meta.get('backend') == llvm_library.BACKEND else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}",

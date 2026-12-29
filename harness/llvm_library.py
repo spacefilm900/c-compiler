@@ -22,6 +22,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from target_arch import arch_of, clang_triple  # noqa: E402
+import windows_library  # noqa: E402
+
+# Set by HCC_WINDOWS_TARGET: the harnesses build for that Windows x64
+# target (see windows_library.py).
+WINDOWS = windows_library.ACTIVE
+WINDOWS_MSVC = windows_library.IS_MSVC
 
 BACKEND = "llvm-library"
 HELP = "llvm-library: hcc writes and links its objects itself through the LLVM library, without Clang"
@@ -98,6 +104,18 @@ def isolate(compiler: Path, clang: str) -> Path:
     release, so both builds use the same LLVM. When `clang` targets the
     other Linux architecture, the wrapper builds for that target too.
     Exits when the library or either tool is missing."""
+    if WINDOWS:
+        if not windows_library.windows_x64.NATIVE and not os.environ.get("HCC_LLVM"):
+            version = subprocess.run([clang, "--version"], capture_output=True, text=True, timeout=30,
+                                     check=False).stdout
+            release = re.search(r"version (\d+)", version)
+            library = library_for(int(release.group(1))) if release else None
+            if library is None:
+                raise SystemExit("no libLLVM found for the oracle Clang's release; set HCC_LLVM to its path")
+            os.environ["HCC_LLVM"] = library
+        return windows_library.install(compiler, clang)
+    if os.name == "nt":
+        raise SystemExit(f"on Windows, set HCC_WINDOWS_TARGET to {windows_library.GNU} or {windows_library.MSVC}")
     host = arch_of(os.uname().machine)
     triple = clang_triple(clang)
     target = arch_of(triple) or host

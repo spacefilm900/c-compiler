@@ -94,6 +94,16 @@ WADS = (
 BACKEND = ROOT / "harness" / "doom" / "dg_headless.c"
 ALLOCATOR = ROOT / "harness" / "doom" / "dg_alloc.c"
 DEFINES = ["-DNORMALUNIX", "-DLINUX", "-D_DEFAULT_SOURCE"]
+LIBS = ["-lm"]
+if llvm_library.WINDOWS:
+    # Every allocation, in both builds, goes to dg_alloc.c.
+    DEFINES = ["-DNORMALUNIX", "-D_DEFAULT_SOURCE"] + [
+        f"-D{name}=dg_{name}" for name in ("malloc", "calloc", "realloc", "free", "strdup")]
+    if llvm_library.WINDOWS_MSVC:
+        DEFINES += ["-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_DEPRECATE"]
+        LIBS = ["-luser32", "-ladvapi32"]
+    else:
+        DEFINES.append("-D__USE_MINGW_ANSI_STDIO=1")
 TIMED = re.compile(r"timed (\d+) gametics")
 # `--backend own`: hcc's own back end writes each object (`--backend=own
 # -c`) at -O0 or -O1. The default path still emits IR for Clang to compile.
@@ -190,7 +200,7 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
 
 def link(objs: list[Path], exe: Path, ours: bool = False) -> tuple[int, str]:
     driver = llvm_library.link_driver(COMPILER) if ours and LLVM_LIBRARY else [CLANG]
-    rc, err, _ = run([*driver, "-o", str(exe), *map(str, objs), "-lm"], 300)
+    rc, err, _ = run([*driver, "-o", str(exe), *map(str, objs), *LIBS], 300)
     return rc, err
 
 
@@ -201,10 +211,13 @@ def play(exe: Path, wad: Path, demo: str, log: Path, frames: int, timeout: float
     home = Path(tempfile.mkdtemp(prefix="doom-home-"))
     cmd = [str(exe), "-iwad", str(wad), "-timedemo", demo, "-nogui", "--frames", str(frames), "--log", str(log)]
     env = dict(os.environ, HOME=str(home))
+    if llvm_library.WINDOWS:
+        env["TEMP"] = str(home)
     try:
         rc, err, secs = run(cmd, timeout, env=env, cwd=str(home))
     finally:
         shutil.rmtree(home, ignore_errors=True)
+    rc = llvm_library.windows_library.exit_status(rc)
     timed = TIMED.search(err)
     end = None
     gametics = None
