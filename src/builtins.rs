@@ -637,6 +637,73 @@ impl AtomicOp {
     }
 }
 
+/// One of GNU's `__sync_*` and `__atomic_*` operations, which the macros in
+/// `pp::predefined` spell `__hcc_sync_*` on the MinGW-w64 target. Unlike
+/// [`AtomicOp`], they act on an ordinary object, count pointer offsets in
+/// bytes, and are always sequentially consistent: the order arguments are
+/// evaluated and otherwise ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOp {
+    Fence {
+        signal: bool,
+    },
+    Load,
+    Store,
+    Exchange,
+    /// `inst` is the LLVM `atomicrmw` operation and the matching binary one.
+    Rmw {
+        inst: &'static str,
+        new: bool,
+    },
+    /// `old` is the old value itself (`__sync`).
+    Swap {
+        old_value: bool,
+    },
+    /// `old` points to the expected value (`__atomic`).
+    CompareExchange,
+}
+
+impl SyncOp {
+    pub fn from_name(name: &str) -> Option<SyncOp> {
+        let rest = name.strip_prefix("__hcc_sync_")?;
+        if crate::target::current() != crate::target::WINDOWS_GNU {
+            return None;
+        }
+        let rmw = |inst: &str, new: bool| {
+            ["add", "sub", "and", "or", "xor"]
+                .into_iter()
+                .find(|known| *known == inst)
+                .map(|inst| SyncOp::Rmw { inst, new })
+        };
+        Some(match rest {
+            "fence" => SyncOp::Fence { signal: false },
+            "signal_fence" => SyncOp::Fence { signal: true },
+            "load" => SyncOp::Load,
+            "store" => SyncOp::Store,
+            "exchange" => SyncOp::Exchange,
+            "swap_val" => SyncOp::Swap { old_value: true },
+            "swap_bool" => SyncOp::Swap { old_value: false },
+            "compare_exchange" => SyncOp::CompareExchange,
+            _ => {
+                return match rest.strip_prefix("fetch_") {
+                    Some(inst) => rmw(inst, false),
+                    None => rmw(rest.strip_suffix("_fetch")?, true),
+                };
+            }
+        })
+    }
+
+    /// Number of arguments, order arguments included.
+    pub fn arity(self) -> usize {
+        match self {
+            SyncOp::Fence { .. } => 1,
+            SyncOp::Load => 2,
+            SyncOp::Store | SyncOp::Exchange | SyncOp::Rmw { .. } | SyncOp::Swap { .. } => 3,
+            SyncOp::CompareExchange => 6,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

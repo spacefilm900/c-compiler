@@ -126,6 +126,10 @@ impl Sema<'_> {
                     let name = name.clone();
                     return Some(self.check_inline_builtin(expr, &name, inline));
                 }
+                if let Some(op) = crate::builtins::SyncOp::from_name(name) {
+                    let name = name.clone();
+                    return Some(self.check_sync_builtin(expr, &name, op));
+                }
                 if let Some(op) = crate::builtins::AtomicOp::from_name(name) {
                     let name = name.clone();
                     return Some(self.check_atomic_builtin(expr, &name, op));

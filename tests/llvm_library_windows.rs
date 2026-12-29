@@ -468,17 +468,41 @@ fn legacy_atomic_builtins() {
          CHECK(__atomic_or_fetch(&v, 8, __ATOMIC_ACQ_REL) == 15);
          CHECK(__sync_xor_and_fetch(&v, 6) == 9);
          CHECK(__atomic_compare_exchange_n(&v, &e, 2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) && v == 2);
+         e = 7; CHECK(!__atomic_compare_exchange_n(&v, &e, 3, 0, 5, 5) && e == 2 && v == 2);
+         CHECK(__sync_and_and_fetch(&v, 3) == 2 && __sync_or_and_fetch(&v, 4) == 6);
+         CHECK(__atomic_add_fetch(&v, 2, 5) == 8 && __atomic_sub_fetch(&v, 3, 5) == 5);
+         CHECK(__atomic_fetch_sub(&v, 1, 5) == 5 && __atomic_fetch_and(&v, 7, 5) == 4);
+         CHECK(__atomic_and_fetch(&v, 6, 5) == 4 && __atomic_fetch_or(&v, 1, 5) == 4);
+         CHECK(__atomic_fetch_xor(&v, 1, 5) == 5 && __atomic_xor_fetch(&v, 3, 5) == 7);
          __sync_lock_release(&v); CHECK(v == 0); __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         /* Narrow objects keep their width, and neighbours are untouched. */
+         volatile unsigned char bytes[4] = {250, 9, 9, 9}; volatile short half = -3;
+         CHECK(sizeof(__sync_fetch_and_add(&bytes[0], 0)) == 1 && sizeof(__atomic_load_n(&bytes[0], 5)) == 1);
+         CHECK(__sync_fetch_and_add(&bytes[0], 10) == 250 && bytes[0] == 4);
+         CHECK(__sync_add_and_fetch(&bytes[0], 300) == 48 && sizeof(__sync_add_and_fetch(&half, 0)) == 2);
+         CHECK(__sync_add_and_fetch(&half, 1u) == -2);
+         CHECK(__atomic_exchange_n(&bytes[0], 0x80, 5) == 48 && __sync_val_compare_and_swap(&bytes[0], 0x80, 5) == 0x80);
+         __atomic_store_n(&bytes[0], 6, 5);
+         CHECK(__sync_bool_compare_and_swap(&bytes[0], 6, 7) && bytes[0] == 7 && bytes[1] == 9 && bytes[3] == 9);
+         /* Pointers move by a number of bytes. */
+         int cells[4]; int *q = cells;
+         CHECK(__atomic_fetch_add(&q, 4, 5) == &cells[0] && q == &cells[1]);
+         CHECK(__atomic_add_fetch(&q, 8, 5) == &cells[3] && q == &cells[3]);
+         CHECK(__atomic_fetch_sub(&q, 4, 5) == &cells[3] && __sync_sub_and_fetch(&q, 4) == &cells[1]);
+         CHECK(__sync_val_compare_and_swap(&q, cells, cells) == &cells[1]);
+         int k = 0; __atomic_fetch_add(&cells[k], 1, (k++, 5)); CHECK(k == 1);
          __sync_synchronize(); __builtin_ia32_pause(); __builtin_ia32_mfence();\n\
          return 0; }\n",
     );
     let prog = dir.name("s.exe");
-    ok(
-        &dir,
-        &tools,
-        &["-std=gnu11", "--link", "-O2", &src, "-o", &prog],
-    );
-    assert_eq!(run(&prog).0, Some(0));
+    for level in ["-O0", "-O2"] {
+        ok(
+            &dir,
+            &tools,
+            &["-std=gnu11", "--link", level, &src, "-o", &prog],
+        );
+        assert_eq!(run(&prog).0, Some(0), "{level}");
+    }
 }
 
 #[test]
@@ -608,6 +632,7 @@ mod headers {
             "root/include/sys_under_test.h",
             "static __inline__ int sys_add(int a) { __asm__ __volatile__(\"incl %0\" : \"+r\"(a)); return a; }\n\
              static __inline__ int sys_caller(void) { return sys_add(1); }\n\
+             __inline__ int sys_outer(void) { return sys_caller(); }\n\
              static __inline__ int sys_plain(void) { return 3; }\n",
         );
         accepted(compile(
@@ -628,6 +653,22 @@ mod headers {
             "{}",
             stderr(&out)
         );
+        // Taking its address, and reaching it through other functions.
+        let out = compile(&dir, GNU, "-std=gnu11", "int (*g)(int) = &sys_add;\n");
+        assert!(!out.status.success());
+        for user in [
+            "int f(void) { return sys_caller(); }\n",
+            "int f(void) { return sys_outer(); }\n",
+            "static int (*table[])(void) = { sys_outer };\nint f(void) { return table[0](); }\n",
+        ] {
+            let out = compile(&dir, GNU, "-std=gnu11", user);
+            assert!(!out.status.success(), "{user}");
+            assert!(
+                stderr(&out).contains("uses 'sys_add', which is defined in a system header"),
+                "{}",
+                stderr(&out)
+            );
+        }
         // The same body in a program is still an error.
         let out = compile(
             &dir,
@@ -668,6 +709,13 @@ mod headers {
         }
         user.push_str("M7 M7\nint x;\n");
         accepted(compile(&dir, MSVC, "-std=c11", &user));
+        dir.write("root/usr/include/sys_under_test.h", "");
+        let out = compile(&dir, "x86_64-linux-gnu", "-std=c11", &user);
+        assert!(
+            stderr(&out).contains("macro expansion is too large"),
+            "{}",
+            stderr(&out)
+        );
     }
 
     #[test]
@@ -681,5 +729,39 @@ mod headers {
                     int f(struct outer *o, struct other *p) { return o->b + o->c + p->a; }\n";
         accepted(compile(&dir, GNU, "-std=gnu11", user));
         accepted(compile(&dir, MSVC, "-std=c11", user));
+        assert!(!compile(&dir, GNU, "-std=c11", user).status.success());
+        dir.write(
+            "root/usr/include/sys_under_test.h",
+            "typedef struct pair { int a, b; } pair;\n",
+        );
+        accepted(compile(&dir, "x86_64-linux-gnu", "-std=gnu11", ""));
+        assert!(!compile(&dir, "x86_64-linux-gnu", "-std=gnu11", user)
+            .status
+            .success());
+    }
+
+    #[test]
+    fn atomic_builtins_are_for_mingw_only() {
+        let dir = Dir::new("sync-only");
+        dir.write("root/include/sys_under_test.h", "");
+        dir.write("root/usr/include/sys_under_test.h", "");
+        let user = "#ifndef __sync_fetch_and_add\n#error absent\n#endif\n";
+        accepted(compile(&dir, GNU, "-std=gnu11", user));
+        for target in [MSVC, "x86_64-linux-gnu"] {
+            assert!(!compile(&dir, target, "-std=gnu11", user).status.success());
+            let call = "int x; int f(void) { return __hcc_sync_load(&x, 5); }\n";
+            assert!(!compile(&dir, target, "-std=gnu11", call).status.success());
+        }
+        let out = compile(
+            &dir,
+            GNU,
+            "-std=gnu11",
+            "double d; double f(void) { return __atomic_load_n(&d, 5); }\n",
+        );
+        assert!(
+            stderr(&out).contains("integer or pointer"),
+            "{}",
+            stderr(&out)
+        );
     }
 }

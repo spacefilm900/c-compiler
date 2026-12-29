@@ -348,95 +348,129 @@ fn mingw_macros() -> [(&'static str, &'static str); 26] {
     ]
 }
 
-/// GNU's legacy atomic builtins (GCC manual, "Legacy `__sync` Built-in
-/// Functions for Atomic Memory Access") as macros over this compiler's own
-/// atomic operations, for `-std=gnu11` on the MinGW-w64 target. The
-/// Interlocked functions of MinGW-w64's headers are written with them.
-/// Every operation is sequentially consistent, which is at least as strong
-/// as the builtins require. `0 ? *p : *p` gives the unqualified type of
-/// the object.
-pub(super) const MINGW_SYNC_MACROS: [(&str, &str); 39] = [
-    (
-        "__hcc_sync_obj(p)",
-        "((_Atomic __typeof__(0 ? *(p) : *(p)) *)(p))",
-    ),
-    ("__sync_synchronize()", "__hcc_atomic_thread_fence(5)"),
+/// GNU's atomic builtins (GCC manual, "Legacy `__sync` Built-in Functions
+/// for Atomic Memory Access" and "Built-in Functions for Memory Model Aware
+/// Atomic Operations") for `-std=gnu11` on the MinGW-w64 target. The
+/// Interlocked functions of MinGW-w64's headers are written with them. Each
+/// names one of this compiler's [`crate::builtins::SyncOp`] operations,
+/// which are sequentially consistent: at least as strong as the builtins
+/// require.
+pub(super) const MINGW_SYNC_MACROS: [(&str, &str); 37] = [
+    ("__sync_synchronize()", "__hcc_sync_fence(5)"),
     (
         "__sync_fetch_and_add(p, v)",
-        "__hcc_atomic_fetch_add(__hcc_sync_obj(p), (v), 5)",
-    ),
-    (
-        "__sync_fetch_and_sub(p, v)",
-        "__hcc_atomic_fetch_sub(__hcc_sync_obj(p), (v), 5)",
-    ),
-    (
-        "__sync_fetch_and_and(p, v)",
-        "__hcc_atomic_fetch_and(__hcc_sync_obj(p), (v), 5)",
-    ),
-    (
-        "__sync_fetch_and_or(p, v)",
-        "__hcc_atomic_fetch_or(__hcc_sync_obj(p), (v), 5)",
-    ),
-    (
-        "__sync_fetch_and_xor(p, v)",
-        "__hcc_atomic_fetch_xor(__hcc_sync_obj(p), (v), 5)",
-    ),
-    (
-        "__sync_lock_test_and_set(p, v)",
-        "__hcc_atomic_exchange(__hcc_sync_obj(p), (v), 5)",
+        "__hcc_sync_fetch_add((p), (v), 5)",
     ),
     (
         "__sync_add_and_fetch(p, v)",
-        "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__((v) + 0) __hcc_v = (v); \
-         (__typeof__(0 ? *__hcc_p : *__hcc_p))(__hcc_atomic_fetch_add(__hcc_sync_obj(__hcc_p), \
-         __hcc_v, 5) + __hcc_v); })",
+        "__hcc_sync_add_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_sub(p, v)",
+        "__hcc_sync_fetch_sub((p), (v), 5)",
     ),
     (
         "__sync_sub_and_fetch(p, v)",
-        "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__((v) + 0) __hcc_v = (v); \
-         (__typeof__(0 ? *__hcc_p : *__hcc_p))(__hcc_atomic_fetch_sub(__hcc_sync_obj(__hcc_p), \
-         __hcc_v, 5) - __hcc_v); })",
+        "__hcc_sync_sub_fetch((p), (v), 5)",
     ),
     (
+        "__sync_fetch_and_and(p, v)",
+        "__hcc_sync_fetch_and((p), (v), 5)",
+    ),
+    (
+        "__sync_and_and_fetch(p, v)",
+        "__hcc_sync_and_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_or(p, v)",
+        "__hcc_sync_fetch_or((p), (v), 5)",
+    ),
+    (
+        "__sync_or_and_fetch(p, v)",
+        "__hcc_sync_or_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_xor(p, v)",
+        "__hcc_sync_fetch_xor((p), (v), 5)",
+    ),
+    (
+        "__sync_xor_and_fetch(p, v)",
+        "__hcc_sync_xor_fetch((p), (v), 5)",
+    ),
+    (
+        "__sync_lock_test_and_set(p, v)",
+        "__hcc_sync_exchange((p), (v), 5)",
+    ),
+    ("__sync_lock_release(p)", "__hcc_sync_store((p), 0, 5)"),
+    (
         "__sync_val_compare_and_swap(p, o, n)",
-        "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__(0 ? *__hcc_p : *__hcc_p) __hcc_o = (o); \
-         __hcc_atomic_compare_exchange(__hcc_sync_obj(__hcc_p), &__hcc_o, (n), 5, 5, 0); \
-         __hcc_o; })",
+        "__hcc_sync_swap_val((p), (o), (n))",
     ),
     (
         "__sync_bool_compare_and_swap(p, o, n)",
-        "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__(0 ? *__hcc_p : *__hcc_p) __hcc_o = (o); \
-         __hcc_atomic_compare_exchange(__hcc_sync_obj(__hcc_p), &__hcc_o, (n), 5, 5, 0); })",
+        "__hcc_sync_swap_bool((p), (o), (n))",
     ),
-    // The newer GNU builtins (GCC manual, "Built-in Functions for Memory
-    // Model Aware Atomic Operations"), again sequentially consistent.
     ("__ATOMIC_RELAXED", "0"),
     ("__ATOMIC_CONSUME", "1"),
     ("__ATOMIC_ACQUIRE", "2"),
     ("__ATOMIC_RELEASE", "3"),
     ("__ATOMIC_ACQ_REL", "4"),
     ("__ATOMIC_SEQ_CST", "5"),
-    ("__atomic_thread_fence(o)", "((void)(o), __hcc_atomic_thread_fence(5))"),
-    ("__atomic_signal_fence(o)", "((void)(o), __hcc_atomic_signal_fence(5))"),
-    ("__atomic_load_n(p, o)", "((void)(o), __hcc_atomic_load(__hcc_sync_obj(p), 5))"),
-    ("__atomic_store_n(p, v, o)", "((void)(o), __hcc_atomic_store(__hcc_sync_obj(p), (v), 5))"),
-    ("__atomic_exchange_n(p, v, o)", "((void)(o), __hcc_atomic_exchange(__hcc_sync_obj(p), (v), 5))"),
-    ("__atomic_fetch_add(p, v, o)", "((void)(o), __sync_fetch_and_add(p, v))"),
-    ("__atomic_add_fetch(p, v, o)", "((void)(o), __hcc_op_fetch(add, +, p, v))"),
-    ("__atomic_fetch_sub(p, v, o)", "((void)(o), __sync_fetch_and_sub(p, v))"),
-    ("__atomic_sub_fetch(p, v, o)", "((void)(o), __hcc_op_fetch(sub, -, p, v))"),
-    ("__atomic_fetch_and(p, v, o)", "((void)(o), __sync_fetch_and_and(p, v))"),
-    ("__atomic_and_fetch(p, v, o)", "((void)(o), __hcc_op_fetch(and, &, p, v))"),
-    ("__sync_and_and_fetch(p, v)", "__hcc_op_fetch(and, &, p, v)"),
-    ("__atomic_fetch_or(p, v, o)", "((void)(o), __sync_fetch_and_or(p, v))"),
-    ("__atomic_or_fetch(p, v, o)", "((void)(o), __hcc_op_fetch(or, |, p, v))"),
-    ("__sync_or_and_fetch(p, v)", "__hcc_op_fetch(or, |, p, v)"),
-    ("__atomic_fetch_xor(p, v, o)", "((void)(o), __sync_fetch_and_xor(p, v))"),
-    ("__atomic_xor_fetch(p, v, o)", "((void)(o), __hcc_op_fetch(xor, ^, p, v))"),
-    ("__sync_xor_and_fetch(p, v)", "__hcc_op_fetch(xor, ^, p, v)"),
-    ("__hcc_op_fetch(n, op, p, v)", "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__((v) + 0) __hcc_v = (v); (__typeof__(0 ? *__hcc_p : *__hcc_p))(__hcc_atomic_fetch_##n(__hcc_sync_obj(__hcc_p), __hcc_v, 5) op __hcc_v); })"),
-    ("__atomic_compare_exchange_n(p, e, d, w, s, f)", "((void)(w), (void)(s), (void)(f), __hcc_atomic_compare_exchange(__hcc_sync_obj(p), (e), (d), 5, 5, 0))"),
-    ("__sync_lock_release(p)", "__hcc_atomic_store(__hcc_sync_obj(p), 0, 5)"),
+    ("__atomic_thread_fence(o)", "__hcc_sync_fence((o))"),
+    ("__atomic_signal_fence(o)", "__hcc_sync_signal_fence((o))"),
+    ("__atomic_load_n(p, o)", "__hcc_sync_load((p), (o))"),
+    (
+        "__atomic_store_n(p, v, o)",
+        "__hcc_sync_store((p), (v), (o))",
+    ),
+    (
+        "__atomic_exchange_n(p, v, o)",
+        "__hcc_sync_exchange((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_add(p, v, o)",
+        "__hcc_sync_fetch_add((p), (v), (o))",
+    ),
+    (
+        "__atomic_add_fetch(p, v, o)",
+        "__hcc_sync_add_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_sub(p, v, o)",
+        "__hcc_sync_fetch_sub((p), (v), (o))",
+    ),
+    (
+        "__atomic_sub_fetch(p, v, o)",
+        "__hcc_sync_sub_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_and(p, v, o)",
+        "__hcc_sync_fetch_and((p), (v), (o))",
+    ),
+    (
+        "__atomic_and_fetch(p, v, o)",
+        "__hcc_sync_and_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_or(p, v, o)",
+        "__hcc_sync_fetch_or((p), (v), (o))",
+    ),
+    (
+        "__atomic_or_fetch(p, v, o)",
+        "__hcc_sync_or_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_fetch_xor(p, v, o)",
+        "__hcc_sync_fetch_xor((p), (v), (o))",
+    ),
+    (
+        "__atomic_xor_fetch(p, v, o)",
+        "__hcc_sync_xor_fetch((p), (v), (o))",
+    ),
+    (
+        "__atomic_compare_exchange_n(p, e, d, w, s, f)",
+        "__hcc_sync_compare_exchange((p), (e), (d), (w), (s), (f))",
+    ),
 ];
 
 /// MSVC (`x86_64-pc-windows-msvc`): the identification macros Clang

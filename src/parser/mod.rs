@@ -18,6 +18,7 @@ mod declarator;
 mod expr;
 mod ice;
 mod record;
+pub(crate) mod skipped;
 mod specs;
 mod stmt;
 mod uneval;
@@ -66,6 +67,7 @@ pub fn parse_with_packs(
     Parser {
         gnu89_inline,
         skipped_bodies: HashSet::new(),
+        header_defs: Vec::new(),
         tokens,
         dialect,
         index: 0,
@@ -163,6 +165,8 @@ struct Parser<'a> {
     /// Inline functions of Windows system headers whose bodies were left
     /// out (see [`Parser::skip_inline_asm_body`]).
     skipped_bodies: HashSet<String>,
+    /// Functions that those headers define.
+    header_defs: Vec<(String, String)>,
 }
 
 /// One GNU attribute, `name` or `name(args)` inside `__attribute__((...))`
@@ -255,6 +259,9 @@ impl Parser<'_> {
         }
         self.pop_tags();
         self.check_skipped_bodies()?;
+        if crate::target::current().is_windows() {
+            skipped::remember(&self.skipped_bodies, std::mem::take(&mut self.header_defs));
+        }
         self.mark_inline_definitions();
         Ok(TranslationUnit {
             decls,
@@ -325,6 +332,12 @@ impl Parser<'_> {
             }
             if let Some(after) = self.skip_inline_asm_body(&specs) {
                 return self.declare_skipped(specs, first, after);
+            }
+            if crate::target::current().is_windows()
+                && crate::target::in_windows_system_header(&self.current().filename)
+            {
+                self.header_defs
+                    .push((first.name.clone(), first.name.clone()));
             }
             let ty = decl_kind_type(&first.kind);
             self.bind_ordinary(&first.name, Some(ty), first.line, first.column)?;

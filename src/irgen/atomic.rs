@@ -658,6 +658,120 @@ impl Gen {
         ret
     }
 
+    /// Lower a `__hcc_sync_*` builtin. `None` is a void result.
+    pub(super) fn gen_sync_builtin(
+        &mut self,
+        op: crate::builtins::SyncOp,
+        args: &[Expr],
+    ) -> Option<String> {
+        use crate::builtins::SyncOp;
+        if let SyncOp::Fence { signal } = op {
+            let _ = self.gen_val(&args[0]);
+            self.emit(if signal {
+                "  fence syncscope(\"singlethread\") seq_cst"
+            } else {
+                "  fence seq_cst"
+            });
+            return None;
+        }
+        let (obj, addr) = atomic_obj(self, &args[0]);
+        let mem = atomic_mem_ir(&obj);
+        let volatile = obj.is_volatile();
+        let vol = if volatile { " volatile" } else { "" };
+        match op {
+            SyncOp::Load => {
+                let _ = self.gen_val(&args[1]);
+                return Some(self.atomic_load_ordered(&obj, &addr, "seq_cst"));
+            }
+            SyncOp::Store | SyncOp::Exchange => {
+                let bits = self.expr_to_atomic_bits(&args[1], &obj, &mem);
+                let _ = self.gen_val(&args[2]);
+                if op == SyncOp::Store {
+                    self.atomic_store_mem(&mem, &bits, &addr, obj.align(), volatile, "seq_cst");
+                    return None;
+                }
+                let old = self.fresh();
+                self.note_wide_atomic_mem(&mem);
+                self.emit(&format!(
+                    "  {old} = atomicrmw{vol} xchg ptr {addr}, {mem} {bits} seq_cst"
+                ));
+                return Some(self.bits_to_value(&old, &mem, &obj));
+            }
+            SyncOp::Rmw { inst, new } => {
+                let dest = obj.unqualified();
+                let value = self.gen_val(&args[1]);
+                let from = args[1].ty().expect("typed");
+                let _ = self.gen_val(&args[2]);
+                // GNU's builtins move a pointer by bytes, with no scaling.
+                let (wide, rhs) = if dest.is_pointer() {
+                    ("i64".to_string(), self.extend_i64(&value, &from))
+                } else {
+                    (mem.clone(), self.convert(&value, &from, &dest))
+                };
+                let old = self.fresh();
+                self.note_wide_atomic_mem(&wide);
+                self.emit(&format!(
+                    "  {old} = atomicrmw{vol} {inst} ptr {addr}, {wide} {rhs} seq_cst"
+                ));
+                let mut result = old;
+                if new {
+                    let updated = self.fresh();
+                    self.emit(&format!("  {updated} = {inst} {wide} {result}, {rhs}"));
+                    result = updated;
+                }
+                if dest.is_pointer() {
+                    let pointer = self.fresh();
+                    self.emit(&format!("  {pointer} = inttoptr i64 {result} to ptr"));
+                    result = pointer;
+                }
+                return Some(self.materialize_scalar(&dest, &result));
+            }
+            _ => {}
+        }
+        let expected = if op == SyncOp::CompareExchange {
+            Some(self.gen_val(&args[1]))
+        } else {
+            None
+        };
+        let cmp = match &expected {
+            Some(place) => {
+                let cmp = self.fresh();
+                self.emit(&format!(
+                    "  {cmp} = load {mem}, ptr {place}, align {}",
+                    obj.align()
+                ));
+                cmp
+            }
+            None => self.expr_to_atomic_bits(&args[1], &obj, &mem),
+        };
+        let desired = self.expr_to_atomic_bits(&args[2], &obj, &mem);
+        for ignored in &args[3..] {
+            let _ = self.gen_val(ignored);
+        }
+        let res = self.fresh();
+        self.note_wide_atomic_mem(&mem);
+        self.emit(&format!(
+            "  {res} = cmpxchg{vol} ptr {addr}, {mem} {cmp}, {mem} {desired} seq_cst seq_cst"
+        ));
+        let old = self.fresh();
+        self.emit(&format!("  {old} = extractvalue {{{mem}, i1}} {res}, 0"));
+        if op == (SyncOp::Swap { old_value: true }) {
+            return Some(self.bits_to_value(&old, &mem, &obj));
+        }
+        let ok = self.fresh();
+        self.emit(&format!("  {ok} = extractvalue {{{mem}, i1}} {res}, 1"));
+        if let Some(place) = expected {
+            // Writing `old` back on success as well leaves the same value.
+            self.emit(&format!(
+                "  store {mem} {old}, ptr {place}, align {}",
+                obj.align()
+            ));
+        }
+        let ret = self.fresh();
+        self.emit(&format!("  {ret} = zext i1 {ok} to i8"));
+        Some(ret)
+    }
+
     fn gen_atomic_fetch(&mut self, op: crate::builtins::AtomicOp, args: &[Expr]) -> String {
         use crate::builtins::AtomicOp;
         let (obj, addr) = atomic_obj(self, &args[0]);

@@ -648,6 +648,9 @@ impl Gen {
         if let Some(inline) = crate::builtins::Inline::from_name(&resolved.name) {
             return self.gen_inline_builtin(inline, args);
         }
+        if let Some(op) = crate::builtins::SyncOp::from_name(&resolved.name) {
+            return self.gen_sync_builtin(op, args);
+        }
         if let Some(op) = crate::builtins::AtomicOp::from_name(&resolved.name) {
             return self.gen_atomic_builtin(op, args);
         }
