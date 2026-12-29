@@ -567,11 +567,11 @@ pub(super) fn newline_width(bytes: &[u8], index: usize) -> usize {
 }
 
 pub(super) fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
+    byte.is_ascii_alphabetic() || byte == b'_' || crate::target::dollar_in_identifiers(byte)
 }
 
 pub(super) fn is_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+    byte.is_ascii_alphanumeric() || byte == b'_' || crate::target::dollar_in_identifiers(byte)
 }
 
 thread_local! {

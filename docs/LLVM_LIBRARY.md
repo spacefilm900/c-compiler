@@ -295,7 +295,8 @@ only:
   Microsoft's compiler and Clang leave it, so the UCRT declares its POSIX
   names such as `read`. `_MSC_EXTENSIONS` is defined, so the SDK declares
   its anonymous members. The integer suffixes `i8`, `i16`, `i32` and
-  `i64` and their `ui` forms are accepted. `inline` and `static` functions
+  `i64` and their `ui` forms are accepted, as is `$` in identifiers, which
+  those headers contain. `inline` and `static` functions
   of system headers that the program does not reach are left out of the
   object file.
 - One translation unit may expand 5,000,000 macros rather than 100,000,

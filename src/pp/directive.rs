@@ -1301,6 +1301,7 @@ pub(super) fn is_ident_text(text: &str) -> bool {
     let mut chars = text.chars();
     let ok = |ch: char, initial: bool| {
         ch == '_'
+            || (ch == '$' && crate::target::dollar_in_identifiers(b'$'))
             || if ch.is_ascii() {
                 ch.is_ascii_alphabetic() || (!initial && ch.is_ascii_digit())
             } else {

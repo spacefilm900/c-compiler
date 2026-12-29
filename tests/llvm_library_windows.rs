@@ -768,7 +768,10 @@ mod headers {
                     #if 0xffui8 != 255 || 0xffffui16 != 65535 || 0xffffffffui32 != 4294967295\n#error sized\n#endif\n\
                     _Static_assert(_Generic(0x7fi8, char: 1, default: 0) && _Generic(1i32, int: 1, default: 0), \"sized\");\n\
                     int (*table[])(void) = { listed };\n\
-                    int mine(void) { return 0; }\n\
+                    #define D$OLLAR 3\n\
+                    #define CAT(a, b) a##b\n\
+                    #ifdef D$OLLAR\nint $global = CAT(D$, OLLAR);\n#endif\n\
+                    int mine(void) { struct { int x$y; } v = { $global }; return v.x$y; }\n\
                     int f(void) { return used(); }\n";
         accepted(compile(&dir, MSVC, "-std=gnu11", user));
         let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
@@ -780,6 +783,8 @@ mod headers {
             "{ir}"
         );
         let out = compile(&dir, MSVC, "-std=c11", "int x = 300i8;\n");
+        assert!(!out.status.success());
+        let out = compile(&dir, GNU, "-std=gnu11", "int a$b;\n");
         assert!(!out.status.success());
     }
 
