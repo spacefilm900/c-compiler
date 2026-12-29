@@ -257,7 +257,8 @@ class Windows(unittest.TestCase):
     def test_core_harness_levels(self):
         target = windows_library.GNU
         self.assertNotIn("39_unsigned.c", run_cross.known_failures(target))
-        self.assertIn("39_unsigned.c", run_cross.known_failures(target, "O2"))
+        with mock.patch.object(run_cross.win, "NATIVE", False):
+            self.assertIn("39_unsigned.c", run_cross.known_failures(target, "O2"))
         tc = run_cross.Toolchain(target, Path("/w"))
         tc.library_env, tc.level = {"PATH": "/e"}, ["-O2"]
         with mock.patch.object(run_cross, "run", return_value=(0, b"", b"")) as run:

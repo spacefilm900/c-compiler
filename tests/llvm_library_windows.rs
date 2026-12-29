@@ -425,7 +425,7 @@ fn windows_headers_compile_in_gnu_mode() {
          WaitForMultipleObjects(2, t, TRUE, INFINITE);\n\
          DWORD code = 0; GetExitCodeThread(t[1], &code);\n\
          LARGE_INTEGER big; big.QuadPart = 0; big.LowPart = 4;\n\
-         MemoryBarrier();\n  return total == 2000 ? (int)(code + big.QuadPart) : 1; }\n",
+         MemoryBarrier();\n  return InterlockedIncrement(&total) == 2001 ? (int)(code + big.QuadPart) : 1; }\n",
     );
     for level in ["-O0", "-O2"] {
         let prog = dir.name("h.exe");
@@ -721,6 +721,27 @@ mod headers {
     }
 
     #[test]
+    fn msvc_interlocked_increment_and_faststorefence() {
+        let dir = Dir::new("msvc-intrinsics");
+        dir.write(
+            "root/include/sys_under_test.h",
+            "long _InterlockedIncrement(long volatile *addend);\nvoid __faststorefence(void);\n",
+        );
+        let user =
+            "long f(long volatile *p) { __faststorefence(); return _InterlockedIncrement(p); }\n";
+        accepted(compile(&dir, MSVC, "-std=gnu11", user));
+        let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
+        assert!(ir.contains("fence seq_cst"), "{ir}");
+        assert!(ir.contains("atomicrmw volatile add ptr"), "{ir}");
+        assert!(!ir.contains("call i32 @_InterlockedIncrement"), "{ir}");
+        assert!(!ir.contains("call void @__faststorefence"), "{ir}");
+        // Other targets keep ordinary calls.
+        accepted(compile(&dir, GNU, "-std=gnu11", user));
+        let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
+        assert!(ir.contains("call i32 @_InterlockedIncrement"), "{ir}");
+    }
+
+    #[test]
     fn many_macro_expansions() {
         // More than the 100,000 expansions other targets allow.
         let dir = Dir::new("expansions");
@@ -817,34 +838,49 @@ mod headers {
     #[test]
     fn unsized_arrays_in_msvc_system_header_unions() {
         let dir = Dir::new("ms-union");
-        let header = r#"typedef struct elem { int v; void *p; } elem;
-typedef union only1 { char a[]; char b[]; } only1;
-typedef union only2 { short a[]; } only2;
-typedef union only4 { int a[]; char b[]; } only4;
-typedef union only8 { elem a[]; double b[]; } only8;
-typedef union mixed1 { long long a[]; char c; } mixed1;
-typedef union mixed2 { char c; int a[]; short s; } mixed2;
-typedef struct outer8 { int v; int n; union { elem a[]; double b[]; }; } outer8;
-typedef struct outer1 { char c; union { char a[]; }; } outer1;
-typedef struct outer4 { char c; union { int a[]; } inner; } outer4;
-typedef struct gap8 { long long c; int n; union { double a[]; char b[]; }; } gap8;
-"#;
+        let header = include_str!("../harness/msvc_layout/unions.h");
         dir.write("root/include/sys_under_test.h", header);
-        // CI compares these layouts with Microsoft's compiler.
-        let user = r#"_Static_assert(sizeof(only1) == 4 && _Alignof(only1) == 1, "only1");
-_Static_assert(sizeof(only2) == 4 && _Alignof(only2) == 2, "only2");
+        // The values cl (MSVC 14.52) printed. CI compares these layouts with cl.
+        let user = r#"_Static_assert(sizeof(only1) == 1 && _Alignof(only1) == 1, "only1");
+_Static_assert(sizeof(only2) == 2 && _Alignof(only2) == 2, "only2");
 _Static_assert(sizeof(only4) == 4 && _Alignof(only4) == 4, "only4");
-_Static_assert(sizeof(only8) == 4 && _Alignof(only8) == 8, "only8");
+_Static_assert(sizeof(only8) == 16 && _Alignof(only8) == 8, "only8");
+_Static_assert(sizeof(onlyd) == 8 && _Alignof(onlyd) == 8, "onlyd");
+_Static_assert(sizeof(onlyq) == 8 && _Alignof(onlyq) == 8, "onlyq");
+_Static_assert(sizeof(only3) == 3 && _Alignof(only3) == 1, "only3");
+_Static_assert(sizeof(only24) == 24 && _Alignof(only24) == 8, "only24");
 _Static_assert(sizeof(mixed1) == 8 && _Alignof(mixed1) == 8, "mixed1");
 _Static_assert(sizeof(mixed2) == 4 && _Alignof(mixed2) == 4, "mixed2");
-_Static_assert(sizeof(outer8) == 16 && _Alignof(outer8) == 8, "outer8");
-_Static_assert(sizeof(outer1) == 5 && _Alignof(outer1) == 1, "outer1");
+_Static_assert(sizeof(mixed3) == 24 && _Alignof(mixed3) == 4, "mixed3");
+_Static_assert(sizeof(mixed4) == 12 && _Alignof(mixed4) == 4, "mixed4");
+_Static_assert(sizeof(mixed5) == 12 && _Alignof(mixed5) == 4, "mixed5");
+_Static_assert(sizeof(mixed6) == 4 && _Alignof(mixed6) == 2, "mixed6");
+_Static_assert(sizeof(outer8) == 24 && _Alignof(outer8) == 8, "outer8");
+_Static_assert(sizeof(outer1) == 2 && _Alignof(outer1) == 1, "outer1");
 _Static_assert(sizeof(outer4) == 8 && _Alignof(outer4) == 4, "outer4");
 _Static_assert(sizeof(gap8) == 24 && _Alignof(gap8) == 8, "gap8");
+_Static_assert(sizeof(odd) == 28 && _Alignof(odd) == 4, "odd");
+_Static_assert(sizeof(nested) == 24 && _Alignof(nested) == 8, "nested");
+_Static_assert(sizeof(pack1) == 8 && _Alignof(pack1) == 1, "pack1");
+_Static_assert(sizeof(pack1o) == 17 && _Alignof(pack1o) == 1, "pack1o");
+_Static_assert(sizeof(pack2) == 12 && _Alignof(pack2) == 2, "pack2");
+_Static_assert(sizeof(pack2o) == 10 && _Alignof(pack2o) == 2, "pack2o");
+_Static_assert(sizeof(pack4o) == 20 && _Alignof(pack4o) == 4, "pack4o");
+_Static_assert(sizeof(al16) == 16 && _Alignof(al16) == 16, "al16");
+_Static_assert(sizeof(al16e) == 16 && _Alignof(al16e) == 16, "al16e");
+_Static_assert(sizeof(al16m) == 16 && _Alignof(al16m) == 16, "al16m");
+_Static_assert(sizeof(al32m) == 32 && _Alignof(al32m) == 32, "al32m");
+_Static_assert(sizeof(alo) == 32 && _Alignof(alo) == 16, "alo");
 _Static_assert(__builtin_offsetof(outer8, b) == 8, "outer8.b");
 _Static_assert(__builtin_offsetof(outer1, a) == 1, "outer1.a");
 _Static_assert(__builtin_offsetof(outer4, inner) == 4, "outer4.inner");
 _Static_assert(__builtin_offsetof(gap8, b) == 16, "gap8.b");
+_Static_assert(__builtin_offsetof(odd, a) == 4, "odd.a");
+_Static_assert(__builtin_offsetof(nested, inner) == 8, "nested.inner");
+_Static_assert(__builtin_offsetof(pack1o, a) == 1, "pack1o.a");
+_Static_assert(__builtin_offsetof(pack2o, a) == 2, "pack2o.a");
+_Static_assert(__builtin_offsetof(pack4o, a) == 4, "pack4o.a");
+_Static_assert(__builtin_offsetof(alo, a) == 16, "alo.a");
 only8 g8;
 outer8 g;
 outer4 h = {7};
@@ -857,9 +893,21 @@ void *f(outer8 *o, int i) {
     return o->a[i].p;
 }
 "#;
-        for mode in ["-std=c11", "-std=gnu11"] {
-            accepted(compile(&dir, MSVC, mode, user));
-        }
+        accepted(compile(&dir, MSVC, "-std=gnu11", user));
+        // -std=c11 admits these unions directly in a struct.
+        dir.write(
+            "root/include/sys_under_test.h",
+            "typedef struct elem { int v; void *p; } elem;\n\
+             typedef struct outer8 { int v; int n; union { elem a[]; double b[]; }; } outer8;\n",
+        );
+        accepted(compile(
+            &dir,
+            MSVC,
+            "-std=c11",
+            "_Static_assert(sizeof(outer8) == 24, \"outer8\");\n",
+        ));
+        let header = "typedef union only1 { char a[]; char b[]; } only1;\n";
+        dir.write("root/include/sys_under_test.h", header);
         let out = compile(
             &dir,
             MSVC,

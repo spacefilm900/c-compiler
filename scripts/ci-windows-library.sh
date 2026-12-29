@@ -5,7 +5,8 @@
 #   ci-windows-library.sh setup      on Windows: install those inputs and the
 #                                    toolchain for TARGET; export the settings
 #   ci-windows-library.sh layout     on Windows: compare hcc's layout of unions
-#                                    with unsized arrays with Microsoft's cl
+#                                    with unsized arrays, in test shapes and
+#                                    in real SDK types, with Microsoft's cl
 #   ci-windows-library.sh levels NAME CMD...
 #                                    run CMD --opt LEVEL for each level,
 #                                    failing at the end if any level failed
@@ -84,8 +85,18 @@ fetch() {
     (source "scripts/fetch_$1.sh")
 }
 
+compare_layout() {
+    local work=$1 name=$2
+    "$work/hcc.exe" > "$work/hcc.raw"
+    "$work/cl.exe" > "$work/cl.raw"
+    tr -d '\r' < "$work/hcc.raw" > "$work/$name.hcc.txt"
+    tr -d '\r' < "$work/cl.raw" > "$work/$name.cl.txt"
+    cat "$work/$name.cl.txt"
+    diff -u "$work/$name.cl.txt" "$work/$name.hcc.txt"
+}
+
 layout() {
-    local work=build/step21/layout
+    local work=build/step21/layout src name
     mkdir -p "$work/root/include"
     cp harness/msvc_layout/unions.h "$work/root/include/"
     cp harness/msvc_layout/layout.c "$work/"
@@ -94,12 +105,16 @@ layout() {
         -o "$work/layout.obj"
     "$CLANG" "$work/layout.obj" -o "$work/hcc.exe"
     (cd "$work" && MSYS2_ARG_CONV_EXCL='*' cl /nologo /std:c11 /w /I root/include /Fe:cl.exe layout.c)
-    "$work/hcc.exe" > "$work/hcc.raw"
-    "$work/cl.exe" > "$work/cl.raw"
-    tr -d '\r' < "$work/hcc.raw" > "$work/hcc.txt"
-    tr -d '\r' < "$work/cl.raw" > "$work/cl.txt"
-    cat "$work/cl.txt"
-    diff -u "$work/cl.txt" "$work/hcc.txt"
+    compare_layout "$work" layout
+    # The real types, read from the installed Windows SDK.
+    for src in harness/msvc_layout/sdk_*.c; do
+        name=$(basename "$src" .c)
+        cp "$src" "$work/"
+        build/hcc.exe -target "$HCC_WINDOWS_TARGET" -std=gnu11 -c "$work/$name.c" -o "$work/$name.obj"
+        "$CLANG" "$work/$name.obj" -o "$work/hcc.exe"
+        (cd "$work" && MSYS2_ARG_CONV_EXCL='*' cl /nologo /std:c11 /w /Fe:cl.exe "$name.c")
+        compare_layout "$work" "$name"
+    done
     rm -f "$work"/*.obj "$work"/*.exe "$work"/*.raw
 }
 

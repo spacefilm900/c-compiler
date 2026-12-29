@@ -104,7 +104,18 @@ impl Parser<'_> {
             return Err(self.error_at(line, column, format!("{word} '{label}' has no members")));
         }
         self.check_flexible_members(kind, &fields, msvc_header, line, column)?;
-        let natural_spec = natural_layout_spec(&fields);
+        let mut natural_spec = natural_layout_spec(&fields);
+        // Microsoft's compiler lays out an unsized array in a union as if
+        // it held one element. This rule was measured from cl (MSVC 14.52);
+        // CI compares it with cl. check_flexible_members admits such
+        // arrays only in MSVC system headers.
+        if msvc_header && kind == RecordKind::Union {
+            for (member, field) in natural_spec.iter_mut().zip(&fields) {
+                if field.is_flexible() {
+                    member.size = field.ty.array_elem().and_then(CType::size).unwrap_or(0);
+                }
+            }
+        }
         let packed = attrs.iter().any(|attr| attr.name == "packed");
         let record_align = self.attrs_align(&attrs)?;
         let mut spec = attributed_layout_spec(&natural_spec, &member_attrs, packed, true);
@@ -134,17 +145,6 @@ impl Parser<'_> {
         let pack_bits = pack.is_some() && !packed && !crate::target::current().ms_layout();
         let (places, mut size, mut align) =
             layout_members_with(&spec, union_layout, pack_bits).ok_or_else(too_large)?;
-        // check_flexible_members lets a union of nothing but unsized arrays
-        // through only in an MSVC system header. In C, Microsoft's compiler
-        // gives it 4 bytes even when its alignment is larger.
-        if size == 0
-            && msvc_header
-            && union_layout
-            && pack.is_none()
-            && fields.iter().all(StructField::is_flexible)
-        {
-            size = 4;
-        }
         let unadjusted_align = align;
         if let Some(extra) = record_align {
             align = align.max(extra);
@@ -1047,8 +1047,8 @@ impl Parser<'_> {
         // may hold unsized arrays, even as its only members. Microsoft's
         // public Win32 declarations use that form (STORAGE_DEPENDENCY_INFO
         // in virtdisk.h), and warning C4200 calls a zero-sized array in a
-        // struct or union a nonstandard extension. The array adds no bytes
-        // of its own; its element's alignment still counts.
+        // struct or union a nonstandard extension. define_record gives the
+        // array the layout of one element.
         if msvc_header && kind == RecordKind::Union && !flexible.is_empty() {
             return Ok(());
         }

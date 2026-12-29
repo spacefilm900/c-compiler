@@ -250,6 +250,33 @@ impl Gen {
         } else {
             llvm_global(renamed(&resolved.name, &self.renames))
         };
+        // Two of Microsoft's documented compiler intrinsics, which the
+        // Windows SDK declares as functions and maps InterlockedIncrement
+        // and MemoryBarrier to. Only a call of the documented shape counts.
+        if !resolved.indirect
+            && !resolved.variadic
+            && crate::target::current().is_msvc()
+            && renamed(&resolved.name, &self.renames) == resolved.name
+        {
+            match (resolved.name.as_str(), rendered) {
+                ("_InterlockedIncrement", [arg]) if sig.ret_type == "i32" => {
+                    if let Some(addr) = arg.strip_prefix("ptr ") {
+                        let old = self.fresh();
+                        let new = self.fresh();
+                        self.emit(&format!(
+                            "  {old} = atomicrmw volatile add ptr {addr}, i32 1 seq_cst"
+                        ));
+                        self.emit(&format!("  {new} = add i32 {old}, 1"));
+                        return Some(new);
+                    }
+                }
+                ("__faststorefence", []) if sig.ret_type == "void" => {
+                    self.emit("  fence seq_cst");
+                    return None;
+                }
+                _ => {}
+            }
+        }
         if !resolved.indirect
             && !resolved.variadic
             && rendered.len() == 1

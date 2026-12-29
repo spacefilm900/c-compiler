@@ -301,15 +301,42 @@ only:
   `inline` and `static` functions
   of system headers that the program does not reach are left out of the
   object file.
+- MSVC: direct calls of two of Microsoft's documented compiler
+  intrinsics, which the SDK uses for `InterlockedIncrement` and
+  `MemoryBarrier`, are compiled inline. `_InterlockedIncrement` adds one
+  atomically and returns the new value; `__faststorefence` is a full
+  memory barrier. Other Microsoft intrinsics are not provided, and
+  neither is taking the address of these two.
 - Inside a system header on MSVC, a union may have unsized array members,
   even as its only members, and that union may sit inside a struct.
   Microsoft's public Win32 declarations use this form
   (`STORAGE_DEPENDENCY_INFO`), and its warning C4200 calls a zero-sized
-  array in a struct or union a nonstandard extension. An unsized array
-  adds no bytes of its own, and its element's alignment applies. A union
-  of only unsized arrays has size 4 whatever its alignment, the size
-  Microsoft's compiler gives in C; CI compares these layouts with `cl`.
-  Under `#pragma pack` such a union is still rejected.
+  array in a struct or union a nonstandard extension. For layout, each
+  such array counts as a single element of its type, so a union of only
+  `char a[]` has size 1 and one of only `double a[]` has size 8.
+  `#pragma pack` and alignment attributes apply as they would to that
+  element. The member's type is still an unsized array. Outside MSVC
+  system headers an unsized array in a union remains an error.
+
+  *Decision on this layout rule.* Microsoft's documentation does not give
+  the sizes. hcc follows the rule measured from Microsoft's compiler
+  (`cl` 14.52, which behaves the same with `/std:c11`, `/std:c17` and
+  `/TC`). Clang lays these unions out differently. On 2026-12-29 the
+  owner, Keith Haviland, approved following the measured rule so that Lua
+  and SQLite can be built for MSVC. The approval covers this one rule,
+  in MSVC system headers only, and waives the requirement for public
+  documentation for it alone. Every other feature still needs that
+  documentation.
+
+  The MSVC job in CI compares hcc's sizes, alignments and offsets with
+  `cl` for 30 test shapes (`harness/msvc_layout/`), including mixed
+  unions, large elements, packing and alignment attributes, and for four
+  types of the installed Windows SDK: `STORAGE_DEPENDENCY_INFO`,
+  `STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE`, `WNODE_ALL_DATA` and
+  `WNODE_EVENT_REFERENCE`. A scan of the SDK 10.0.26100 headers found one
+  more, `CLUSPROP_SECURITY_DESCRIPTOR`. It is not compared, because hcc
+  stops earlier in `<clusapi.h>` at an unrelated struct whose only member
+  is an unsized array.
 - One translation unit may expand 5,000,000 macros rather than 100,000,
   because the Windows SDK's `<windows.h>` needs more.
 - A macro redefined inside a system header replaces the earlier definition.
@@ -355,7 +382,14 @@ the usual Linux default, since Lua's tests overflow 1 MiB at `-O0`.
   `tests/posix` thread tests, which are written for glibc, and the two
   front-end checks `lex/ucn_constraints` and `pp/source_date_epoch`.
   The known failures, mostly tests that assume a 64-bit `long`, are listed
-  with their reasons in `harness/cross_known_failures.txt`.
+  with their reasons in `harness/cross_known_failures.txt`. Two were
+  added with this stage, and hcc writes the same IR for both as before it.
+  `39_unsigned.c` shifts a 32-bit `unsigned long` by 40 bits, which is
+  undefined, so optimised builds may give any result; it is excused only
+  above `-O0` under Wine. `160_constant_forms.c` declares `printf` by
+  hand and prints a `long double` with `%Lg`. On native MinGW-w64 the
+  runtime then reads a pointer as a `double`, so that one value varies
+  from run to run. It already failed this way on `main`.
 - **Lua.** All three suite modes, 9 workloads and 42 `luac` outputs.
   `files.lua` skips its file I/O block, which expects a C library error
   message when a write-only stream is read, through the skip that file
