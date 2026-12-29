@@ -367,8 +367,6 @@ impl Parser<'_> {
         matches!(self.lookup_name(name), Some(NameBinding::Typedef(_)))
     }
 
-    /// A function declarator followed by `{`, or by a K&R declaration list
-    /// and then `{` (C11 6.9.1).
     /// MinGW-w64's `<windows.h>` defines many inline functions for
     /// processor intrinsics with GNU extended assembly, which this compiler
     /// does not support. When an inline function in a Windows system header
@@ -475,6 +473,8 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// A function declarator followed by `{`, or by a K&R declaration list
+    /// and then `{` (C11 6.9.1).
     fn is_function_definition(&self, decl: &NamedDecl) -> bool {
         if !decl.is_function() {
             return false;

@@ -388,7 +388,8 @@ impl Processor {
         let file_id = self.files.len() as u32;
         let display: Rc<str> = Rc::from(path.display().to_string());
         let parent = &self.files[at.file_id as usize];
-        let system = compat || self.system_dirs.contains(&found_dir)
+        let system = compat
+            || self.system_dirs.contains(&found_dir)
             || (quote && parent.system && parent.real_path.parent() == Some(found_dir.as_path()));
         if system && crate::target::current().is_windows() {
             crate::target::note_windows_system_header(&display);

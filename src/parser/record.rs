@@ -594,7 +594,10 @@ impl Parser<'_> {
                 // anonymous member. The Windows headers use it.
                 let microsoft = !specs.anon_record
                     && crate::target::current().is_windows()
-                    && specs.ty.struct_ref().is_some_and(|handle| handle.is_complete())
+                    && specs
+                        .ty
+                        .struct_ref()
+                        .is_some_and(|handle| handle.is_complete())
                     && (self.dialect.gnu()
                         || crate::target::current().is_msvc()
                         || crate::target::in_windows_system_header(&self.current().filename));
