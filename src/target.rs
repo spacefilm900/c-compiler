@@ -548,6 +548,27 @@ pub fn set(target: Target) {
     CURRENT.with(|cell| cell.set(target));
 }
 
+thread_local! {
+    /// The system headers the last preprocessing on this thread read, kept
+    /// only for Windows targets (see `in_windows_system_header`).
+    static WINDOWS_SYSTEM_HEADERS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+pub(crate) fn forget_windows_system_headers() {
+    WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow_mut().clear());
+}
+
+pub(crate) fn note_windows_system_header(file: &str) {
+    WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow_mut().insert(file.to_string()));
+}
+
+/// Whether `file` is a system header of the Windows translation unit being
+/// compiled. Always false on other targets.
+pub(crate) fn in_windows_system_header(file: &str) -> bool {
+    current().is_windows() && WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow().contains(file))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

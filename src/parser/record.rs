@@ -588,7 +588,17 @@ impl Parser<'_> {
             }
             let specs = self.parse_specs(SpecPlace::Member)?;
             if self.current().kind == TokenKind::Semi {
-                if specs.anon_record {
+                // Microsoft's extension "Anonymous Structures" (and GCC's
+                // -fms-extensions): a member with no declarator whose type is
+                // any struct or union, tagged or named by a typedef, is an
+                // anonymous member. The Windows headers use it.
+                let microsoft = !specs.anon_record
+                    && crate::target::current().is_windows()
+                    && specs.ty.struct_ref().is_some_and(|handle| handle.is_complete())
+                    && (self.dialect.gnu()
+                        || crate::target::current().is_msvc()
+                        || crate::target::in_windows_system_header(&self.current().filename));
+                if specs.anon_record || microsoft {
                     let ty = specs.ty.clone();
                     let mut promoted = Vec::new();
                     Self::promoted_names_of(&ty, &mut promoted);

@@ -314,7 +314,7 @@ fn data_model_macros(target: Target, out: &mut Vec<(&'static str, &'static str)>
 /// the triple (observed as a black box). The Microsoft calling-convention
 /// keywords become GNU attributes, which this compiler accepts and, on
 /// x86-64 where there is one convention, ignores.
-fn mingw_macros() -> [(&'static str, &'static str); 22] {
+fn mingw_macros() -> [(&'static str, &'static str); 26] {
     [
         ("__MINGW32__", "1"),
         ("__MINGW64__", "1"),
@@ -338,8 +338,77 @@ fn mingw_macros() -> [(&'static str, &'static str); 22] {
         ("_thiscall", "__attribute__((__thiscall__))"),
         ("_pascal", "__attribute__((__pascal__))"),
         ("__GXX_TYPEINFO_EQUALITY_INLINE", "0"),
+        // x86 builtins (GCC manual, "x86 Built-in Functions") that the
+        // inline functions of <windows.h> call. A sequentially consistent
+        // fence orders at least as much as a load or a store fence.
+        ("__builtin_ia32_mfence()", "__hcc_atomic_thread_fence(5)"),
+        ("__builtin_ia32_sfence()", "__hcc_atomic_thread_fence(5)"),
+        ("__builtin_ia32_lfence()", "__hcc_atomic_thread_fence(5)"),
+        ("__builtin_ia32_pause()", "__asm__ __volatile__(\"pause\")"),
     ]
 }
+
+/// GNU's legacy atomic builtins (GCC manual, "Legacy `__sync` Built-in
+/// Functions for Atomic Memory Access") as macros over this compiler's own
+/// atomic operations, for `-std=gnu11` on the MinGW-w64 target. The
+/// Interlocked functions of MinGW-w64's headers are written with them.
+/// Every operation is sequentially consistent, which is at least as strong
+/// as the builtins require. `0 ? *p : *p` gives the unqualified type of
+/// the object.
+pub(super) const MINGW_SYNC_MACROS: [(&str, &str); 12] = [
+    (
+        "__hcc_sync_obj(p)",
+        "((_Atomic __typeof__(0 ? *(p) : *(p)) *)(p))",
+    ),
+    ("__sync_synchronize()", "__hcc_atomic_thread_fence(5)"),
+    (
+        "__sync_fetch_and_add(p, v)",
+        "__hcc_atomic_fetch_add(__hcc_sync_obj(p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_sub(p, v)",
+        "__hcc_atomic_fetch_sub(__hcc_sync_obj(p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_and(p, v)",
+        "__hcc_atomic_fetch_and(__hcc_sync_obj(p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_or(p, v)",
+        "__hcc_atomic_fetch_or(__hcc_sync_obj(p), (v), 5)",
+    ),
+    (
+        "__sync_fetch_and_xor(p, v)",
+        "__hcc_atomic_fetch_xor(__hcc_sync_obj(p), (v), 5)",
+    ),
+    (
+        "__sync_lock_test_and_set(p, v)",
+        "__hcc_atomic_exchange(__hcc_sync_obj(p), (v), 5)",
+    ),
+    (
+        "__sync_add_and_fetch(p, v)",
+        "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__((v) + 0) __hcc_v = (v); \
+         (__typeof__(0 ? *__hcc_p : *__hcc_p))(__hcc_atomic_fetch_add(__hcc_sync_obj(__hcc_p), \
+         __hcc_v, 5) + __hcc_v); })",
+    ),
+    (
+        "__sync_sub_and_fetch(p, v)",
+        "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__((v) + 0) __hcc_v = (v); \
+         (__typeof__(0 ? *__hcc_p : *__hcc_p))(__hcc_atomic_fetch_sub(__hcc_sync_obj(__hcc_p), \
+         __hcc_v, 5) - __hcc_v); })",
+    ),
+    (
+        "__sync_val_compare_and_swap(p, o, n)",
+        "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__(0 ? *__hcc_p : *__hcc_p) __hcc_o = (o); \
+         __hcc_atomic_compare_exchange(__hcc_sync_obj(__hcc_p), &__hcc_o, (n), 5, 5, 0); \
+         __hcc_o; })",
+    ),
+    (
+        "__sync_bool_compare_and_swap(p, o, n)",
+        "({ __typeof__(&*(p)) __hcc_p = (p); __typeof__(0 ? *__hcc_p : *__hcc_p) __hcc_o = (o); \
+         __hcc_atomic_compare_exchange(__hcc_sync_obj(__hcc_p), &__hcc_o, (n), 5, 5, 0); })",
+    ),
+];
 
 /// MSVC (`x86_64-pc-windows-msvc`): the identification macros Clang
 /// predefines for the triple (observed as a black box). `_MSC_VER` 1933 is

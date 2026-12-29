@@ -65,6 +65,7 @@ pub fn parse_with_packs(
 ) -> Result<TranslationUnit, Diagnostic> {
     Parser {
         gnu89_inline,
+        skipped_bodies: HashSet::new(),
         tokens,
         dialect,
         index: 0,
@@ -159,6 +160,9 @@ struct Parser<'a> {
     vla_sizes: Vec<VlaBound>,
     /// `#pragma pack` changes in this translation unit: `(token index, cap)`.
     pack_changes: crate::pp::PackChanges,
+    /// Inline functions of Windows system headers whose bodies were left
+    /// out (see [`Parser::skip_inline_asm_body`]).
+    skipped_bodies: HashSet<String>,
 }
 
 /// One GNU attribute, `name` or `name(args)` inside `__attribute__((...))`
@@ -250,6 +254,7 @@ impl Parser<'_> {
             decls.extend(self.parse_external()?);
         }
         self.pop_tags();
+        self.check_skipped_bodies()?;
         self.mark_inline_definitions();
         Ok(TranslationUnit {
             decls,
@@ -318,6 +323,9 @@ impl Parser<'_> {
                     "a function definition cannot take its function type from a typedef",
                 ));
             }
+            if let Some(after) = self.skip_inline_asm_body(&specs) {
+                return self.declare_skipped(specs, first, after);
+            }
             let ty = decl_kind_type(&first.kind);
             self.bind_ordinary(&first.name, Some(ty), first.line, first.column)?;
             return Ok(vec![self.finish_definition(specs, first)?]);
@@ -361,6 +369,112 @@ impl Parser<'_> {
 
     /// A function declarator followed by `{`, or by a K&R declaration list
     /// and then `{` (C11 6.9.1).
+    /// MinGW-w64's `<windows.h>` defines many inline functions for
+    /// processor intrinsics with GNU extended assembly, which this compiler
+    /// does not support. When an inline function in a Windows system header
+    /// has assembly with operands, its body is passed over and only its
+    /// declaration is kept. Returns the index after that body.
+    fn skip_inline_asm_body(&self, specs: &Specs) -> Option<usize> {
+        let open = self.current();
+        if !specs.inline_
+            || open.kind != TokenKind::LBrace
+            || !crate::target::in_windows_system_header(&open.filename)
+        {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut extended = false;
+        for (offset, token) in self.tokens[self.index..].iter().enumerate() {
+            match token.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return extended.then_some(self.index + offset + 1);
+                    }
+                }
+                TokenKind::Eof => return None,
+                _ if !extended && matches!(&*token.spelling, "__asm__" | "__asm" | "asm") => {
+                    extended = self.has_asm_operands(self.index + offset + 1);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the assembly statement whose tokens after the keyword start
+    /// at `index` has operands or is `asm goto`.
+    fn has_asm_operands(&self, index: usize) -> bool {
+        let rest = &self.tokens[index.min(self.tokens.len())..];
+        let mut at = 0;
+        while let Some(token) = rest.get(at) {
+            match token.kind {
+                TokenKind::LParen => break,
+                TokenKind::KwGoto => return true,
+                TokenKind::Semi
+                | TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Eof
+                | TokenKind::String => return false,
+                _ => at += 1,
+            }
+        }
+        let mut section = 0;
+        for token in rest.iter().skip(at + 1) {
+            match token.kind {
+                TokenKind::Eof | TokenKind::RParen => return false,
+                TokenKind::Colon => section += 1,
+                _ if section == 1 || section == 2 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Keeps the declaration of a function whose body ends before `after`.
+    fn declare_skipped(
+        &mut self,
+        mut specs: Specs,
+        decl: NamedDecl,
+        after: usize,
+    ) -> Result<Vec<TopDecl>, Diagnostic> {
+        // Declared as an ordinary external function: C11 6.9p3 requires a
+        // definition for a static function that is used.
+        specs.storage = Storage::Extern;
+        specs.inline_ = false;
+        self.skipped_bodies.insert(decl.name.clone());
+        let decl = self.finish_file_decl(&specs, decl)?;
+        self.index = after;
+        Ok(vec![decl])
+    }
+
+    /// A program that itself names a function left without its body gets
+    /// an error here rather than an unresolved symbol from the linker.
+    fn check_skipped_bodies(&self) -> Result<(), Diagnostic> {
+        if self.skipped_bodies.is_empty() {
+            return Ok(());
+        }
+        for token in self.tokens {
+            if token.kind == TokenKind::Ident
+                && self.skipped_bodies.contains(&*token.spelling)
+                && !crate::target::in_windows_system_header(&token.filename)
+            {
+                return Err(Diagnostic::new(
+                    &*token.filename,
+                    token.line,
+                    token.column,
+                    format!(
+                        "'{}' is defined in a system header with asm operands, which are not \
+                         supported",
+                        token.spelling
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn is_function_definition(&self, decl: &NamedDecl) -> bool {
         if !decl.is_function() {
             return false;

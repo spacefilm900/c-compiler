@@ -209,6 +209,9 @@ pub fn preprocess_tokens_with_packs(
 fn run(source: &str, filename: &str, options: &PpOptions) -> Result<Vec<PpToken>, Diagnostic> {
     let _spellings = Spellings::scope();
     crate::target::set(options.target);
+    if options.target.is_windows() {
+        crate::target::forget_windows_system_headers();
+    }
     let mut processor = Processor::new(options)?;
     processor.push_main(filename);
     let source = processor.phase_one(source);
@@ -564,6 +567,14 @@ impl Processor {
         processor.install_builtins()?;
         if options.gnu {
             processor.apply_cli(&CliMacro::Undef("__STRICT_ANSI__".to_string()))?;
+            if options.target == crate::target::WINDOWS_GNU {
+                for (name, body) in MINGW_SYNC_MACROS {
+                    processor.apply_cli(&CliMacro::Define {
+                        name: name.to_string(),
+                        replacement: Some(body.to_string()),
+                    })?;
+                }
+            }
         }
         if options.gnu89_inline {
             processor.apply_cli(&CliMacro::Undef("__GNUC_STDC_INLINE__".to_string()))?;

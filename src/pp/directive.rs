@@ -359,7 +359,19 @@ impl Processor {
         at: &PpToken,
         after: Option<&Path>,
     ) -> Result<(), Diagnostic> {
-        let (path, found_dir) = self.search(name, quote, at, after)?;
+        let mut compat = false;
+        let (path, found_dir) = match self.search(name, quote, at, after) {
+            Ok(found) => found,
+            Err(err) => {
+                if !self.windows_compat_header(name, at, after) {
+                    return Err(err);
+                }
+                // __has_include still answers 0, so headers that can do
+                // without these intrinsics take that route.
+                compat = true;
+                (PathBuf::from(format!("<{name}>")), PathBuf::new())
+            }
+        };
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if self.once.contains(&canonical) {
             return Ok(());
@@ -368,12 +380,19 @@ impl Processor {
         if depth > self.max_depth {
             return Err(error_at(at, "include nested too deeply"));
         }
-        let text = read_source(&path, at)?;
+        let text = if compat {
+            include_str!("windows_compat.h").to_string()
+        } else {
+            read_source(&path, at)?
+        };
         let file_id = self.files.len() as u32;
         let display: Rc<str> = Rc::from(path.display().to_string());
         let parent = &self.files[at.file_id as usize];
-        let system = self.system_dirs.contains(&found_dir)
+        let system = compat || self.system_dirs.contains(&found_dir)
             || (quote && parent.system && parent.real_path.parent() == Some(found_dir.as_path()));
+        if system && crate::target::current().is_windows() {
+            crate::target::note_windows_system_header(&display);
+        }
         self.files.push(FileInfo {
             real_path: path,
             canonical,
@@ -404,6 +423,28 @@ impl Processor {
         }
         self.splice(included);
         Ok(())
+    }
+
+    /// Whether the built-in stand-in `windows_compat.h` answers this
+    /// missing include from a system header on the MinGW-w64 target.
+    fn windows_compat_header(&self, name: &str, at: &PpToken, after: Option<&Path>) -> bool {
+        crate::target::current() == crate::target::WINDOWS_GNU
+            && after.is_none()
+            && self.files[at.file_id as usize].system
+            && matches!(
+                name,
+                "x86intrin.h"
+                    | "x86gprintrin.h"
+                    | "immintrin.h"
+                    | "mmintrin.h"
+                    | "xmmintrin.h"
+                    | "emmintrin.h"
+                    | "pmmintrin.h"
+                    | "tmmintrin.h"
+                    | "smmintrin.h"
+                    | "nmmintrin.h"
+                    | "wmmintrin.h"
+            )
     }
 
     pub(super) fn search(
