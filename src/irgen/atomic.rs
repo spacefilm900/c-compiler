@@ -743,7 +743,7 @@ impl Gen {
                 let cmp = self.fresh();
                 self.emit(&format!(
                     "  {cmp} = load {mem}, ptr {place}, align {}",
-                    obj.align()
+                    self.access_align(&obj, place)
                 ));
                 cmp
             }
@@ -769,7 +769,7 @@ impl Gen {
             self.start(update);
             self.emit(&format!(
                 "  store {mem} {old}, ptr {place}, align {}",
-                obj.align()
+                self.access_align(&obj, &place)
             ));
             self.br(&done);
             self.start(done);

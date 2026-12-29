@@ -1166,12 +1166,16 @@ mod tests {
         assert!(crate::pp::preprocess(source, "a.c", &pp).is_err());
         // On MSVC `$` is part of C identifiers but not of assembly ones.
         let before = crate::target::current();
-        crate::target::set(crate::target::Target::parse("x86_64-pc-windows-msvc").unwrap());
-        let text = preprocess_assembly(source, "a.S", &pp);
-        let c_text = crate::pp::preprocess("#define a$b 5\na$b\n", "a.c", &pp);
+        let msvc = crate::pp::PpOptions {
+            gnu: true,
+            target: crate::target::Target::parse("x86_64-pc-windows-msvc").unwrap(),
+            ..Default::default()
+        };
+        let text = preprocess_assembly(source, "a.S", &msvc);
+        let c_text = crate::pp::preprocess("#define a$b 5\na$b\n", "a.c", &msvc);
         crate::target::set(before);
         assert!(text.unwrap().contains("$4"));
-        assert!(c_text.unwrap().contains('5'));
+        assert_eq!(c_text.unwrap().trim(), "5");
     }
 
     #[test]

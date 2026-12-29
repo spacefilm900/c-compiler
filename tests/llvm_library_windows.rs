@@ -920,6 +920,20 @@ void *f(outer8 *o, int i) {
             let call = "int x; int f(void) { return __hcc_sync_load(&x, 5); }\n";
             assert!(!compile(&dir, target, "-std=gnu11", call).status.success());
         }
+        // A packed member used as the expected value is accessed unaligned.
+        accepted(compile(
+            &dir,
+            GNU,
+            "-std=gnu11",
+            "struct __attribute__((packed)) e { char c; long long v; } e; long long x;\n\
+             int f(void) { return __atomic_compare_exchange_n(&x, &e.v, 2, 0, 5, 5); }\n",
+        ));
+        let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
+        let unaligned = ir
+            .lines()
+            .filter(|l| l.contains("i64") && l.ends_with("align 1"))
+            .count();
+        assert_eq!(unaligned, 2, "{ir}");
         let out = compile(
             &dir,
             GNU,
