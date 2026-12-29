@@ -404,10 +404,10 @@ the usual Linux default, since Lua's tests overflow 1 MiB at `-O0`.
   `make test`; `test_std`, `test_rw_handler` and the two native-module
   tests are left out there. The Windows build is linked statically.
   The workflow leaves out `--test262`, as on macOS. In a separate run
-  on 2026-12-29 ([run 52470463797](https://github.com/spacefilm900/c-compiler/actions/runs/52470463797)),
-  on a `windows-2025` runner at commit `99fe8f9`, hcc's and Clang's
-  MinGW-w64 builds failed the same tests out of 83,558: 64 at `-O0`, and
-  62 at `-O1` and at `-O2`.
+  on 2026-12-29 ([run 52541043209](https://github.com/spacefilm900/c-compiler/actions/runs/52541043209)),
+  on a `windows-2025` runner with the compiler code of commit `1ec25eb`,
+  hcc's and Clang's MinGW-w64 builds failed the same tests out of 83,558:
+  64 at `-O0`, and 62 at `-O1` and at `-O2`.
 - **DOOM.** All 8 demos. Allocator calls are renamed to
   `harness/doom/dg_alloc.c`'s functions, and `-DLINUX` is dropped so that
   doomgeneric takes its Windows paths.
