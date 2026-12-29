@@ -71,8 +71,15 @@ pub fn system_dirs_for(target: Target, sysroot: Option<&Path>) -> Vec<PathBuf> {
             // A MinGW-w64 sysroot keeps its headers in `include`; Debian and
             // Ubuntu install the cross headers (mingw-w64-x86-64-dev) at
             // /usr/x86_64-w64-mingw32.
+            // On a Windows host, the installed MinGW-w64 toolchain.
             let root = sysroot
-                .map(Path::to_path_buf)
+                .map(crate::link_coff::mingw_headers_in)
+                .or_else(|| {
+                    Target::host()
+                        .is_windows()
+                        .then(crate::link_coff::default_mingw_headers)
+                        .flatten()
+                })
                 .unwrap_or_else(|| "/usr/x86_64-w64-mingw32".into());
             library.push(root.join("include"));
         }
@@ -89,6 +96,9 @@ pub fn system_dirs_for(target: Target, sysroot: Option<&Path>) -> Vec<PathBuf> {
                         .filter(|dir| !dir.is_empty())
                         .map(PathBuf::from),
                 );
+            } else if let Some(vs) = crate::link_coff::VisualStudio::find() {
+                // A Windows host outside a developer prompt.
+                library.extend(vs.include_dirs());
             }
         }
     }

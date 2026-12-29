@@ -20,6 +20,7 @@ pub(crate) mod fxhash;
 pub mod irgen;
 pub mod lexer;
 mod link;
+mod link_coff;
 mod link_llvm;
 mod link_macho;
 mod link_own;

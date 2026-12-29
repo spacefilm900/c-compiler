@@ -415,8 +415,25 @@ pub(super) fn render_declare(decl: &IrFunc, attrs: Option<&FnAttrs>) -> String {
     } else {
         ""
     };
+    // On Windows, setjmp's functions are marked as returning twice (LLVM
+    // LangRef "Function Attributes"). Without it the optimiser may keep a
+    // volatile local in a register across longjmp, or tail-call _setjmp.
+    let twice = if crate::target::current().is_windows()
+        && matches!(
+            decl.name.as_str(),
+            "setjmp"
+                | "_setjmp"
+                | "_setjmpex"
+                | "_setjmp3"
+                | "__intrinsic_setjmp"
+                | "__intrinsic_setjmpex"
+        ) {
+        " returns_twice"
+    } else {
+        ""
+    };
     format!(
-        "declare {weak}{}{} {}({params}){}",
+        "declare {weak}{}{} {}({params}){twice}{}",
         sig.ret_prefix,
         sig.ret_type,
         llvm_global(&decl.name),

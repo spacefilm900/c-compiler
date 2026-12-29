@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 pub(crate) const MIN_LLVM_MAJOR: u32 = 18;
 
 /// The newest major version looked for by directory name.
+#[cfg(not(windows))]
 const MAX_LLVM_MAJOR: u32 = 40;
 
 /// An optimisation level, as `-O` names it.
@@ -182,13 +183,32 @@ api! {
     LLVMDisposeErrorMessage: fn(*mut c_char);
 }
 
-/// A shared library opened with `dlopen`. It is never closed: LLVM keeps
-/// process-wide state, and the library lives as long as the process.
+/// A shared library opened with `dlopen`, or with `LoadLibraryExW` on
+/// Windows. It is never closed: LLVM keeps process-wide state, and the
+/// library lives as long as the process.
 struct Library {
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     handle: *mut c_void,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     name: String,
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::{c_char, c_void};
+
+    /// Search the loaded DLL's own directory for the DLLs it depends on.
+    pub const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    /// SEM_FAILCRITICALERRORS and SEM_NOOPENFILEERRORBOX: report a broken
+    /// library as an error instead of showing a dialog box.
+    pub const QUIET_ERRORS: u32 = 0x0001 | 0x8000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        pub fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        pub fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
+    }
 }
 
 #[cfg(unix)]
@@ -229,7 +249,60 @@ impl Library {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn open(name: &str) -> Result<Library, String> {
+        use std::os::windows::ffi::OsStrExt;
+        // LOAD_WITH_ALTERED_SEARCH_PATH needs a full path with backslashes.
+        let path = std::path::absolute(name).map_err(|err| err.to_string())?;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(format!("invalid library name '{name}'"));
+        }
+        wide.push(0);
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the
+        // call, the reserved handle is null, and `old` is valid for writes.
+        // The previous error mode is restored before returning.
+        let (handle, error) = unsafe {
+            let mut old = 0;
+            let changed = win::SetThreadErrorMode(win::QUIET_ERRORS, &mut old) != 0;
+            let handle = win::LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                win::LOAD_WITH_ALTERED_SEARCH_PATH,
+            );
+            let error = std::io::Error::last_os_error();
+            if changed {
+                win::SetThreadErrorMode(old, std::ptr::null_mut());
+            }
+            (handle, error)
+        };
+        if handle.is_null() {
+            return Err(error.to_string());
+        }
+        Ok(Library {
+            handle,
+            name: name.to_string(),
+        })
+    }
+
+    /// The address of `name`, which ends in a NUL.
+    #[cfg(windows)]
+    fn symbol(&self, name: &str) -> Result<*mut c_void, String> {
+        // SAFETY: `handle` came from LoadLibraryExW and `name` is
+        // NUL-terminated.
+        let address = unsafe { win::GetProcAddress(self.handle, name.as_ptr().cast()) };
+        if address.is_null() {
+            Err(format!(
+                "{} has no {}",
+                self.name,
+                name.trim_end_matches('\0')
+            ))
+        } else {
+            Ok(address)
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn open(_name: &str) -> Result<Library, String> {
         Err("loading libLLVM is not supported on this host yet".to_string())
     }
@@ -250,7 +323,7 @@ impl Library {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn symbol(&self, _name: &str) -> Result<*mut c_void, String> {
         Err("loading libLLVM is not supported on this host yet".to_string())
     }
@@ -347,6 +420,9 @@ fn load() -> Result<Llvm, String> {
             .map_err(|err| format!("cannot use libLLVM from HCC_LLVM={path}: {err}"));
     }
     let mut seen = Vec::new();
+    #[cfg(windows)]
+    let mut candidates = candidates(&windows_search_dirs());
+    #[cfg(not(windows))]
     let mut candidates = candidates(&search_dirs());
     if cfg!(target_os = "macos") {
         // The dynamic linker's own search, for a libLLVM installed elsewhere.
@@ -363,6 +439,13 @@ fn load() -> Result<Llvm, String> {
     } else {
         format!(" ({})", seen.join("; "))
     };
+    if cfg!(windows) {
+        return Err(format!(
+            "cannot find the LLVM library {MIN_LLVM_MAJOR} or newer (LLVM-C.dll or \
+             libLLVM-N.dll){detail}; install LLVM, or MSYS2's llvm-libs package, or set \
+             HCC_LLVM to its path"
+        ));
+    }
     Err(format!(
         "cannot find libLLVM {MIN_LLVM_MAJOR} or newer{detail}; install the LLVM shared \
          library (for example libllvm{MIN_LLVM_MAJOR}, or Homebrew's llvm on macOS)          or set HCC_LLVM to its path"
@@ -393,6 +476,7 @@ fn open(name: &str) -> Result<Llvm, String> {
 }
 
 /// Directories where distributions install libLLVM.
+#[cfg(not(windows))]
 fn search_dirs() -> Vec<PathBuf> {
     if cfg!(target_os = "macos") {
         return macos_search_dirs();
@@ -426,6 +510,7 @@ fn search_dirs() -> Vec<PathBuf> {
 /// Command Line Tools do not ship a public libLLVM, so the usual source
 /// is Homebrew's LLVM (`llvm` or a versioned `llvm@N`), in its prefix
 /// for Apple Silicon (`/opt/homebrew`) or for Intel (`/usr/local`).
+#[cfg(not(windows))]
 fn macos_search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]
         .iter()
@@ -443,10 +528,64 @@ fn macos_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Directories where the LLVM library is installed on Windows: the
+/// absolute directories on `PATH` (Windows' own search order for DLLs,
+/// after the directory of hcc itself, without the current directory), the
+/// official LLVM installation, and the MSYS2
+/// environments that ship `libLLVM-N.dll`.
+#[cfg(windows)]
+fn windows_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        dirs.extend(exe.parent().map(Path::to_path_buf));
+    }
+    if let Some(list) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&list).filter(|dir| dir.is_absolute()));
+    }
+    dirs.push(crate::link_coff::llvm_install_dir().join("bin"));
+    dirs.extend(
+        crate::link_coff::mingw_install_dirs()
+            .into_iter()
+            .map(|dir| dir.join("bin")),
+    );
+    let mut unique = Vec::new();
+    for dir in dirs {
+        if !unique.contains(&dir) {
+            unique.push(dir);
+        }
+    }
+    unique
+}
+
+/// The version in the name of an LLVM DLL on Windows: `LLVM-C.dll` (the
+/// official build), `libLLVM-N.dll` (MSYS2), `LLVM.dll` or `libLLVM.dll`.
+#[cfg(any(windows, test))]
+fn windows_library_version(file: &str) -> Option<Option<u32>> {
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".dll")?;
+    if matches!(stem, "llvm-c" | "llvm" | "libllvm") {
+        return Some(None);
+    }
+    let version = stem.strip_prefix("libllvm-")?;
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    version.split('.').next()?.parse().ok().map(Some)
+}
+
 /// The major version in a libLLVM file name: `libLLVM.so.19.1`,
 /// `libLLVM-19.so`, `libLLVM.so.18.1.8`. `Some(None)` for an unversioned
 /// `libLLVM.so`; `None` for any other file.
 fn library_version(file: &str) -> Option<Option<u32>> {
+    #[cfg(windows)]
+    return windows_library_version(file);
+    #[cfg(not(windows))]
+    unix_library_version(file)
+}
+
+/// The version in the name of a libLLVM file on Linux or macOS.
+#[cfg(not(windows))]
+fn unix_library_version(file: &str) -> Option<Option<u32>> {
     let rest = file.strip_prefix("libLLVM")?;
     if rest == ".so" || rest == ".dylib" {
         return Some(None);
@@ -773,6 +912,24 @@ mod tests {
     }
 
     #[test]
+    fn windows_library_names() {
+        for name in ["LLVM-C.dll", "llvm-c.DLL", "LLVM.dll", "libLLVM.dll"] {
+            assert_eq!(windows_library_version(name), Some(None), "{name}");
+        }
+        assert_eq!(windows_library_version("libLLVM-22.dll"), Some(Some(22)));
+        for name in [
+            "LTO.dll",
+            "libclang.dll",
+            "libLLVM-.dll",
+            "libLLVM-c.dll",
+            "LLVM-C.lib",
+        ] {
+            assert_eq!(windows_library_version(name), None, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn library_names() {
         assert_eq!(library_version("libLLVM.so.19.1"), Some(Some(19)));
         assert_eq!(library_version("libLLVM.dylib"), Some(None));
@@ -787,6 +944,7 @@ mod tests {
         assert_eq!(library_version("libc.so.6"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn newest_library_first() {
         let dir = std::env::temp_dir().join(format!("hcc-llvm-names-{}", std::process::id()));

@@ -310,7 +310,10 @@ impl Parser<'_> {
     /// A warning, except in a system header.
     pub(super) fn warn_at(&mut self, line: usize, column: usize, message: impl Into<String>) {
         let file = self.file_at(line, column).to_string();
-        if file != self.filename && file.starts_with('/') {
+        if file != self.filename
+            && (file.starts_with('/')
+                || (cfg!(windows) && std::path::Path::new(&file).is_absolute()))
+        {
             return;
         }
         self.warnings

@@ -40,7 +40,7 @@ pub(crate) enum LlvmDriver {
 /// The architecture of a target the LLVM library path covers.
 pub(crate) fn arch_of(target: Target) -> Option<Arch> {
     match target {
-        Target::X86_64Linux => Some(Arch::X86_64),
+        Target::X86_64Linux | Target::X86_64Windows { .. } => Some(Arch::X86_64),
         Target::Aarch64Linux => Some(Arch::Aarch64),
         _ => crate::link_macho::apple_target(target).map(|(arch, _)| arch),
     }
@@ -52,11 +52,15 @@ fn is_linux(target: Target) -> bool {
 }
 
 /// Whether this host and `target` have the LLVM library path: both Linux,
-/// or a macOS target on a macOS host.
+/// a macOS target on a macOS host, or a Windows target on a Windows or
+/// Linux host.
 pub(crate) fn supported(target: Target) -> bool {
     let host = Target::host();
     if is_linux(target) {
         return is_linux(host);
+    }
+    if target.is_windows() {
+        return host.is_windows() || is_linux(host);
     }
     crate::link_macho::apple_target(target).is_some() && host.is_apple()
 }
@@ -65,6 +69,10 @@ pub(crate) fn supported(target: Target) -> bool {
 /// host's own.
 fn is_cross(target: Target) -> bool {
     if target == Target::host() {
+        return false;
+    }
+    // MinGW-w64 and MSVC are two toolchains of the same Windows system.
+    if target.is_windows() && Target::host().is_windows() {
         return false;
     }
     // The macOS host's default target names its minimum macOS version,
@@ -134,7 +142,8 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
         _ => {
             return Err(fail(&format!(
                 "the LLVM library path supports only x86_64-linux-gnu and aarch64-linux-gnu \
-                 on an x86-64 or AArch64 Linux host, and macOS targets on a macOS host, not {} on {}",
+                 on an x86-64 or AArch64 Linux host, macOS targets on a macOS host, and Windows \
+                 x64 targets on a Windows or Linux host, not {} on {}",
                 target.name(),
                 Target::host().name()
             )))
@@ -144,6 +153,12 @@ pub(crate) fn choose(options: &Options) -> Result<Option<(&'static Llvm, Toolcha
     let found = library_for(arch).and_then(|llvm| {
         let toolchain = if crate::link_macho::apple_target(target).is_some() {
             Toolchain::Darwin(crate::link_macho::Darwin::find(
+                &llvm.path,
+                target,
+                options.sysroot.as_deref(),
+            )?)
+        } else if target.is_windows() {
+            Toolchain::Coff(crate::link_coff::Coff::find(
                 &llvm.path,
                 target,
                 options.sysroot.as_deref(),
@@ -179,6 +194,25 @@ fn fail_at(path: &str, message: &str) -> i32 {
 
 /// The executable `tool` names: a path, or a name found on `PATH`.
 pub(crate) fn on_path(tool: &str) -> Option<PathBuf> {
+    if cfg!(windows) {
+        // Windows executables end in .exe, which the name may leave out.
+        let program = |path: PathBuf| -> Option<PathBuf> {
+            let mut with_exe = path.clone().into_os_string();
+            with_exe.push(".exe");
+            let with_exe = PathBuf::from(with_exe);
+            if with_exe.is_file() {
+                Some(with_exe)
+            } else {
+                (path.extension().is_some() && path.is_file()).then_some(path)
+            }
+        };
+        if tool.contains(['/', '\\']) {
+            return program(PathBuf::from(tool));
+        }
+        return std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .find_map(|dir| program(dir.join(tool)));
+    }
     if tool.contains('/') {
         let path = PathBuf::from(tool);
         return path.is_file().then_some(path);
@@ -214,7 +248,7 @@ pub(crate) fn write_output(options: &Options, input: &str, ir: &str, output: &st
         Some(arch) if supported(target) => arch,
         _ => {
             return fail(&format!(
-                "-c and -S through the LLVM library need a Linux target on an x86-64 or AArch64                  Linux host, or a macOS target on a macOS host, not {} for {}",
+                "-c and -S through the LLVM library need a Linux target on an x86-64 or AArch64                  Linux host, or a macOS target on a macOS host, or a Windows x64 target on a Windows or Linux host, not {} for {}",
                 target.name(),
                 Target::host().name()
             ))
@@ -326,6 +360,8 @@ struct Builder<'a> {
     cross: bool,
     /// A macOS target.
     darwin: bool,
+    /// A Windows target.
+    windows: bool,
     triple: String,
     level: Level,
     scratch: Scratch,
@@ -344,6 +380,13 @@ impl Builder<'_> {
     }
 
     fn assemble(&self, index: usize, name: &str, source: &Path) -> Result<PathBuf, i32> {
+        if self.windows && tool("HCC_AS", "").is_empty() {
+            // MSVC has no assembler for GNU syntax, so the LLVM library
+            // assembles for both Windows toolchains.
+            let text = std::fs::read(source).map_err(|err| fail_at(name, &err.to_string()))?;
+            let module = crate::link_coff::assembly_module(&text);
+            return self.object(index, name, module.as_bytes());
+        }
         let path = self.scratch.path_with(index, name, "o");
         let assembler = tool(
             "HCC_AS",
@@ -365,7 +408,7 @@ impl Builder<'_> {
         if self.darwin {
             // Apple's `as` takes `-arch`; it has no `--64`.
             command.args(["-arch", crate::link_macho::macho_arch(self.arch)]);
-        } else if self.arch == Arch::X86_64 {
+        } else if self.arch == Arch::X86_64 && !self.windows {
             command.arg("--64");
         }
         let status = command.arg(source).arg("-o").arg(&path).status();
@@ -402,12 +445,15 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
     let (arch, cross, darwin) = match toolchain {
         Toolchain::Linux(linux) => (linux.arch, linux.cross, false),
         Toolchain::Darwin(darwin) => (darwin.arch(), is_cross(target), true),
+        Toolchain::Coff(_) => (Arch::X86_64, is_cross(target), false),
     };
+    let windows = matches!(toolchain, Toolchain::Coff(_));
     let builder = Builder {
         llvm,
         arch,
         cross,
         darwin,
+        windows,
         triple: target.triple(),
         level: level_of(&options.link_line),
         scratch,
@@ -511,13 +557,22 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
             user.items
                 .push(builder.object(usize::MAX, &name, ir.as_bytes())?.into());
         }
-        user.pthread = true;
+        // Windows' threads are in kernel32, which is always linked.
+        user.pthread |= !windows;
     }
     let (args, linker) = match toolchain {
         Toolchain::Linux(linux) => (linux.link_args(&user, output), linux.linker.as_str()),
         Toolchain::Darwin(darwin) => (darwin.link_args(&user, output), darwin.linker()),
+        Toolchain::Coff(coff) => {
+            coff.check(&user).map_err(|message| fail(&message))?;
+            (coff.link_args(&user, output), coff.linker())
+        }
     };
-    match Command::new(linker).args(&args).status() {
+    let mut command = match toolchain {
+        Toolchain::Coff(coff) => coff.command(),
+        _ => Command::new(linker),
+    };
+    match command.args(&args).status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(fail(&format!(
             "{linker} failed to link '{output}' ({status})"
@@ -606,6 +661,7 @@ fn dynamic_linker(arch: Arch) -> &'static str {
 pub(crate) enum Toolchain {
     Linux(Linux),
     Darwin(crate::link_macho::Darwin),
+    Coff(crate::link_coff::Coff),
 }
 
 impl Linux {

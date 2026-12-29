@@ -712,9 +712,22 @@ impl Processor {
         if !force {
             if let Some(MacroEntry::Defined(previous)) = self.macros.get(&*mac.name) {
                 if !same_macro(previous, &mac) {
-                    return Err(error_at(at, format!("macro '{}' redefined", mac.name)));
+                    // The Windows SDK and MinGW-w64 headers define some
+                    // constants twice with different values. On the Windows
+                    // targets a redefinition inside a system header replaces
+                    // the earlier definition, as the toolchains those headers
+                    // ship with do (with a warning they hide there). In a
+                    // program, and on other targets, C11 6.10.3p2 holds.
+                    let in_system = self
+                        .files
+                        .get(at.file_id as usize)
+                        .is_some_and(|file| file.system);
+                    if !(in_system && crate::target::current().is_windows()) {
+                        return Err(error_at(at, format!("macro '{}' redefined", mac.name)));
+                    }
+                } else {
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         self.macros
