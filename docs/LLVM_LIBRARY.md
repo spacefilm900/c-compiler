@@ -128,11 +128,18 @@ used. Set `HCC_LLVM` to choose a release. The bundled LLVM 22 follows the
 ABI and GCC, so the difference shows only when its objects are mixed with
 objects from LLVM 18 or 19.
 
-On AArch64 Linux the compiler runtime matters too. At `-O0`, comparing a
-`long double` with a quiet NaN through `isgreater` and its relatives
-raises `FE_INVALID` with libgcc, which hcc prefers, and not with
-compiler-rt, which some Clang packages link by default. Clang behaves the
-same way when it links libgcc.
+On AArch64 Linux, `long double` is compared in software. LLVM turns an
+ordering comparison into a call of `__gttf2`, `__getf2`, `__lttf2` or
+`__letf2`, and in libgcc these raise `FE_INVALID` for a quiet NaN, which
+the C11 comparison macros `isgreater`, `isless` and their relatives must
+not do. hcc therefore tests for a NaN with a quiet comparison and takes
+the order from the bit patterns, whichever driver, optimisation level or
+runtime is used. Clang's `__builtin_isgreater` and its relatives still
+raise the flag with libgcc. Newer glibc releases (2.43 on Ubuntu 26.04)
+avoid that for Clang only, by expanding the `<math.h>` macros to a guarded
+comparison when `__clang__` is defined. With older releases Clang's build
+of `tests/hosted/04_fp_compare_macros.c` exits 1, so on AArch64 Linux the
+harnesses require the C11 result from hcc in that case.
 
 ## Testing
 

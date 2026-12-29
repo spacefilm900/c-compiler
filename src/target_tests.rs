@@ -840,3 +840,54 @@ fn windows_review_fixes() {
     let message = err(MSVC, "__typeof__(1.0 % 2.0) x;\n");
     assert!(!message.is_empty());
 }
+
+#[test]
+fn binary128_comparison_builtins_avoid_ordering_fcmp() {
+    // LLVM lowers an ordering fcmp on fp128 to __gttf2, __getf2, __lttf2
+    // or __letf2, which may raise "invalid" for a quiet NaN. The C11
+    // 7.12.14 comparisons must not, so only the NaN test is an fcmp.
+    let cases = [
+        ("__builtin_isgreater", "ogt", "sgt"),
+        ("__builtin_isgreaterequal", "oge", "sge"),
+        ("__builtin_isless", "olt", "slt"),
+        ("__builtin_islessequal", "ole", "sle"),
+        ("__builtin_islessgreater", "one", "ne"),
+    ];
+    for (name, float_pred, int_pred) in cases {
+        let source = format!("int f(long double a, double b) {{ return {name}(a, b); }}\n");
+        let module = ir(Target::Aarch64Linux, &source);
+        let compares: Vec<&str> = module.lines().filter(|l| l.contains("fcmp")).collect();
+        assert_eq!(compares.len(), 1, "{name}: {module}");
+        assert!(compares[0].contains("fcmp ord fp128"), "{name}: {module}");
+        assert!(
+            module.contains(&format!("icmp {int_pred} i128")),
+            "{name}: {module}"
+        );
+        // Hardware comparisons keep the plain fcmp.
+        let x86 = ir(Target::X86_64Linux, &source);
+        assert!(
+            x86.contains(&format!("fcmp {float_pred} x86_fp80")),
+            "{x86}"
+        );
+        let apple = ir(APPLE, &source);
+        assert!(
+            apple.contains(&format!("fcmp {float_pred} double")),
+            "{apple}"
+        );
+        let double = ir(
+            Target::Aarch64Linux,
+            &format!("int f(double a, float b) {{ return {name}(a, b); }}\n"),
+        );
+        assert!(
+            double.contains(&format!("fcmp {float_pred} double")),
+            "{double}"
+        );
+    }
+    // The relational operators are unchanged.
+    let module = ir(
+        Target::Aarch64Linux,
+        "int f(long double a, long double b) { return (a > b) + __builtin_isunordered(a, b); }\n",
+    );
+    assert!(module.contains("fcmp ogt fp128"), "{module}");
+    assert!(module.contains("fcmp uno fp128"), "{module}");
+}

@@ -14,7 +14,10 @@ Clang's in both directions), tests/gnu/*.c, tests/gnu/both/*.c, and the
 AArch64 calling-convention tests in tests/arm64/ (pairs in tests/arm64/xabi/). Each
 program is compiled by this compiler and by Clang (the black-box oracle)
 for the same target, both binaries run under qemu-aarch64, and exit
-status, stdout and stderr must match.
+status, stdout and stderr must match. The one exception is
+tests/hosted/04_fp_compare_macros.c on AArch64 Linux, which must give the
+C11 result even where Clang's build raises FE_INVALID
+(target_arch.expected_result).
 
 aarch64-linux-gnu is a real target: the binaries are static AArch64 Linux
 executables linked against the AArch64 glibc (Debian/Ubuntu packages
@@ -90,6 +93,7 @@ import windows_x64 as win  # noqa: E402
 import windows_library as winlib  # noqa: E402
 from run_gcc_torture import dg_flags  # noqa: E402
 import run_gcc_torture  # noqa: E402
+from target_arch import expected_result  # noqa: E402
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 CLANG = os.environ.get("CLANG", "clang")
 QEMU = os.environ.get("QEMU_AARCH64", "qemu-aarch64")
@@ -392,6 +396,7 @@ def test(tc, src, work, std="c11"):
         if got[0] != 0:
             return f"ours run failed (exit {got[0]}, expected 0)"
         return err
+    exp = expected_result(tc.target, Path(src).name, exp)
     if got != exp:
         srcs = [src, THREADS_RUNTIME] if len(ours_objs) > 1 else [src]
         if not (tc.level not in ([], ["-O0"]) and optimisation_explains(tc, srcs, base, std, got, exp)):

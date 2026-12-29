@@ -16,14 +16,7 @@ if [ ${#levels[@]} -eq 0 ]; then levels=(O0 O1 O2); fi
 version=$(python3 -c 'import json; print(json.load(open("scripts/llvm_bundle.json"))["llvm_version"])')
 major=${version%%.*}
 command -v "clang-$major" > /dev/null || scripts/ci-apt-install.sh "clang-$major"
-# Both sides link the same compiler runtime. hcc prefers libgcc, while
-# some Clang packages default to compiler-rt, and the two differ in whether
-# a software binary128 comparison with a NaN raises FE_INVALID.
-mkdir -p build
-CLANG=$PWD/build/bundled-oracle
-printf '#!/bin/sh\nexec clang-%s --rtlib=libgcc -Wno-unused-command-line-argument "$@"\n' "$major" > "$CLANG"
-chmod +x "$CLANG"
-export CLANG
+export CLANG=clang-$major
 "$CLANG" --version
 
 stage=$PWD/build/bundled

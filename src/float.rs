@@ -832,7 +832,9 @@ pub enum FloatCmp {
 /// LLVM `fcmp` predicate each one lowers to. The `o` predicates are false
 /// when either operand is a NaN and `uno` is true exactly then (LLVM
 /// LangRef, `fcmp`), which is the macro behaviour. `fcmp` does not
-/// signal, so a quiet NaN raises no "invalid" exception.
+/// signal, so a quiet NaN raises no "invalid" exception where the
+/// hardware compares. binary128 is compared in software, and IR
+/// generation lowers its ordered relations separately.
 pub fn fp_compare_predicate(name: &str) -> Option<&'static str> {
     match name {
         "__builtin_isgreater" => Some("ogt"),

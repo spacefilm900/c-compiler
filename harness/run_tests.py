@@ -66,6 +66,10 @@ from the unoptimised oracle at a level above O0. Such a result is accepted
 only when Clang, compiling the same IR at the same level, gives it too and
 the O0 library build gives the oracle's result.
 
+On AArch64 Linux, tests/hosted/04_fp_compare_macros.c must give the C11
+result even where Clang's build raises FE_INVALID
+(target_arch.expected_result).
+
 With --backend own (PLAN.md step 18, docs/BACKEND_DESIGN.md section 13),
 this compiler's programs are built with `hcc --backend=own --link` (and
 its side of each tests/xabi pair with `--backend=own -c`) instead of IR
@@ -87,7 +91,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
-from target_arch import arch_of, clang_triple  # noqa: E402
+from target_arch import arch_of, clang_triple, expected_result  # noqa: E402
 from llvm_library import library_for as llvm_library_for  # noqa: E402
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 OWN_BACKEND = False
@@ -98,6 +102,8 @@ LLVM_LIBRARY = False
 OWN_OPT = "O0"
 OWN_KNOWN_FAILURES = ROOT / "harness" / "own_backend_known_failures.txt"
 CLANG = os.environ.get("CLANG", "clang")
+# The oracle's target, read by main().
+TRIPLE = ""
 TIMEOUT = float(os.environ.get("TIMEOUT", "10"))
 MIN_CLANG_MAJOR = 18
 # Apple numbers its Clang separately from LLVM. Apple Clang 16 (Xcode 16)
@@ -241,6 +247,7 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
     reason = incomplete(got)
     if reason:
         return f"this compiler's program did not complete ({reason})"
+    exp = expected_result(TRIPLE, src.name, exp)
     if got != exp and not (LLVM_LIBRARY and OWN_OPT != "O0" and
                            optimisation_explains(ours, [src, *extra_srcs], extras, tmp, got, exp)):
         return f"mismatch: got exit={got[0]} out={got[1][:100]!r}, expected exit={exp[0]} out={exp[1][:100]!r}"
@@ -415,7 +422,7 @@ def test_ucn_constraints(tmp):
 
 
 def main():
-    global OWN_BACKEND, OWN_OPT, LLVM_LIBRARY
+    global OWN_BACKEND, OWN_OPT, LLVM_LIBRARY, TRIPLE
     ap = argparse.ArgumentParser(usage=f"{sys.argv[0]} [--backend llvm|own|llvm-library [--own-opt O0|O1|O2] [--opt O0|O1|O2|O3|Os|Oz]]")
     ap.add_argument("--backend", choices=["llvm", "own", "llvm-library"], default="llvm")
     ap.add_argument("--own-opt", choices=["O0", "O1", "O2"], default=None)
@@ -443,7 +450,7 @@ def main():
     if shutil.which(CLANG):
         # The target decides whether tests/arm64 runs; a run that cannot
         # read it must not pass with that coverage silently missing.
-        triple = clang_triple(CLANG)
+        triple = TRIPLE = clang_triple(CLANG)
         if not triple:
             problems.append(f"cannot read the target from `{CLANG} -dumpmachine`")
         elif arch_of(triple) == "aarch64":

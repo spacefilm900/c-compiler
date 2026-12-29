@@ -533,6 +533,87 @@ fn runtime_helpers_and_thread_locals_link() {
     }
 }
 
+/// The C11 7.12.14 comparison builtins on `long double`: every pair of
+/// ordered values gives the right relations, and a quiet NaN leaves
+/// `FE_INVALID` clear. Exit 1 means the flag was raised, 2 or 3 a wrong
+/// result. This is not a differential test, because Clang's own builtins
+/// raise the flag for binary128 when linked with libgcc.
+const QUIET_COMPARE: &str = r#"#include <fenv.h>
+#include <float.h>
+
+/* Bit 5 gt, 4 ge, 3 lt, 2 le, 1 lg, 0 unordered. */
+int relations(long double a, long double b) {
+    return __builtin_isgreater(a, b) << 5 | __builtin_isgreaterequal(a, b) << 4
+        | __builtin_isless(a, b) << 3 | __builtin_islessequal(a, b) << 2
+        | __builtin_islessgreater(a, b) << 1 | __builtin_isunordered(a, b);
+}
+
+int branchy(long double a, long double b) {
+    int r = 0;
+    if (__builtin_isgreater(a, b)) r |= 32;
+    if (__builtin_isgreaterequal(a, b)) r |= 16;
+    if (__builtin_isless(a, b)) r |= 8;
+    if (__builtin_islessequal(a, b)) r |= 4;
+    if (__builtin_islessgreater(a, b)) r |= 2;
+    if (__builtin_isunordered(a, b)) r |= 1;
+    return r;
+}
+
+volatile long double values[] = {
+    -__builtin_infl(), -LDBL_MAX, -2.0L, -1.0L - LDBL_EPSILON, -1.0L, -LDBL_MIN,
+    -LDBL_TRUE_MIN, -0.0L, 0.0L, LDBL_TRUE_MIN, LDBL_MIN, 1.0L, 1.0L + LDBL_EPSILON,
+    2.0L, LDBL_MAX, __builtin_infl(),
+};
+volatile long double nans[] = { __builtin_nanl(""), -__builtin_nanl(""), __builtin_nanl("1") };
+volatile double dnan = __builtin_nan("");
+volatile float fnan = __builtin_nanf("");
+volatile int sink;
+
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+int main(void) {
+    int i, j;
+    for (i = 0; i < COUNT(values); i++)
+        for (j = 0; j < COUNT(values); j++) {
+            /* Indexes 7 and 8 are -0 and +0. */
+            int x = i > 7 ? i - 1 : i, y = j > 7 ? j - 1 : j;
+            int want = x > y ? 0x32 : x < y ? 0x0e : 0x14;
+            if (relations(values[i], values[j]) != want || branchy(values[i], values[j]) != want)
+                return 2;
+        }
+    feclearexcept(FE_ALL_EXCEPT);
+    for (i = 0; i < COUNT(nans); i++) {
+        for (j = 0; j < COUNT(values); j++)
+            if (relations(nans[i], values[j]) != 1 || relations(values[j], nans[i]) != 1
+                || branchy(nans[i], values[j]) != 1 || branchy(values[j], nans[i]) != 1)
+                return 3;
+        if (relations(nans[i], nans[0]) != 1 || branchy(nans[i], nans[2]) != 1)
+            return 3;
+        sink = __builtin_isgreater(nans[i], 1) + __builtin_islessequal(0.5, nans[i]);
+        if (sink)
+            return 3;
+    }
+    sink = __builtin_isless(dnan, values[3]) + __builtin_isgreaterequal(values[3], fnan);
+    if (sink)
+        return 3;
+    return fetestexcept(FE_INVALID) ? 1 : 0;
+}
+"#;
+
+#[test]
+fn comparison_builtins_are_quiet_for_nan() {
+    let dir = Dir::new("quiet");
+    if !available(&dir) {
+        return;
+    }
+    let src = dir.write("quiet.c", QUIET_COMPARE);
+    let prog = dir.name("quiet");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        ok(&dir, &["--link", level, &src, "-lm", "-o", &prog]);
+        assert_eq!(run(&prog).0, Some(0), "{level}");
+    }
+}
+
 #[test]
 fn cross_compiles_for_the_other_linux_architecture() {
     if MACOS {
@@ -688,6 +769,12 @@ fn cross_compiles_for_the_other_linux_architecture() {
     assert_shared(&lib, OTHER);
     link(&["-O2", &define, &loader, "-ldl", "-rdynamic", "-o", &prog]);
     assert_eq!(emulate(&prog).0, Some(35));
+
+    let quiet = dir.write("quiet.c", QUIET_COMPARE);
+    for level in ["-O0", "-O2"] {
+        link(&[level, &quiet, "-lm", "-o", &prog]);
+        assert_eq!(emulate(&prog).0, Some(0), "{level}");
+    }
 }
 
 /// The library a release archive ships in `lib/llvm/lib`, beside `bin`.

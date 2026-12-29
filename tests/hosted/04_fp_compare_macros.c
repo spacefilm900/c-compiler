@@ -1,5 +1,6 @@
 /* The C11 7.12.14 comparison macros from <math.h>. glibc expands them
-   to __builtin_isgreater and the other GCC comparison builtins. The
+   to __builtin_isgreater and the other GCC comparison builtins (newer
+   releases use a guarded comparison for Clang instead). The
    macros are quiet: comparing a quiet NaN raises no "invalid"
    floating-point exception (7.12.14p1), unlike the relational
    operators, so FE_INVALID must stay clear. */

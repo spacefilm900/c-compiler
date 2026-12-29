@@ -413,6 +413,9 @@ for each target.
 
 ### Fixed
 
+- On AArch64 Linux, `isgreater`, `isgreaterequal`, `isless`,
+  `islessequal` and their `__builtin_` forms no longer raise
+  `FE_INVALID` when a `long double` operand is a quiet NaN.
 - hcc writes the same IR on every run for programs with several
   variable-length arrays.
 - At own `-O1` and `-O2`, a function that calls `setjmp` no longer keeps
