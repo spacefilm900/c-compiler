@@ -206,6 +206,11 @@ jobs:
             }
           }
 
+      # For the MinGW-w64 part of the smoke test.
+      - name: MinGW-w64 toolchain
+        if: runner.os == 'Windows'
+        run: /c/msys64/usr/bin/pacman -S --noconfirm --needed mingw-w64-x86_64-gcc
+
       # The smoke test must not be able to lean on the runner's LLVM.
       - name: Remove the runner's LLVM
         run: |

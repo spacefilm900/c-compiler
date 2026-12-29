@@ -128,6 +128,12 @@ used. Set `HCC_LLVM` to choose a release. The bundled LLVM 22 follows the
 ABI and GCC, so the difference shows only when its objects are mixed with
 objects from LLVM 18 or 19.
 
+On AArch64 Linux the compiler runtime matters too. At `-O0`, comparing a
+`long double` with a quiet NaN through `isgreater` and its relatives
+raises `FE_INVALID` with libgcc, which hcc prefers, and not with
+compiler-rt, which some Clang packages link by default. Clang behaves the
+same way when it links libgcc.
+
 ## Testing
 
 ```sh

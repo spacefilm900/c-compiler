@@ -98,6 +98,12 @@ checks with them:
   MSVC and MinGW-w64: the core harness and the large programs at all three
   levels in the full suite.
 
+The six large programs on Linux x86-64 were run once with the bundled
+LLVM 22.1.8, on 2026-12-29: Lua, SQLite, QuickJS, DOOM, zlib and One True
+AWK at `-O0`, `-O1` and `-O2`, with test262 at `-O2`. All matched Clang
+22.1.8. They stay out of regular CI on this path because the same jobs
+already run them through the runner's LLVM.
+
 ### Updating the pinned version
 
 1. Choose an LLVM release that both conda-forge and the official Windows
