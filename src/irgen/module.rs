@@ -402,6 +402,17 @@ pub(super) fn render_string(literal: &StrConst) -> String {
     )
 }
 
+/// Whether `name` is a setjmp function of the x64 Microsoft C runtime,
+/// whose header declares one parameter but whose implementation takes a
+/// second: the caller's frame address, which `longjmp` unwinds to.
+pub(super) fn msvc_setjmp(name: &str) -> bool {
+    crate::target::current().is_msvc()
+        && matches!(
+            name,
+            "setjmp" | "_setjmp" | "_setjmpex" | "__intrinsic_setjmp" | "__intrinsic_setjmpex"
+        )
+}
+
 pub(super) fn render_declare(decl: &IrFunc, attrs: Option<&FnAttrs>) -> String {
     // An unused prototype whose aggregate is still incomplete, or whose
     // return would use `%st0`, has no callable signature yet. The symbol
@@ -409,7 +420,10 @@ pub(super) fn render_declare(decl: &IrFunc, attrs: Option<&FnAttrs>) -> String {
     let Ok(sig) = function_sig(&decl.ret, &decl.params) else {
         return format!("declare void {}()", llvm_global(&decl.name));
     };
-    let params = sig_params(&sig, decl.variadic, None);
+    let mut params = sig_params(&sig, decl.variadic, None);
+    if msvc_setjmp(&decl.name) && params == "ptr" {
+        params.push_str(", ptr");
+    }
     let weak = if attrs.is_some_and(|attrs| attrs.weak) {
         "extern_weak "
     } else {

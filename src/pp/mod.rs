@@ -565,6 +565,12 @@ impl Processor {
             trigraphs: options.trigraphs_enabled(),
         };
         processor.install_builtins()?;
+        if options.target.is_msvc() {
+            // Microsoft's compiler defines __STDC__ only with /Za, and the
+            // UCRT hides its POSIX names (read, unlink, O_RDONLY) when it
+            // is defined. Clang for MSVC leaves it undefined too.
+            processor.apply_cli(&CliMacro::Undef("__STDC__".to_string()))?;
+        }
         if options.gnu {
             processor.apply_cli(&CliMacro::Undef("__STRICT_ANSI__".to_string()))?;
             if options.target == crate::target::WINDOWS_GNU {

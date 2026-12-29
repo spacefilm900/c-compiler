@@ -244,12 +244,25 @@ impl Gen {
         sig: &FnSig,
         rendered: &[String],
     ) -> Option<String> {
-        let arglist = rendered.join(", ");
+        let mut arglist = rendered.join(", ");
         let callee = if resolved.indirect {
             self.gen_val(callee)
         } else {
             llvm_global(renamed(&resolved.name, &self.renames))
         };
+        if !resolved.indirect
+            && !resolved.variadic
+            && rendered.len() == 1
+            && arglist.starts_with("ptr ")
+            && super::module::msvc_setjmp(renamed(&resolved.name, &self.renames))
+        {
+            self.intrinsic("declare ptr @llvm.frameaddress.p0(i32)");
+            let frame = self.fresh();
+            self.emit(&format!(
+                "  {frame} = call ptr @llvm.frameaddress.p0(i32 0)"
+            ));
+            arglist = format!("{arglist}, ptr {frame}");
+        }
         // A variadic call names the function type, including `...`
         // (`call i32 (ptr, ...) @printf(...)`). Other calls name only the
         // return type, which is what the existing tests match.

@@ -40,4 +40,5 @@ x86_64-pc-windows-msvc 145_uint128_more.c native # native MSVC only: converting 
 x86_64-w64-windows-gnu gnu/15_cond_short_floating_constant.c native # native MinGW only: printf is declared by hand, so msvcrt's printf reads %Lg as an 8-byte double while MinGW passes the 16-byte x87 long double by reference; both builds print an address-dependent value (under Wine they happen to agree)
 x86_64-pc-windows-msvc gnu/20_zero_size_records.c # zero-size records are a GNU extension that MSVC lays out differently (Clang gives them size 4); this compiler rejects them for the MSVC target
 x86_64-w64-windows-gnu 39_unsigned.c O1 O2 O3 # test assumes LP64: `1ul << 40` is undefined with a 32-bit long, and optimised builds may return any value
-x86_64-pc-windows-msvc 39_unsigned.c O1 O2 O3 # test assumes LP64: `1ul << 40` is undefined with a 32-bit long, and optimised builds may return any value
+x86_64-pc-windows-msvc 39_unsigned.c O2 # test assumes LP64: `1ul << 40` is undefined with a 32-bit long, and optimised builds may return any value
+x86_64-w64-windows-gnu 160_constant_forms.c native # native MinGW only: same `%Lg` mismatch with a hand-declared printf as gnu/15_cond_short_floating_constant.c; both builds print an address-dependent value

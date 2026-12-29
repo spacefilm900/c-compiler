@@ -218,6 +218,10 @@ class Toolchain:
         """Clang's object for one translation unit."""
         extra = list(extra)
         if self.windows:
+            if self.target == win.MSVC and win.NATIVE and std == "c11":
+                # Clang leaves trigraphs off for MSVC even with -std=c11;
+                # C11 5.2.1.1 requires them.
+                extra.append("-ftrigraphs")
             return run([CLANG, "-target", self.target, *win.clang_flags(self.target), "-w",
                         f"-std={std}", *extra, "-c", str(src), "-o", str(obj)])
         if self.intel:

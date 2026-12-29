@@ -58,6 +58,30 @@ setup() {
     export_env HCC_WINDOWS_LD "$(cygpath -w "$linker")"
 }
 
+# Git for Windows has no unzip. This covers what the fetch scripts use.
+unzip() {
+    python - "$@" <<'PY'
+import os, sys, zipfile
+args = sys.argv[1:]
+flat = "-j" in args
+dest = args[args.index("-d") + 1]
+del args[args.index("-d"):args.index("-d") + 2]
+args = [a for a in args if not a.startswith("-")]
+with zipfile.ZipFile(args[0]) as z:
+    for name in args[1:] or z.namelist():
+        if flat:
+            with open(os.path.join(dest, os.path.basename(name)), "wb") as out:
+                out.write(z.read(name))
+        else:
+            z.extract(name, dest)
+PY
+}
+
+fetch() {
+    # shellcheck source=/dev/null
+    (source "scripts/fetch_$1.sh")
+}
+
 levels() {
     local name=$1 level rc=0
     shift

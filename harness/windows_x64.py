@@ -48,7 +48,8 @@ MINGW_ROOT = "/usr/x86_64-w64-mingw32"
 MSVC_STANDIN_FLAGS = ["-isysroot", MINGW_ROOT, "-U_MSC_VER", "-U_MSC_FULL_VER", "-U_MSC_BUILD",
                       "-D__MINGW32__", "-D__MINGW64__", "-D__MSVCRT__", "-D__GNUC__=4",
                       "-D__GNUC_MINOR__=2", "-D__declspec(a)=__attribute__((a))",
-                      "-D__cdecl=__attribute__((__cdecl__))", "-D__USE_MINGW_ANSI_STDIO=0"]
+                      "-D__cdecl=__attribute__((__cdecl__))", "-D__USE_MINGW_ANSI_STDIO=0",
+                      "-D__STDC__=1"]
 # This compiler's Microsoft keyword macros for the MSVC target
 # (MSVC_KEYWORDS in src/pp/predefined.rs): <_mingw.h> defines its own.
 MSVC_KEYWORD_MACROS = ["__int8", "__int16", "__int32", "__int64", "__cdecl", "__stdcall",

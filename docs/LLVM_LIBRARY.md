@@ -290,6 +290,10 @@ only:
 
 - `setjmp` and its Windows variants are declared `returns_twice`, so
   optimised code keeps `volatile` locals across `longjmp`.
+- MSVC: a one-argument call of `_setjmp` also passes the caller's frame
+  address, which the x64 runtime expects. `__STDC__` is left undefined, as
+  Microsoft's compiler and Clang leave it, so the UCRT declares its POSIX
+  names such as `read`.
 - A macro redefined inside a system header replaces the earlier definition.
 - A member with no name whose type is any struct or union is an anonymous
   member (Microsoft's "Anonymous Structures"), in `-std=gnu11`, on MSVC,

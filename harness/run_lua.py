@@ -103,8 +103,10 @@ LIBS = ["-lm"] if MACOS else ["-lm", "-ldl", "-Wl,-E"]
 if llvm_library.WINDOWS:
     # Lua assumes a C89 runtime there; luaconf.h lets a build supply the
     # %a conversion, which MinGW-w64's C99 printf and UCRT both have.
-    DEFINES, LIBS = ["-DLUA_COMPAT_5_3", '-Dlua_number2strx(L,b,sz,f,n)=((void)(L), snprintf(b, sz, f, n))'], ["-lm"]
-    if not llvm_library.WINDOWS_MSVC:
+    DEFINES, LIBS = ["-DLUA_COMPAT_5_3", '-Dlua_number2strx(L,b,sz,f,n)=((void)(L), snprintf(b, sz, f, n))'], []
+    if llvm_library.WINDOWS_MSVC:
+        DEFINES += ["-D_CRT_SECURE_NO_WARNINGS"]
+    else:
         DEFINES.append("-D__USE_MINGW_ANSI_STDIO=1")
 SUITES = (
     ("user", "release", "_U=true"),

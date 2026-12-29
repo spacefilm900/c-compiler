@@ -155,38 +155,38 @@ jobs:
       - name: Lua through the LLVM library
         if: matrix.part == 'programs' && (success() || failure())
         run: |
-          bash scripts/fetch_lua.sh
+          bash scripts/ci-windows-library.sh fetch lua
           bash scripts/ci-windows-library.sh levels lua python harness/run_lua.py --backend llvm-library --run-jobs "$JOBS"
 
       - name: SQLite through the LLVM library
         if: matrix.part == 'programs' && (success() || failure())
         run: |
-          bash scripts/fetch_sqlite.sh
+          bash scripts/ci-windows-library.sh fetch sqlite
           bash scripts/ci-windows-library.sh levels sqlite python harness/run_sqlite.py --backend llvm-library
 
-      - name: QuickJS through the LLVM library
-        if: matrix.part == 'programs' && (success() || failure())
+      - name: QuickJS through the LLVM library (upstream supports only MinGW-w64)
+        if: matrix.name == 'MinGW-w64' && matrix.part == 'programs' && (success() || failure())
         run: |
-          QUICKJS_NO_TEST262=1 bash scripts/fetch_quickjs.sh
+          QUICKJS_NO_TEST262=1 bash scripts/ci-windows-library.sh fetch quickjs
           bash scripts/ci-windows-library.sh levels quickjs python harness/run_quickjs.py --backend llvm-library
 
       - name: DOOM through the LLVM library
         if: matrix.part == 'programs' && (success() || failure())
         run: |
-          bash scripts/fetch_doomgeneric.sh
-          bash scripts/fetch_freedoom.sh
+          bash scripts/ci-windows-library.sh fetch doomgeneric
+          bash scripts/ci-windows-library.sh fetch freedoom
           bash scripts/ci-windows-library.sh levels doom python harness/run_doom.py --backend llvm-library --play-jobs "$JOBS"
 
       - name: zlib through the LLVM library
         if: matrix.part == 'programs' && (success() || failure())
         run: |
-          bash scripts/fetch_zlib.sh
+          bash scripts/ci-windows-library.sh fetch zlib
           bash scripts/ci-windows-library.sh levels zlib python harness/run_zlib.py --backend llvm-library
 
       - name: One True AWK through the LLVM library
         if: matrix.part == 'programs' && (success() || failure())
         run: |
-          bash scripts/fetch_onetrueawk.sh
+          bash scripts/ci-windows-library.sh fetch onetrueawk
           tar -xzf build/step21-inputs/awk-generated.tgz -C tests/external/onetrueawk
           bash scripts/ci-windows-library.sh levels onetrueawk python harness/run_onetrueawk.py --backend llvm-library
 

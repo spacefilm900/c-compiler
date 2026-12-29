@@ -639,6 +639,31 @@ mod headers {
     }
 
     #[test]
+    fn msvc_runtime_conventions() {
+        let dir = Dir::new("msvc-conv");
+        dir.write("root/include/sys_under_test.h", "int _setjmp(void *);
+");
+        let user = "#ifdef __STDC__
+#error defined
+#endif
+int f(void *b) { return _setjmp(b); }
+";
+        accepted(compile(&dir, MSVC, "-std=gnu11", user));
+        let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
+        assert!(ir.contains("declare i32 @_setjmp(ptr, ptr)"), "{ir}");
+        assert!(ir.contains("@llvm.frameaddress.p0(i32 0)"), "{ir}");
+        accepted(compile(
+            &dir,
+            GNU,
+            "-std=gnu11",
+            "#ifndef __STDC__
+#error missing
+#endif
+",
+        ));
+    }
+
+    #[test]
     fn microsoft_anonymous_members() {
         let dir = Dir::new("anon");
         dir.write(
