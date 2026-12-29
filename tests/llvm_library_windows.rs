@@ -175,7 +175,13 @@ fn tools(dir: &Dir) -> Option<Tools> {
         if out.status.success() {
             Ok(tools)
         } else {
-            Err(stderr(&out))
+            // Only a missing library, linker or runtime skips the tests.
+            let err = stderr(&out);
+            assert!(
+                err.starts_with("hcc: error: cannot find ") || err.contains("built without the"),
+                "hcc could not build a trivial program: {err}"
+            );
+            Err(err)
         }
     });
     match probe {
@@ -487,7 +493,18 @@ fn legacy_atomic_builtins() {
          CHECK(__atomic_add_fetch(&q, 8, 5) == &cells[3] && q == &cells[3]);
          CHECK(__atomic_fetch_sub(&q, 4, 5) == &cells[3] && __sync_sub_and_fetch(&q, 4) == &cells[1]);
          CHECK(__sync_val_compare_and_swap(&q, cells, cells) == &cells[1]);
-         int k = 0; __atomic_fetch_add(&cells[k], 1, (k++, 5)); CHECK(k == 1);
+         int k = 0; __atomic_fetch_add(&v, 1, (k++, 5)); CHECK(k == 1 && v == 1);
+         /* Every argument is evaluated before *expected is read. */
+         int x = 1, want = 0;
+         CHECK(__atomic_compare_exchange_n(&x, &want, (want = 1, 2), 0.0, 5, 5) && x == 2);
+         CHECK(__atomic_compare_exchange_n(&x, &want, 3, 0, 5, (want = 2, 5)) && x == 3);
+         /* Success does not write *expected. */
+         CHECK(__atomic_compare_exchange_n(&x, &x, 4, 0, 5, 5) && x == 4);
+         /* Bitwise operations treat pointers as uintptr_t. */
+         int *bits = (int *)0x7ff0;
+         CHECK(__atomic_fetch_or(&bits, 3, 5) == (int *)0x7ff0 && bits == (int *)0x7ff3);
+         CHECK(__atomic_and_fetch(&bits, 0xff1, 5) == (int *)0xff1);
+         CHECK(__sync_xor_and_fetch(&bits, 0x10) == (int *)0xfe1 && bits == (int *)0xfe1);
          __sync_synchronize(); __builtin_ia32_pause(); __builtin_ia32_mfence();\n\
          return 0; }\n",
     );
@@ -650,6 +667,15 @@ mod headers {
             "{}",
             stderr(&out)
         );
+        // The same spelling bound to something else is no use of it.
+        accepted(compile(
+            &dir,
+            GNU,
+            "-std=gnu11",
+            "struct s { int sys_add; };\n\
+             int f(struct s *v) { int sys_add = 3; return sys_add + v->sys_add; }\n\
+             static int (*unused)(void) = sys_caller;\n",
+        ));
         // Taking its address, and reaching it through other functions.
         let out = compile(&dir, GNU, "-std=gnu11", "int (*g)(int) = &sys_add;\n");
         assert!(!out.status.success());
@@ -767,7 +793,7 @@ mod headers {
         let user = "#ifndef _MSC_EXTENSIONS\n#error missing\n#endif\n\
                     #if 0xffui8 != 255 || 0xffffui16 != 65535 || 0xffffffffui32 != 4294967295\n#error sized\n#endif\n\
                     _Static_assert(_Generic(0x7fi8, char: 1, default: 0) && _Generic(1i32, int: 1, default: 0), \"sized\");\n\
-                    int (*table[])(void) = { listed };\n\
+                    static int (*table[])(void) = { listed };\n\
                     #define D$OLLAR 3\n\
                     #define CAT(a, b) a##b\n\
                     #ifdef D$OLLAR\nint $global = CAT(D$, OLLAR);\n#endif\n\

@@ -123,7 +123,12 @@ struct Graph<'a> {
     roots: Vec<&'a str>,
 }
 
-fn graph<'a>(lines: impl Iterator<Item = &'a str>, header: &HashSet<&str>) -> Graph<'a> {
+/// With `keep_objects`, every object is a root too.
+fn graph<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    header: &HashSet<&str>,
+    keep_objects: bool,
+) -> Graph<'a> {
     let mut graph = Graph {
         refers: HashMap::new(),
         roots: Vec::new(),
@@ -148,7 +153,7 @@ fn graph<'a>(lines: impl Iterator<Item = &'a str>, header: &HashSet<&str>) -> Gr
                 inside = Some(owner);
                 !discardable(line) || !header.contains(owner)
             } else {
-                !discardable(line.split_once(" = ").map_or("", |(_, value)| value))
+                keep_objects || !discardable(line.split_once(" = ").map_or("", |(_, value)| value))
             };
             if root {
                 graph.roots.push(owner);
@@ -195,6 +200,8 @@ pub(crate) fn drop_unreached(prelude: &str, functions: &mut Vec<String>) {
                 .lines()
                 .chain(functions.iter().flat_map(|text| text.lines())),
             &header,
+            // Objects all stay in the module, so what they name must stay.
+            true,
         );
         let reached = graph.reach();
         let keep: Vec<bool> = functions
@@ -213,7 +220,8 @@ pub(crate) fn drop_unreached(prelude: &str, functions: &mut Vec<String>) {
 }
 
 /// Rejects IR in which the program can reach a function left without its
-/// body through other functions or objects of the system headers. The
+/// body, directly or through other functions or objects of the system
+/// headers. Working from IR considers only resolved references. The
 /// program's own functions and whatever the object file exports are the
 /// starting points.
 pub(crate) fn check_reach(ir: &str, filename: &str, tokens: &[Token]) -> Result<(), Diagnostic> {
@@ -230,7 +238,7 @@ pub(crate) fn check_reach(ir: &str, filename: &str, tokens: &[Token]) -> Result<
         .map(|(symbol, name)| (symbol.as_str(), name.as_str()))
         .collect();
     let owners: HashSet<&str> = header.keys().copied().collect();
-    let parent = graph(ir.lines(), &owners).reach();
+    let parent = graph(ir.lines(), &owners, false).reach();
     let mut found: Vec<&str> = record
         .skipped
         .iter()
@@ -242,6 +250,22 @@ pub(crate) fn check_reach(ir: &str, filename: &str, tokens: &[Token]) -> Result<
         return Ok(());
     };
     let from = parent[symbol];
+    if !used_through_header(&parent, symbol, &owners) {
+        let place = tokens.iter().find(|token| {
+            token.kind == TokenKind::Ident
+                && &*token.spelling == symbol
+                && !crate::target::in_windows_system_header(&token.filename)
+        });
+        return Err(Diagnostic::new(
+            place.map_or(filename, |token| &*token.filename),
+            place.map_or(1, |token| token.line),
+            place.map_or(1, |token| token.column),
+            format!(
+                "'{symbol}' is defined in a system header with asm operands, which are not \
+                 supported"
+            ),
+        ));
+    }
     let mut names = HashSet::new();
     let mut at = from;
     while !at.is_empty() {
@@ -267,4 +291,21 @@ pub(crate) fn check_reach(ir: &str, filename: &str, tokens: &[Token]) -> Result<
              those are not supported"
         ),
     ))
+}
+
+/// Whether the path that reaches `symbol` passes through a function that a
+/// system header defines.
+fn used_through_header<'a>(
+    parent: &HashMap<&'a str, &'a str>,
+    symbol: &'a str,
+    header: &HashSet<&str>,
+) -> bool {
+    let mut at = parent[symbol];
+    while !at.is_empty() {
+        if header.contains(at) {
+            return true;
+        }
+        at = parent[at];
+    }
+    false
 }

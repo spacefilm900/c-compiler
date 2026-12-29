@@ -728,11 +728,16 @@ impl Gen {
             }
             _ => {}
         }
-        let expected = if op == SyncOp::CompareExchange {
-            Some(self.gen_val(&args[1]))
+        let (expected, operand) = if op == SyncOp::CompareExchange {
+            (Some(self.gen_val(&args[1])), String::new())
         } else {
-            None
+            (None, self.expr_to_atomic_bits(&args[1], &obj, &mem))
         };
+        let desired = self.expr_to_atomic_bits(&args[2], &obj, &mem);
+        for ignored in &args[3..] {
+            let _ = self.gen_val(ignored);
+        }
+        // The operation reads `*expected` after every argument is evaluated.
         let cmp = match &expected {
             Some(place) => {
                 let cmp = self.fresh();
@@ -742,12 +747,8 @@ impl Gen {
                 ));
                 cmp
             }
-            None => self.expr_to_atomic_bits(&args[1], &obj, &mem),
+            None => operand,
         };
-        let desired = self.expr_to_atomic_bits(&args[2], &obj, &mem);
-        for ignored in &args[3..] {
-            let _ = self.gen_val(ignored);
-        }
         let res = self.fresh();
         self.note_wide_atomic_mem(&mem);
         self.emit(&format!(
@@ -761,11 +762,17 @@ impl Gen {
         let ok = self.fresh();
         self.emit(&format!("  {ok} = extractvalue {{{mem}, i1}} {res}, 1"));
         if let Some(place) = expected {
-            // Writing `old` back on success as well leaves the same value.
+            // Only a failure writes `*expected`, which may be the object itself.
+            let update = self.label();
+            let done = self.label();
+            self.br_cond(&ok, &done, &update);
+            self.start(update);
             self.emit(&format!(
                 "  store {mem} {old}, ptr {place}, align {}",
                 obj.align()
             ));
+            self.br(&done);
+            self.start(done);
         }
         let ret = self.fresh();
         self.emit(&format!("  {ret} = zext i1 {ok} to i8"));

@@ -218,6 +218,29 @@ class OwnBackend(unittest.TestCase):
         self.assertIn("-c", calls[0])
         self.assertEqual(calls[0][-2:], ["-o", "out/s.o"])
 
+    def test_unmeasured_memory_is_shown_as_unavailable(self) -> None:
+        self.assertEqual(run_sqlite.peak([3, 9]), 9)
+        self.assertIsNone(run_sqlite.peak([0, None]))
+        res = level()
+        b = res["build"]
+        for row in [b, *b["files"], *b["clang_files"]]:
+            for key in [k for k in row if k.endswith("rss_kb")]:
+                row[key] = None
+        text = run_sqlite.summary(res)
+        self.assertIn("peak n/a", text)
+        self.assertNotIn("KB", text)
+        card = run_sqlite.render_scorecard({"meta": {}, "jobs": 1, "levels": [res]}, "t")
+        self.assertIn("ours n/a (frontend), Clang n/a", card)
+
+    def test_scorecard_uses_the_recorded_libraries(self) -> None:
+        def card(meta: dict) -> str:
+            return run_sqlite.render_scorecard({"meta": meta, "jobs": 1, "levels": [level()]}, "t")
+
+        self.assertEqual(run_sqlite.metadata("gnu11")["libs"], " ".join(run_sqlite.LIBS))
+        self.assertIn("linked with no extra libraries", card({"libs": ""}))
+        with mock.patch.object(run_sqlite.llvm_library, "WINDOWS", True):
+            self.assertIn("linked with `-lm -ldl -lpthread`", card({}))
+
     def test_metadata_records_the_backend(self) -> None:
         with mock.patch.object(run_sqlite, "OWN_BACKEND", True):
             self.assertEqual(run_sqlite.metadata("gnu11")["backend"], "own")

@@ -258,7 +258,6 @@ impl Parser<'_> {
             decls.extend(self.parse_external()?);
         }
         self.pop_tags();
-        self.check_skipped_bodies()?;
         if crate::target::current().is_windows() {
             skipped::remember(&self.skipped_bodies, std::mem::take(&mut self.header_defs));
         }
@@ -458,32 +457,6 @@ impl Parser<'_> {
         let decl = self.finish_file_decl(&specs, decl)?;
         self.index = after;
         Ok(vec![decl])
-    }
-
-    /// A program that itself names a function left without its body gets
-    /// an error here rather than an unresolved symbol from the linker.
-    fn check_skipped_bodies(&self) -> Result<(), Diagnostic> {
-        if self.skipped_bodies.is_empty() {
-            return Ok(());
-        }
-        for token in self.tokens {
-            if token.kind == TokenKind::Ident
-                && self.skipped_bodies.contains(&*token.spelling)
-                && !crate::target::in_windows_system_header(&token.filename)
-            {
-                return Err(Diagnostic::new(
-                    &*token.filename,
-                    token.line,
-                    token.column,
-                    format!(
-                        "'{}' is defined in a system header with asm operands, which are not \
-                         supported",
-                        token.spelling
-                    ),
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// A function declarator followed by `{`, or by a K&R declaration list

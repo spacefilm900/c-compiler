@@ -205,7 +205,8 @@ def install(compiler: Path, clang: str) -> Path:
 
 
 def run_plain(cmd: list[str], timeout: float, cwd=None) -> dict:
-    """run_sqlite.run_wait4's result where os.fork and wait4 are missing."""
+    """run_sqlite.run_wait4's result where os.fork and wait4 are missing.
+    Peak memory is not measured, so max_rss_kb is None."""
     start = time.perf_counter()
     try:
         proc = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout,
@@ -216,7 +217,7 @@ def run_plain(cmd: list[str], timeout: float, cwd=None) -> dict:
     # link.exe reports its errors on standard output.
     if rc and ADAPTER is not None and cmd[0] in (ADAPTER.handle, ADAPTER.clang):
         err = err + out
-    return {"rc": rc, "seconds": time.perf_counter() - start, "timed_out": late, "max_rss_kb": 0,
+    return {"rc": rc, "seconds": time.perf_counter() - start, "timed_out": late, "max_rss_kb": None,
             "stdout": out, "stderr": err}
 
 

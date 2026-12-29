@@ -542,7 +542,12 @@ impl Sema<'_> {
         let orders = match op {
             SyncOp::Fence { .. } => 0,
             SyncOp::Load => 1,
-            SyncOp::Swap { .. } | SyncOp::CompareExchange => 3,
+            SyncOp::Swap { .. } => 3,
+            SyncOp::CompareExchange => {
+                // The `weak` flag is a `bool`, not a memory order.
+                self.can_assign(&CType::from_name(TypeName::Bool), &args[3])?;
+                4
+            }
             _ => 2,
         };
         for order in &args[orders..] {
@@ -589,11 +594,10 @@ impl Sema<'_> {
                     self.can_assign(&dest, &args[1])?;
                     dest
                 }
-                SyncOp::Rmw { inst, .. } => {
-                    let arithmetic = matches!(inst, "add" | "sub");
-                    if dest.as_integer() == Some(TypeName::Bool)
-                        || (dest.is_pointer() && !arithmetic)
-                    {
+                SyncOp::Rmw { .. } => {
+                    // GNU allows pointers for every operation, treating
+                    // them as `uintptr_t` values.
+                    if dest.as_integer() == Some(TypeName::Bool) {
                         return self.err(
                             line,
                             column,
