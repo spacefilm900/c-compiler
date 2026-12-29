@@ -181,7 +181,6 @@ fn compile_impl(
     }
     let start = Instant::now();
     let ir = irgen::render(&unit, filename).map_err(|diag| in_source_file(diag, &tokens))?;
-    parser::skipped::resolve_symbols(&unit);
     parser::skipped::check_reach(&ir, filename, &tokens)?;
     times.irgen = start.elapsed();
     if leak {

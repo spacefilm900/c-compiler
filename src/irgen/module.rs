@@ -37,6 +37,10 @@ pub(super) fn render_module(unit: &TranslationUnit, filename: &str) -> Result<St
     if wrote_prelude {
         out.push('\n');
     }
+    if target.is_windows() {
+        crate::parser::skipped::resolve_symbols(unit, &renames);
+        crate::parser::skipped::drop_unreached(&out, &mut functions);
+    }
     for text in functions {
         out.push_str(&text);
         out.push_str("\n\n");

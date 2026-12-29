@@ -409,9 +409,6 @@ fn setjmp_survives_optimisation() {
 fn windows_headers_compile_in_gnu_mode() {
     let dir = Dir::new("windows-h");
     let Some(tools) = tools(&dir) else { return };
-    if tools.msvc() {
-        return;
-    }
     let src = dir.write(
         "h.c",
         "#include <windows.h>\n#include <process.h>\n\
@@ -753,6 +750,37 @@ mod headers {
             "{}",
             stderr(&out)
         );
+    }
+
+    #[test]
+    fn msvc_extensions_and_unreached_inline_functions() {
+        let dir = Dir::new("ms-inline");
+        dir.write(
+            "root/include/sys_under_test.h",
+            "int elsewhere(void);\n\
+             __inline int unused(void) { return elsewhere(); }\n\
+             static __inline int unused_too(void) { return unused(); }\n\
+             static __inline int helper(void) { return 2; }\n\
+             __inline int used(void) { return helper(); }\n\
+             __inline int listed(void) { return 1; }\n",
+        );
+        let user = "#ifndef _MSC_EXTENSIONS\n#error missing\n#endif\n\
+                    #if 0xffui8 != 255 || 0xffffui16 != 65535 || 0xffffffffui32 != 4294967295\n#error sized\n#endif\n\
+                    _Static_assert(_Generic(0x7fi8, char: 1, default: 0) && _Generic(1i32, int: 1, default: 0), \"sized\");\n\
+                    int (*table[])(void) = { listed };\n\
+                    int mine(void) { return 0; }\n\
+                    int f(void) { return used(); }\n";
+        accepted(compile(&dir, MSVC, "-std=gnu11", user));
+        let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
+        for kept in ["@helper(", "@used(", "@listed(", "@mine(", "@f("] {
+            assert!(ir.contains(kept), "{kept}\n{ir}");
+        }
+        assert!(
+            !ir.contains("unused") && !ir.contains("call i32 @elsewhere"),
+            "{ir}"
+        );
+        let out = compile(&dir, MSVC, "-std=c11", "int x = 300i8;\n");
+        assert!(!out.status.success());
     }
 
     #[test]

@@ -45,7 +45,7 @@ MINGW_ROOT = "/usr/x86_64-w64-mingw32"
 # macros, which would select code paths for Microsoft's own compiler.
 # printf and friends come from msvcrt.dll, as with MSVC, not MinGW-w64's
 # own (__USE_MINGW_ANSI_STDIO), which reads `%Lf` as the x87 format.
-MSVC_STANDIN_FLAGS = ["-isysroot", MINGW_ROOT, "-U_MSC_VER", "-U_MSC_FULL_VER", "-U_MSC_BUILD",
+MSVC_STANDIN_FLAGS = ["-isysroot", MINGW_ROOT, "-U_MSC_VER", "-U_MSC_FULL_VER", "-U_MSC_BUILD", "-U_MSC_EXTENSIONS",
                       "-D__MINGW32__", "-D__MINGW64__", "-D__MSVCRT__", "-D__GNUC__=4",
                       "-D__GNUC_MINOR__=2", "-D__declspec(a)=__attribute__((a))",
                       "-D__cdecl=__attribute__((__cdecl__))", "-D__USE_MINGW_ANSI_STDIO=0",

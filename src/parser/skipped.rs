@@ -1,9 +1,15 @@
-//! Functions of Windows system headers that were left without a body (see
-//! `Parser::skip_inline_asm_body`). Other functions of those headers may
-//! call them, so once the IR exists this follows what the program reaches.
+//! Functions that Windows system headers define, and which of them a
+//! program reaches through the generated IR.
+//!
+//! Two things depend on that. A function left without a body (see
+//! `Parser::skip_inline_asm_body`) must not be reachable. And on the MSVC
+//! target, where every `inline` definition would otherwise land in the
+//! object file, the ones nothing reaches are left out: the Windows SDK's
+//! headers define many that call into libraries a program need not link.
 
 use crate::ast::{TopDecl, TranslationUnit};
 use crate::diag::Diagnostic;
+use crate::irgen::llvm_name_text;
 use crate::token::{Token, TokenKind};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -19,7 +25,7 @@ thread_local! {
     static RECORD: RefCell<Record> = RefCell::new(Record::default());
 }
 
-/// What the last parse on this thread left out.
+/// What the last parse on this thread found.
 pub(super) fn remember(skipped: &HashSet<String>, header_defs: Vec<(String, String)>) {
     RECORD.with(|record| {
         *record.borrow_mut() = Record {
@@ -29,31 +35,38 @@ pub(super) fn remember(skipped: &HashSet<String>, header_defs: Vec<(String, Stri
     });
 }
 
-/// After semantic analysis: use linker names, for `__asm__` labels.
-pub(crate) fn resolve_symbols(unit: &TranslationUnit) {
+/// The name as [`symbols`] returns it.
+fn ir_name(name: &str) -> String {
+    let text = llvm_name_text(name);
+    text.strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .map_or(text.clone(), str::to_string)
+}
+
+/// Uses linker names (for `__asm__` labels and `renames`) in IR's spelling.
+pub(crate) fn resolve_symbols(unit: &TranslationUnit, renames: &HashMap<String, String>) {
     if !crate::target::current().is_windows() {
         return;
     }
     RECORD.with(|record| {
         let mut record = record.borrow_mut();
-        if record.skipped.is_empty() {
-            return;
-        }
         let mut labels = HashMap::new();
         for decl in &unit.decls {
             if let TopDecl::Func(func) = decl {
-                if func.symbol != func.name {
-                    labels.insert(func.name.clone(), func.symbol.clone());
-                }
+                let name = renames.get(&func.symbol).unwrap_or(&func.symbol);
+                labels.insert(func.name.as_str(), ir_name(name));
             }
         }
-        let label = |name: &String| labels.get(name).unwrap_or(name).clone();
+        let label = |name: &String| {
+            labels
+                .get(name.as_str())
+                .cloned()
+                .unwrap_or_else(|| ir_name(name))
+        };
         record.skipped = record.skipped.iter().map(label).collect();
-        record.header_defs = record
-            .header_defs
-            .iter()
-            .map(|(_, name)| (label(name), name.clone()))
-            .collect();
+        for (symbol, name) in &mut record.header_defs {
+            *symbol = label(name);
+        }
     });
 }
 
@@ -92,6 +105,113 @@ fn symbols(line: &str) -> Vec<&str> {
     out
 }
 
+/// A definition that can be left out of the object file unless something
+/// refers to it.
+fn discardable(words: &str) -> bool {
+    words.split(' ').take(3).any(|word| {
+        matches!(word, "internal" | "private" | "available_externally")
+            || (matches!(word, "linkonce_odr" | "weak_odr")
+                && words.starts_with("define ")
+                && crate::target::current().is_msvc())
+    })
+}
+
+/// What each function and object defined in `lines` refers to, and the
+/// definitions to start from.
+struct Graph<'a> {
+    refers: HashMap<&'a str, Vec<&'a str>>,
+    roots: Vec<&'a str>,
+}
+
+fn graph<'a>(lines: impl Iterator<Item = &'a str>, header: &HashSet<&str>) -> Graph<'a> {
+    let mut graph = Graph {
+        refers: HashMap::new(),
+        roots: Vec::new(),
+    };
+    let mut inside: Option<&'a str> = None;
+    for line in lines {
+        if let Some(owner) = inside {
+            if line == "}" {
+                inside = None;
+            } else {
+                let found = symbols(line);
+                if !found.is_empty() {
+                    graph.refers.entry(owner).or_default().extend(found);
+                }
+            }
+        } else if line.starts_with("define ") || line.starts_with('@') {
+            let found = symbols(line);
+            let Some((&owner, rest)) = found.split_first() else {
+                continue;
+            };
+            let root = if line.starts_with("define ") {
+                inside = Some(owner);
+                !discardable(line) || !header.contains(owner)
+            } else {
+                !discardable(line.split_once(" = ").map_or("", |(_, value)| value))
+            };
+            if root {
+                graph.roots.push(owner);
+            }
+            if !rest.is_empty() {
+                graph.refers.entry(owner).or_default().extend(rest);
+            }
+        }
+    }
+    graph
+}
+
+impl<'a> Graph<'a> {
+    /// Every reachable symbol and the one it was reached from.
+    fn reach(&self) -> HashMap<&'a str, &'a str> {
+        let mut parent: HashMap<&str, &str> = HashMap::new();
+        let mut work: Vec<(&str, &str)> = self.roots.iter().rev().map(|&r| (r, "")).collect();
+        while let Some((symbol, from)) = work.pop() {
+            if parent.contains_key(symbol) {
+                continue;
+            }
+            parent.insert(symbol, from);
+            if let Some(next) = self.refers.get(symbol) {
+                work.extend(next.iter().rev().map(|&next| (next, symbol)));
+            }
+        }
+        parent
+    }
+}
+
+/// MSVC: drops the rendered header functions that nothing reaches.
+pub(crate) fn drop_unreached(prelude: &str, functions: &mut Vec<String>) {
+    if !crate::target::current().is_msvc() {
+        return;
+    }
+    RECORD.with(|record| {
+        let record = record.borrow();
+        if record.header_defs.is_empty() {
+            return;
+        }
+        let header: HashSet<&str> = record.header_defs.iter().map(|(s, _)| s.as_str()).collect();
+        let graph = graph(
+            prelude
+                .lines()
+                .chain(functions.iter().flat_map(|text| text.lines())),
+            &header,
+        );
+        let reached = graph.reach();
+        let keep: Vec<bool> = functions
+            .iter()
+            .map(|text| {
+                let owner = text
+                    .lines()
+                    .find(|line| line.starts_with("define "))
+                    .and_then(|line| symbols(line).first().copied());
+                owner.is_none_or(|owner| !header.contains(owner) || reached.contains_key(owner))
+            })
+            .collect();
+        let mut keep = keep.into_iter();
+        functions.retain(|_| keep.next().unwrap_or(true));
+    });
+}
+
 /// Rejects IR in which the program can reach a function left without its
 /// body through other functions or objects of the system headers. The
 /// program's own functions and whatever the object file exports are the
@@ -109,84 +229,42 @@ pub(crate) fn check_reach(ir: &str, filename: &str, tokens: &[Token]) -> Result<
         .iter()
         .map(|(symbol, name)| (symbol.as_str(), name.as_str()))
         .collect();
-    // What each definition refers to, and the definitions to start from.
-    let mut refers: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut work: Vec<(&str, &str)> = Vec::new();
-    let mut inside: Option<&str> = None;
-    for line in ir.lines() {
-        if let Some(owner) = inside {
-            if line == "}" {
-                inside = None;
-            } else {
-                let found = symbols(line);
-                refers.entry(owner).or_default().extend(found);
-            }
-        } else if line.starts_with("define ") || line.starts_with('@') {
-            let found = symbols(line);
-            let Some((&owner, rest)) = found.split_first() else {
-                continue;
-            };
-            let value = match line.split_once(" = ") {
-                Some((_, value)) if line.starts_with('@') => value,
-                _ => line,
-            };
-            let local = value
-                .split(' ')
-                .take(3)
-                .any(|word| matches!(word, "internal" | "private" | "available_externally"));
-            if line.starts_with("define ") {
-                inside = Some(owner);
-                if !local || !header.contains_key(owner) {
-                    work.push((owner, ""));
-                }
-            } else if !local {
-                work.push((owner, ""));
-            }
-            refers.entry(owner).or_default().extend(rest);
-        }
+    let owners: HashSet<&str> = header.keys().copied().collect();
+    let parent = graph(ir.lines(), &owners).reach();
+    let mut found: Vec<&str> = record
+        .skipped
+        .iter()
+        .map(String::as_str)
+        .filter(|symbol| parent.contains_key(symbol))
+        .collect();
+    found.sort_unstable();
+    let Some(&symbol) = found.first() else {
+        return Ok(());
+    };
+    let from = parent[symbol];
+    let mut names = HashSet::new();
+    let mut at = from;
+    while !at.is_empty() {
+        names.extend(header.get(at).copied());
+        at = parent[at];
     }
-    work.reverse();
-    let mut parent: HashMap<&str, &str> = HashMap::new();
-    while let Some((symbol, from)) = work.pop() {
-        if parent.contains_key(symbol) {
-            continue;
-        }
-        parent.insert(symbol, from);
-        if record.skipped.contains(symbol) {
-            let mut path = vec![symbol];
-            let mut at = from;
-            while !at.is_empty() {
-                path.push(at);
-                at = parent[at];
-            }
-            let names: HashSet<&str> = path
-                .iter()
-                .filter_map(|step| header.get(step).copied())
-                .collect();
-            let place = tokens.iter().find(|token| {
-                token.kind == TokenKind::Ident
-                    && names.contains(&*token.spelling)
-                    && !crate::target::in_windows_system_header(&token.filename)
-            });
-            let through = place.map_or(from, |token| &*token.spelling);
-            return Err(Diagnostic::new(
-                place.map_or(filename, |token| &*token.filename),
-                place.map_or(1, |token| token.line),
-                place.map_or(1, |token| token.column),
-                format!(
-                    "'{}' uses '{symbol}', which is defined in a system header with asm operands; \
-                     those are not supported",
-                    if through.is_empty() {
-                        "this program"
-                    } else {
-                        through
-                    }
-                ),
-            ));
-        }
-        if let Some(next) = refers.get(symbol) {
-            work.extend(next.iter().map(|&next| (next, symbol)));
-        }
-    }
-    Ok(())
+    let place = tokens.iter().find(|token| {
+        token.kind == TokenKind::Ident
+            && names.contains(&*token.spelling)
+            && !crate::target::in_windows_system_header(&token.filename)
+    });
+    let through = match place {
+        Some(token) => format!("'{}'", token.spelling),
+        None if !from.is_empty() => format!("'{from}'"),
+        None => "this program".to_string(),
+    };
+    Err(Diagnostic::new(
+        place.map_or(filename, |token| &*token.filename),
+        place.map_or(1, |token| token.line),
+        place.map_or(1, |token| token.column),
+        format!(
+            "{through} uses '{symbol}', which is defined in a system header with asm operands; \
+             those are not supported"
+        ),
+    ))
 }

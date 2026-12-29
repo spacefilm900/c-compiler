@@ -293,8 +293,11 @@ only:
 - MSVC: a one-argument call of `_setjmp` also passes the caller's frame
   address, which the x64 runtime expects. `__STDC__` is left undefined, as
   Microsoft's compiler and Clang leave it, so the UCRT declares its POSIX
-  names such as `read`. The integer suffixes `i64` and `ui64` mean
-  `LL` and `ULL`.
+  names such as `read`. `_MSC_EXTENSIONS` is defined, so the SDK declares
+  its anonymous members. The integer suffixes `i8`, `i16`, `i32` and
+  `i64` and their `ui` forms are accepted. `inline` and `static` functions
+  of system headers that the program does not reach are left out of the
+  object file.
 - One translation unit may expand 5,000,000 macros rather than 100,000,
   because the Windows SDK's `<windows.h>` needs more.
 - A macro redefined inside a system header replaces the earlier definition.

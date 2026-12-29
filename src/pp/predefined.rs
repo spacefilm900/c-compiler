@@ -481,6 +481,9 @@ fn msvc_macros() -> Vec<(&'static str, &'static str)> {
         ("_MSC_VER", "1933"),
         ("_MSC_FULL_VER", "193300000"),
         ("_MSC_BUILD", "1"),
+        // Microsoft's extensions are on (/Ze is the default). Without it
+        // the Windows SDK names the members it otherwise makes anonymous.
+        ("_MSC_EXTENSIONS", "1"),
         ("_M_X64", "100"),
         ("_M_AMD64", "100"),
         ("_INTEGRAL_MAX_BITS", "64"),

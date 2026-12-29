@@ -606,6 +606,13 @@ impl Lexer<'_> {
             (Suffix::Ll, false) => &[TypeName::LongLong],
             (Suffix::Ll, true) => &[TypeName::LongLong, TypeName::ULongLong],
             (Suffix::Ull, _) => &[TypeName::ULongLong],
+            (Suffix::Sized(ty), _) => {
+                return if literal_fits(value, ty) {
+                    Ok(ty)
+                } else {
+                    self.fail(line, column, "integer constant is too large")
+                };
+            }
         };
         for ty in list {
             if literal_fits(value, *ty) {
@@ -620,23 +627,34 @@ impl Lexer<'_> {
         while matches!(self.peek(), Some(b'u' | b'U' | b'l' | b'L')) {
             self.bump();
         }
-        // Microsoft's `i64` and `ui64` suffixes, which the macros of the
-        // MSVC target's headers (INT64_MAX, for one) expand to.
+        // Microsoft's sized suffixes `i8`, `i16`, `i32`, `i64` and their
+        // unsigned forms, which the macros of the MSVC target's
+        // <stdint.h> expand to.
         if matches!(self.peek(), Some(b'i' | b'I'))
-            && self.peek_at(1) == Some(b'6')
-            && self.peek_at(2) == Some(b'4')
+            && matches!(&self.source[start..self.index], "" | "u" | "U")
             && crate::target::current().is_msvc()
         {
-            let suffix = match &self.source[start..self.index] {
-                "" => Some(Suffix::Ll),
-                "u" | "U" => Some(Suffix::Ull),
-                _ => None,
-            };
-            if let Some(suffix) = suffix {
-                for _ in 0..3 {
+            let unsigned = self.index != start;
+            let rest = &self.bytes[self.index + 1..];
+            let sized = [
+                ("8", TypeName::Char, TypeName::UChar),
+                ("16", TypeName::Short, TypeName::UShort),
+                ("32", TypeName::Int, TypeName::UInt),
+                ("64", TypeName::LongLong, TypeName::ULongLong),
+            ];
+            if let Some((digits, signed_ty, unsigned_ty)) = sized
+                .into_iter()
+                .find(|(digits, ..)| rest.starts_with(digits.as_bytes()))
+            {
+                for _ in 0..=digits.len() {
                     self.bump();
                 }
-                return Ok(suffix);
+                return Ok(match (digits, unsigned) {
+                    ("64", false) => Suffix::Ll,
+                    ("64", true) => Suffix::Ull,
+                    (_, false) => Suffix::Sized(signed_ty),
+                    (_, true) => Suffix::Sized(unsigned_ty),
+                });
             }
         }
         if self.index == start {
@@ -1257,6 +1275,8 @@ enum Suffix {
     Ll,
     Ul,
     Ull,
+    /// Microsoft's fixed-size suffixes narrower than 64 bits (MSVC target).
+    Sized(TypeName),
 }
 
 fn literal_fits(value: u128, ty: TypeName) -> bool {
