@@ -296,9 +296,20 @@ only:
   names such as `read`. `_MSC_EXTENSIONS` is defined, so the SDK declares
   its anonymous members. The integer suffixes `i8`, `i16`, `i32` and
   `i64` and their `ui` forms are accepted, as is `$` in identifiers, which
-  those headers contain. `inline` and `static` functions
+  those headers contain (Microsoft documents this under "Identifiers").
+  In `.S` sources `$` still starts an immediate operand.
+  `inline` and `static` functions
   of system headers that the program does not reach are left out of the
   object file.
+- Inside a system header on MSVC, a union may have unsized array members,
+  even as its only members, and that union may sit inside a struct.
+  Microsoft's public Win32 declarations use this form
+  (`STORAGE_DEPENDENCY_INFO`), and its warning C4200 calls a zero-sized
+  array in a struct or union a nonstandard extension. An unsized array
+  adds no bytes of its own, and its element's alignment applies. A union
+  of only unsized arrays has size 4 whatever its alignment, the size
+  Microsoft's compiler gives in C; CI compares these layouts with `cl`.
+  Under `#pragma pack` such a union is still rejected.
 - One translation unit may expand 5,000,000 macros rather than 100,000,
   because the Windows SDK's `<windows.h>` needs more.
 - A macro redefined inside a system header replaces the earlier definition.
@@ -309,14 +320,15 @@ only:
   and in system headers.
 - MinGW-w64, `-std=gnu11`: GNU's `__sync_*` builtins and the `_n` and
   arithmetic forms of `__atomic_*` work on integer and pointer objects, as
-  sequentially consistent operations. As GNU specifies, offsets added to a
-  pointer count bytes. `nand`, `__atomic_test_and_set`, `__atomic_clear`
+  sequentially consistent operations. As GNU specifies, arithmetic and
+  bitwise operations treat a pointer as a `uintptr_t`, so offsets count
+  bytes. `nand`, `__atomic_test_and_set`, `__atomic_clear`
   and the generic `__atomic_load` forms are not provided. The x86 fence
   and `pause` builtins are available on MinGW-w64. When a system header
   includes a missing x86 intrinsic header, hcc supplies a small stand-in
   without SIMD.
 - An inline function in a system header whose body uses `asm` operands is
-  kept as a declaration only. A program that names it, or reaches it
+  kept as a declaration only. A program that refers to it, or reaches it
   through other functions or initialisers in those headers, gets a
   compile-time error (`src/parser/skipped.rs`).
 
@@ -342,6 +354,8 @@ the usual Linux default, since Lua's tests overflow 1 MiB at `-O0`.
   Windows. Compared with `run_tests.py` on Linux it leaves out the two
   `tests/posix` thread tests, which are written for glibc, and the two
   front-end checks `lex/ucn_constraints` and `pp/source_date_epoch`.
+  The known failures, mostly tests that assume a 64-bit `long`, are listed
+  with their reasons in `harness/cross_known_failures.txt`.
 - **Lua.** All three suite modes, 9 workloads and 42 `luac` outputs.
   `files.lua` skips its file I/O block, which expects a C library error
   message when a write-only stream is read, through the skip that file
@@ -349,13 +363,17 @@ the usual Linux default, since Lua's tests overflow 1 MiB at `-O0`.
 - **SQLite.** All 10 workloads. The MSVC build uses
   `-DSQLITE_OMIT_SEH -DSQLITE_DISABLE_INTRINSIC`, SQLite's own switches
   for its portable code in place of structured exception handling and
-  compiler intrinsics.
+  compiler intrinsics. Peak compile memory is not measured on Windows.
 - **QuickJS.** MinGW-w64 only: upstream QuickJS supports Windows through
   MinGW alone and needs `<sys/time.h>`, `<unistd.h>` and `<pthread.h>`,
   which MSVC lacks. The 7 tests are those of upstream's `CONFIG_WIN32`
   `make test`; `test_std`, `test_rw_handler` and the two native-module
   tests are left out there. The Windows build is linked statically.
-  `--test262` works, but the workflow leaves it out, as on macOS.
+  The workflow leaves out `--test262`, as on macOS. In a separate run
+  on 2026-12-29 ([run 52470463797](https://github.com/spacefilm900/c-compiler/actions/runs/52470463797)),
+  on a `windows-2025` runner at commit `99fe8f9`, hcc's and Clang's
+  MinGW-w64 builds failed the same tests out of 83,558: 64 at `-O0`, and
+  62 at `-O1` and at `-O2`.
 - **DOOM.** All 8 demos. Allocator calls are renamed to
   `harness/doom/dg_alloc.c`'s functions, and `-DLINUX` is dropped so that
   doomgeneric takes its Windows paths.
@@ -363,5 +381,14 @@ the usual Linux default, since Lua's tests overflow 1 MiB at `-O0`.
 - **One True AWK.** `harness/onetrueawk_windows/` supplies `random`,
   `srandom`, `<sys/wait.h>` and, on MSVC, `<strings.h>`; close-on-exec is
   ignored. The `t.*`, `p.*`, `tt.*` and `bugs-fixed` programs run. The
-  `T.*` Unix shell scripts and the extra suites of `run_awk_extra.py` do
-  not. CI generates the parser on Linux.
+  `T.*` Unix shell scripts do not. CI generates the parser on Linux.
+  On MSVC the shim also turns off Bison's use of `alloca`.
+- **Extra AWK suites.** `run_awk_extra.py` is not run on Windows. Its
+  runners expect a Unix host and compare output byte for byte, and a
+  Windows build writes CR LF line endings. MinGW-w64 builds at `-O2`
+  run under Wine without any adjustment pass 5 of the 528 POSIX cases,
+  and the volume script does not recognise them as working. With CR
+  removed from standard output, both builds pass the volume test and 482
+  of the 528 cases, and agree on all 528. Many of the remaining failures
+  are in files the programs write and in standard error, which that
+  adjustment does not touch.

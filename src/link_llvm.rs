@@ -1164,6 +1164,14 @@ mod tests {
         assert!(text.contains("$4"), "{text}");
         // C preprocessing is unchanged afterwards.
         assert!(crate::pp::preprocess(source, "a.c", &pp).is_err());
+        // On MSVC `$` is part of C identifiers but not of assembly ones.
+        let before = crate::target::current();
+        crate::target::set(crate::target::Target::parse("x86_64-pc-windows-msvc").unwrap());
+        let text = preprocess_assembly(source, "a.S", &pp);
+        let c_text = crate::pp::preprocess("#define a$b 5\na$b\n", "a.c", &pp);
+        crate::target::set(before);
+        assert!(text.unwrap().contains("$4"));
+        assert!(c_text.unwrap().contains('5'));
     }
 
     #[test]

@@ -160,6 +160,10 @@ jobs:
         if: matrix.part == 'core' && (success() || failure())
         run: bash scripts/ci-windows-library.sh levels core python harness/run_cross.py --target "${{ matrix.target }}" --backend llvm-library
 
+      - name: Layout of unions with unsized arrays against Microsoft's compiler
+        if: matrix.name == 'MSVC' && matrix.part == 'core' && (success() || failure())
+        run: bash scripts/ci-windows-library.sh layout
+
       - name: Lua through the LLVM library
         if: matrix.part == 'programs' && (success() || failure())
         run: |

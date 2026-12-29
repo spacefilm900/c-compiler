@@ -89,6 +89,8 @@ impl Parser<'_> {
         let word = kind.word();
         let pack = self.pack_at(self.index);
         let handle = self.record_being_defined(kind, tag, line, column)?;
+        let msvc_header = crate::target::current().is_msvc()
+            && crate::target::in_windows_system_header(&self.current().filename);
         self.expect_skip(TokenKind::LBrace, "'{'")?;
         let id = handle.id();
         self.defining.insert(id);
@@ -101,7 +103,7 @@ impl Parser<'_> {
         if fields.is_empty() {
             return Err(self.error_at(line, column, format!("{word} '{label}' has no members")));
         }
-        self.check_flexible_members(kind, &fields, line, column)?;
+        self.check_flexible_members(kind, &fields, msvc_header, line, column)?;
         let natural_spec = natural_layout_spec(&fields);
         let packed = attrs.iter().any(|attr| attr.name == "packed");
         let record_align = self.attrs_align(&attrs)?;
@@ -132,6 +134,17 @@ impl Parser<'_> {
         let pack_bits = pack.is_some() && !packed && !crate::target::current().ms_layout();
         let (places, mut size, mut align) =
             layout_members_with(&spec, union_layout, pack_bits).ok_or_else(too_large)?;
+        // check_flexible_members lets a union of nothing but unsized arrays
+        // through only in an MSVC system header. In C, Microsoft's compiler
+        // gives it 4 bytes even when its alignment is larger.
+        if size == 0
+            && msvc_header
+            && union_layout
+            && pack.is_none()
+            && fields.iter().all(StructField::is_flexible)
+        {
+            size = 4;
+        }
         let unadjusted_align = align;
         if let Some(extra) = record_align {
             align = align.max(extra);
@@ -1020,6 +1033,7 @@ impl Parser<'_> {
         &self,
         kind: RecordKind,
         fields: &[StructField],
+        msvc_header: bool,
         line: usize,
         column: usize,
     ) -> Result<(), Diagnostic> {
@@ -1030,16 +1044,12 @@ impl Parser<'_> {
             .map(|(index, _)| index)
             .collect();
         // As an extension inside system headers of the MSVC target, a union
-        // may hold unsized arrays at any position; Microsoft describes a
-        // zero-sized array in a struct or union as a nonstandard extension
-        // (warning C4200). The array adds nothing to the union's size, and
-        // its element's alignment still counts.
-        let union_extension = kind == RecordKind::Union
-            && !flexible.is_empty()
-            && flexible.len() < fields.len()
-            && crate::target::current().is_msvc()
-            && crate::target::in_windows_system_header(self.file_at(line, column));
-        if union_extension {
+        // may hold unsized arrays, even as its only members. Microsoft's
+        // public Win32 declarations use that form (STORAGE_DEPENDENCY_INFO
+        // in virtdisk.h), and warning C4200 calls a zero-sized array in a
+        // struct or union a nonstandard extension. The array adds no bytes
+        // of its own; its element's alignment still counts.
+        if msvc_header && kind == RecordKind::Union && !flexible.is_empty() {
             return Ok(());
         }
         if kind == RecordKind::Union && !flexible.is_empty() {
@@ -1081,7 +1091,15 @@ impl Parser<'_> {
             // GCC documents a struct ending in a flexible array member as a
             // member of another struct as an extension ("Arrays of Length
             // Zero"); QuickJS nests its allocator block header that way.
-            if kind == RecordKind::Struct && field.ty.flexible_carrier() && !self.dialect.gnu() {
+            if kind == RecordKind::Struct
+                && field.ty.flexible_carrier()
+                && !self.dialect.gnu()
+                && !(msvc_header
+                    && field
+                        .ty
+                        .struct_ref()
+                        .is_some_and(|handle| handle.is_union() && handle.has_flexible_member()))
+            {
                 return Err(self.error_at(
                     line,
                     column,

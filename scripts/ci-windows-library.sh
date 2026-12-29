@@ -4,6 +4,8 @@
 #   ci-windows-library.sh prepare    on Linux: write build/step21-inputs
 #   ci-windows-library.sh setup      on Windows: install those inputs and the
 #                                    toolchain for TARGET; export the settings
+#   ci-windows-library.sh layout     on Windows: compare hcc's layout of unions
+#                                    with unsized arrays with Microsoft's cl
 #   ci-windows-library.sh levels NAME CMD...
 #                                    run CMD --opt LEVEL for each level,
 #                                    failing at the end if any level failed
@@ -80,6 +82,25 @@ PY
 fetch() {
     # shellcheck source=/dev/null
     (source "scripts/fetch_$1.sh")
+}
+
+layout() {
+    local work=build/step21/layout
+    mkdir -p "$work/root/include"
+    cp harness/msvc_layout/unions.h "$work/root/include/"
+    cp harness/msvc_layout/layout.c "$work/"
+    # The header must count as a system header, so it goes in a sysroot.
+    build/hcc.exe -target "$HCC_WINDOWS_TARGET" -std=gnu11 -isysroot "$work/root" -c "$work/layout.c" \
+        -o "$work/layout.obj"
+    "$CLANG" "$work/layout.obj" -o "$work/hcc.exe"
+    (cd "$work" && MSYS2_ARG_CONV_EXCL='*' cl /nologo /std:c11 /w /I root/include /Fe:cl.exe layout.c)
+    "$work/hcc.exe" > "$work/hcc.raw"
+    "$work/cl.exe" > "$work/cl.raw"
+    tr -d '\r' < "$work/hcc.raw" > "$work/hcc.txt"
+    tr -d '\r' < "$work/cl.raw" > "$work/cl.txt"
+    cat "$work/cl.txt"
+    diff -u "$work/cl.txt" "$work/hcc.txt"
+    rm -f "$work"/*.obj "$work"/*.exe "$work"/*.raw
 }
 
 levels() {

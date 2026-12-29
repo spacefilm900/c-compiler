@@ -817,28 +817,49 @@ mod headers {
     #[test]
     fn unsized_arrays_in_msvc_system_header_unions() {
         let dir = Dir::new("ms-union");
-        let header = r#"union first { int tail[]; char c; };
-union last { short s; double tail[]; };
-union both { char a[]; long long b; int c[]; };
-struct outer { int n; union { int v; char tail[]; } u; };
+        let header = r#"typedef struct elem { int v; void *p; } elem;
+typedef union only1 { char a[]; char b[]; } only1;
+typedef union only2 { short a[]; } only2;
+typedef union only4 { int a[]; char b[]; } only4;
+typedef union only8 { elem a[]; double b[]; } only8;
+typedef union mixed1 { long long a[]; char c; } mixed1;
+typedef union mixed2 { char c; int a[]; short s; } mixed2;
+typedef struct outer8 { int v; int n; union { elem a[]; double b[]; }; } outer8;
+typedef struct outer1 { char c; union { char a[]; }; } outer1;
+typedef struct outer4 { char c; union { int a[]; } inner; } outer4;
+typedef struct gap8 { long long c; int n; union { double a[]; char b[]; }; } gap8;
 "#;
         dir.write("root/include/sys_under_test.h", header);
-        let user = r#"union first g1;
-union last g2;
-struct outer g3;
-_Static_assert(sizeof(union first) == 4 && _Alignof(union first) == 4, "first");
-_Static_assert(sizeof(union last) == 8 && _Alignof(union last) == 8, "last");
-_Static_assert(sizeof(union both) == 8, "both");
-_Static_assert(sizeof(struct outer) == 8, "outer");
-int f(union first *x, union last *y, struct outer *z, int i) {
-  g2 = *y;
-  return x->tail[i] + (int)y->tail[i] + z->u.tail[i] + (x->tail == (int *)x);
+        // CI compares these layouts with Microsoft's compiler.
+        let user = r#"_Static_assert(sizeof(only1) == 4 && _Alignof(only1) == 1, "only1");
+_Static_assert(sizeof(only2) == 4 && _Alignof(only2) == 2, "only2");
+_Static_assert(sizeof(only4) == 4 && _Alignof(only4) == 4, "only4");
+_Static_assert(sizeof(only8) == 4 && _Alignof(only8) == 8, "only8");
+_Static_assert(sizeof(mixed1) == 8 && _Alignof(mixed1) == 8, "mixed1");
+_Static_assert(sizeof(mixed2) == 4 && _Alignof(mixed2) == 4, "mixed2");
+_Static_assert(sizeof(outer8) == 16 && _Alignof(outer8) == 8, "outer8");
+_Static_assert(sizeof(outer1) == 5 && _Alignof(outer1) == 1, "outer1");
+_Static_assert(sizeof(outer4) == 8 && _Alignof(outer4) == 4, "outer4");
+_Static_assert(sizeof(gap8) == 24 && _Alignof(gap8) == 8, "gap8");
+_Static_assert(__builtin_offsetof(outer8, b) == 8, "outer8.b");
+_Static_assert(__builtin_offsetof(outer1, a) == 1, "outer1.a");
+_Static_assert(__builtin_offsetof(outer4, inner) == 4, "outer4.inner");
+_Static_assert(__builtin_offsetof(gap8, b) == 16, "gap8.b");
+only8 g8;
+outer8 g;
+outer4 h = {7};
+gap8 gap = {1, 2};
+only8 pass(only8 x) { return x; }
+void *f(outer8 *o, int i) {
+    only8 copy = g8;
+    g = *o;
+    g8 = copy;
+    return o->a[i].p;
 }
-union first h(union first x) { return x; }
 "#;
-        accepted(compile(&dir, MSVC, "-std=gnu11", user));
-        let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
-        assert!(ir.contains("%union.first = type { [ 1 x i32 ] }"), "{ir}");
+        for mode in ["-std=c11", "-std=gnu11"] {
+            accepted(compile(&dir, MSVC, mode, user));
+        }
         let out = compile(
             &dir,
             MSVC,
