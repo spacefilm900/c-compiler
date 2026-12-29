@@ -3,8 +3,8 @@
 PLAN.md step 21 lets hcc write object files and finished programs itself
 by calling LLVM as a library, so Clang is not needed to finish a build.
 It covers x86-64 Linux (`x86_64-linux-gnu`), AArch64 Linux
-(`aarch64-linux-gnu`) and macOS on Apple Silicon (`arm64-apple-darwin`) and
-Intel (`x86_64-apple-darwin`). The Windows targets still link through Clang.
+(`aarch64-linux-gnu`), macOS on Apple Silicon (`arm64-apple-darwin`) and
+Intel (`x86_64-apple-darwin`), and Windows x64 with MinGW-w64 and MSVC.
 
 ## Using it
 
@@ -17,7 +17,7 @@ hcc --link -shared plugin.c -o libplugin.so # a shared library
 hcc --link -rdynamic host.c -ldl -o host   # exports host's symbols
 ```
 
-On x86-64 and AArch64 Linux and on macOS, `--link` for the host's own architecture uses
+On x86-64 and AArch64 Linux, macOS and Windows, `--link` for the host's own architecture uses
 the LLVM library whenever libLLVM 18 or newer, a linker and the C runtime
 files are installed. Otherwise it falls
 back to Clang, as before. `--llvm-driver=library` requires the library
@@ -222,8 +222,92 @@ DOOM, zlib and One True AWK through `--backend llvm-library` at `-O0`,
 `-O1` and `-O2`. The core harness allows only the platform's listed known
 failures; the six programs are compared with Clang at the same level.
 
-## Later stages
+## Windows x64 (MinGW-w64 and MSVC)
 
-Windows x64 follows. Each
-needs its target's code generation settings and its platform's linker
-command line.
+hcc covers both Windows x64 targets: MinGW-w64 (`x86_64-w64-windows-gnu`)
+and MSVC (`x86_64-pc-windows-msvc`). On Windows, a plain `--link` for
+either target uses the LLVM library when the library, a linker and the C
+runtime are found, and otherwise falls back to Clang. From a Linux host
+`-c` and `-S` work for both, and `--llvm-driver=library --link`
+cross-links. Name the output with an `.exe` or `.dll` suffix.
+
+```sh
+hcc --link -O2 main.c -o main.exe
+hcc -target x86_64-w64-windows-gnu --link main.c -o main.exe
+```
+
+On Windows, hcc loads the library with `LoadLibraryExW`. It takes
+`$HCC_LLVM`, else looks in hcc's own directory, the absolute directories on
+`PATH`, `%ProgramFiles%\LLVM\bin` and MSYS2's `bin` directories, for
+`LLVM-C.dll` (the official LLVM build), `libLLVM-N.dll` (MSYS2),
+`LLVM.dll` or `libLLVM.dll`. hcc does not bundle LLVM.
+
+`src/link_coff.rs` finds the linker and writes its command line. `$HCC_LD`
+overrides the linker.
+
+**MinGW-w64.** The toolchain comes from `-isysroot`, else from the
+installation of `$HCC_LD` or of `gcc`/`ld` on `PATH`, else from
+`C:\msys64\{mingw64,ucrt64,clang64}` or `C:\mingw64` on Windows and
+`/usr/x86_64-w64-mingw32` on Linux. The same search finds the headers. The
+linker is that installation's `ld`, else `ld.lld`. GCC's static `libgcc`
+supplies the compiler runtime; without it (llvm-mingw), compiler-rt does.
+
+```text
+ld -m i386pep -Bdynamic|-Bstatic
+   [--shared -e DllMainCRTStartup --enable-auto-image-base]
+   [--export-all-symbols] -o OUTPUT crt2.o|dllcrt2.o crtbegin.o -L...
+   INPUTS [-lpthread] --start-group -lmingw32 -lgcc [-lgcc_eh] -lmoldname
+   -lmingwex -lmsvcrt -lkernel32 -ladvapi32 -lshell32 -luser32 --end-group
+   crtend.o
+```
+
+**MSVC.** The libraries come from `-isysroot DIR` (`DIR\lib`), else from
+`$LIB` as a Visual Studio developer prompt sets it. Outside such a prompt
+hcc locates the newest Visual Studio C++ tools with `vswhere.exe` and the
+newest Windows SDK, for both headers and libraries. The linker is
+Microsoft's `link.exe`, else `lld-link`.
+
+```text
+link /NOLOGO /MACHINE:X64 /OUT:OUTPUT /INCREMENTAL:NO /DEFAULTLIB:libcmt
+     /DEFAULTLIB:oldnames /DEFAULTLIB:legacy_stdio_definitions
+     /DEFAULTLIB:kernel32 [/DLL] /LIBPATH:... INPUTS [compiler-rt]
+```
+
+Programs use the static C runtime. `-lNAME` becomes `NAME.lib` and `-lm`
+is dropped. `-Wl,` options are passed in `link.exe` syntax. compiler-rt's
+`clang_rt.builtins` is added when an LLVM installation has it. `-rdynamic`
+is an error: export symbols of an MSVC DLL with `-Wl,/EXPORT:NAME`.
+
+For both targets, the LLVM library's own assembler handles `.s` and `.S`
+inputs unless `$HCC_AS` names an assembler. The C11 threads runtime needs
+no extra library. Output that a linker writes to standard output, as
+`link.exe` does for errors, is passed on to standard error.
+
+### Support for the Windows headers
+
+Real programs on Windows include `<windows.h>`. For the Windows targets
+only:
+
+- `setjmp` and its Windows variants are declared `returns_twice`, so
+  optimised code keeps `volatile` locals across `longjmp`.
+- A macro redefined inside a system header replaces the earlier definition.
+- A member with no name whose type is any struct or union is an anonymous
+  member (Microsoft's "Anonymous Structures"), in `-std=gnu11`, on MSVC,
+  and in system headers.
+- MinGW-w64, `-std=gnu11`: GNU's `__sync_*` and `__atomic_*` builtins are
+  provided as sequentially consistent operations, with the x86 fence and
+  `pause` builtins. When a system header includes a missing x86 intrinsic
+  header, hcc supplies a small stand-in without SIMD.
+- An inline function in a system header whose body uses `asm` operands is
+  kept as a declaration only. A program that names it gets an error.
+
+### Testing on Windows
+
+`tests/llvm_library_windows.rs` runs hcc with an empty `PATH`. On Windows,
+`run_cross.py --target T --backend llvm-library --opt LEVEL` and the
+large-program harnesses with `HCC_WINDOWS_TARGET=T` do the same, naming the
+linker in `HCC_LD`; `harness/windows_library.py` routes their commands. On
+Linux the same tests cross-build for MinGW-w64 and use Wine.
+
+The workflow `.github/workflows/step21-windows.yml` runs these on a real
+Windows runner at `-O0`, `-O1` and `-O2`.

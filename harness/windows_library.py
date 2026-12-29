@@ -140,6 +140,8 @@ class Adapter:
                 return cmd, env
             if self.link_reference and "-c" not in args:
                 return [self.link_reference, *self.executable(args)], env
+            if self.theirs[1:2] == [MSVC] and "-c" not in args:
+                args = [*args, "-llegacy_stdio_definitions"]
             return [self.clang, *self.theirs, *self.executable(args)], env
         if self.key(head) in self.built:
             if self.runner:
@@ -170,13 +172,13 @@ def install(compiler: Path, clang: str) -> Path:
     atexit.register(shutil.rmtree, work, True)
     empty = os.path.join(work, "empty")
     os.mkdir(empty)
-    reference, runner = None, None
+     # As in windows_x64.py: MinGW-w64's own gcc links the reference.
+    reference, runner = (windows_x64.MINGW_GCC if TARGET == GNU else None), None
     if not windows_x64.NATIVE:
         missing = windows_x64.available(TARGET)
         if missing:
             raise SystemExit(missing)
-        # Clang built on Debian cannot always drive the cross linker itself.
-        reference, runner = windows_x64.MINGW_GCC, [windows_x64.WINE]
+        runner = [windows_x64.WINE]
         windows_x64.start_server()
     adapter = Adapter(os.path.join(work, "hcc"), os.path.abspath(compiler), ours,
                       compiler_env(empty, library, ld), clang, theirs, reference, runner)
