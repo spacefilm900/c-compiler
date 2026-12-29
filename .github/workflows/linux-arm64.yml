@@ -14,10 +14,13 @@
 #   library, stage dumps, random calling-convention pairs). A few billed
 #   minutes per run.
 # - Pushes to main (merges): the quick job only, as on pull requests.
-# - Nightly at 02:30 UTC, and manual dispatch: also every suite, in two
-#   jobs (about 14 billed minutes). The nightly run is skipped when main
-#   has had no commit in the last 25 hours. The owner chose nightly over
-#   every merge on 2026-11-18 to keep within the CI budget.
+# - Nightly at 02:30 UTC, and manual dispatch: also every suite, in three
+#   jobs. The compile-time guard (tools/perf_guard.py) has its own job:
+#   its callgrind runs take about 45 to 50 minutes on this runner, which
+#   left the lua, sqlite, doom, perf job close to its 60-minute limit.
+#   The nightly run is skipped when main has had no commit in the last 25
+#   hours. The owner chose nightly over every merge on 2026-11-18 to keep
+#   within the CI budget.
 # See reports/platforms/linux-arm64/README.md for the monthly estimate.
 # Documentation-only changes skip this workflow, as they skip ci.yml.
 
@@ -139,17 +142,19 @@ jobs:
     needs: changed
     if: needs.changed.outputs.recent == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        # Two jobs, not one per suite: each job pays about two minutes of
+        # Three jobs, not one per suite: each job pays about two minutes of
         # setup (toolchain, apt, release build), and billing rounds every
-        # job up to a whole minute.
+        # job up to a whole minute. The compile-time guard is separate
+        # because callgrind is slow on AArch64 (see the comment at the top).
         include:
           - group: wacc, csmith, torture, awk
             suites: wacc csmith gcc-torture onetrueawk
             apt: clang llvm make python3 g++ bison
+            timeout: 60
             cache: |
               tests/external/wacc
               tests/external/csmith
@@ -158,7 +163,8 @@ jobs:
             key: arm64-suites-a
           - group: lua, sqlite, doom, perf
             suites: lua sqlite doom perf
-            apt: clang llvm make python3 unzip bison valgrind
+            apt: clang llvm make python3 unzip bison
+            timeout: 60
             cache: |
               tests/external/lua
               tests/external/sqlite
@@ -166,6 +172,12 @@ jobs:
               tests/external/freedoom
               tests/external/onetrueawk
             key: arm64-suites-b
+          - group: compile-time guard
+            suites: perf-guard
+            apt: clang llvm make python3 unzip valgrind
+            cache: tests/external/sqlite
+            key: arm64-suites-guard
+            timeout: 90
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -230,8 +242,9 @@ jobs:
                   python3 harness/run_lua.py --backend llvm-library --opt O0 --opt O2 --run-jobs "$(nproc)" ;;
               sqlite)
                 scripts/fetch_sqlite.sh &&
-                  python3 harness/run_sqlite.py --backend llvm-library --opt O0 --opt O2 &&
-                  python3 tools/perf_guard.py ;;
+                  python3 harness/run_sqlite.py --backend llvm-library --opt O0 --opt O2 ;;
+              perf-guard)
+                scripts/fetch_sqlite.sh && python3 tools/perf_guard.py ;;
               doom)
                 scripts/fetch_doomgeneric.sh && scripts/fetch_freedoom.sh &&
                   python3 harness/run_doom.py --backend llvm-library --opt O0 --opt O2 --play-jobs "$(nproc)" ;;
