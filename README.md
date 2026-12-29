@@ -34,7 +34,8 @@ clang -w -O2 hello.ll -o hello
 ```
 
 Release archives for Linux x86-64, Linux arm64, macOS on Apple Silicon and
-Windows x64 hold a ready-built `bin/hcc` with its headers; see the
+Windows x64 hold a ready-built `bin/hcc` with its headers and, in releases
+after 1.0.1, the LLVM library it uses to build programs; see the
 [user guide](docs/USER_GUIDE.md#1-install).
 
 ## What it does
@@ -224,12 +225,16 @@ Job tokens have read-only access to the repository contents.
   tests and the arm64 and Intel macOS checks under qemu (25 minutes at
   most), plus one job each for the Windows stand-in under Wine, the
   Writing a C Compiler suite, Csmith, One True AWK, GCC torture,
-  performance, DOOM, Lua, QuickJS, SQLite and zlib.
+  performance, DOOM, Lua, QuickJS, SQLite and zlib. The large-program jobs
+  build through the LLVM library.
 - `linux-arm64.yml`: a quick native arm64 job on pull requests, and the
   full suites nightly after `main` changes.
 - `macos.yml` after merges to `main` and by hand; `windows.yml` by hand;
   `weekly-platforms.yml` every week ([docs/WEEKLY_PLATFORMS.md](docs/WEEKLY_PLATFORMS.md));
   `fuzz.yml` by hand ([docs/FUZZING.md](docs/FUZZING.md)).
+- `step21-macos.yml` and `step21-windows.yml` check the LLVM library path
+  on `own-backend`: a quick check on most pull requests, the full suite
+  after merges and for changes to that path.
 - `release.yml` builds the release archives on a version tag
   ([docs/RELEASING.md](docs/RELEASING.md)).
 

@@ -61,8 +61,8 @@ their checksums:
 
 | Archive | Runs on |
 | --- | --- |
-| `hcc-1.0.1-linux-x86_64.tar.gz` | 64-bit Intel/AMD Linux (static binary, any distribution) |
-| `hcc-1.0.1-linux-arm64.tar.gz` | 64-bit Arm Linux (static binary) |
+| `hcc-1.0.1-linux-x86_64.tar.gz` | 64-bit Intel/AMD Linux with glibc (built on Ubuntu 24.04) |
+| `hcc-1.0.1-linux-arm64.tar.gz` | 64-bit Arm Linux with glibc (built on Ubuntu 24.04) |
 | `hcc-1.0.1-macos-arm64.tar.gz` | Macs with Apple Silicon (M1 or later), macOS 11 or later |
 | `hcc-1.0.1-windows-x86_64.zip` | 64-bit Windows 10 or later |
 
@@ -85,12 +85,22 @@ $env:Path = "$PWD\hcc-1.0.1-windows-x86_64\bin;$env:Path"
 hcc --version
 ```
 
-Keep the directory layout: hcc finds its own headers in `include/` and the
-threads runtime in `lib/` next to its `bin/` directory.
+Keep the directory layout: hcc finds its own headers in `include/`, the
+threads runtime in `lib/` and the bundled LLVM library in `lib/llvm/` next
+to its `bin/` directory.
+
+Archives built after 1.0.1 carry the LLVM library, so `hcc --link` needs
+no separate LLVM or Clang installation. You still need the platform's
+developer tools: on Linux the linker, the C library's development files
+and `libstdc++` (Debian/Ubuntu: `sudo apt install binutils libc6-dev`),
+on macOS the Xcode Command Line Tools, and on Windows the Visual Studio
+C++ build tools with the Windows SDK. The Linux binaries do not run on
+musl distributions such as Alpine. The bundled components keep their own
+licences, listed in `lib/llvm/NOTICE.txt`.
 
 On macOS, a browser download is quarantined. If macOS refuses to open
 `hcc`, clear the flag once, from the directory you unpacked it in:
-`xattr -d com.apple.quarantine hcc-1.0.1-macos-arm64/bin/hcc`.
+`xattr -dr com.apple.quarantine hcc-1.0.1-macos-arm64`.
 
 ### From source
 
@@ -170,7 +180,8 @@ the system linker `ld`, without Clang
 ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). There, `hcc -c FILE.c -o FILE.o`
 writes an object file and `hcc -S FILE.c -o FILE.s` writes assembly; both
 require libLLVM. Windows x64 has the same path, with MinGW-w64's `ld` or
-Microsoft's `link.exe`. Elsewhere, for a target other than the host's, when
+Microsoft's `link.exe`. The library path also builds for a supported
+target other than the host's. For a target it does not support, when
 libLLVM is missing, or with
 `--llvm-driver=clang`, `--link` runs
 `$HCC_CLANG` if it is set, else `clang` from `PATH`, with the target's LLVM
@@ -192,7 +203,7 @@ standard output (or `-o FILE.i`).
 | `-o FILE` | Output file: IR, preprocessed text, a dump, or with `--link` the program |
 | `--link` | Compile, then link a program (section 3) |
 | `-c`, `-S` | Write an object file or assembly through the LLVM library (x86-64 and AArch64 Linux, macOS and Windows x64) |
-| `--llvm-driver=library`, `--llvm-driver=clang` | Choose what `--link` uses (section 3); `library` also cross-links between x86-64 and AArch64 Linux |
+| `--llvm-driver=library`, `--llvm-driver=clang` | Choose what `--link` uses (section 3); `library` requires the LLVM library and fails if it cannot be used, including when cross-building for a supported target |
 | `-E`, `--dump-pp` | Preprocess only |
 | `--dump-tokens`, `--dump-ast`, `--dump-sema`, `--dump-ir` | Stop after that stage and print it (see [DEBUGGING.md](DEBUGGING.md)) |
 | `-I DIR`, `-IDIR` | Add an include directory, searched before the system headers |

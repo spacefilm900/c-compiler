@@ -17,9 +17,10 @@ hcc --link -shared plugin.c -o libplugin.so # a shared library
 hcc --link -rdynamic host.c -ldl -o host   # exports host's symbols
 ```
 
-On x86-64 and AArch64 Linux, macOS and Windows, `--link` for the host's own architecture uses
+On x86-64 and AArch64 Linux, macOS and Windows, `--link` uses
 the LLVM library whenever libLLVM 18 or newer, a linker and the C runtime
-files are installed. Otherwise it falls
+files are installed, including for a supported target other than the
+host's own architecture. Otherwise it falls
 back to Clang, as before. `--llvm-driver=library` requires the library
 path and reports why it cannot be used; `--llvm-driver=clang`, or setting
 `HCC_CLANG`, selects Clang. Setting `HCC_LLVM` also requires the library
@@ -32,8 +33,10 @@ links with `$HCC_CC` or `cc`.
 ### Cross-compilation
 
 On an x86-64 or AArch64 Linux host, `-c` and `-S` also write code for the
-other Linux architecture when `-target` names it. A cross `--link` still uses Clang by default. With
-`--llvm-driver=library` it uses the cross tools instead:
+other Linux architecture when `-target` names it. A cross `--link` uses the LLVM library by default
+too, with the cross tools, when the library, the cross linker and the
+cross runtime are found, and otherwise uses Clang.
+`--llvm-driver=library` requires the library path:
 
 ```sh
 hcc -target aarch64-linux-gnu --llvm-driver=library --link main.c -o prog
@@ -56,7 +59,17 @@ On Debian and Ubuntu these are the packages `binutils-aarch64-linux-gnu`,
 | A compiler runtime: GCC's `libgcc` with `crtbegin*`/`crtend*`, else compiler-rt installed with the same LLVM | runtime helpers such as 128-bit division | none |
 | An assembler, `as` | only for `.s` and `.S` inputs | `HCC_AS` |
 
-hcc looks for libLLVM in `LD_LIBRARY_PATH`, the usual library directories
+### The library in release archives
+
+Every release archive built after 1.0.1 carries a pinned LLVM library in
+`lib/llvm`, with compiler-rt's builtins and the libraries it depends on.
+After `HCC_LLVM`, hcc uses that library, found from the `bin` directory
+it runs from, before any installed one. If the bundled library cannot be
+loaded, hcc reports that. The components keep their own licences, listed
+in `lib/llvm/NOTICE.txt`; hcc remains under the MIT licence.
+`docs/RELEASING.md` in the repository describes the packaging.
+
+Without a bundled library, hcc looks for libLLVM in `LD_LIBRARY_PATH`, the usual library directories
 (`/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu` among them)
 and `/usr/lib/llvm-N/lib`, and takes the newest version it finds. A
 libLLVM built without the target's architecture cannot be used for it.
@@ -136,9 +149,12 @@ the same level. `run_onetrueawk.py` takes the level from `--opt`
 (default `O0`). Unless `HCC_LLVM` is set, hcc uses the libLLVM of
 Clang's release. For a cross build, `CLANG` names a wrapper that adds
 the target, and hcc is given the same target; the programs then need an
-emulator. These
-runs are not part of CI, whose large-program jobs still have Clang
-compile hcc's IR.
+emulator. The
+large-program jobs of `ci.yml` and the Lua, SQLite, DOOM and AWK suites
+of `linux-arm64.yml` build this way, and the extra AWK suites use
+`scripts/build_onetrueawk.sh library-O0`. The default `run_tests.py` run,
+Csmith, GCC torture, the Writing a C Compiler suite, the cross and
+stand-in jobs and the performance job keep Clang.
 
 ```sh
 python3 harness/run_zlib.py --backend llvm-library --opt O0 --opt O2
@@ -170,16 +186,18 @@ qemu-aarch64 at `-O0`, the volume test's default three runs exceeded its
 
 ## macOS on Apple Silicon and Intel
 
-On a Mac, `--link` for a macOS target of the host's own architecture uses
+On a Mac, `--link` for a macOS target uses
 the LLVM library when `libLLVM.dylib` 18 or newer, the system linker `ld`
 and the macOS SDK are found, and otherwise falls back to Clang, as on
 Linux. `--llvm-driver=library`, `--llvm-driver=clang`, `$HCC_LLVM` and
 `$HCC_CLANG` work as on Linux. `-c` writes a Mach-O object and `-S`
-assembly. Building for the other Mac architecture keeps Clang for a plain
-`--link`; `--llvm-driver=library` links it with `ld -arch`.
+assembly. Building for the other Mac architecture uses the LLVM library for a plain
+`--link` too, when the library, the linker and the SDK are found, and links
+it with `ld -arch`; otherwise it uses Clang.
 
 Apple's Xcode and Command Line Tools do not ship a public `libLLVM.dylib`,
-so hcc looks for one from Homebrew: `$HCC_LLVM`, then `DYLD_LIBRARY_PATH`
+so hcc looks for one: `$HCC_LLVM`, then the one bundled in a release
+archive, then `DYLD_LIBRARY_PATH`
 and `DYLD_FALLBACK_LIBRARY_PATH`, then `/opt/homebrew/opt/llvm/lib` and
 `/opt/homebrew/opt/llvm@N/lib` (Apple Silicon), `/usr/local/opt/llvm/lib`
 and `/usr/local/opt/llvm@N/lib` (Intel), and `/opt/homebrew/lib` and
@@ -221,6 +239,14 @@ with no Clang on PATH, and the core harness and Lua, SQLite, QuickJS,
 DOOM, zlib and One True AWK through `--backend llvm-library` at `-O0`,
 `-O1` and `-O2`. The core harness allows only the platform's listed known
 failures; the six programs are compared with Clang at the same level.
+A further check links for the other Mac architecture with a plain `--link`.
+
+That full suite runs after each code merge into `own-backend` and on pull
+requests that change the library and linking code, its tests, its
+harnesses or the step 21 workflows (`scripts/ci-library-mode.sh`). Other
+code pull requests get a quick check on Apple Silicon: the step 21 tests,
+the default driver and the core harness at `-O0`. Documentation-only
+changes skip the workflow.
 
 ## Windows x64 (MinGW-w64 and MSVC)
 
@@ -228,8 +254,8 @@ hcc covers both Windows x64 targets: MinGW-w64 (`x86_64-w64-windows-gnu`)
 and MSVC (`x86_64-pc-windows-msvc`). On Windows, a plain `--link` for
 either target uses the LLVM library when the library, a linker and the C
 runtime are found, and otherwise falls back to Clang. From a Linux host
-`-c` and `-S` work for both, and `--llvm-driver=library --link`
-cross-links. Name the output with an `.exe` or `.dll` suffix.
+`-c` and `-S` work for both, and a plain `--link` cross-links through
+the LLVM library by default when the cross tools are found. Name the output with an `.exe` or `.dll` suffix.
 
 ```sh
 hcc --link -O2 main.c -o main.exe
@@ -237,10 +263,10 @@ hcc -target x86_64-w64-windows-gnu --link main.c -o main.exe
 ```
 
 On Windows, hcc loads the library with `LoadLibraryExW`. It takes
-`$HCC_LLVM`, else looks in hcc's own directory, the absolute directories on
+`$HCC_LLVM`, else the `LLVM-C.dll` bundled in a release archive, else looks in hcc's own directory, the absolute directories on
 `PATH`, `%ProgramFiles%\LLVM\bin` and MSYS2's `bin` directories, for
 `LLVM-C.dll` (the official LLVM build), `libLLVM-N.dll` (MSYS2),
-`LLVM.dll` or `libLLVM.dll`. hcc does not bundle LLVM.
+`LLVM.dll` or `libLLVM.dll`.
 
 `src/link_coff.rs` finds the linker and writes its command line. `$HCC_LD`
 overrides the linker.
@@ -368,7 +394,10 @@ linker in `HCC_LD`; `harness/windows_library.py` routes their commands. On
 Linux the same tests cross-build for MinGW-w64 and use Wine.
 
 The workflow `.github/workflows/step21-windows.yml` runs these on a real
-Windows runner at `-O0`, `-O1` and `-O2`.
+Windows runner at `-O0`, `-O1` and `-O2`, on the same schedule as the
+macOS workflow; its quick check covers both toolchains. The Wine job of
+`ci.yml` checks that a plain `--link` from Linux to MinGW-w64 uses the
+library.
 
 ### What the large programs cover on Windows
 
