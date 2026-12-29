@@ -25,7 +25,8 @@
  *
  * On Windows the C runtime's allocator cannot be replaced by defining
  * the same names. The harness compiles every file with each name renamed
- * (-Dmalloc=dg_malloc and so on, strdup included), and the region comes
+ * (-Dmalloc=dg_malloc and so on, strdup included, or on MSVC through
+ * dg_windows_prefix.h), and the region comes
  * from VirtualAlloc, which does not replace an existing mapping.
  */
 

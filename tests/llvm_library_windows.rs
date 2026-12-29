@@ -641,13 +641,9 @@ mod headers {
     #[test]
     fn msvc_runtime_conventions() {
         let dir = Dir::new("msvc-conv");
-        dir.write("root/include/sys_under_test.h", "int _setjmp(void *);
-");
-        let user = "#ifdef __STDC__
-#error defined
-#endif
-int f(void *b) { return _setjmp(b); }
-";
+        dir.write("root/include/sys_under_test.h", "int _setjmp(void *);\n");
+        let user = "#ifdef __STDC__\n#error defined\n#endif\n\
+                    int f(void *b) { return _setjmp(b); }\n";
         accepted(compile(&dir, MSVC, "-std=gnu11", user));
         let ir = std::fs::read_to_string(dir.name("u.ll")).unwrap();
         assert!(ir.contains("declare i32 @_setjmp(ptr, ptr)"), "{ir}");
@@ -656,11 +652,22 @@ int f(void *b) { return _setjmp(b); }
             &dir,
             GNU,
             "-std=gnu11",
-            "#ifndef __STDC__
-#error missing
-#endif
-",
+            "#ifndef __STDC__\n#error missing\n#endif\n",
         ));
+    }
+
+    #[test]
+    fn many_macro_expansions() {
+        // More than the 100,000 expansions other targets allow.
+        let dir = Dir::new("expansions");
+        dir.write("root/include/sys_under_test.h", "");
+        let mut user = String::from("#define M0\n");
+        for level in 1..=7 {
+            let inner = format!("M{} ", level - 1).repeat(5);
+            user.push_str(&format!("#define M{level} {inner}\n"));
+        }
+        user.push_str("M7 M7\nint x;\n");
+        accepted(compile(&dir, MSVC, "-std=c11", &user));
     }
 
     #[test]

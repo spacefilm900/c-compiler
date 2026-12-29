@@ -93,17 +93,19 @@ WADS = (
 )
 BACKEND = ROOT / "harness" / "doom" / "dg_headless.c"
 ALLOCATOR = ROOT / "harness" / "doom" / "dg_alloc.c"
+MSVC_PREFIX = ROOT / "harness" / "doom" / "dg_windows_prefix.h"
 DEFINES = ["-DNORMALUNIX", "-DLINUX", "-D_DEFAULT_SOURCE"]
 LIBS = ["-lm"]
 if llvm_library.WINDOWS:
     # Every allocation, in both builds, goes to dg_alloc.c.
-    DEFINES = ["-DNORMALUNIX", "-D_DEFAULT_SOURCE"] + [
-        f"-D{name}=dg_{name}" for name in ("malloc", "calloc", "realloc", "free", "strdup")]
+    DEFINES = ["-DNORMALUNIX", "-D_DEFAULT_SOURCE"]
     if llvm_library.WINDOWS_MSVC:
+        # Renamed after the system headers, which define some of the names.
         DEFINES += ["-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_DEPRECATE"]
         LIBS = ["-luser32", "-ladvapi32"]
     else:
-        DEFINES.append("-D__USE_MINGW_ANSI_STDIO=1")
+        DEFINES += ["-D__USE_MINGW_ANSI_STDIO=1"] + [
+            f"-D{name}=dg_{name}" for name in ("malloc", "calloc", "realloc", "free", "strdup")]
 TIMED = re.compile(r"timed (\d+) gametics")
 # `--backend own`: hcc's own back end writes each object (`--backend=own
 # -c`) at -O0 or -O1. The default path still emits IR for Clang to compile.
@@ -157,8 +159,18 @@ def run(cmd: list[str], timeout: float, **kw) -> tuple[int, str, float]:
     return rc, err, time.perf_counter() - start
 
 
+def unit(src: Path, obj: Path) -> Path:
+    """The file to compile for src. hcc has no -include, so the MSVC build
+    puts dg_windows_prefix.h ahead of src in a generated wrapper."""
+    if not llvm_library.WINDOWS_MSVC:
+        return src
+    wrapper = obj.with_name(f"{src.stem}.unit.c")
+    wrapper.write_text(f'#include "{MSVC_PREFIX.as_posix()}"\n#include "{src.resolve().as_posix()}"\n')
+    return wrapper
+
+
 def clang_obj(src: Path, obj: Path, opt: str) -> dict:
-    cmd = [CLANG, "-std=gnu11", f"-{opt}", "-w", *DEFINES, "-I", str(SRC), "-c", str(src), "-o", str(obj)]
+    cmd = [CLANG, "-std=gnu11", f"-{opt}", "-w", *DEFINES, "-I", str(SRC), "-c", str(unit(src, obj)), "-o", str(obj)]
     rc, err, secs = run(cmd, 300)
     return {"file": src.name, "status": "ok" if rc == 0 else "clang-fail", "seconds": secs, "stderr": err[-2000:]}
 
@@ -170,7 +182,7 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
                *DEFINES, "-I", str(SRC), str(src), "-o", str(obj)]
     elif LLVM_LIBRARY:
         cmd = [str(COMPILER), "-std=gnu11", *llvm_library.object_flags(opt),
-               *DEFINES, "-I", str(SRC), str(src), "-o", str(obj)]
+               *DEFINES, "-I", str(SRC), str(unit(src, obj)), "-o", str(obj)]
     else:
         cmd = [str(COMPILER), "-std=gnu11", *DEFINES, "-I", str(SRC), str(src), "-o", str(ll)]
     rc, err, front = run(cmd, 300)
@@ -276,7 +288,10 @@ def level(
         ours = list(pool.map(lambda s: ours_obj(s, obj_for(our_dir, s), opt), files))
     bad_ref = [r["file"] for r in ref if r["status"] != "ok"]
     if bad_ref:
-        raise SystemExit(f"clang failed to compile {bad_ref}")
+        detail = "".join(f"\n{r['file']}: {r['stderr']}" for r in ref if r["status"] != "ok")
+        if llvm_library.WINDOWS:
+            detail += "".join(f"\nhcc {r['file']}: {r['stderr']}" for r in ours if r["status"] != "ok")
+        raise SystemExit(f"clang failed to compile {bad_ref}{detail}")
 
     result: dict = {"opt": opt, "files": ours}
     result["clang_compile_seconds"] = sum(r["seconds"] for r in ref)

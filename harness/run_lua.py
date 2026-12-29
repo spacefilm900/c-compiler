@@ -357,7 +357,8 @@ def level(opt: str, std: str, out: Path, jobs: int, run_jobs: int, suites: list[
             continue
         ref = done[(name, "ref")]
         if not ref["final_ok"]:
-            raise SystemExit(f"clang reference failed the {name} suite at {opt}:\n{ref['tail']}")
+            status = f" (exit status {ref['rc']})" if llvm_library.WINDOWS else ""
+            raise SystemExit(f"clang reference failed the {name} suite at {opt}{status}:\n{ref['tail']}")
         ours = done.get((name, "ours"))
         row = {"suite": name, "config": config, "setting": setting, "ref": ref, "ours": ours}
         row["match"] = bool(ours) and ours["final_ok"] and ours["files"] == ref["files"]

@@ -39,6 +39,8 @@ pub use predefined::*;
 use scan::*;
 
 const MAX_EXPANSIONS: u32 = 100_000;
+/// The Windows SDK's <windows.h> alone comes close to or passes that.
+const MAX_EXPANSIONS_WINDOWS: u32 = 5_000_000;
 const DEFAULT_INCLUDE_DEPTH: usize = 200;
 
 /// One `-D` or `-U` from the command line, in the order they appeared.
@@ -531,6 +533,7 @@ struct Processor {
     pack_marks: Vec<PpToken>,
     cond: Vec<Cond>,
     expansions: u32,
+    max_expansions: u32,
     /// Free slots `splice` last put in front of the cursor when it rebuilt
     /// the token vector.
     headroom: usize,
@@ -557,6 +560,11 @@ impl Processor {
             pack_marks: Vec::new(),
             cond: Vec::new(),
             expansions: 0,
+            max_expansions: if options.target.is_windows() {
+                MAX_EXPANSIONS_WINDOWS
+            } else {
+                MAX_EXPANSIONS
+            },
             headroom: 0,
             include_dirs: options.include_dirs.clone(),
             system_dirs: options.system_dirs.clone(),

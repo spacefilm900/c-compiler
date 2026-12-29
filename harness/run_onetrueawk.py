@@ -133,7 +133,7 @@ def build_windows(compile_cmd: list[str], link_cmd: list[str], dest: Path) -> su
     dest.mkdir(parents=True)
     flags = ["-std=c11", "-I", str(SRC), "-I", str(WINDOWS_LAYER)]
     if llvm_library.WINDOWS_MSVC:
-        flags += ["-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_WARNINGS"]
+        flags += ["-I", str(WINDOWS_LAYER / "msvc"), "-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_WARNINGS"]
     else:
         flags.append("-D__USE_MINGW_ANSI_STDIO=1")
     units = [WINDOWS_LAYER / "random.c"]
@@ -176,10 +176,11 @@ def windows_main(level: str) -> int:
     src = SRC.resolve()
     with tempfile.TemporaryDirectory(prefix="otawk-", ignore_cleanup_errors=True) as tmp:
         work = Path(tmp).resolve()
-        built = build_windows([clang, f"-{level}", "-w"], [clang], work / "clang")
-        if built.returncode != 0:
-            sys.exit(f"clang failed to build One True AWK:\n{built.stdout}{built.stderr}")
+        reference = build_windows([clang, f"-{level}", "-w"], [clang], work / "clang")
         built = build_windows([str(compiler), f"-{level}"], llvm_library.link_driver(compiler), work / "ccomp")
+        if reference.returncode != 0:
+            both = f"\nhcc also failed:\n{built.stdout}{built.stderr}" if built.returncode != 0 else ""
+            sys.exit(f"clang failed to build One True AWK:\n{reference.stdout}{reference.stderr}{both}")
         if built.returncode != 0:
             print(f"One True AWK did not build with this compiler:\n{built.stdout}{built.stderr}")
             return 1

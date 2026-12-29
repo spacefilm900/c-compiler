@@ -224,7 +224,7 @@ impl Processor {
 
     pub(super) fn note_expansion(&mut self, tok: &PpToken) -> Result<(), Diagnostic> {
         self.expansions += 1;
-        if self.expansions > MAX_EXPANSIONS {
+        if self.expansions > self.max_expansions {
             return Err(error_at(tok, "macro expansion is too large"));
         }
         Ok(())

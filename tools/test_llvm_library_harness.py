@@ -223,7 +223,8 @@ class Windows(unittest.TestCase):
 
     def test_msvc_reference_link(self):
         a = self.adapter(windows_library.MSVC)
-        self.assertEqual(a.rewrite(["clang", "a.o", "-o", "p"], None)[0][-3:], ["-o", "p.exe", "-llegacy_stdio_definitions"])
+        self.assertEqual(a.rewrite(["clang", "a.o", "-o", "p"], None)[0][-3:], ["p.exe", "-Wl,/STACK:8388608", "-llegacy_stdio_definitions"])
+        self.assertEqual(a.rewrite(["/w/hcc", "--link", "a.o", "-o", "p"], None)[0][-3:], ["-o", "p.exe", "-Wl,/STACK:8388608"])
         self.assertEqual(a.rewrite(["p"], None), (["p.exe"], None))
 
     def test_isolated_environment(self):

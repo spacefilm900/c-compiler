@@ -93,6 +93,10 @@ DEFINES = [
 LIBS = ["-lm", "-ldl", "-lpthread"]
 if llvm_library.WINDOWS:
     DEFINES, LIBS = DEFINES[1:], []
+if llvm_library.WINDOWS_MSVC:
+    # SQLite's own switches for its portable C paths, in place of Microsoft's
+    # structured exception handling and compiler intrinsics.
+    DEFINES += ["-DSQLITE_OMIT_SEH", "-DSQLITE_DISABLE_INTRINSIC"]
 COMPILE_TIMEOUT = 1800
 WORKLOAD_TIMEOUT = 180
 
