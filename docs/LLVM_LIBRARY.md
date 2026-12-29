@@ -293,17 +293,28 @@ only:
 - MSVC: a one-argument call of `_setjmp` also passes the caller's frame
   address, which the x64 runtime expects. `__STDC__` is left undefined, as
   Microsoft's compiler and Clang leave it, so the UCRT declares its POSIX
-  names such as `read`.
+  names such as `read`. The integer suffixes `i64` and `ui64` mean
+  `LL` and `ULL`.
+- One translation unit may expand 5,000,000 macros rather than 100,000,
+  because the Windows SDK's `<windows.h>` needs more.
 - A macro redefined inside a system header replaces the earlier definition.
+- Inside a system header, an array parameter whose element is a struct or
+  union that is not yet defined is accepted as the pointer it becomes.
 - A member with no name whose type is any struct or union is an anonymous
   member (Microsoft's "Anonymous Structures"), in `-std=gnu11`, on MSVC,
   and in system headers.
-- MinGW-w64, `-std=gnu11`: GNU's `__sync_*` and `__atomic_*` builtins are
-  provided as sequentially consistent operations, with the x86 fence and
-  `pause` builtins. When a system header includes a missing x86 intrinsic
-  header, hcc supplies a small stand-in without SIMD.
+- MinGW-w64, `-std=gnu11`: GNU's `__sync_*` builtins and the `_n` and
+  arithmetic forms of `__atomic_*` work on integer and pointer objects, as
+  sequentially consistent operations. As GNU specifies, offsets added to a
+  pointer count bytes. `nand`, `__atomic_test_and_set`, `__atomic_clear`
+  and the generic `__atomic_load` forms are not provided. The x86 fence
+  and `pause` builtins are available on MinGW-w64. When a system header
+  includes a missing x86 intrinsic header, hcc supplies a small stand-in
+  without SIMD.
 - An inline function in a system header whose body uses `asm` operands is
-  kept as a declaration only. A program that names it gets an error.
+  kept as a declaration only. A program that names it, or reaches it
+  through other functions or initialisers in those headers, gets a
+  compile-time error (`src/parser/skipped.rs`).
 
 ### Testing on Windows
 
@@ -315,3 +326,38 @@ Linux the same tests cross-build for MinGW-w64 and use Wine.
 
 The workflow `.github/workflows/step21-windows.yml` runs these on a real
 Windows runner at `-O0`, `-O1` and `-O2`.
+
+### What the large programs cover on Windows
+
+Both builds of each program get the same flags and shims, and both are
+built at the same level. The programs use their upstream Windows
+configurations. On MSVC every executable is linked with an 8 MiB stack,
+the usual Linux default, since Lua's tests overflow 1 MiB at `-O0`.
+
+- **Core harness.** The 227 tests that `run_cross.py` has always run for
+  Windows. Compared with `run_tests.py` on Linux it leaves out the two
+  `tests/posix` thread tests, which are written for glibc, and the two
+  front-end checks `lex/ucn_constraints` and `pp/source_date_epoch`.
+- **Lua.** All three suite modes, 9 workloads and 42 `luac` outputs.
+  `files.lua` skips its file I/O block, which expects a C library error
+  message when a write-only stream is read, through the skip that file
+  itself provides. Temporary files go in the run's own directory.
+- **SQLite.** All 10 workloads. The MSVC build uses
+  `-DSQLITE_OMIT_SEH -DSQLITE_DISABLE_INTRINSIC`, SQLite's own switches
+  for its portable code in place of structured exception handling and
+  compiler intrinsics.
+- **QuickJS.** MinGW-w64 only: upstream QuickJS supports Windows through
+  MinGW alone and needs `<sys/time.h>`, `<unistd.h>` and `<pthread.h>`,
+  which MSVC lacks. The 7 tests are those of upstream's `CONFIG_WIN32`
+  `make test`; `test_std`, `test_rw_handler` and the two native-module
+  tests are left out there. The Windows build is linked statically.
+  `--test262` works, but the workflow leaves it out, as on macOS.
+- **DOOM.** All 8 demos. Allocator calls are renamed to
+  `harness/doom/dg_alloc.c`'s functions, and `-DLINUX` is dropped so that
+  doomgeneric takes its Windows paths.
+- **zlib.** The full test.
+- **One True AWK.** `harness/onetrueawk_windows/` supplies `random`,
+  `srandom`, `<sys/wait.h>` and, on MSVC, `<strings.h>`; close-on-exec is
+  ignored. The `t.*`, `p.*`, `tt.*` and `bugs-fixed` programs run. The
+  `T.*` Unix shell scripts and the extra suites of `run_awk_extra.py` do
+  not. CI generates the parser on Linux.
