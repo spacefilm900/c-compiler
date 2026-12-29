@@ -296,11 +296,7 @@ fn links_sdk_libraries() {
          int main(void) { GetTickCount(); return GetSystemMetrics(0x7fff) == 0 ? 9 : 1; }\n",
     );
     let prog = dir.name("w.exe");
-    ok(
-        &dir,
-        &tools,
-        &["--link", &src, "-luser32", "-o", &prog],
-    );
+    ok(&dir, &tools, &["--link", &src, "-luser32", "-o", &prog]);
     assert_eq!(run(&prog).0, Some(9));
 }
 
@@ -464,6 +460,15 @@ fn legacy_atomic_builtins() {
          CHECK(__sync_bool_compare_and_swap(&v, 8, 1) && v == 1);\n\
          CHECK(__sync_lock_test_and_set(&v, 9) == 1 && v == 9);\n\
          CHECK(__sync_val_compare_and_swap(&p, 0, (void *)&v) == 0 && p == (void *)&v);\n\
+         int e = 9;
+         CHECK(__atomic_load_n(&v, __ATOMIC_ACQUIRE) == 9);
+         __atomic_store_n(&v, 3, __ATOMIC_RELEASE);
+         CHECK(__atomic_exchange_n(&v, 6, __ATOMIC_SEQ_CST) == 3);
+         CHECK(__atomic_fetch_add(&v, 1, __ATOMIC_RELAXED) == 6);
+         CHECK(__atomic_or_fetch(&v, 8, __ATOMIC_ACQ_REL) == 15);
+         CHECK(__sync_xor_and_fetch(&v, 6) == 9);
+         CHECK(__atomic_compare_exchange_n(&v, &e, 2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) && v == 2);
+         __sync_lock_release(&v); CHECK(v == 0); __atomic_thread_fence(__ATOMIC_SEQ_CST);
          __sync_synchronize(); __builtin_ia32_pause(); __builtin_ia32_mfence();\n\
          return 0; }\n",
     );

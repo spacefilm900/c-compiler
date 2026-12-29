@@ -696,12 +696,17 @@ impl Coff {
 
 /// An LLVM module that holds only the assembly text `source` (module-level
 /// inline assembly in the LLVM LangRef), which the LLVM library's assembler
-/// turns into an object.
+/// turns into an object. LLVM's own assembly output for Windows defines the
+/// symbol `@feat.00`, which LLVM also defines for a module, so that line
+/// is left out or LLVM 23 and later refuse it.
 pub(crate) fn assembly_module(source: &[u8]) -> String {
     use std::fmt::Write;
     let mut module = String::with_capacity(source.len() * 2);
     for line in source.split(|&byte| byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.trim_ascii_start().starts_with(b"@feat.00") {
+            continue;
+        }
         module.push_str("module asm \"");
         for &byte in line {
             if (0x20..0x7f).contains(&byte) && byte != b'"' && byte != b'\\' {
@@ -869,7 +874,7 @@ mod tests {
         );
         assert_eq!(plain_path(Path::new(r"\\?\C:\x")), PathBuf::from(r"C:\x"));
         assert_eq!(
-            assembly_module(b"\tnop\r\n.ascii \"a\\n\""),
+            assembly_module(b"@feat.00 = 0\n\tnop\r\n.ascii \"a\\n\""),
             "module asm \"\\09nop\"\nmodule asm \".ascii \\22a\\5Cn\\22\"\n"
         );
     }
