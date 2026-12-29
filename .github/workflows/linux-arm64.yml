@@ -300,7 +300,8 @@ jobs:
             python3 harness/run_awk_extra.py
 
       - name: Upload raw performance numbers
-        if: contains(matrix.suites, 'perf')
+        # Match the suite name as a whole word: 'perf-guard' contains 'perf'.
+        if: contains(format(' {0} ', matrix.suites), ' perf ')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: perf-numbers-linux-arm64
