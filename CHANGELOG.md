@@ -11,6 +11,10 @@ for each target.
 
 ### Added
 
+- Step 21 is complete. The install instructions in the user guides give
+  commands for each platform, for the release archives and for builds
+  from source, and [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md) summarises
+  the test results across platforms.
 - Release archives bundle LLVM 22.1.8 and its compiler runtime in
   `lib/llvm`, with their licences, so `hcc --link`, `-c` and `-S` need no
   separate LLVM or Clang installation. `HCC_LLVM` still overrides the

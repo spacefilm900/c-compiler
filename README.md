@@ -1,8 +1,8 @@
 # hcc: the Haviland C Compiler
 
 **hcc** is a clean-room C11 compiler written in Rust. It compiles C to
-textual LLVM IR, and Clang/LLVM turns that IR into programs for Linux,
-macOS and Windows. It builds and runs DOOM, Lua, SQLite, QuickJS and zlib
+textual LLVM IR and turns that IR into programs for Linux, macOS and
+Windows through the LLVM library (or through Clang). It builds and runs DOOM, Lua, SQLite, QuickJS and zlib
 with the same results as Clang.
 
 It was developed agentically by a Grok Bot as an experiment in building
@@ -26,7 +26,7 @@ input at process level.
 
 ```sh
 make                                   # builds build/hcc (Rust 1.85+, no dependencies)
-build/hcc --link hello.c -o hello      # compile and link (libLLVM 18+ on x86-64 or AArch64 Linux, else Clang 18+)
+build/hcc --link hello.c -o hello      # compile and link (libLLVM 18+, else Clang 18+)
 ./hello
 
 build/hcc hello.c -o hello.ll          # or just emit LLVM IR
@@ -34,9 +34,20 @@ clang -w -O2 hello.ll -o hello
 ```
 
 Release archives for Linux x86-64, Linux arm64, macOS on Apple Silicon and
-Windows x64 hold a ready-built `bin/hcc` with its headers and, in releases
-after 1.0.1, the LLVM library it uses to build programs; see the
-[user guide](docs/USER_GUIDE.md#1-install).
+Windows x64 hold a ready-built `bin/hcc` with its headers and, from the
+next release after 1.0.1, the LLVM library it uses to build programs. The
+commands below apply from that release.
+
+| Platform | With a release archive | To build from source (plus Rust and Git) |
+| --- | --- | --- |
+| Linux x86-64 and arm64 (Debian/Ubuntu) | `sudo apt install binutils libc6-dev libstdc++6` | `sudo apt install build-essential libllvm18` (Debian 13, Ubuntu 24.04 or later) |
+| macOS, Apple Silicon | `xcode-select --install` | `xcode-select --install` and `brew install llvm` |
+| macOS, Intel | no archive; build from source | `xcode-select --install` and conda-forge's `libllvm20`, named in `HCC_LLVM` |
+| Windows x64, MSVC | Visual Studio build tools with the C++ workload | the same, and `winget install --id LLVM.LLVM --version 22.1.8` |
+| Windows x64, MinGW-w64 | MSYS2 with `pacman -S --needed mingw-w64-x86_64-gcc` | the same, and `pacman -S --needed mingw-w64-x86_64-llvm-libs` |
+
+The Linux archives need glibc 2.35 or later. The full commands, including
+unpacking the archives, are in the [user guide](docs/USER_GUIDE.md#1-install).
 
 ## What it does
 
@@ -97,9 +108,9 @@ Clang and GCC were used only as black boxes, to see what a program
 compiles to and what it prints. No compiler's or C library's source code was
 read, copied or adapted while hcc was written, and none is in this
 repository.
-LLVM turns hcc's IR into programs: on x86-64 and AArch64 Linux hcc calls the LLVM
+LLVM turns hcc's IR into programs: on every supported platform hcc calls the LLVM
 library through its documented C API ([docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)),
-and elsewhere Clang is the back end. hcc does not call Clang's or GCC's
+and Clang is the back end when that path is unavailable. hcc does not call Clang's or GCC's
 front end. The test programs and suites
 (Csmith, YARPGen, the GCC torture tests, the Writing a C Compiler suite,
 the adversarial kits, and the big programs) are test inputs, and nothing
@@ -120,16 +131,18 @@ made.
 Six targets. The pull-request CI runs on x86-64 Linux and native arm64
 Linux. The other targets are checked there through stand-ins, and on
 their real platforms by the weekly and manual workflows
-([docs/WEEKLY_PLATFORMS.md](docs/WEEKLY_PLATFORMS.md)).
+([docs/WEEKLY_PLATFORMS.md](docs/WEEKLY_PLATFORMS.md)). On the
+`own-backend` branch the step 21 workflows also check the LLVM library
+path on real Macs and on Windows.
 
 | Target | Every pull request | Real platform | `<threads.h>` |
 | --- | --- | --- | --- |
 | Linux x86-64 | native (`ubuntu-24.04`): every suite | the same | glibc |
 | Linux arm64 | native (`ubuntu-24.04-arm`) quick job, and the harness under qemu | native nightly (full suites) and weekly | glibc |
-| macOS arm64 | emulated: IR and Mach-O checks with `llc`, and the harness under qemu with Apple's calling convention | native `macos-26` after merges; weekly `macos-15` | fallback runtime (`lib/threads.c`) |
-| macOS x86-64 | emulated: IR and Mach-O checks, and a Linux stand-in for the harness and random ABI pairs | native `macos-26-intel`, by hand only | fallback runtime |
-| Windows x64, MinGW-w64 | emulated: the harness and random ABI pairs under Wine | native `windows-latest` (MSYS2), weekly and by hand | fallback runtime |
-| Windows x64, MSVC | emulated: the MSVC type model under Wine, and IR and COFF checks | native `windows-latest` (MSVC and UCRT), weekly and by hand | fallback runtime |
+| macOS arm64 | emulated: IR and Mach-O checks with `llc`, and the harness under qemu with Apple's calling convention | native `macos-26` after merges; weekly `macos-15`; `step21-macos.yml` | fallback runtime (`lib/threads.c`) |
+| macOS x86-64 | emulated: IR and Mach-O checks, and a Linux stand-in for the harness and random ABI pairs | native `macos-26-intel`, by hand and in the full suite of `step21-macos.yml` | fallback runtime |
+| Windows x64, MinGW-w64 | emulated: the harness and random ABI pairs under Wine | native `windows-latest` (MSYS2), weekly and by hand; `step21-windows.yml` | fallback runtime |
+| Windows x64, MSVC | emulated: the MSVC type model under Wine, and IR and COFF checks | native `windows-latest` (MSVC and UCRT), weekly and by hand; `step21-windows.yml` | fallback runtime |
 
 The fallback runtime is hcc's own small `<threads.h>` implementation over
 POSIX threads or the Win32 API. The adversarial kits' thread cases on
@@ -142,8 +155,8 @@ runtime, not with an independent C11 threads library.
 `target/release/hcc` there. With Cargo alone, use `target/release/hcc`
 in the commands below.
 `rust-toolchain.toml` pins Rust 1.85.1 with `rustfmt` and `clippy`.
-Emitting IR does not need Clang; running the result needs Clang/LLVM **18
-or newer** (opaque pointers, and LLVM 18's fix for passing `__int128` on
+Emitting IR does not need Clang; running the result needs the LLVM library
+or Clang, **18 or newer** (opaque pointers, and LLVM 18's fix for passing `__int128` on
 the stack). The harness and CI refuse an older Clang.
 
 ```sh

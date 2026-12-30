@@ -101,8 +101,11 @@ checks with them:
 The six large programs on Linux x86-64 were run once with the bundled
 LLVM 22.1.8, on 2026-12-29: Lua, SQLite, QuickJS, DOOM, zlib and One True
 AWK at `-O0`, `-O1` and `-O2`, with test262 at `-O2`. All matched Clang
-22.1.8. They stay out of regular CI on this path because the same jobs
-already run them through the runner's LLVM.
+22.1.8. A closing run on 2026-12-30 added these programs natively on
+Linux arm64 and test262 on macOS;
+[LLVM_LIBRARY.md](LLVM_LIBRARY.md#results-across-platforms) has the
+results. The x86-64 programs stay out of regular CI with the bundled
+library because the same jobs already run them through the runner's LLVM.
 
 ### Updating the pinned version
 

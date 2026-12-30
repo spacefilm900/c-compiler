@@ -115,7 +115,9 @@ The plan is in `PLAN.md`: the C11 work, the GNU-compatibility layer, the big pro
 
 ## LLVM library driver
 
-On x86-64 and AArch64 Linux, `--link`, `-c` and `-S` call the LLVM library through its documented C API, loaded at run time so that building hcc needs no LLVM (PLAN.md step 21, [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)). Linking runs the system ELF linker with a command line hcc builds. The IR hcc writes is unchanged.
+On every supported platform (x86-64 and AArch64 Linux, macOS on Apple Silicon and Intel, and Windows x64 with MinGW-w64 or MSVC), `--link`, `-c` and `-S` call the LLVM library through its documented C API (PLAN.md step 21, [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)). `src/llvm_lib.rs` loads libLLVM 18 or newer at run time, with `dlopen` or on Windows `LoadLibraryExW`, so building hcc needs no LLVM. It takes the library named in `HCC_LLVM`, else the one a release archive bundles in `lib/llvm`, else one installed on the system. The library parses and verifies the IR, optimises it and writes an object file or assembly.
+
+Linking runs the platform's linker with a command line hcc builds: an ELF linker on Linux (`src/link_llvm.rs`), Apple's `ld` with the macOS SDK (`src/link_macho.rs`), and MinGW-w64's `ld` or Microsoft's `link.exe` on Windows (`src/link_coff.rs`). `--link` uses this path by default when the library, the linker and the runtime are found, including for supported cross builds, and otherwise falls back to Clang. `--llvm-driver=library` and `--llvm-driver=clang` choose one. `-c` and `-S` require the library. The driver itself does not change the IR hcc writes.
 
 ## After 1.0
 
