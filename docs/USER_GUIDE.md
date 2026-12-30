@@ -186,8 +186,9 @@ export HCC_LLVM="$HOME/hcc-llvm/lib/libLLVM-20.dylib"
 ```
 
 Add the `export` line to your shell's start-up file to keep it. While
-`HCC_LLVM` is set, hcc uses that library or reports an error; `unset
-HCC_LLVM` lets it search for another.
+`HCC_LLVM` is set, hcc uses that library for Mac targets or reports an
+error, unless `HCC_CLANG` is also set, which sends `--link` to Clang.
+`unset HCC_LLVM` lets hcc search for another library.
 
 **Windows.** Install one of the toolchains above, then LLVM. The official
 installer puts `LLVM-C.dll` where hcc looks for it:

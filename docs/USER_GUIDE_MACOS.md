@@ -46,7 +46,7 @@ no LLVM library and builds programs through Clang.
 
 4. **To build from source, the LLVM library.** Apple's tools do not
    include one that hcc can use. If hcc finds none, `hcc --link` uses
-   Apple's Clang, and `-c` and `-S` do not work.
+   Apple's Clang (`clang` on `PATH`), and `-c` and `-S` do not work.
 
    On Apple Silicon, install it with Homebrew (<https://brew.sh>):
 
@@ -65,8 +65,9 @@ no LLVM library and builds programs through Clang.
    ```
 
    Add the `export` line to your shell's start-up file to keep it. While
-   `HCC_LLVM` is set, hcc uses that library or reports an error, and does
-   not fall back to Clang. If the library goes missing, install it again,
+   `HCC_LLVM` is set, hcc uses that library for Mac targets or reports an
+   error, and does not fall back to Clang. Setting `HCC_CLANG` as well
+   sends `--link` to Clang instead. If the library goes missing, install it again,
    or run `unset HCC_LLVM` to let hcc search for another. To use Clang
    for one command, add `--llvm-driver=clang`.
 
