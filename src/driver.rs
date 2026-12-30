@@ -1482,23 +1482,66 @@ mod tests {
     fn llvm_library_options() {
         use crate::link_llvm::LlvmDriver;
         let err = |list: &[&str]| parse_args(&argv(list)).err().expect("rejected");
-        let options = parse_args(&argv(&["-c", "-O2", "a.c", "-o", "a.o"])).expect("parsed");
-        assert_eq!(options.own_output, OwnOutput::Object);
-        assert!(!options.wants_assembly());
-        let options = parse_args(&argv(&["-S", "a.c", "-o", "-"])).expect("parsed");
-        assert!(options.wants_assembly());
-        for target in ["--target=x86_64-linux-gnu", "--target=aarch64-linux-gnu"] {
-            let options = parse_args(&argv(&[target, "-c", "a.c", "-o", "a.o"])).expect("parsed");
-            assert_eq!(options.own_output, OwnOutput::Object);
+        // Unit tests compile for x86-64 Linux by default. The LLVM library
+        // path writes objects only for Linux targets on a Linux host, for
+        // macOS targets on a macOS host, and for Windows targets on a
+        // Windows or Linux host.
+        let linux_host = cfg!(target_os = "linux");
+        let macos_host = cfg!(target_os = "macos");
+        let windows_host = cfg!(windows);
+        let linux_objects = |list: &[&str]| {
+            if linux_host {
+                let options = parse_args(&argv(list)).expect("parsed");
+                assert_eq!(options.own_output, OwnOutput::Object, "{list:?}");
+            } else {
+                assert!(err(list).contains("need --backend=own"), "{list:?}");
+            }
+        };
+        linux_objects(&["-c", "-O2", "a.c", "-o", "a.o"]);
+        if linux_host {
+            let options = parse_args(&argv(&["-S", "a.c", "-o", "-"])).expect("parsed");
+            assert!(options.wants_assembly());
+        } else {
+            assert!(err(&["-S", "a.c", "-o", "-"]).contains("need --backend=own"));
         }
-        assert!(
-            err(&["--target=arm64-apple-macos", "-c", "a.c", "-o", "a.o"])
-                .contains("aarch64-linux-gnu")
-        );
-        assert!(err(&["-c", "a.c", "-o", "-"]).contains("standard output"));
-        assert!(err(&["-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined"));
-        assert!(err(&["-S", "-E", "a.c"]).contains("-E or a --dump"));
-        assert!(err(&["-c", "-lm", "a.c", "-o", "a.o"]).contains("needs --link"));
+        for target in ["--target=x86_64-linux-gnu", "--target=aarch64-linux-gnu"] {
+            linux_objects(&[target, "-c", "a.c", "-o", "a.o"]);
+        }
+        let apple = ["--target=arm64-apple-macos", "-c", "a.c", "-o", "a.o"];
+        if macos_host {
+            assert_eq!(
+                parse_args(&argv(&apple)).expect("parsed").own_output,
+                OwnOutput::Object
+            );
+        } else {
+            assert!(err(&apple).contains("need --backend=own"));
+        }
+        for target in [
+            "--target=x86_64-pc-windows-msvc",
+            "--target=x86_64-w64-windows-gnu",
+        ] {
+            let windows = [target, "-c", "a.c", "-o", "a.o"];
+            if windows_host || linux_host {
+                assert_eq!(
+                    parse_args(&argv(&windows)).expect("parsed").own_output,
+                    OwnOutput::Object
+                );
+            } else {
+                assert!(err(&windows).contains("need --backend=own"));
+            }
+        }
+        // A target whose objects this host can write through the LLVM library.
+        let host_target = if macos_host {
+            "--target=arm64-apple-macos"
+        } else if windows_host {
+            "--target=x86_64-pc-windows-msvc"
+        } else {
+            "--target=x86_64-linux-gnu"
+        };
+        assert!(err(&[host_target, "-c", "a.c", "-o", "-"]).contains("standard output"));
+        assert!(err(&[host_target, "-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined"));
+        assert!(err(&[host_target, "-S", "-E", "a.c"]).contains("-E or a --dump"));
+        assert!(err(&[host_target, "-c", "-lm", "a.c", "-o", "a.o"]).contains("needs --link"));
         let options = parse_args(&argv(&["--llvm-driver=clang", "--link", "a.c", "-o", "a"]))
             .expect("parsed");
         assert_eq!(options.llvm_driver, LlvmDriver::Clang);

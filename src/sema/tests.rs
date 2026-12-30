@@ -3534,7 +3534,9 @@ fn atomic_constraints_are_still_checked_through_macros_typedefs_and_headers() {
         "user",
         &format!("{big}typedef _Atomic struct Big HdrBig;\n"),
     );
-    let err = diag(&format!("#include \"{}\"\nHdrBig *p;\n", header.display()));
+    // Forward slashes: a backslash in a Windows path would start an escape.
+    let path = header.display().to_string().replace('\\', "/");
+    let err = diag(&format!("#include \"{path}\"\nHdrBig *p;\n"));
     assert!(err.contains("not lock-free"), "{err}");
     let _ = std::fs::remove_file(header);
     // Through the C library's <stdatomic.h>.

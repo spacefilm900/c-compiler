@@ -526,10 +526,13 @@ mod driver {
             "prog",
         ]);
         ok(&["--backend=own", "--dump-ir", "a.c"]);
-        assert!(
-            err(&["-S", "--target=arm64-apple-macos", "a.c", "-o", "a.s"])
-                .contains("need --backend=own")
-        );
+        // On a macOS host the LLVM library path writes assembly for macOS.
+        let apple = ["-S", "--target=arm64-apple-macos", "a.c", "-o", "a.s"];
+        if cfg!(target_os = "macos") {
+            ok(&apple);
+        } else {
+            assert!(err(&apple).contains("need --backend=own"));
+        }
         assert!(err(&["--backend=own", "a.c", "-o", "a.s"]).contains("needs -S"));
         assert!(
             err(&["--backend=own", "-S", "-c", "a.c", "-o", "a"]).contains("cannot be combined")
