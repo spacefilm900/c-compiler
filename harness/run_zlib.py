@@ -107,7 +107,7 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
         res = run([str(COMPILER), f"-std={STD}", *llvm_library.object_flags(opt), *FLAGS, "-I", str(SRC),
                    str(src), "-o", str(obj)], 300)
     else:
-        res = run([str(COMPILER), f"-std={STD}", *FLAGS, "-I", str(SRC), str(src), "-o", str(ll)], 300)
+        res = run([str(COMPILER), "--dump-ir", f"-std={STD}", *FLAGS, "-I", str(SRC), str(src), "-o", str(ll)], 300)
     out = {"file": src.name, "frontend_seconds": res["seconds"], "backend_seconds": 0.0}
     if res["rc"] != 0:
         err = text(res)

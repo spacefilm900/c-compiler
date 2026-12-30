@@ -155,7 +155,7 @@ def ours_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
         cmd = [str(COMPILER), f"-std={STD}", *llvm_library.object_flags(opt), *unit_flags(pic), str(src),
                "-o", str(obj)]
     else:
-        cmd = [str(COMPILER), f"-std={STD}", *unit_flags(pic), str(src), "-o", str(ll)]
+        cmd = [str(COMPILER), "--dump-ir", f"-std={STD}", *unit_flags(pic), str(src), "-o", str(ll)]
     res = run(cmd, 600)
     out = {"file": src.name, "frontend_seconds": res["seconds"], "backend_seconds": 0.0}
     err = text(res)

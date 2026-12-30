@@ -363,7 +363,7 @@ class IntelMac:
         """(status, stderr) of building src into an ELF object."""
         ll = obj.with_suffix(".ll")
         if ours:
-            cmd = [COMPILER, "-target", intel.TARGET, "-isysroot", str(self.sysroot),
+            cmd = [COMPILER, "-std=c11", "--dump-ir", "-target", intel.TARGET, "-isysroot", str(self.sysroot),
                    *intel.OURS_FLAGS, str(src), "-o", str(ll)]
         else:
             cmd = [CLANG, "-target", intel.CLANG_TRIPLE, "-isysroot", str(self.sysroot),
@@ -400,7 +400,7 @@ class Windows:
         """(status, stderr) of building src into a COFF object."""
         ll = obj.with_suffix(".ll")
         if ours:
-            cmd = [COMPILER, "-target", self.target, *win.ours_flags(self.target), str(src),
+            cmd = [COMPILER, "-std=c11", "--dump-ir", "-target", self.target, *win.ours_flags(self.target), str(src),
                    "-o", str(ll)]
         else:
             cmd = [CLANG, "-target", self.target, *win.clang_flags(self.target), "-w",
@@ -450,13 +450,13 @@ def build_and_run(work: Path, d: Path, u: Path, ours: set[str], tag: str):
             objs.append(str(obj))
         elif src.name in ours and OPTIONS["own"]:
             obj = work / f"{src.stem}.{tag}.own.o"
-            rc, _, err = run([COMPILER, "--backend=own", f"-{OPTIONS['own_opt']}", "-c", str(src), "-o", str(obj)])
+            rc, _, err = run([COMPILER, "-std=c11", "--backend=own", f"-{OPTIONS['own_opt']}", "-c", str(src), "-o", str(obj)])
             if rc != 0:
                 return f"compiler failed on {src.name} ({rc}): {err.decode(errors='replace')[:300]}"
             objs.append(str(obj))
         elif src.name in ours:
             ll = work / f"{src.stem}.{tag}.ll"
-            rc, _, err = run([COMPILER, str(src), "-o", str(ll)])
+            rc, _, err = run([COMPILER, "-std=c11", "--dump-ir", str(src), "-o", str(ll)])
             if rc != 0:
                 return f"compiler failed on {src.name} ({rc}): {err.decode(errors='replace')[:300]}"
             objs.append(str(ll))

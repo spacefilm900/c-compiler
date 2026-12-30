@@ -136,7 +136,10 @@ def report_kinds(err):
         if what == "head":
             open_reports.append([kind, None])
             continue
-        site = m.group(3).decode()
+        # macOS writes the offset inside the function ("in main+0xb0"),
+        # which differs between this compiler's code and Clang's; Linux
+        # writes the function alone. Keep the function only.
+        site = re.sub(r"\+0x[0-9a-fA-F]+$", "", m.group(3).decode())
         for report in open_reports:
             if report[0] == kind and report[1] is None:
                 report[1] = site
@@ -209,11 +212,10 @@ class Runner:
         return ["-target", self.target] if self.target else []
 
     def ours_cmd(self, src, ll, mode, defines):
-        cmd = [COMPILER, *self.target_flags()]
+        cmd = [COMPILER, "--dump-ir", *self.target_flags()]
         if self.windows:
             cmd += win.ours_flags(self.target)
-        if mode != "c11":
-            cmd.append(f"-std={mode}")
+        cmd.append(f"-std={mode}")
         return cmd + defines + [src, "-o", ll]
 
     def ll_obj_cmd(self, ll, obj, opt):

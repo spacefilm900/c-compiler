@@ -64,7 +64,7 @@ STALE = [
 def accepted(source: str, std: str, tmp: Path) -> bool:
     src = tmp / "claim.c"
     src.write_text(source)
-    proc = subprocess.run([HCC, f"-std={std}", str(src), "-o", str(tmp / "claim.ll")],
+    proc = subprocess.run([HCC, "--dump-ir", f"-std={std}", str(src), "-o", str(tmp / "claim.ll")],
                           capture_output=True, text=True, timeout=60)
     if "panicked" in proc.stderr:
         raise SystemExit(f"hcc panicked on:\n{source}")

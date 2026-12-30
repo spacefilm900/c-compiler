@@ -112,6 +112,9 @@ fn discover() -> Result<Tools, String> {
 
 fn command(dir: &Dir, tools: &Tools, args: &[&str]) -> Command {
     let mut command = Command::new(HCC);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        command.arg("-std=c11");
+    }
     command.args(["-target", tools.target]);
     if let Some(root) = &tools.sysroot {
         command.args(["-isysroot", root]);
@@ -275,7 +278,7 @@ fn writes_coff_objects_and_links_every_kind_of_input() {
     assert_ninety(&prog);
 
     let ll = dir.name("main.ll");
-    ok(&dir, &tools, &[&main, "-o", &ll]);
+    ok(&dir, &tools, &["--dump-ir", &main, "-o", &ll]);
     let twice_asm = dir.write("twice.S", TWICE_ASM);
     let prog = dir.name("from-ir.exe");
     let option = if tools.msvc() {
@@ -400,7 +403,7 @@ fn setjmp_survives_optimisation() {
          return kept + r; }\n",
     );
     let ll = dir.name("j.ll");
-    ok(&dir, &tools, &[&src, "-o", &ll]);
+    ok(&dir, &tools, &["--dump-ir", &src, "-o", &ll]);
     assert!(std::fs::read_to_string(&ll)
         .unwrap()
         .contains("returns_twice"));
@@ -613,7 +616,7 @@ fn bundled_library_comes_before_installed_ones() {
     let compile = |named: Option<&str>| {
         let mut command = Command::new(&exe);
         command
-            .args(["-c", &src, "-o", &dir.name("a.obj")])
+            .args(["-std=c11", "-c", &src, "-o", &dir.name("a.obj")])
             .env("PATH", dir.0.join("empty"))
             .env_remove("HCC_LLVM");
         if let Some(named) = named {
@@ -642,6 +645,7 @@ mod headers {
         let src = dir.write("u.c", &format!("#include <sys_under_test.h>\n{body}"));
         Command::new(HCC)
             .args([
+                "--dump-ir",
                 "-target",
                 target,
                 mode,

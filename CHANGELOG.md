@@ -9,6 +9,14 @@ for each target.
 
 ## [Unreleased]
 
+### Changed
+
+- Step 25, first pull request: internal callers (harness, tools, scripts,
+  workflows, and integration tests) now pass `--dump-ir` when requesting
+  LLVM IR and `-std=c11` where they rely on strict C11, with no change to
+  `hcc`'s default behaviour. Unmodified adversarial kits are driven through
+  `tools/hcc_ir_wrapper.sh`.
+
 ### Added
 
 - Step 21 is complete. The install instructions in the user guides give

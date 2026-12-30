@@ -1441,6 +1441,10 @@ fn alignas_is_emitted_on_globals_allocas_and_members() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "builds and runs x86_64 Linux code"
+)]
 fn nested_overaligned_record_uses_byte_offsets_and_full_size() {
     // _Alignas(32) makes Inner irregular with alignment 32. That LLVM
     // type is [64 x i8] (no 32-byte integer), so Outer must also be a

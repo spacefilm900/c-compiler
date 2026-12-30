@@ -179,7 +179,7 @@ def clip(data: bytes, n: int = 300) -> str:
 
 
 def candidate_ir_cmd(compiler: str | Path, src: str | Path, include: str | Path, ll: str | Path) -> list[str]:
-    return [str(compiler), "-std=gnu11", str(src), "-I", str(include), "-o", str(ll)]
+    return [str(compiler), "--dump-ir", "-std=gnu11", str(src), "-I", str(include), "-o", str(ll)]
 
 
 def own_cmd(

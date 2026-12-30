@@ -87,7 +87,7 @@ for src in $sources; do
         fi
         ;;
     *)
-        if ! "$COMPILER" -D_DEFAULT_SOURCE -I "$SRC" "$SRC/$src" -o "$DEST/$base.ll"; then
+        if ! "$COMPILER" -std=c11 --dump-ir -D_DEFAULT_SOURCE -I "$SRC" "$SRC/$src" -o "$DEST/$base.ll"; then
             echo "compiler failed to compile $src" >&2
             failed=1
             continue
@@ -116,7 +116,7 @@ linkopt=-O0
 case "$MODE" in
 library-*)
     # shellcheck disable=SC2086
-    "$COMPILER" --llvm-driver=library --link -o "$DEST/awk" $objects -lm
+    "$COMPILER" -std=c11 --llvm-driver=library --link -o "$DEST/awk" $objects -lm
     ;;
 *)
     # shellcheck disable=SC2086

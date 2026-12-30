@@ -87,7 +87,7 @@ def clause_of(path: Path) -> str:
 def run_probe(src: Path, name: str, clause: str, tmp: Path) -> dict:
     res = {"name": name, "clause": clause, "kind": "run"}
     ll, exe_h, exe_c = tmp / f"{name}.ll", tmp / f"{name}.h.out", tmp / f"{name}.c.out"
-    rc, _, err = run([HCC, str(src), "-o", str(ll)])
+    rc, _, err = run([HCC, "-std=c11", "--dump-ir", str(src), "-o", str(ll)])
     if rc != 0 or "panicked" in err:
         res.update(ok=False, why="hcc rejected: " + (err.strip().splitlines()[0][:200] if err.strip() else "no message"))
         return res
@@ -134,7 +134,7 @@ def diag_probe(text: str, name: str, clause: str, desc: str, policy: bool, tmp: 
     src = tmp / f"{name}.c"
     src.write_text(text)
     res = {"name": name, "clause": clause, "kind": "diag", "desc": desc, "policy": policy}
-    rc, _, err = run([HCC, str(src), "-o", str(tmp / f"{name}.ll")])
+    rc, _, err = run([HCC, "-std=c11", "--dump-ir", str(src), "-o", str(tmp / f"{name}.ll")])
     if "panicked" in err:
         res.update(ok=False, hcc="panic", clang="-", why="hcc panicked")
         return res

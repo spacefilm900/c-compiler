@@ -118,7 +118,7 @@ def build_random(d: Path, srcs: list[Path], inc: list[str], variant: str) -> Pat
             sh([CLANG, "-O0", "-w", "-mcmodel=medium", *inc, "-c", s, "-o", o])
         elif variant == "llvm-O0":
             ll = out / (s.stem + ".ll")
-            sh([HCC, "-std=gnu11", *inc, s, "-o", ll])
+            sh([HCC, "--dump-ir", "-std=gnu11", *inc, s, "-o", ll])
             sh([CLANG, "-O0", "-w", "-mcmodel=medium", "-c", ll, "-o", o])
         else:
             sh([HCC, "-std=gnu11", "--backend=own", "-O0", *inc, "-c", s, "-o", o])

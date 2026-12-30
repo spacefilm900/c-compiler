@@ -37,7 +37,11 @@ The first of two closing pull requests (pull request 164, merged into `own-backe
 
 The second closing pull request records a closing test run on the merged code (`2c9d72a`) and completes the documentation. The run covered the six large programs with test262 and the extra AWK suites at `-O1` on x86-64 Linux and natively at `-O0`, `-O1` and `-O2` on AArch64 Linux, and test262 at those three levels on both kinds of Mac. It used the bundled LLVM 22.1.8, and LLVM 20.1.8 on the Intel Mac. Every build gave the same results as Clang. [docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md#results-across-platforms) summarises the results on all six targets. The user guides now give install commands for each platform, for the release archives and for source builds. The other command-line wording changes wait for step 25.
 
-On the same day the owner approved step 25, standard cc compatibility, to run next. The order is now step 21, step 25, step 24, step 22, step 20, step 23, then step 19. Step 25 starts with a design for the owner's approval.
+On the same day the owner approved step 25, standard cc compatibility, to run next. The order is now step 21, step 25, step 24, step 22, step 20, step 23, then step 19. The owner approved the step 25 design on 2026-12-30 (standard `cc` behaviour by default, LLVM IR via `--dump-ir`, `-std=gnu11` as the default dialect, and 2.0.0 as the next release).
+
+## Standard cc compatibility (step 25)
+
+Step 25 is in progress on the `own-backend` branch. The first pull request migrates internal callers (harness, tools, scripts, workflows, and integration tests) to pass `--dump-ir` when requesting LLVM IR and `-std=c11` where they rely on strict C11, with no change to `hcc`'s default behaviour. Unmodified adversarial kits are driven through `tools/hcc_ir_wrapper.sh`.
 
 ## Experimental own back end (step 18)
 

@@ -173,7 +173,7 @@ def one(seed, args):
         src = work / "t.c"
         own = args.backend == "own"
         src.write_text(program(seed, literal=own))
-        code, _, _ = run([args.clang, "-O0", "-w", "-fsanitize=undefined",
+        code, _, _ = run([args.clang, "-std=c11", "-O0", "-w", "-fsanitize=undefined",
                           "-fno-sanitize-recover=all", str(src), "-o", "ref"], work)
         if code != 0:
             return seed, "invalid"
@@ -182,7 +182,7 @@ def one(seed, args):
             return seed, "invalid"
         if own:
             return seed, own_builds(seed, work, args, ref)
-        code, _, err = run([args.compiler, str(src), "-o", "t.ll"], work)
+        code, _, err = run([args.compiler, "-std=c11", "--dump-ir", str(src), "-o", "t.ll"], work)
         if code != 0:
             status = "rejects" if code == 1 else "crash"
             return seed, keep(seed, work, args, f"{status}: {err[-500:]}")
@@ -203,11 +203,11 @@ def own_builds(seed, work, args, ref):
     program the front end itself rejects (an initializer Clang accepts
     but this compiler finds undefined, say) is the LLVM-path fuzzer's
     concern, not the back end's: it counts as `frontend-rejects`."""
-    code, _, _ = run([args.compiler, "t.c", "-o", "t.ll"], work)
+    code, _, _ = run([args.compiler, "-std=c11", "--dump-ir", "t.c", "-o", "t.ll"], work)
     if code == 1:
         return "frontend-rejects"
     for opt in ("-O0", "-O1"):
-        code, _, err = run([args.compiler, "--backend=own", opt, "--link", "t.c", "-o", "c", "-lm"], work)
+        code, _, err = run([args.compiler, "-std=c11", "--backend=own", opt, "--link", "t.c", "-o", "c", "-lm"], work)
         if code != 0:
             status = "rejects" if code == 1 else "crash"
             return keep(seed, work, args, f"{status} {opt}: {err[-500:]}")

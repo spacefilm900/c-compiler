@@ -184,7 +184,7 @@ def ours_obj(src: Path, obj: Path, opt: str) -> dict:
         cmd = [str(COMPILER), "-std=gnu11", *llvm_library.object_flags(opt),
                *DEFINES, "-I", str(SRC), str(unit(src, obj)), "-o", str(obj)]
     else:
-        cmd = [str(COMPILER), "-std=gnu11", *DEFINES, "-I", str(SRC), str(src), "-o", str(ll)]
+        cmd = [str(COMPILER), "--dump-ir", "-std=gnu11", *DEFINES, "-I", str(SRC), str(src), "-o", str(ll)]
     rc, err, front = run(cmd, 300)
     result = {"file": src.name, "frontend_seconds": front, "backend_seconds": 0.0}
     if rc != 0:

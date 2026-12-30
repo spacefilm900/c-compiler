@@ -162,7 +162,7 @@ def main() -> int:
         for group in ("sqlite3", "shell"):
             for src, flags in bench.group_units(group):
                 ours = min(
-                    bench.measure([bench.COMPILER, *flags, str(src), "-o", str(work / "out.ll")])[0]
+                    bench.measure([bench.COMPILER, "--dump-ir", *flags, str(src), "-o", str(work / "out.ll")])[0]
                     for _ in range(args.runs)
                 )
                 clang = min(
@@ -178,7 +178,7 @@ def main() -> int:
                     f"ratio {ratio:.2f}x (limit {args.max_ratio}x, {args.max_seconds} s)"
                     + (" FAIL" if bad else " ok")
                 )
-                phases = count_phases([bench.COMPILER, *flags, str(src), "-o", str(work / "out.ll")], work)
+                phases = count_phases([bench.COMPILER, "--dump-ir", *flags, str(src), "-o", str(work / "out.ll")], work)
                 problems = phase_failures(phases, args.max_sema_share, args.max_irgen_share)
                 failed |= bool(problems)
                 shares = phase_shares(phases)

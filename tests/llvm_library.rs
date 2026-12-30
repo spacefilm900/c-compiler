@@ -169,8 +169,11 @@ fn bare_path(dir: &Dir) -> PathBuf {
 
 /// hcc with no Clang reachable: a `PATH` of only `ld` and `as`.
 fn hcc(dir: &Dir, args: &[&str]) -> Output {
-    Command::new(HCC)
-        .args(args)
+    let mut cmd = Command::new(HCC);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c11");
+    }
+    cmd.args(args)
         .env("PATH", bare_path(dir))
         .env_remove("HCC_CLANG")
         .env_remove("HCC_LD")
@@ -267,7 +270,7 @@ fn links_ir_archives_and_preprocessed_assembly() {
     let main = dir.write("main.c", MAIN);
     let twice = dir.write("twice.c", TWICE);
     let ll = dir.name("main.ll");
-    ok(&dir, &[&main, "-o", &ll]);
+    ok(&dir, &["--dump-ir", &main, "-o", &ll]);
     let obj = dir.name("twice.o");
     ok(&dir, &["-c", &twice, "-o", &obj]);
     let archive = dir.name("libtwice.a");
@@ -463,6 +466,7 @@ fn clang_driver_stays_selectable() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot run 'clang'"));
     let out = Command::new(HCC)
         .args([
+            "-std=c11",
             "--llvm-driver=library",
             "--link",
             &src,
@@ -637,7 +641,14 @@ fn cross_compiles_for_the_other_linux_architecture() {
     std::fs::set_permissions(&clang, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let plain = |path: &Path| {
         Command::new(HCC)
-            .args([target.as_str(), "--link", &main, "-o", &dir.name("a")])
+            .args([
+                "-std=c11",
+                target.as_str(),
+                "--link",
+                &main,
+                "-o",
+                &dir.name("a"),
+            ])
             .env("PATH", path)
             .env_remove("HCC_LLVM")
             .env_remove("HCC_CLANG")
@@ -690,7 +701,12 @@ fn cross_compiles_for_the_other_linux_architecture() {
     }
     let link = |args: &[&str]| {
         let out = Command::new(HCC)
-            .args([target.as_str(), "--llvm-driver=library", "--link"])
+            .args([
+                "-std=c11",
+                target.as_str(),
+                "--llvm-driver=library",
+                "--link",
+            ])
             .args(args)
             .env("PATH", &bin)
             .env_remove("HCC_CLANG")
@@ -723,6 +739,7 @@ fn cross_compiles_for_the_other_linux_architecture() {
     // hcc finds a library without HCC_LLVM.
     let unforced = |path: &Path, args: &[&str]| {
         Command::new(HCC)
+            .arg("-std=c11")
             .arg(&target)
             .args(args)
             .env("PATH", path)
@@ -799,7 +816,7 @@ fn bundled_library_comes_before_installed_ones() {
     let compile = |program: &Path, named: Option<&str>| {
         let mut command = Command::new(program);
         command
-            .args(["-c", &src, "-o", &dir.name("a.o")])
+            .args(["-std=c11", "-c", &src, "-o", &dir.name("a.o")])
             .env_remove("HCC_LLVM");
         if let Some(named) = named {
             command.env("HCC_LLVM", named);
@@ -825,7 +842,7 @@ fn bundled_library_comes_before_installed_ones() {
     .unwrap();
     let out = run_copy(
         Command::new(&exe)
-            .args(["--link", &src, "-o", &dir.name("a")])
+            .args(["-std=c11", "--link", &src, "-o", &dir.name("a")])
             .env("PATH", &fake)
             .env_remove("HCC_LLVM")
             .env_remove("HCC_CLANG"),

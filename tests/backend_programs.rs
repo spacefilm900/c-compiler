@@ -165,7 +165,7 @@ fn object(file: &str, own: bool, out: &Path) {
         .join(file);
     let output = if own {
         Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["--backend=own", "-c"])
+            .args(["-std=c11", "--backend=own", "-c"])
             .arg(&src)
             .arg("-o")
             .arg(out)
@@ -275,7 +275,12 @@ fn m5_threads_runtime() {
     let dir = Scratch::new("threads");
     let (ours, reference) = (dir.join("ours"), dir.join("ref"));
     let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["--backend=own", "--link", "-D__HCC_THREADS_FORCE_SHIM"])
+        .args([
+            "-std=c11",
+            "--backend=own",
+            "--link",
+            "-D__HCC_THREADS_FORCE_SHIM",
+        ])
         .arg(&test)
         .arg(root.join("lib/threads.c"))
         .arg("-o")
@@ -1910,7 +1915,7 @@ fn m59_o2_object_links_shared() {
     .unwrap();
     let obj = dir.join("ext.o");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["--backend=own", "-O2", "-c"])
+        .args(["-std=c11", "--backend=own", "-O2", "-c"])
         .arg(&src)
         .arg("-o")
         .arg(&obj)
@@ -1974,7 +1979,7 @@ fn m59_o2_link_shared_spellings() {
     for spelling in ["-Wl,-shared", "-Wl,--shared", "-Wl,-Bshareable"] {
         let out = dir.join("ext.so");
         let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["--backend=own", "-O2", "--link"])
+            .args(["-std=c11", "--backend=own", "-O2", "--link"])
             .arg(&src)
             .args([spelling, "-o"])
             .arg(&out)
@@ -2008,7 +2013,7 @@ int *addrv(void) { return &extv; }
     std::fs::write(dir.join("shared.rsp"), "-shared\n").unwrap();
     let out = dir.join("ext.so");
     let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["--backend=own", "-O2", "--link"])
+        .args(["-std=c11", "--backend=own", "-O2", "--link"])
         .arg(&src)
         .arg("-Wl,@shared.rsp")
         .arg("-o")
@@ -2054,7 +2059,7 @@ fn m59_o2_link_nocopyreloc() {
     for extra in [&[][..], &["-Wl,-no-pie"][..]] {
         let prog = dir.join("prog");
         let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["--backend=own", "-O2", "--link"])
+            .args(["-std=c11", "--backend=own", "-O2", "--link"])
             .arg(&src)
             .arg("-L")
             .arg(&dir.0)
@@ -2095,7 +2100,7 @@ fn m59_o0_link_keeps_always_inline() {
     for level in ["-O0", "-O1"] {
         let obj = dir.join("ai.o");
         let compiled = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["--backend=own", level, "-c"])
+            .args(["-std=c11", "--backend=own", level, "-c"])
             .arg(&src)
             .arg("-o")
             .arg(&obj)
@@ -2116,7 +2121,7 @@ fn m59_o0_link_keeps_always_inline() {
         );
         let direct = dir.join("direct");
         let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["--backend=own", level, "--link"])
+            .args(["-std=c11", "--backend=own", level, "--link"])
             .arg(&src)
             .arg("-o")
             .arg(&direct)

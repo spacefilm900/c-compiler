@@ -104,14 +104,22 @@ jobs:
         run: |
           set -uo pipefail
           status=0
+          # The kit records the SHA-256 of --compiler, which is the wrapper.
+          # Record the real compiler's hash beside it.
+          {
+            echo "compiler under test: $PWD/build/hcc"
+            sha256sum "$PWD/build/hcc"
+            echo "wrapper: ${PWD}/tools/hcc_ir_wrapper.sh"
+            sha256sum "${PWD}/tools/hcc_ir_wrapper.sh"
+          } | tee "${RESULTS}/hcc-under-test.sha256"
           kit=tests/adversarial/hcc-challenge-v0.9
           for opt in O0 O2; do
             tools/platform/record.sh "v0.9-hcc-${opt}" python3 "${kit}/runner.py" --engine hcc \
-              --compiler "${PWD}/build/hcc" --linker clang --opt "${opt}" --jobs "$(nproc)" \
+              --compiler "${PWD}/tools/hcc_ir_wrapper.sh" --linker clang --opt "${opt}" --jobs "$(nproc)" \
               --out "${WORK}/v0.9-hcc-${opt}" || status=1
             cp "${WORK}/v0.9-hcc-${opt}/results.json" "${RESULTS}/v0.9-hcc-${opt}.json" 2>/dev/null || :
             tools/platform/record.sh "v0.9-hcc-gccabi-${opt}" python3 "${kit}/runner.py" --engine hcc \
-              --compiler "${PWD}/build/hcc" --linker clang --abi-reference gcc --opt "${opt}" \
+              --compiler "${PWD}/tools/hcc_ir_wrapper.sh" --linker clang --abi-reference gcc --opt "${opt}" \
               --jobs "$(nproc)" --out "${WORK}/v0.9-gccabi-${opt}" || status=1
           done
           exit "${status}"
@@ -159,10 +167,10 @@ jobs:
           kit=tests/adversarial/hcc-challenge-v0.9
           for opt in O0 O2; do
             tools/platform/record.sh "v0.9-generated-${opt}" python3 "${kit}/generated_campaign.py" \
-              --engine hcc --compiler "${PWD}/build/hcc" --opt "${opt}" --seeds 100 \
+              --engine hcc --compiler "${PWD}/tools/hcc_ir_wrapper.sh" --opt "${opt}" --seeds 100 \
               --jobs "$(nproc)" --out "${WORK}/v0.9-gen-${opt}" || status=1
             tools/platform/record.sh "v0.9-cross-target-${opt}" python3 "${kit}/cross_target.py" \
-              --engine hcc --compiler "${PWD}/build/hcc" --opt "${opt}" --run-native-linux \
+              --engine hcc --compiler "${PWD}/tools/hcc_ir_wrapper.sh" --opt "${opt}" --run-native-linux \
               --jobs "$(nproc)" --out "${WORK}/v0.9-cross-${opt}" || status=1
           done
           tools/platform/record.sh --info v0.9-ir-inventory-O2 python3 "${kit}/ir_inventory.py" \
@@ -486,10 +494,18 @@ jobs:
           set -uo pipefail
           status=0
           tools/platform/record.sh checked-harness python3 harness/run_tests.py || status=1
+          # The kit records the SHA-256 of --compiler, which is the wrapper.
+          # Record the real compiler's hash beside it.
+          {
+            echo "compiler under test: ${CC_UNDER_TEST}"
+            sha256sum "${CC_UNDER_TEST}"
+            echo "wrapper: ${PWD}/tools/hcc_ir_wrapper.sh"
+            sha256sum "${PWD}/tools/hcc_ir_wrapper.sh"
+          } | tee "${RESULTS}/hcc-under-test.sha256"
           for v in 0.7 0.8 0.9; do
             for opt in O0 O2; do
-              tools/platform/record.sh "checked-v${v}-${opt}" python3 "tests/adversarial/hcc-challenge-v${v}/runner.py" \
-                --engine hcc --compiler "${CC_UNDER_TEST}" --linker clang --opt "${opt}" --jobs "$(nproc)" \
+              HCC_BIN="${CC_UNDER_TEST}" tools/platform/record.sh "checked-v${v}-${opt}" python3 "tests/adversarial/hcc-challenge-v${v}/runner.py" \
+                --engine hcc --compiler "${PWD}/tools/hcc_ir_wrapper.sh" --linker clang --opt "${opt}" --jobs "$(nproc)" \
                 --out "${WORK}/checked-v${v}-${opt}" || status=1
             done
           done

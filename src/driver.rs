@@ -270,28 +270,35 @@ pub fn run(args: &[String]) -> i32 {
         return emit_preprocessed(&options, &source);
     }
     if let Some(stage) = options.dump {
-        return emit_dump(&options, &source, stage);
+        if stage != crate::Stage::Ir {
+            return emit_dump(&options, &source, stage);
+        }
     }
-    let output = options.output.as_deref().expect("checked by parse_args");
     match compile_source(&options, options.input(), &source) {
         Ok(compiled) => {
             let mut compiled = compiled;
-            if options.time_phases && options.own_backend {
+            let dump_ir = options.dump == Some(crate::Stage::Ir);
+            if options.time_phases && options.own_backend && !dump_ir {
                 crate::backend::phase::reset();
                 crate::backend::phase::enable();
             }
             let start = std::time::Instant::now();
-            let status = if options.own_backend {
+            let status = if dump_ir {
+                write_to(options.output.as_deref(), &compiled.ir)
+            } else if options.own_backend {
+                let output = options.output.as_deref().expect("checked by parse_args");
                 write_own(&options, &compiled.ir, output)
             } else if options.own_output != OwnOutput::None {
+                let output = options.output.as_deref().expect("checked by parse_args");
                 crate::link_llvm::write_output(&options, options.input(), &compiled.ir, output)
             } else {
+                let output = options.output.as_deref().expect("checked by parse_args");
                 write_to(Some(output), &compiled.ir)
             };
             compiled.times.write = start.elapsed();
             if options.time_phases {
                 let _ = writeln!(io::stderr(), "time-phases: {}", compiled.times.to_json());
-                if options.own_backend {
+                if options.own_backend && !dump_ir {
                     let _ = writeln!(
                         io::stderr(),
                         "time-phases-backend: {}",
@@ -1092,6 +1099,8 @@ mod tests {
         assert_eq!(
             run(&[
                 "hcc".into(),
+                "-std=c11".into(),
+                "--dump-ir".into(),
                 src.display().to_string(),
                 "-o".into(),
                 out.display().to_string(),
@@ -1109,6 +1118,8 @@ mod tests {
         assert_eq!(
             run(&[
                 "hcc".into(),
+                "-std=c11".into(),
+                "--dump-ir".into(),
                 bad.display().to_string(),
                 "-o".into(),
                 bad_out.display().to_string(),
@@ -1169,6 +1180,7 @@ mod tests {
             let _ = std::fs::remove_file(&dumped);
             let status = run(&[
                 "hcc".into(),
+                "-std=c11".into(),
                 flag.into(),
                 path.clone(),
                 "-o".into(),
@@ -1225,7 +1237,11 @@ mod tests {
                 "x86_64-apple-macosx13.0.0",
             ),
         ] {
-            let mut args = vec!["hcc".to_string()];
+            let mut args = vec![
+                "hcc".to_string(),
+                "-std=c11".to_string(),
+                "--dump-ir".to_string(),
+            ];
             args.extend(flags.iter().map(|flag| flag.to_string()));
             args.extend([path.clone(), "-o".to_string(), ll.clone()]);
             assert_eq!(run(&args), 0, "{flags:?}");
@@ -1235,10 +1251,19 @@ mod tests {
                 "{text}"
             );
         }
-        let args: Vec<String> = ["hcc", "-target", "mips-linux-gnu", &path, "-o", &ll]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
+        let args: Vec<String> = [
+            "hcc",
+            "-std=c11",
+            "--dump-ir",
+            "-target",
+            "mips-linux-gnu",
+            &path,
+            "-o",
+            &ll,
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
         assert_eq!(run(&args), 2);
         assert!(parse_target("arm64-apple-macos10.15").is_err());
         let _ = std::fs::remove_file(&src);
@@ -1253,6 +1278,7 @@ mod tests {
         assert_eq!(
             run(&[
                 "hcc".into(),
+                "-std=c11".into(),
                 "-DNAME=7".into(),
                 "-E".into(),
                 src.display().to_string(),
@@ -1276,6 +1302,7 @@ mod tests {
         assert_eq!(
             run(&[
                 "hcc".into(),
+                "-std=c11".into(),
                 format!("-I{}", header_dir.display()),
                 "-E".into(),
                 src.display().to_string(),
@@ -1325,6 +1352,7 @@ mod tests {
             assert_eq!(
                 run(&[
                     "hcc".into(),
+                    "-std=c11".into(),
                     "-target".into(),
                     target.into(),
                     "-isysroot".into(),
@@ -1355,6 +1383,7 @@ mod tests {
             assert_eq!(
                 run(&[
                     "hcc".into(),
+                    "-std=c11".into(),
                     "-target".into(),
                     target.into(),
                     "-isysroot".into(),
@@ -1385,7 +1414,7 @@ mod tests {
         .unwrap();
         let compile = |flags: &[&str]| {
             let _ = std::fs::remove_file(&out);
-            let mut args: Vec<String> = vec!["hcc".into()];
+            let mut args: Vec<String> = vec!["hcc".into(), "--dump-ir".into()];
             args.extend(flags.iter().map(|flag| flag.to_string()));
             args.extend([
                 src.display().to_string(),
@@ -1466,23 +1495,68 @@ mod tests {
     fn llvm_library_options() {
         use crate::link_llvm::LlvmDriver;
         let err = |list: &[&str]| parse_args(&argv(list)).err().expect("rejected");
-        let options = parse_args(&argv(&["-c", "-O2", "a.c", "-o", "a.o"])).expect("parsed");
-        assert_eq!(options.own_output, OwnOutput::Object);
-        assert!(!options.wants_assembly());
-        let options = parse_args(&argv(&["-S", "a.c", "-o", "-"])).expect("parsed");
-        assert!(options.wants_assembly());
-        for target in ["--target=x86_64-linux-gnu", "--target=aarch64-linux-gnu"] {
-            let options = parse_args(&argv(&[target, "-c", "a.c", "-o", "a.o"])).expect("parsed");
-            assert_eq!(options.own_output, OwnOutput::Object);
+        // Unit tests compile for x86-64 Linux by default. The LLVM library
+        // path writes objects only for Linux targets on a Linux host, for
+        // macOS targets on a macOS host, and for Windows targets on a
+        // Windows or Linux host.
+        let linux_host = cfg!(target_os = "linux");
+        let macos_host = cfg!(target_os = "macos");
+        let windows_host = cfg!(windows);
+        let linux_objects = |list: &[&str]| {
+            if linux_host {
+                let options = parse_args(&argv(list)).expect("parsed");
+                assert_eq!(options.own_output, OwnOutput::Object, "{list:?}");
+            } else {
+                assert!(err(list).contains("need --backend=own"), "{list:?}");
+            }
+        };
+        linux_objects(&["-c", "-O2", "a.c", "-o", "a.o"]);
+        if linux_host {
+            let options = parse_args(&argv(&["-S", "a.c", "-o", "-"])).expect("parsed");
+            assert!(options.wants_assembly());
+        } else {
+            assert!(err(&["-S", "a.c", "-o", "-"]).contains("need --backend=own"));
         }
+        for target in ["--target=x86_64-linux-gnu", "--target=aarch64-linux-gnu"] {
+            linux_objects(&[target, "-c", "a.c", "-o", "a.o"]);
+        }
+        let apple = ["--target=arm64-apple-macos", "-c", "a.c", "-o", "a.o"];
+        if macos_host {
+            assert_eq!(
+                parse_args(&argv(&apple)).expect("parsed").own_output,
+                OwnOutput::Object
+            );
+        } else {
+            assert!(err(&apple).contains("need --backend=own"));
+        }
+        for target in [
+            "--target=x86_64-pc-windows-msvc",
+            "--target=x86_64-w64-windows-gnu",
+        ] {
+            let windows = [target, "-c", "a.c", "-o", "a.o"];
+            if windows_host || linux_host {
+                assert_eq!(
+                    parse_args(&argv(&windows)).expect("parsed").own_output,
+                    OwnOutput::Object
+                );
+            } else {
+                assert!(err(&windows).contains("need --backend=own"));
+            }
+        }
+        // A target whose objects this host can write through the LLVM library.
+        let host_target = if macos_host {
+            "--target=arm64-apple-macos"
+        } else if windows_host {
+            "--target=x86_64-pc-windows-msvc"
+        } else {
+            "--target=x86_64-linux-gnu"
+        };
+        assert!(err(&[host_target, "-c", "a.c", "-o", "-"]).contains("standard output"));
         assert!(
-            err(&["--target=arm64-apple-macos", "-c", "a.c", "-o", "a.o"])
-                .contains("aarch64-linux-gnu")
+            err(&[host_target, "-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined")
         );
-        assert!(err(&["-c", "a.c", "-o", "-"]).contains("standard output"));
-        assert!(err(&["-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined"));
-        assert!(err(&["-S", "-E", "a.c"]).contains("-E or a --dump"));
-        assert!(err(&["-c", "-lm", "a.c", "-o", "a.o"]).contains("needs --link"));
+        assert!(err(&[host_target, "-S", "-E", "a.c"]).contains("-E or a --dump"));
+        assert!(err(&[host_target, "-c", "-lm", "a.c", "-o", "a.o"]).contains("needs --link"));
         let options = parse_args(&argv(&["--llvm-driver=clang", "--link", "a.c", "-o", "a"]))
             .expect("parsed");
         assert_eq!(options.llvm_driver, LlvmDriver::Clang);
@@ -1684,6 +1758,8 @@ mod tests {
         std::fs::write(&helper, "int twice(int x) { return 2 * x; }\n").unwrap();
         assert_eq!(
             run(&argv(&[
+                "-std=c11",
+                "--dump-ir",
                 &helper.display().to_string(),
                 "-o",
                 &helper_ll.display().to_string()
@@ -1701,6 +1777,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             run(&argv(&[
+                "-std=c11",
                 "--link",
                 &src.display().to_string(),
                 &helper_ll.display().to_string(),
@@ -1724,7 +1801,7 @@ mod tests {
         // program is a syntax error.
         std::fs::write(&src, "int main(void) { return 0 ??! 0; }\n").unwrap();
         let compile = |flags: &[&str]| {
-            let mut args: Vec<String> = vec!["hcc".into()];
+            let mut args: Vec<String> = vec!["hcc".into(), "--dump-ir".into()];
             args.extend(flags.iter().map(|flag| flag.to_string()));
             args.extend([
                 src.display().to_string(),
@@ -1750,9 +1827,12 @@ mod tests {
         let path = src.display().to_string();
         let dash = std::path::Path::new("-");
         let existed = dash.exists();
-        assert_eq!(run(&argv(&[&path, "-o", "-"])), 0);
-        assert_eq!(run(&argv(&["-E", &path, "-o", "-"])), 0);
-        assert_eq!(run(&argv(&["--dump-tokens", &path, "-o", "-"])), 0);
+        assert_eq!(run(&argv(&["-std=c11", "--dump-ir", &path, "-o", "-"])), 0);
+        assert_eq!(run(&argv(&["-std=c11", "-E", &path, "-o", "-"])), 0);
+        assert_eq!(
+            run(&argv(&["-std=c11", "--dump-tokens", &path, "-o", "-"])),
+            0
+        );
         if !existed {
             assert!(!dash.exists());
         }

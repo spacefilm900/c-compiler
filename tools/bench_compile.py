@@ -145,7 +145,7 @@ def bench_unit(src: Path, flags: list[str], opts: list[str], runs: int, work: Pa
         samples.setdefault(key, []).append(value)
 
     for _ in range(runs):
-        wall, rss, err = measure([COMPILER, "--time-phases", *flags, str(src), "-o", str(ll)])
+        wall, rss, err = measure([COMPILER, "--dump-ir", "--time-phases", *flags, str(src), "-o", str(ll)])
         add("front_wall", wall)
         add("front_rss", rss)
         for phase, secs in phases_from(err).items():
