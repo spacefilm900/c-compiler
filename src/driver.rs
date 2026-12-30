@@ -121,7 +121,7 @@ hcc's own native back-end (x86-64 Linux only):
                   (x86_64-linux-gnu only; a test of the reader)
 
 Other:
-  -Wa,ARGS        pass options to the assembler (.s and .S files only)
+  -Wa,ARGS        pass options to the assembler (only with -c on .s and .S files)
   --time-phases   print frontend phase times as JSON on stderr (not when
                   linking); with --backend=hcc also the back-end's phases
                   and the functions that cost most to compile

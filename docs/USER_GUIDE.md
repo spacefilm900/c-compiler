@@ -350,7 +350,7 @@ hcc --backend=hcc -c hello.c
 | --- | --- |
 | `-target TRIPLE`, `--target=TRIPLE` | Compile for another target (section 6) |
 | `-isysroot DIR`, `-isysroot=DIR` | Take the C library headers from `DIR/usr/include` (`DIR/include` for Windows). On macOS this is the SDK, which hcc also uses for linking |
-| `-Wa,ARGS` | Pass options, separated by commas, to the assembler. Only for `.s` and `.S` files |
+| `-Wa,ARGS` | Pass options, separated by commas, to the assembler. Only works with `-c` on `.s` and `.S` files. On Windows, you also need to set `HCC_AS` to an assembler |
 | `-v` | Show hcc's version and settings |
 | `-dumpmachine`, `-dumpversion` | Print the target or hcc's version |
 | `-print-...` | Print where hcc looks for tools and libraries, for example `-print-search-dirs` |
@@ -555,7 +555,7 @@ file is not created.
 | `--backend=hcc takes C sources (.c, .i), assembly (.s), objects and libraries` | hcc's own native back-end doesn't accept `.ll` files. Give it the C source, or leave out `--backend=hcc`. |
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
-| A GNU extension is rejected | Use `-std=gnu11`, which is the default. |
+| A GNU extension is rejected in strict mode | Remove `-std=c11` or another strict setting such as `-std=c99`. |
 | Linking fails with missing `thrd_` or `mtx_` functions | Build the program in one command, such as `hcc prog.c`. If you compile files separately, see section 7. |
 | `internal compiler error` (exit status 3) | A bug in hcc. Please report it (see [CONTRIBUTING.md](../CONTRIBUTING.md)) with the source, the command line and `hcc --version`. `tools/reduce/reduce.py` in the source tree can shrink the source first. |
 | A program behaves differently from a Clang build | Build it with `clang -std=c11` (or `-std=gnu11`) too and compare; if hcc is wrong, that is a bug worth reporting with the smallest program that shows it. |
