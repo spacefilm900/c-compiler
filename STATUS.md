@@ -41,7 +41,7 @@ On the same day the owner approved step 25, standard cc compatibility, to run ne
 
 ## Standard cc compatibility (step 25)
 
-Step 25 is in progress on the `own-backend` branch. The first pull request migrates internal callers (harness, tools, scripts, workflows, and integration tests) to pass `--dump-ir` when requesting LLVM IR and `-std=c11` where they rely on strict C11, with no change to `hcc`'s default behaviour. Unmodified adversarial kits are driven through `tools/hcc_ir_wrapper.sh` (and `.cmd` on Windows).
+Step 25 is in progress on the `own-backend` branch. The first pull request migrates internal callers (harness, tools, scripts, workflows, and integration tests) to pass `--dump-ir` when requesting LLVM IR and `-std=c11` where they rely on strict C11, with no change to `hcc`'s default behaviour. Unmodified adversarial kits are driven through `tools/hcc_ir_wrapper.sh`.
 
 ## Experimental own back end (step 18)
 

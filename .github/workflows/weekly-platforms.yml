@@ -104,6 +104,14 @@ jobs:
         run: |
           set -uo pipefail
           status=0
+          # The kit records the SHA-256 of --compiler, which is the wrapper.
+          # Record the real compiler's hash beside it.
+          {
+            echo "compiler under test: $PWD/build/hcc"
+            sha256sum "$PWD/build/hcc"
+            echo "wrapper: ${PWD}/tools/hcc_ir_wrapper.sh"
+            sha256sum "${PWD}/tools/hcc_ir_wrapper.sh"
+          } | tee "${RESULTS}/hcc-under-test.sha256"
           kit=tests/adversarial/hcc-challenge-v0.9
           for opt in O0 O2; do
             tools/platform/record.sh "v0.9-hcc-${opt}" python3 "${kit}/runner.py" --engine hcc \
@@ -486,6 +494,14 @@ jobs:
           set -uo pipefail
           status=0
           tools/platform/record.sh checked-harness python3 harness/run_tests.py || status=1
+          # The kit records the SHA-256 of --compiler, which is the wrapper.
+          # Record the real compiler's hash beside it.
+          {
+            echo "compiler under test: ${CC_UNDER_TEST}"
+            sha256sum "${CC_UNDER_TEST}"
+            echo "wrapper: ${PWD}/tools/hcc_ir_wrapper.sh"
+            sha256sum "${PWD}/tools/hcc_ir_wrapper.sh"
+          } | tee "${RESULTS}/hcc-under-test.sha256"
           for v in 0.7 0.8 0.9; do
             for opt in O0 O2; do
               HCC_BIN="${CC_UNDER_TEST}" tools/platform/record.sh "checked-v${v}-${opt}" python3 "tests/adversarial/hcc-challenge-v${v}/runner.py" \

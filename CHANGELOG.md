@@ -15,7 +15,7 @@ for each target.
   workflows, and integration tests) now pass `--dump-ir` when requesting
   LLVM IR and `-std=c11` where they rely on strict C11, with no change to
   `hcc`'s default behaviour. Unmodified adversarial kits are driven through
-  `tools/hcc_ir_wrapper.sh` (and `.cmd` on Windows).
+  `tools/hcc_ir_wrapper.sh`.
 
 ### Added
 
