@@ -537,7 +537,15 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                 user.items.push(builder.object(index, input, &ir)?.into());
             }
             Input::Assembly => {
-                let source = PathBuf::from(literal_path(input));
+                let source = if input == "-" {
+                    let text = read_source(input)?;
+                    let path = builder.scratch.path_with(index, "stdin", "s");
+                    std::fs::write(&path, text)
+                        .map_err(|err| fail_at(&path.to_string_lossy(), &err.to_string()))?;
+                    path
+                } else {
+                    PathBuf::from(literal_path(input))
+                };
                 user.items
                     .push(builder.assemble(index, input, &source)?.into());
             }
@@ -1467,7 +1475,9 @@ pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, ou
         for a in &options.asm_args {
             cmd.arg(format!("-Wa,{a}"));
         }
+        // The file may have any name, and preprocessing is already done.
         return match cmd
+            .args(["-x", "assembler"])
             .arg("-c")
             .arg(&source_path)
             .arg("-o")

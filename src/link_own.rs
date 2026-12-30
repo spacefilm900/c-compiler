@@ -172,7 +172,10 @@ pub(crate) fn link_own(options: &Options) -> i32 {
         }
         if !options.is_c_input(input) {
             if let Some(preprocess) = options.assembly_input(input) {
-                if preprocess || input == "-" {
+                // Stage every assembly input as a .s file, so that cc treats
+                // it as assembly even when -x assembler named a file such as
+                // helper.c, or the input is standard input.
+                if true {
                     let source = match read_source(input) {
                         Ok(text) => text,
                         Err(status) => return status,
@@ -344,7 +347,15 @@ pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, ou
     for a in &options.asm_args {
         args.push(format!("-Wa,{a}").into());
     }
-    args.extend(["-c".into(), source_path, "-o".into(), output.into()]);
+    // The file may have any name, and preprocessing is already done.
+    args.extend([
+        "-x".into(),
+        "assembler".into(),
+        "-c".into(),
+        source_path,
+        "-o".into(),
+        output.into(),
+    ]);
     run_cc(&args, &format!("assemble '{output}'"))
 }
 

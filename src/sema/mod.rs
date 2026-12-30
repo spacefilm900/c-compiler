@@ -355,18 +355,48 @@ struct Sema<'t> {
     last_param: Option<String>,
 }
 
-type LocMap = HashMap<(usize, usize), (std::rc::Rc<str>, bool)>;
+/// For each position: the file to name, whether every token there is from a
+/// system header, and the first user file there, if any.
+type LocMap = HashMap<(usize, usize), (std::rc::Rc<str>, bool, Option<std::rc::Rc<str>>)>;
 
 impl Sema<'_> {
     /// The file of the last token at each line and column.
     fn locs(&self) -> &LocMap {
         self.locs.get_or_init(|| {
-            let mut locs = HashMap::new();
+            let mut locs: LocMap = HashMap::new();
             for token in self.tokens {
                 if token.kind != crate::token::TokenKind::Eof {
                     let sys = token.from_system_header
                         || crate::target::in_system_header(&token.filename);
-                    locs.insert((token.line, token.column), (token.filename.clone(), sys));
+                    // Included files keep their own line numbers, so tokens
+                    // from different files can share a position. When they
+                    // disagree, treat the position as user code, so strict
+                    // checking of user code is never relaxed by a header.
+                    match locs.get_mut(&(token.line, token.column)) {
+                        Some((file, all_sys, user_file)) => {
+                            if *all_sys && !sys {
+                                *file = token.filename.clone();
+                            }
+                            *all_sys &= sys;
+                            if !sys && user_file.is_none() {
+                                *user_file = Some(token.filename.clone());
+                            }
+                        }
+                        None => {
+                            locs.insert(
+                                (token.line, token.column),
+                                (
+                                    token.filename.clone(),
+                                    sys,
+                                    if sys {
+                                        None
+                                    } else {
+                                        Some(token.filename.clone())
+                                    },
+                                ),
+                            );
+                        }
+                    }
                 }
             }
             locs
@@ -480,14 +510,20 @@ impl Sema<'_> {
     fn file_at(&self, line: usize, column: usize) -> &str {
         self.locs()
             .get(&(line, column))
-            .map(|(file, _)| &**file)
+            .map(|(file, all_sys, user_file)| {
+                if *all_sys {
+                    &**file
+                } else {
+                    user_file.as_deref().unwrap_or(&**file)
+                }
+            })
             .unwrap_or(self.filename.as_str())
     }
 
     fn in_system_at(&self, line: usize, column: usize) -> bool {
         self.locs()
             .get(&(line, column))
-            .map(|(_, sys)| *sys)
+            .map(|(_, sys, _)| *sys)
             .unwrap_or_else(|| crate::target::in_system_header(&self.filename))
     }
 

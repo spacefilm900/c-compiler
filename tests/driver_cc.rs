@@ -535,19 +535,14 @@ fn assembler_options_are_refused_where_they_cannot_apply() {
     }
     assert!(!dir.path().join("prog.o").exists());
 
-    // Assembly input with -c still accepts -Wa, and a bad assembler option is reported.
-    let out = run_in(
-        dir.path(),
-        &["-Wa,--noexecstack", "-c", "prog.s", "-o", "prog_s.o"],
-    );
-    assert!(
-        out.status.success(),
-        "-Wa, -c prog.s failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let out = run_in(
-        dir.path(),
-        &[
+    // Assembly input with -c still accepts -Wa, except on Windows when the
+    // LLVM library assembles the file itself and cannot take assembler options.
+    let windows_library = cfg!(windows)
+        && std::env::var_os("HCC_AS").is_none()
+        && std::env::var_os("HCC_CLANG").is_none();
+    for args in [
+        vec!["-Wa,--noexecstack", "-c", "prog.s", "-o", "prog_s.o"],
+        vec![
             "-x",
             "assembler",
             "-Wa,--noexecstack",
@@ -556,12 +551,27 @@ fn assembler_options_are_refused_where_they_cannot_apply() {
             "-o",
             "prog_x.o",
         ],
-    );
-    assert!(
-        out.status.success(),
-        "-x assembler -Wa, failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    ] {
+        let out = run_in(dir.path(), &args);
+        if windows_library {
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{args:?} should be refused on Windows"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("-Wa, cannot be passed on"),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            assert!(
+                out.status.success(),
+                "{args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {

@@ -495,9 +495,14 @@ mod tests {
         let nested = dir.join("nested.rsp");
         let outer = dir.join("outer.rsp");
         std::fs::write(&nested, "-DFOO=1 '-DBAR=two words'\n").unwrap();
+        let quoted_nested = nested
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         std::fs::write(
             &outer,
-            format!("-Wall \"-DBAZ=a\\\"b\" @{} input.c\n", nested.display()),
+            format!("-Wall \"-DBAZ=a\\\"b\" \"@{}\" input.c\n", quoted_nested),
         )
         .unwrap();
         let args = vec![

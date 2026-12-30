@@ -960,7 +960,7 @@ fn emit_preprocessed(options: &Options, source: &str) -> i32 {
     match result {
         Ok(text) => write_text(options, &text),
         Err(diag) => {
-            let mut snippets = Snippets::new(options.input(), source);
+            let mut snippets = Snippets::new(display, source);
             report(options, &mut snippets, &diag.to_string(), &diag);
             1
         }

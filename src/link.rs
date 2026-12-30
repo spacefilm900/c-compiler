@@ -68,6 +68,43 @@ pub(crate) fn link(options: &Options) -> i32 {
             return 1;
         }
         if !options.is_c_input(input) {
+            if let Some(preprocess) = options.assembly_input(input) {
+                // Clang chooses the language from the file name, and -x is
+                // not passed on, so give it a .s file (preprocessed for .S).
+                let source = match read_source(input) {
+                    Ok(text) => text,
+                    Err(status) => return status,
+                };
+                let text = if preprocess {
+                    let mut pp = options.pp.clone();
+                    pp.gnu = true;
+                    pp.definitions.insert(
+                        0,
+                        crate::pp::CliMacro::Define {
+                            name: "__ASSEMBLER__".to_string(),
+                            replacement: Some("1".to_string()),
+                        },
+                    );
+                    let display = if input == "-" { "<stdin>" } else { input };
+                    match crate::pp::preprocess_assembly(&source, display, &pp) {
+                        Ok(text) => text,
+                        Err(diag) => {
+                            let _ = writeln!(io::stderr(), "{diag}");
+                            return 1;
+                        }
+                    }
+                } else {
+                    source
+                };
+                let path =
+                    scratch.path_with(index, if input == "-" { "stdin" } else { input }, "s");
+                if let Err(err) = std::fs::write(&path, text) {
+                    let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+                    return 1;
+                }
+                clang_args.push(path.into());
+                continue;
+            }
             // IR from hcc (or anywhere else) may use <threads.h> too. A file
             // that cannot be read is left for Clang to report.
             uses_threads |= ir_input_uses_threads(input);

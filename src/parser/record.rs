@@ -463,7 +463,6 @@ impl Parser<'_> {
         if let Some(base) = fixed {
             return self.parse_fixed_enumerators(base);
         }
-        let gnu = self.gnu_here();
         let out_of_int = "enumeration constant is not representable as int";
         let mut next: i128 = 0;
         let mut names: Vec<String> = Vec::new();
@@ -474,6 +473,8 @@ impl Parser<'_> {
                 return Err(self.error("expected an enumerator"));
             }
             let name = self.advance();
+            // Each enumerator is judged by where its own name was written.
+            let gnu = self.gnu_at_token(&name);
             let (value, ty) = if self.match_kind(TokenKind::Assign) {
                 let expr = self.parse_assignment()?;
                 check_uneval(&expr, self.env())
