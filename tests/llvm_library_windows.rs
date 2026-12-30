@@ -278,7 +278,7 @@ fn writes_coff_objects_and_links_every_kind_of_input() {
     assert_ninety(&prog);
 
     let ll = dir.name("main.ll");
-    ok(&dir, &tools, &[&main, "-o", &ll]);
+    ok(&dir, &tools, &["--dump-ir", &main, "-o", &ll]);
     let twice_asm = dir.write("twice.S", TWICE_ASM);
     let prog = dir.name("from-ir.exe");
     let option = if tools.msvc() {
@@ -403,7 +403,7 @@ fn setjmp_survives_optimisation() {
          return kept + r; }\n",
     );
     let ll = dir.name("j.ll");
-    ok(&dir, &tools, &[&src, "-o", &ll]);
+    ok(&dir, &tools, &["--dump-ir", &src, "-o", &ll]);
     assert!(std::fs::read_to_string(&ll)
         .unwrap()
         .contains("returns_twice"));

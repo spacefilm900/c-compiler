@@ -270,7 +270,7 @@ fn links_ir_archives_and_preprocessed_assembly() {
     let main = dir.write("main.c", MAIN);
     let twice = dir.write("twice.c", TWICE);
     let ll = dir.name("main.ll");
-    ok(&dir, &[&main, "-o", &ll]);
+    ok(&dir, &["--dump-ir", &main, "-o", &ll]);
     let obj = dir.name("twice.o");
     ok(&dir, &["-c", &twice, "-o", &obj]);
     let archive = dir.name("libtwice.a");
