@@ -152,8 +152,12 @@ pub(crate) struct Options {
     /// The source files (one, except with `--link`) and, with `--link`, the
     /// other files passed to clang, in command-line order.
     pub(crate) inputs: Vec<String>,
+    /// Explicit `-x LANG` for each input, if given.
+    pub(crate) input_langs: Vec<Option<InputLang>>,
     pub(crate) output: Option<String>,
     preprocess_only: bool,
+    /// `-dM` with `-E`: dump `#define` directives instead of preprocessed text.
+    dump_macros: bool,
     /// `--dump-tokens`, `--dump-ast`, `--dump-sema` or `--dump-ir`.
     dump: Option<crate::Stage>,
     time_phases: bool,
@@ -189,6 +193,28 @@ pub(crate) struct Options {
     pub(crate) own_passes: crate::backend::opt::Passes,
 }
 
+/// Source language selected by `-x LANG`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InputLang {
+    C,
+    CppOutput,
+    Assembler,
+    AssemblerWithCpp,
+}
+
+impl InputLang {
+    fn parse(name: &str) -> Result<Option<Self>, String> {
+        match name {
+            "c" => Ok(Some(Self::C)),
+            "cpp-output" => Ok(Some(Self::CppOutput)),
+            "assembler" => Ok(Some(Self::Assembler)),
+            "assembler-with-cpp" => Ok(Some(Self::AssemblerWithCpp)),
+            "none" => Ok(None),
+            _ => Err(format!("unsupported language '{name}' for '-x'")),
+        }
+    }
+}
+
 /// What `--backend=hcc` writes without `--link`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OwnOutput {
@@ -211,6 +237,15 @@ impl Options {
         &self.inputs[0]
     }
 
+    /// Explicit `-x LANG` for `path`, if any.
+    pub(crate) fn input_lang(&self, path: &str) -> Option<InputLang> {
+        self.inputs
+            .iter()
+            .zip(&self.input_langs)
+            .find(|(p, _)| p.as_str() == path)
+            .and_then(|(_, lang)| *lang)
+    }
+
     /// Whether `-S` was given.
     pub(crate) fn wants_assembly(&self) -> bool {
         self.own_output == OwnOutput::Assembly
@@ -220,6 +255,14 @@ impl Options {
 /// Run the compiler with the command-line `args` (`args[0]` is the program
 /// name). Returns the exit status.
 pub fn run(args: &[String]) -> i32 {
+    let expanded = match crate::cli_flags::expand_response_files(args) {
+        Ok(expanded) => expanded,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "hcc: error: {message}");
+            return 2;
+        }
+    };
+    let args = &expanded;
     if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
         println!("{}", help_text());
         return 0;
@@ -368,6 +411,20 @@ fn looks_like_object_file(path: &str, bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn read_source(path: &str) -> Result<String, i32> {
+    if path == "-" {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        return match io::stdin().read_to_end(&mut bytes) {
+            Ok(_) => String::from_utf8(bytes).map_err(|_| {
+                let _ = writeln!(io::stderr(), "<stdin>: error: source is not valid UTF-8");
+                1
+            }),
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "<stdin>: error: {err}");
+                Err(1)
+            }
+        };
+    }
     match fs::read(path) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => Ok(text),
@@ -595,7 +652,17 @@ fn error_status(diag: &crate::Diagnostic) -> i32 {
 }
 
 fn emit_preprocessed(options: &Options, source: &str) -> i32 {
-    match preprocess(source, options.input(), &options.pp) {
+    let display = if options.input() == "-" {
+        "<stdin>"
+    } else {
+        options.input()
+    };
+    let result = if options.dump_macros {
+        crate::pp::preprocess_dump_macros(source, display, &options.pp)
+    } else {
+        preprocess(source, display, &options.pp)
+    };
+    match result {
         Ok(text) => write_text(options, &text),
         Err(diag) => {
             let mut snippets = Snippets::new(options.input(), source);
@@ -756,9 +823,14 @@ fn is_opt_level(arg: &str) -> bool {
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
+    let expanded = crate::cli_flags::expand_response_files(args)?;
+    let args = expanded.as_slice();
     let mut inputs = Vec::new();
+    let mut input_langs: Vec<Option<InputLang>> = Vec::new();
+    let mut current_lang: Option<InputLang> = None;
     let mut output = None;
     let mut preprocess_only = false;
+    let mut dump_macros = false;
     let mut dump = None;
     let mut time_phases = false;
     let mut pp = PpOptions::default();
@@ -857,6 +929,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "-fno-caret-diagnostics" => caret = false,
             "-fgnu89-inline" | "-fno-gnu89-inline" => pp.gnu89_inline = arg == "-fgnu89-inline",
             "-trigraphs" => pp.trigraphs = true,
+            "-P" => {}
+            "-dM" => dump_macros = true,
             "-h" | "--help" | "--version" => {
                 return Err(format!("'{arg}' must be the only argument"));
             }
@@ -899,6 +973,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 } else if let Some(path) = take_attached(arg, "-o", args, &mut index)? {
                     output = Some(path);
                     continue;
+                } else if let Some(lang) = take_attached(arg, "-x", args, &mut index)? {
+                    current_lang = InputLang::parse(&lang)?;
+                    continue;
                 } else if let Some(dir) = take_attached(arg, "-I", args, &mut index)? {
                     pp.include_dirs.push(PathBuf::from(dir));
                     continue;
@@ -933,10 +1010,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                     if takes_value {
                         continue;
                     }
-                } else if arg.starts_with('-') {
+                } else if arg != "-" && arg.starts_with('-') {
                     return Err(format!("unknown option '{arg}'"));
                 } else {
                     inputs.push(arg.clone());
+                    input_langs.push(current_lang);
                     link_line.push(LinkArg::File(arg.clone()));
                 }
             }
@@ -993,6 +1071,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     if inputs.is_empty() {
         return Err("no input file".to_string());
     }
+    for (input, lang) in inputs.iter().zip(&input_langs) {
+        if input == "-" && !stops_early && lang.is_none() {
+            return Err("-E or -x required when input is from standard input".to_string());
+        }
+    }
     if own_output == OwnOutput::Object && output.as_deref() == Some("-") {
         return Err("-c cannot write an object file to standard output".to_string());
     }
@@ -1046,10 +1129,19 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             unit_outputs.push(out.clone());
         } else {
             for input in &inputs {
+                if input == "-" {
+                    if own_output == OwnOutput::Assembly {
+                        unit_outputs.push("-".to_string());
+                        continue;
+                    }
+                    return Err("-c with standard input '-' requires '-o FILE'".to_string());
+                }
                 unit_outputs.push(default_unit_output(input, own_output)?);
             }
             for out in &unit_outputs {
-                check_no_overwrite(&inputs, out)?;
+                if out != "-" {
+                    check_no_overwrite(&inputs, out)?;
+                }
             }
         }
     } else {
@@ -1067,14 +1159,18 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             ));
         }
     }
+    append_env_include_dirs(&mut pp.include_dirs, "CPATH");
+    append_env_include_dirs(&mut pp.include_dirs, "C_INCLUDE_PATH");
     pp.target = target;
     pp.gnu = dialect.gnu();
     pp.system_dirs = crate::pp::system_dirs_for(target, sysroot.as_deref());
     let executable_link = link && own_backend && !links_without_direct_external_data(&link_line);
     Ok(Options {
         inputs,
+        input_langs,
         output,
         preprocess_only,
+        dump_macros,
         dump,
         time_phases,
         pp,
@@ -1104,6 +1200,24 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             passes
         },
     })
+}
+
+/// Append include directories from `CPATH` or `C_INCLUDE_PATH`.
+/// Empty segments between separators mean the current directory `.`, matching GCC.
+fn append_env_include_dirs(dirs: &mut Vec<PathBuf>, var: &str) {
+    let Some(val) = std::env::var_os(var) else {
+        return;
+    };
+    if val.is_empty() {
+        return;
+    }
+    for path in std::env::split_paths(&val) {
+        if path.as_os_str().is_empty() {
+            dirs.push(PathBuf::from("."));
+        } else {
+            dirs.push(path);
+        }
+    }
 }
 
 fn looks_like_llvm_ir_output(path: &str) -> bool {
@@ -2363,5 +2477,50 @@ int main(void) { void *v = 0; return v == f; }
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
+    }
+    #[test]
+    fn stdin_x_dm_and_p_flags() {
+        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let opts = parse(&["hcc", "-E", "-P", "-dM", "-"]).unwrap();
+        assert!(opts.preprocess_only);
+        assert!(opts.dump_macros);
+        assert_eq!(opts.inputs, vec!["-"]);
+
+        // Linking from stdin without -x fails.
+        let err = parse(&["hcc", "-"]).err().unwrap();
+        assert!(err.contains("-E or -x required"), "got: {err}");
+
+        // Linking from stdin with -x c succeeds.
+        let opts = parse(&["hcc", "-x", "c", "-", "-o", "prog"]).unwrap();
+        assert!(opts.link);
+        assert_eq!(opts.input_langs, vec![Some(InputLang::C)]);
+
+        // Attached -xc and -xnone work; unknown language fails.
+        let opts = parse(&["hcc", "-xc", "a.txt", "-xnone", "b.c"]).unwrap();
+        assert_eq!(opts.input_langs, vec![Some(InputLang::C), None]);
+        assert!(parse(&["hcc", "-x", "fortran", "a.f"]).is_err());
+
+        // -c - requires -o; -S - defaults to stdout.
+        assert!(parse(&["hcc", "-c", "-x", "c", "-"]).is_err());
+        let opts = parse(&["hcc", "-S", "-x", "c", "-"]).unwrap();
+        assert_eq!(opts.unit_outputs, vec!["-"]);
+    }
+
+    #[test]
+    fn dump_macros_outputs_predefined_and_cli_macros() {
+        let mut pp = PpOptions::default();
+        pp.definitions.push(CliMacro::Define {
+            name: "MY_FLAG".to_string(),
+            replacement: Some("42".to_string()),
+        });
+        let out =
+            crate::pp::preprocess_dump_macros("#define LOCAL(a, b) ((a) + (b))\n", "<stdin>", &pp)
+                .unwrap();
+        assert!(out.contains("#define __STDC__ 1\n"), "out: {out}");
+        assert!(out.contains("#define MY_FLAG 42\n"), "out: {out}");
+        assert!(
+            out.contains("#define LOCAL(a,b) ((a) + (b))\n"),
+            "out: {out}"
+        );
     }
 }

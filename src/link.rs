@@ -67,7 +67,12 @@ pub(crate) fn link(options: &Options) -> i32 {
             );
             return 1;
         }
-        if !is_c_source(input) {
+        if !is_c_source(input)
+            && !matches!(
+                options.input_lang(input),
+                Some(crate::driver::InputLang::C | crate::driver::InputLang::CppOutput)
+            )
+        {
             // IR from hcc (or anywhere else) may use <threads.h> too. A file
             // that cannot be read is left for Clang to report.
             uses_threads |= ir_input_uses_threads(input);
@@ -188,9 +193,10 @@ pub(crate) fn runtime_ir(options: &Options, runtime: &Path) -> Result<String, i3
 /// (`# 1 "main.c"`) are not directives hcc accepts. Anything else (`.ll`,
 /// `.o`, `.a`, `.so`, `.obj`, `.lib`, ...) goes to Clang unchanged.
 pub(crate) fn is_c_source(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext == "c" || ext == "i")
+    path == "-"
+        || Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext == "c" || ext == "i")
 }
 
 /// A source file in a language other than C that Clang would compile

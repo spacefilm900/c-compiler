@@ -346,6 +346,101 @@ pub(crate) fn is_debug_info_flag(arg: &str) -> bool {
     )
 }
 
+/// Expand `@file` response-file arguments (GCC/Clang convention).
+/// If `file` does not exist, the argument is left literally as `@file`.
+pub(crate) fn expand_response_files(args: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(args.len());
+    if let Some((first, rest)) = args.split_first() {
+        out.push(first.clone());
+        expand_into(rest, 0, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn expand_into(args: &[String], depth: usize, out: &mut Vec<String>) -> Result<(), String> {
+    if depth > 32 {
+        return Err("response file '@...' nested too deeply".to_string());
+    }
+    for arg in args {
+        if let Some(path) = arg.strip_prefix('@') {
+            if !path.is_empty() {
+                match std::fs::read_to_string(path) {
+                    Ok(contents) => {
+                        let parsed = parse_response_file(&contents);
+                        expand_into(&parsed, depth + 1, out)?;
+                        continue;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!("cannot read response file '{path}': {err}"));
+                    }
+                }
+            }
+        }
+        out.push(arg.clone());
+    }
+    Ok(())
+}
+
+/// Split a response file into arguments using shell-like whitespace,
+/// single/double quotes and backslash escapes.
+fn parse_response_file(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                _ => {
+                    in_token = true;
+                    current.push(ch);
+                }
+            },
+        }
+    }
+    if in_token {
+        args.push(current);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +487,37 @@ mod tests {
         }
         assert_eq!(classify_warning("-Wl,--as-needed"), None);
         assert_eq!(classify_warning("-O2"), None);
+    }
+    #[test]
+    fn response_files_expand_quotes_and_leave_missing_literal() {
+        let dir = std::env::temp_dir().join(format!("hcc_rsp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let nested = dir.join("nested.rsp");
+        let outer = dir.join("outer.rsp");
+        std::fs::write(&nested, "-DFOO=1 '-DBAR=two words'\n").unwrap();
+        std::fs::write(
+            &outer,
+            format!("-Wall \"-DBAZ=a\\\"b\" @{} input.c\n", nested.display()),
+        )
+        .unwrap();
+        let args = vec![
+            "hcc".to_string(),
+            format!("@{}", outer.display()),
+            "@definitely_not_a_file.rsp".to_string(),
+        ];
+        let expanded = expand_response_files(&args).unwrap();
+        assert_eq!(
+            expanded,
+            vec![
+                "hcc",
+                "-Wall",
+                "-DBAZ=a\"b",
+                "-DFOO=1",
+                "-DBAR=two words",
+                "input.c",
+                "@definitely_not_a_file.rsp",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
