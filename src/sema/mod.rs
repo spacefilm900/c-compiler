@@ -355,9 +355,9 @@ struct Sema<'t> {
     last_param: Option<String>,
 }
 
-/// For each position: the file to name, whether every token there is from a
-/// system header, and the first user file there, if any.
-type LocMap = HashMap<(usize, usize), (std::rc::Rc<str>, bool, Option<std::rc::Rc<str>>)>;
+/// For each position: the file to name (the first user file there, if any),
+/// and whether every token there is from a system header.
+type LocMap = HashMap<(usize, usize), (std::rc::Rc<str>, bool)>;
 
 impl Sema<'_> {
     /// The file of the last token at each line and column.
@@ -372,29 +372,17 @@ impl Sema<'_> {
                     // from different files can share a position. When they
                     // disagree, treat the position as user code, so strict
                     // checking of user code is never relaxed by a header.
-                    match locs.get_mut(&(token.line, token.column)) {
-                        Some((file, all_sys, user_file)) => {
+                    match locs.entry((token.line, token.column)) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            let (file, all_sys) = entry.get_mut();
+                            // Name the first user file at this position.
                             if *all_sys && !sys {
                                 *file = token.filename.clone();
                             }
                             *all_sys &= sys;
-                            if !sys && user_file.is_none() {
-                                *user_file = Some(token.filename.clone());
-                            }
                         }
-                        None => {
-                            locs.insert(
-                                (token.line, token.column),
-                                (
-                                    token.filename.clone(),
-                                    sys,
-                                    if sys {
-                                        None
-                                    } else {
-                                        Some(token.filename.clone())
-                                    },
-                                ),
-                            );
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert((token.filename.clone(), sys));
                         }
                     }
                 }
@@ -510,20 +498,14 @@ impl Sema<'_> {
     fn file_at(&self, line: usize, column: usize) -> &str {
         self.locs()
             .get(&(line, column))
-            .map(|(file, all_sys, user_file)| {
-                if *all_sys {
-                    &**file
-                } else {
-                    user_file.as_deref().unwrap_or(&**file)
-                }
-            })
+            .map(|(file, _)| &**file)
             .unwrap_or(self.filename.as_str())
     }
 
     fn in_system_at(&self, line: usize, column: usize) -> bool {
         self.locs()
             .get(&(line, column))
-            .map(|(_, sys, _)| *sys)
+            .map(|(_, sys)| *sys)
             .unwrap_or_else(|| crate::target::in_system_header(&self.filename))
     }
 
