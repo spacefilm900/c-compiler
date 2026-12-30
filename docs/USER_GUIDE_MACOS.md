@@ -1,11 +1,6 @@
 # Using hcc on a Mac (Apple Silicon and Intel)
 
-hcc turns C11 source into LLVM IR (`.ll`), a text form of a program that
-LLVM compiles to machine code. `hcc --link` does that itself through the
-LLVM library when it has one, and otherwise hands the IR to Clang. On
-an Apple Silicon Mac (M1 or later) hcc targets `arm64-apple-macos` by
-default, and on an Intel Mac `x86_64-apple-macos`. The general
-[user guide](USER_GUIDE.md) covers everything that is not Mac-specific.
+hcc compiles C11 into programs. On a Mac it uses LLVM to generate the machine code, and builds for Apple Silicon or Intel to match the Mac it's running on. hcc's own native back-end isn't available on the Mac yet. The general [user guide](USER_GUIDE.md) covers everything that is not Mac-specific.
 
 **The install instructions here apply from the next release after 1.0.1.**
 Replace `VERSION` with that release's number. The 1.0.1 archive carries
@@ -45,7 +40,7 @@ no LLVM library and builds programs through Clang.
    project's CI uses Rust 1.85.1; any later stable release should work.
 
 4. **To build from source, the LLVM library.** Apple's tools do not
-   include one that hcc can use. If hcc finds none, `hcc --link` uses
+   include one that hcc can use. If hcc finds none, hcc uses
    Apple's Clang (`clang` on `PATH`), and `-c` and `-S` do not work.
 
    On Apple Silicon, install it with Homebrew (<https://brew.sh>):
@@ -67,7 +62,7 @@ no LLVM library and builds programs through Clang.
    Add the `export` line to your shell's start-up file to keep it. While
    `HCC_LLVM` is set, hcc uses that library for Mac targets or reports an
    error, and does not fall back to Clang. Setting `HCC_CLANG` as well
-   sends `--link` to Clang instead. If the library goes missing, install it again,
+   sends linking to Clang instead. If the library goes missing, install it again,
    or run `unset HCC_LLVM` to let hcc search for another. To use Clang
    for one command, add `--llvm-driver=clang`.
 
@@ -110,14 +105,14 @@ Then (from the release archive, use `bin/hcc` in place of `build/hcc`
 in both forms):
 
 ```sh
-build/hcc --link hello.c -o hello     # compile and link in one step
+build/hcc hello.c -o hello            # compile and link in one step
 ./hello
 ```
 
 or in two steps:
 
 ```sh
-build/hcc hello.c -o hello.ll         # C to LLVM IR (target: arm64-apple-macos)
+build/hcc --dump-ir hello.c -o hello.ll  # C to LLVM IR (target: arm64-apple-macos)
 clang hello.ll -o hello               # IR to a Mac program
 ./hello
 ```
@@ -149,7 +144,7 @@ both `-std=c11` and `-std=gnu11`. All compile except `<tgmath.h>` and
 `<uchar.h>`. `<complex.h>` is not
 checked: hcc has no complex types (it defines
 `__STDC_NO_COMPLEX__`). `<stdatomic.h>` and `<threads.h>` are provided
-by hcc. macOS has no C library `<threads.h>`; `hcc --link` adds
+by hcc. macOS has no C library `<threads.h>`; hcc adds
 `lib/threads.c` and `-pthread` automatically when a program uses it. To
 link by hand, see [user guide section 7](USER_GUIDE.md#7-threads).
 

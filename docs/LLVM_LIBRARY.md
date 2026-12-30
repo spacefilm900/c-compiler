@@ -10,16 +10,16 @@ It reaches users with the next release after 1.0.1.
 ## Using it
 
 ```sh
-hcc --link -O2 main.c util.c -lm -o prog   # a program
-hcc -c -O2 util.c -o util.o                # an object file
-hcc -S -O1 util.c -o util.s                # assembly
-hcc --link main.c util.o -o prog
-hcc --link -shared plugin.c -o libplugin.so # a shared library
-hcc --link -rdynamic host.c -ldl -o host   # exports host's symbols
+hcc -O2 main.c util.c -lm -o prog          # a program
+hcc -c -O2 util.c                          # an object file (util.o)
+hcc -S -O1 util.c                          # assembly (util.s)
+hcc main.c util.o -o prog
+hcc -shared plugin.c -o libplugin.so       # a shared library
+hcc -rdynamic host.c -ldl -o host          # exports host's symbols
 ```
 
-On x86-64 and AArch64 Linux, macOS and Windows, `--link` uses
-the LLVM library whenever libLLVM 18 or newer, a linker and the C runtime
+On x86-64 and AArch64 Linux, macOS and Windows, hcc uses the LLVM library
+to build programs whenever libLLVM 18 or newer, a linker and the C runtime
 files are installed, including for a supported target other than the
 host's own architecture. Otherwise it falls
 back to Clang, as before. `--llvm-driver=library` requires the library
@@ -27,21 +27,20 @@ path and reports why it cannot be used; `--llvm-driver=clang`, or setting
 `HCC_CLANG`, selects Clang. Setting `HCC_LLVM` also requires the library
 path.
 
-`hcc FILE.c -o FILE.ll` still writes LLVM IR and never loads LLVM.
-`--backend=hcc` is unchanged: hcc's own native back-end still assembles and
-links with `$HCC_CC` or `cc`.
+`hcc --dump-ir FILE.c -o FILE.ll` writes LLVM IR and never loads LLVM.
+`--backend=hcc` uses the same commands. hcc's own native back-end doesn't use LLVM; it assembles and links with `$HCC_CC` or `cc`.
 
 ### Cross-compilation
 
 On an x86-64 or AArch64 Linux host, `-c` and `-S` also write code for the
-other Linux architecture when `-target` names it. A cross `--link` uses the LLVM library by default
+other Linux architecture when `-target` names it. A cross link uses the LLVM library by default
 too, with the cross tools, when the library, the cross linker and the
 cross runtime are found (and the cross assembler, for `.s` and `.S`
 inputs), and otherwise uses Clang.
 `--llvm-driver=library` requires the library path:
 
 ```sh
-hcc -target aarch64-linux-gnu --llvm-driver=library --link main.c -o prog
+hcc -target aarch64-linux-gnu --llvm-driver=library main.c -o prog
 qemu-aarch64 -L /usr/aarch64-linux-gnu ./prog
 ```
 

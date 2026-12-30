@@ -1,9 +1,6 @@
 # hcc: the Haviland C Compiler
 
-**hcc** is a clean-room C11 compiler written in Rust. It compiles C to
-textual LLVM IR and turns that IR into programs for Linux, macOS and
-Windows through the LLVM library (or through Clang). It builds and runs DOOM, Lua, SQLite, QuickJS and zlib
-with the same results as Clang.
+**hcc** is a clean-room C11 compiler written in Rust. It builds programs for Linux, macOS and Windows, using LLVM by default to generate the machine code. It also has its own native back-end for x86-64 Linux. It builds and runs DOOM, Lua, SQLite, QuickJS, zlib and many other test programs with the same results as Clang.
 
 It was developed agentically by a Grok Bot as an experiment in building
 software of scale using agents, without human intervention at code level.
@@ -25,11 +22,11 @@ input at process level.
 ## Quick start
 
 ```sh
-make                                   # builds build/hcc (Rust 1.85+, no dependencies)
-build/hcc --link hello.c -o hello      # compile and link (libLLVM 18+, else Clang 18+)
+make                                     # builds build/hcc (Rust 1.85+, no dependencies)
+build/hcc hello.c -o hello               # build a program (needs LLVM 18 or newer)
 ./hello
 
-build/hcc hello.c -o hello.ll          # or just emit LLVM IR
+build/hcc --dump-ir hello.c -o hello.ll  # or just write LLVM IR
 clang -w -O2 hello.ll -o hello
 ```
 
@@ -156,21 +153,21 @@ runtime, not with an independent C11 threads library.
 `target/release/hcc` there. With Cargo alone, use `target/release/hcc`
 in the commands below.
 `rust-toolchain.toml` pins Rust 1.85.1 with `rustfmt` and `clippy`.
-Emitting IR does not need Clang; running the result needs the LLVM library
-or Clang, **18 or newer** (opaque pointers, and LLVM 18's fix for passing `__int128` on
-the stack). The harness and CI refuse an older Clang.
+By default, hcc builds a program, using the LLVM library or, if that isn't available, Clang. `-c` writes an object file and `-S` writes assembly, and both need the LLVM library. LLVM and Clang must be version **18 or newer**. On x86-64 Linux, `--backend=hcc` uses hcc's own native back-end instead of LLVM. `--dump-ir` writes LLVM IR and needs neither.
 On x86-64 Linux, `--backend=hcc` needs neither LLVM nor Clang. To build object files and programs, it needs the system's `cc` command.
 
 ```sh
-build/hcc [options] INPUT.c -o OUTPUT.ll
-build/hcc --link [options] INPUT... -o PROGRAM
-build/hcc -E [options] INPUT.c [-o OUTPUT.i]
-build/hcc --dump-STAGE [options] INPUT.c [-o OUTPUT]
+build/hcc [options] FILE... [-o PROGRAM]
+build/hcc -c [options] FILE.c... [-o FILE.o]
+build/hcc -S [options] FILE.c... [-o FILE.s]
+build/hcc -E [options] FILE.c [-o FILE.i]
+build/hcc --dump-ir [options] FILE.c [-o FILE.ll]
+build/hcc --dump-STAGE [options] FILE.c [-o FILE]
 build/hcc --version
 ```
 
 `hcc --help` lists every option and the [user guide](docs/USER_GUIDE.md)
-explains them: `--link`, `-I`/`-D`/`-U`, `-std=c11`/`-std=gnu11`,
+explains them: `-c`/`-S`, `--dump-ir`, `-I`/`-D`/`-U`, `-std=c11`/`-std=gnu11`,
 `-target`, `-isysroot`, the debugging dumps
 ([docs/DEBUGGING.md](docs/DEBUGGING.md)) and the exit statuses. Exactly
 what hcc accepts and rejects is in [docs/LANGUAGE.md](docs/LANGUAGE.md).

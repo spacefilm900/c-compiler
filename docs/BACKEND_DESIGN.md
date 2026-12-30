@@ -279,6 +279,7 @@ The baseline output for the same function stores both arguments to the stack, re
   - `-O0` uses the spill-everything baseline; `-O1` and above turn on the three optimisations;
   - any target other than `x86_64-linux-gnu` with `--backend=own` is a command-line error (exit status 2);
   - an IR construct the back end does not support yet is an ordinary error naming the construct (exit status 1), never a crash or a silent miscompile.
+  - *(Step 25 update, 2026-12-30: the option is now `--backend=hcc`; linking is the default (`hcc --backend=hcc FILE.c ... [-o PROGRAM]`), `-o` is optional for `-c` and `-S`, and `-O2` is implemented with `-O3`/`-Os`/`-Oz` working like `-O2`.)*
 - **Code layout.** A new `src/backend/` directory: `mod.rs` (entry point), `reader.rs` (LLVM text to BIR), `bir.rs`, `verify.rs`, `layout.rs` (struct layout from the data layout string), `opt/` (one file per optimisation), `isel.rs`, `call.rs` (calling convention), `frame.rs`, `regalloc/` (spill-everything and linear scan), `data.rs` (globals) and `emit.rs` (assembly text). It follows CODING_STANDARDS.md: no `unsafe`, files under about 1,200 lines, a `//!` introduction on each module, and a failing test before each fix.
 
 ## 13. Testing strategy

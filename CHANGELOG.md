@@ -11,6 +11,13 @@ for each target.
 
 ### Changed
 
+- Step 25, third pull request (driver switch): `hcc` now compiles and links a
+  program by default (`a.out`, or `a.exe` on Windows), with `--link` kept
+  for older commands. `-c` and `-S` write default `.o`/`.s` names in the
+  current directory and accept multiple inputs; `-oFILE` is accepted; link
+  outputs ending in `.ll` or `.bc` are refused with a `--dump-ir` hint;
+  `-pthread` defines `_REENTRANT` when compiling; and `--help`, `--version`
+  and the documentation are updated for the new command line.
 - Step 25, second pull request: `--backend=own` is renamed `--backend=hcc`.
   The old name still works but isn't shown to users. The test scripts
   pass the new name to hcc, and text for users no longer calls the
