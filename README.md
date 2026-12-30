@@ -159,7 +159,7 @@ in the commands below.
 Emitting IR does not need Clang; running the result needs the LLVM library
 or Clang, **18 or newer** (opaque pointers, and LLVM 18's fix for passing `__int128` on
 the stack). The harness and CI refuse an older Clang.
-On x86-64 Linux, `--backend=hcc` uses hcc's own native back-end, which needs neither; object files and programs built with it need the system's `cc` command.
+On x86-64 Linux, `--backend=hcc` needs neither LLVM nor Clang. To build object files and programs, it needs the system's `cc` command.
 
 ```sh
 build/hcc [options] INPUT.c -o OUTPUT.ll
@@ -253,7 +253,7 @@ Job tokens have read-only access to the repository contents.
 - `step21-macos.yml` and `step21-windows.yml` check the LLVM library path
   on `own-backend`: a quick check on most pull requests, the full suite
   after merges and for changes to that path.
-- On `own-backend`, `ci.yml` also tests hcc's own native back-end at `-O0`, `-O1` and `-O2`.
+- On `own-backend`, `ci.yml` also tests hcc's own native back-end at `-O0`, `-O1` and `-O2`, and `own-backend-nightly.yml` runs longer tests at `-O0` and `-O1`.
 - `release.yml` builds the release archives on a version tag
   ([docs/RELEASING.md](docs/RELEASING.md)).
 

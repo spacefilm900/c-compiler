@@ -1,6 +1,6 @@
 # Own back end, performance against LLVM (M9 to M13)
 
-> **Note (2026-12-30).** This report keeps its original wording. The back-end it calls the "own back end" is hcc's own native back-end, and its option, then `--backend=own`, is now `--backend=hcc` (`--backend=own` still works as an alias).
+> **Note (2026-12-30).** This report keeps its original wording. The "own back end" is now called hcc's own native back-end, and its option `--backend=own` is now `--backend=hcc`. The old option still works.
 
 Milestone 9 of [BACKEND_DESIGN.md](BACKEND_DESIGN.md) asks for a true
 comparison of the own back end with hcc's LLVM path, after Lua, SQLite

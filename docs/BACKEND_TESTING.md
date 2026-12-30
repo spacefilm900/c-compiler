@@ -368,9 +368,9 @@ No hcc miscompile was found. Every candidate failure was triaged:
 
 - **`-O0` speed.** Own `-O0` code was once much slower than Clang's
   `-O0`, because narrow stores followed by wide reloads stalled the
-  processor. Since milestones M42 to M45b, its total time per program set
-  is about 1.0 to 1.6 times Clang's `-O0` time on the measured programs
-  (M45b: DOOM 1.04x, Lua 1.15x, SQLite 1.39x, QuickJS 1.56x). The nightly
+  processor. Milestones M42 to M45b fixed this. At M45b, the total time
+  for each set of real programs was 1.04 to 1.56 times Clang's `-O0` time
+  (DOOM 1.04x, Lua 1.15x, SQLite 1.39x, QuickJS 1.56x). The nightly
   keeps the longer timeouts set before that.
 - **`-fPIC` is not accepted as an option.** hcc's own native back-end
   always writes position-independent code, so its objects can go into

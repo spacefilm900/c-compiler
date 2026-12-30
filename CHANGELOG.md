@@ -12,9 +12,9 @@ for each target.
 ### Changed
 
 - Step 25, second pull request: `--backend=own` is renamed `--backend=hcc`.
-  `--backend=own` is still accepted as an undocumented alias. Error
-  messages and `--help` use the new name, and `--help` no longer calls
-  the back-end experimental. The README and the user guide describe
+  The old name still works but isn't shown to users. The test scripts
+  pass the new name to hcc, and text for users no longer calls the
+  back-end experimental. The README and the user guide now describe
   hcc's own native back-end, and outdated statements in the developer
   documents are corrected. Generated code and default behaviour are
   unchanged.

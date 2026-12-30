@@ -1,6 +1,6 @@
 # hcc step 18 design note: an experimental back end of our own
 
-> **Note (2026-12-30).** This is the design as approved on 2026-11-29. Since then, hcc's own native back-end has gained many more optimisations, including an `-O2` level, and Step 24 will add Apple Silicon. Its option is now `--backend=hcc`; `--backend=own` still works as an alias. Later milestones are recorded in [STATUS.md](../STATUS.md).
+> **Note (2026-12-30).** This is the design as approved on 2026-11-29. Since then, hcc's own native back-end has gained many more optimisations, including an `-O2` level, and Step 24 will add Apple Silicon. Its option is now `--backend=hcc`; `--backend=own` still works. Milestones from M40 onwards are recorded in [STATUS.md](../STATUS.md).
 
 Status: approved by the owner on 2026-11-29 (all seven decisions in section 15).
 Written against `main` at `eea9de6` (29 November 2026).

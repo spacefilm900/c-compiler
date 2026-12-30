@@ -326,7 +326,7 @@ standard output (or `-o FILE.i`).
 | `-target TRIPLE`, `--target=TRIPLE` | Compile for another target (section 6) |
 | `-isysroot DIR` | Take the C library headers from `DIR/usr/include` (`DIR/include` for Windows); on macOS the SDK, which `--link` passes to Clang too |
 | `-fno-caret-diagnostics` | Print messages without the source line and caret |
-| `--time-phases` | Print the front end's phase times as JSON on standard error (not with `--link`); with `--backend=hcc` it also shows the back-end's phases |
+| `--time-phases` | Print the front end's phase times as JSON on standard error (not with `--link`). With `--backend=hcc`, it also shows the back-end's phases. |
 | `--version` | Version, commit, default target and supported targets |
 | `-h`, `--help` | Help |
 
