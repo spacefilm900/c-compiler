@@ -278,3 +278,21 @@ mod m29_tests {
         assert!(branch_alignment(o2_align, true).is_empty());
     }
 }
+
+/// Run a linker query with no input files (such as `hcc --backend=hcc -Wl,--version`).
+pub(crate) fn run_linker_query(options: &Options) -> i32 {
+    let mut args: Vec<OsString> = Vec::new();
+    for item in &options.link_line {
+        if let LinkArg::Option(opt) = item {
+            args.extend(opt.iter().map(Into::into));
+        }
+    }
+    let cc = cc();
+    match Command::new(&cc).args(&args).status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "hcc: error: cannot run '{cc}': {err}");
+            1
+        }
+    }
+}

@@ -158,6 +158,10 @@ pub(crate) struct Options {
     preprocess_only: bool,
     /// `-dM` with `-E`: dump `#define` directives instead of preprocessed text.
     dump_macros: bool,
+    /// `-v`: print compiler version/target banner to stderr.
+    verbose: bool,
+    /// Compiler or linker probe that exits without compiling.
+    probe: Option<Probe>,
     /// `--dump-tokens`, `--dump-ast`, `--dump-sema` or `--dump-ir`.
     dump: Option<crate::Stage>,
     time_phases: bool,
@@ -213,6 +217,20 @@ impl InputLang {
             _ => Err(format!("unsupported language '{name}' for '-x'")),
         }
     }
+}
+
+/// A compiler or linker probe that prints information and exits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    DumpMachine,
+    DumpVersion,
+    VersionOnly,
+    PrintSearchDirs,
+    PrintMultiarch,
+    PrintProgName(String),
+    PrintFileName(String),
+    PrintLibgccFileName,
+    LinkerQuery,
 }
 
 /// What `--backend=hcc` writes without `--link`.
@@ -288,6 +306,12 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if options.verbose {
+        let _ = writeln!(io::stderr(), "{}", version_text());
+    }
+    if let Some(probe) = &options.probe {
+        return run_probe(&options, probe);
+    }
     if options.link {
         return crate::link::link(&options);
     }
@@ -324,6 +348,142 @@ pub fn run(args: &[String]) -> i32 {
         }
         Err(status) => status,
     }
+}
+
+fn run_probe(options: &Options, probe: &Probe) -> i32 {
+    let target = options.pp.target;
+    match probe {
+        Probe::VersionOnly => 0,
+        Probe::DumpMachine => {
+            println!("{}", target.triple());
+            0
+        }
+        Probe::DumpVersion => {
+            println!("{VERSION}");
+            0
+        }
+        Probe::PrintMultiarch => {
+            match target {
+                crate::target::Target::X86_64Linux => println!("x86_64-linux-gnu"),
+                crate::target::Target::Aarch64Linux => println!("aarch64-linux-gnu"),
+                _ => println!(),
+            }
+            0
+        }
+        Probe::PrintSearchDirs => {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let programs = std::env::var("PATH").unwrap_or_default();
+            let libs = probe_library_dirs(options)
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(sep);
+            println!("programs: ={programs}");
+            println!("libraries: ={libs}");
+            0
+        }
+        Probe::PrintProgName(name) => {
+            if let Some(found) = find_program(name) {
+                println!("{}", found.display());
+            } else {
+                println!("{name}");
+            }
+            0
+        }
+        Probe::PrintFileName(name) => {
+            if let Some(found) = find_in_dirs(&probe_library_dirs(options), name) {
+                println!("{}", found.display());
+            } else {
+                println!("{name}");
+            }
+            0
+        }
+        Probe::PrintLibgccFileName => {
+            if let Some(found) = find_in_dirs(&probe_library_dirs(options), "libgcc.a") {
+                println!("{}", found.display());
+            } else {
+                println!("libgcc.a");
+            }
+            0
+        }
+        Probe::LinkerQuery => {
+            if options.own_backend {
+                crate::link_own::run_linker_query(options)
+            } else {
+                crate::link_llvm::run_linker_query(options)
+            }
+        }
+    }
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    for dir in dirs {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_library_dirs(options: &Options) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for item in &options.link_line {
+        if let LinkArg::Option(opt) = item {
+            if opt.first().map(String::as_str) == Some("-L") {
+                if let Some(d) = opt.get(1) {
+                    dirs.push(PathBuf::from(d));
+                }
+            } else if let Some(d) = opt.first().and_then(|s| s.strip_prefix("-L")) {
+                if !d.is_empty() {
+                    dirs.push(PathBuf::from(d));
+                }
+            }
+        }
+    }
+    let multiarch = match options.pp.target {
+        crate::target::Target::X86_64Linux => Some("x86_64-linux-gnu"),
+        crate::target::Target::Aarch64Linux => Some("aarch64-linux-gnu"),
+        _ => None,
+    };
+    if let Some(ma) = multiarch {
+        // Check GCC runtime dir first for libgcc.a
+        let gcc_base = PathBuf::from(format!("/usr/lib/gcc/{ma}"));
+        if let Ok(entries) = fs::read_dir(&gcc_base) {
+            let mut versions: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                dirs.push(latest);
+            }
+        }
+        for p in [
+            format!("/lib/{ma}"),
+            format!("/usr/lib/{ma}"),
+            "/usr/lib64".to_string(),
+            "/lib".to_string(),
+            "/usr/lib".to_string(),
+        ] {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                dirs.push(pb);
+            }
+        }
+    }
+    dirs
 }
 
 /// `-c` or `-S`: compile one C input to an object file or assembly.
@@ -831,6 +991,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut output = None;
     let mut preprocess_only = false;
     let mut dump_macros = false;
+    let mut verbose = false;
+    let mut probe: Option<Probe> = None;
     let mut dump = None;
     let mut time_phases = false;
     let mut pp = PpOptions::default();
@@ -929,8 +1091,16 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "-fno-caret-diagnostics" => caret = false,
             "-fgnu89-inline" | "-fno-gnu89-inline" => pp.gnu89_inline = arg == "-fgnu89-inline",
             "-trigraphs" => pp.trigraphs = true,
-            "-P" => {}
+            "-P" | "-cpp" => {}
             "-dM" => dump_macros = true,
+            "-v" => verbose = true,
+            "-dumpmachine" => probe = Some(Probe::DumpMachine),
+            "-dumpversion" => probe = Some(Probe::DumpVersion),
+            "-print-search-dirs" | "--print-search-dirs" => probe = Some(Probe::PrintSearchDirs),
+            "-print-multiarch" | "--print-multiarch" => probe = Some(Probe::PrintMultiarch),
+            "-print-libgcc-file-name" | "--print-libgcc-file-name" => {
+                probe = Some(Probe::PrintLibgccFileName);
+            }
             "-h" | "--help" | "--version" => {
                 return Err(format!("'{arg}' must be the only argument"));
             }
@@ -947,7 +1117,17 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 continue;
             }
             _ => {
-                if let Some(name) = arg.strip_prefix("-std=") {
+                if let Some(name) = arg
+                    .strip_prefix("-print-prog-name=")
+                    .or_else(|| arg.strip_prefix("--print-prog-name="))
+                {
+                    probe = Some(Probe::PrintProgName(name.to_string()));
+                } else if let Some(name) = arg
+                    .strip_prefix("-print-file-name=")
+                    .or_else(|| arg.strip_prefix("--print-file-name="))
+                {
+                    probe = Some(Probe::PrintFileName(name.to_string()));
+                } else if let Some(name) = arg.strip_prefix("-std=") {
                     dialect = Dialect::from_std(name)
                         .ok_or_else(|| format!("unsupported -std value '{name}'"))?;
                 } else if let Some(dir) = arg.strip_prefix("-isysroot=") {
@@ -1068,8 +1248,49 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     if roundtrip_ir && target != crate::target::Target::X86_64Linux {
         return Err("--roundtrip-ir supports only the x86_64-linux-gnu target".to_string());
     }
-    if inputs.is_empty() {
-        return Err("no input file".to_string());
+    if probe.is_none() && inputs.is_empty() {
+        let has_wl = link
+            && link_line.iter().any(|item| {
+                matches!(item, LinkArg::Option(opt) if opt.first().is_some_and(|s| s.starts_with("-Wl,")))
+            });
+        if has_wl {
+            probe = Some(Probe::LinkerQuery);
+        } else if verbose {
+            probe = Some(Probe::VersionOnly);
+        } else {
+            return Err("no input file".to_string());
+        }
+    }
+    if probe.is_some() {
+        pp.target = target;
+        pp.gnu = dialect.gnu();
+        pp.system_dirs = crate::pp::system_dirs_for(target, sysroot.as_deref());
+        return Ok(Options {
+            inputs,
+            input_langs,
+            output,
+            preprocess_only,
+            dump_macros,
+            verbose,
+            probe,
+            dump,
+            time_phases,
+            pp,
+            dialect,
+            link,
+            link_line,
+            sysroot,
+            caret,
+            suppress_warnings,
+            warnings_as_errors,
+            roundtrip_ir,
+            own_backend,
+            own_output,
+            unit_outputs: Vec::new(),
+            llvm_driver,
+            own_passes: own_passes
+                .unwrap_or_else(|| crate::backend::opt::Passes::for_level(opt_level)),
+        });
     }
     for (input, lang) in inputs.iter().zip(&input_langs) {
         if input == "-" && !stops_early && lang.is_none() {
@@ -1171,6 +1392,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         output,
         preprocess_only,
         dump_macros,
+        verbose,
+        probe,
         dump,
         time_phases,
         pp,
@@ -2522,5 +2745,46 @@ int main(void) { void *v = 0; return v == f; }
             out.contains("#define LOCAL(a,b) ((a) + (b))\n"),
             "out: {out}"
         );
+    }
+    #[test]
+    fn probes_parse_without_inputs() {
+        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            parse(&["hcc", "-dumpmachine"]).unwrap().probe,
+            Some(Probe::DumpMachine)
+        );
+        assert_eq!(
+            parse(&["hcc", "-dumpversion"]).unwrap().probe,
+            Some(Probe::DumpVersion)
+        );
+        assert_eq!(
+            parse(&["hcc", "-v"]).unwrap().probe,
+            Some(Probe::VersionOnly)
+        );
+        assert_eq!(
+            parse(&["hcc", "--print-search-dirs"]).unwrap().probe,
+            Some(Probe::PrintSearchDirs)
+        );
+        assert_eq!(
+            parse(&["hcc", "-print-multiarch"]).unwrap().probe,
+            Some(Probe::PrintMultiarch)
+        );
+        assert_eq!(
+            parse(&["hcc", "-print-prog-name=ld"]).unwrap().probe,
+            Some(Probe::PrintProgName("ld".to_string()))
+        );
+        assert_eq!(
+            parse(&["hcc", "--print-file-name=libc.so"]).unwrap().probe,
+            Some(Probe::PrintFileName("libc.so".to_string()))
+        );
+        assert_eq!(
+            parse(&["hcc", "-print-libgcc-file-name"]).unwrap().probe,
+            Some(Probe::PrintLibgccFileName)
+        );
+        assert_eq!(
+            parse(&["hcc", "-Wl,--version"]).unwrap().probe,
+            Some(Probe::LinkerQuery)
+        );
+        assert!(parse(&["hcc", "-cpp", "-E", "-"]).is_ok());
     }
 }

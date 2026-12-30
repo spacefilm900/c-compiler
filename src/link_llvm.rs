@@ -1333,3 +1333,48 @@ mod tests {
         );
     }
 }
+
+/// Run a linker query with no input files (such as `hcc -Wl,--version`).
+pub(crate) fn run_linker_query(options: &Options) -> i32 {
+    let target = options.pp.target;
+    let use_clang = matches!(options.llvm_driver, LlvmDriver::Clang)
+        || (matches!(options.llvm_driver, LlvmDriver::Auto)
+            && (!supported(target) || std::env::var_os("HCC_CLANG").is_some()));
+    if use_clang {
+        let clang = std::env::var("HCC_CLANG").unwrap_or_else(|_| "clang".to_string());
+        let mut cmd = Command::new(&clang);
+        cmd.arg(format!("--target={}", target.triple()));
+        for item in &options.link_line {
+            if let LinkArg::Option(opt) = item {
+                cmd.args(opt);
+            }
+        }
+        return match cmd.status() {
+            Ok(status) => status.code().unwrap_or(1),
+            Err(err) => fail(&format!("cannot run '{clang}': {err}")),
+        };
+    }
+    let mut ld_args: Vec<String> = Vec::new();
+    for item in &options.link_line {
+        if let LinkArg::Option(opt) = item {
+            for a in opt {
+                if let Some(rest) = a.strip_prefix("-Wl,") {
+                    ld_args.extend(rest.split(',').map(String::from));
+                }
+            }
+        }
+    }
+    let arch = arch_of(target).unwrap_or(Arch::X86_64);
+    let cross = is_cross(target);
+    let ld = if target.is_apple() {
+        tool("HCC_LD", "ld")
+    } else if target.is_windows() {
+        tool("HCC_LD", "lld-link")
+    } else {
+        tool("HCC_LD", &binutil(arch, cross, "ld"))
+    };
+    match Command::new(&ld).args(&ld_args).status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => fail(&format!("cannot run '{ld}': {err}")),
+    }
+}
