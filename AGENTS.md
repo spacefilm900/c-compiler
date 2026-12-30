@@ -1,7 +1,6 @@
 # Agent instructions for hcc
 
-hcc is a clean-room C11 compiler written in Rust. It emits textual LLVM IR
-and uses Clang only as a black-box differential oracle. Read
+hcc is a clean-room C11 compiler written in Rust. It builds programs by default, using LLVM. `--dump-ir` writes LLVM IR instead. Use Clang only to check hcc's results. Read
 [CONTRIBUTING.md](CONTRIBUTING.md) and the [clean-room rule](DESIGN.md#clean-room)
 before changing compiler code.
 

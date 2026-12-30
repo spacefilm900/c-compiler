@@ -11,6 +11,7 @@ for each target.
 
 ### Changed
 
+- Step 25, third pull request: hcc now works like `cc` by default. `hcc a.c` builds `a.out` (`a.exe` on Windows), and `--dump-ir` writes LLVM IR. `-c` and `-S` choose their own output names and accept several files. `--link` still works. `--help`, `--version` and the documentation describe the new commands.
 - Step 25, second pull request: `--backend=own` is renamed `--backend=hcc`.
   The old name still works but isn't shown to users. The test scripts
   pass the new name to hcc, and text for users no longer calls the

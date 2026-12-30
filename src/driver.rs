@@ -1,7 +1,9 @@
 //! Command-line driver.
 //!
-//! `hcc INPUT.c -o OUTPUT.ll` writes textual LLVM IR.
-//! `-E` writes the preprocessed text instead. `--dump-tokens`, `--dump-ast`,
+//! By default `hcc FILE... [-o PROGRAM]` compiles C inputs and links them into
+//! a program (`a.out`, or `a.exe` on Windows). `-c` writes object files, `-S`
+//! writes assembly, `-E` writes preprocessed text, and `--dump-ir` writes
+//! textual LLVM IR. `--dump-tokens`, `--dump-ast`,
 //! `--dump-sema` and `--dump-ir` stop after that stage and write its dump
 //! (to `-o FILE`, or standard output); see `docs/DEBUGGING.md`. `-I`, `-D`, and `-U` are
 //! passed to the preprocessor. A bare `-D NAME` defines `NAME` as `1`.
@@ -24,34 +26,30 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The short usage shown after a command-line error.
 const SHORT_USAGE: &str = "\
-usage: hcc [options] FILE.c -o FILE.ll
-       hcc --link [options] FILE... -o PROGRAM
+usage: hcc [options] FILE... [-o PROGRAM]
+       hcc -c [options] FILE.c... [-o FILE.o]
+       hcc -S [options] FILE.c... [-o FILE.s]
        hcc -E [options] FILE.c [-o FILE.i]
+       hcc --dump-ir [options] FILE.c [-o FILE.ll]
        hcc --dump-STAGE [options] FILE.c [-o FILE]";
 
 fn help_text() -> String {
     format!(
         "\
-hcc {VERSION}: the Haviland C Compiler, C11 to LLVM IR
+hcc {VERSION}: the Haviland C Compiler, C11 to programs, object files and LLVM IR
 
 {SHORT_USAGE}
 
-hcc compiles one C translation unit to textual LLVM IR. LLVM 18 or newer
-turns the IR into machine code; --link, -c and -S do that step for you.
+hcc compiles C source files and links them into a program, like cc.
+Without -o, the program is called a.out (a.exe on Windows). By default
+hcc uses LLVM 18 or newer to generate machine code. Use --dump-ir to
+get LLVM IR instead.
 
 Output:
-  -o FILE         write the result to FILE
-  --link          compile each .c input to IR, then link the IR and any
-                  other inputs (.ll, .o, .a, ...) into an executable. For
-                  x86-64 and AArch64 Linux targets on a Linux host, macOS
-                  targets on a Mac, and Windows x64 targets on Windows or
-                  Linux, hcc uses the LLVM library (libLLVM) and the system
-                  linker, including for a target other than the host's;
-                  otherwise, or when libLLVM is missing, it uses clang
-                  ($HCC_CLANG, else clang on PATH). When the program
-                  uses <threads.h>, adds -pthread on POSIX targets and
-                  compiles and links lib/threads.c where the C library has
-                  no <threads.h> (macOS, Windows, older Linux)
+  -o FILE         write the result to FILE (also -oFILE)
+  -c              write an object file (a.o for a.c, unless -o is given)
+  -S              write assembly (a.s for a.c, unless -o is given)
+  --link          build a program (the default; kept for older commands)
   -E              preprocess only (also --dump-pp)
   --dump-tokens   stop after preprocessing and print the token stream
   --dump-ast      stop after parsing and print the syntax tree
@@ -59,31 +57,23 @@ Output:
                   (types, conversions, constants, record layouts)
   --dump-ir       print the LLVM IR (to standard output unless -o is given)
 
-LLVM library (x86_64-linux-gnu and aarch64-linux-gnu on Linux, macOS
-targets on macOS, Windows x64 targets on Windows and Linux;
-docs/LLVM_LIBRARY.md):
-  -c              write an object file
-  -S              write assembly
-  --llvm-driver=library
-                  --link uses the LLVM library, or fails if it is missing;
-                  for a supported target other than the host's it uses the
-                  cross tools
-  --llvm-driver=clang
-                  --link uses clang
-                  HCC_LLVM names libLLVM, HCC_LD the linker (default ld)
-                  and HCC_AS the assembler for .s inputs (default as);
-                  cross builds default to TRIPLE-ld and TRIPLE-as.
-                  For Windows targets the linker defaults to MinGW-w64's
-                  ld or to link.exe (else LLD), and LLVM assembles .s
-                  inputs
+Linking:
+  By default, hcc compiles your C files and combines them with any other
+  files you give it into one program. It normally uses LLVM and your
+  system's linker to do this, and uses Clang when it can't. See
+  docs/LLVM_LIBRARY.md for the details.
 
-Linking (with --link only, except -O with -c or -S):
   -O0, -O1, -O2, -O3, -Os, -Oz
                   optimisation level for the IR and the program
   -l NAME, -L DIR, -Wl,ARGS, -pthread, -static
                   libraries, library directories and linker options
   -shared         link a shared library instead of a program
   -rdynamic       export the program's symbols to libraries it loads
+  --llvm-driver=library
+                  always build the program with the LLVM library; stop
+                  with an error if that isn't possible
+  --llvm-driver=clang
+                  always build the program with Clang
 
 Preprocessor:
   -I DIR          add DIR to the include search path
@@ -108,40 +98,29 @@ Diagnostics:
   -fno-caret-diagnostics
                   do not print the source line and a caret under messages
 
-hcc's own native back-end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
-  --backend=llvm  write LLVM IR (the default)
-  --backend=hcc   generate x86-64 Linux code without LLVM; needs one of:
-  -S              write assembly (AT&T syntax for the GNU assembler)
-  -c              write an object file (assembled by $HCC_CC, else cc)
-  --link          build a program; .c inputs go through the own back end,
-                  .s, .o and .a inputs and the link options go to $HCC_CC
-                  (else cc). Anything the back end does not handle is
-                  an error naming what is missing
-  -O0             (the default) spill-everything code, no optimisation;
-                  -O1 keeps variables and values in registers, folds
-                  constants and removes dead code; -O2 and above add
-                  broader inlining, tail calls and addressing/RMW folding
+hcc's own native back-end (x86-64 Linux only):
+  --backend=llvm  use LLVM (the default)
+  --backend=hcc   generate machine code without LLVM; cc (or $HCC_CC)
+                  assembles and links
+  -O0             little optimisation (the default); -O1 and -O2 do more;
+                  -O3, -Os and -Oz work like -O2
   --own-passes=LIST
-                  run exactly these optimisations whatever the -O level:
-                  dispatch, sra, mem2reg, constfold, simplify, branch, dce,
-                  gvn, loadelim, licm, ivsr, inline, inline_o2, tailcall,
-                  addr_fold_o2, regalloc, align, layout, o1, o2, all, none
-                  or none,
-                  comma-separated (layout orders blocks only with
-                  regalloc: use regalloc,layout)
-  --roundtrip-ir  pass the IR through the own back end's reader and
-                  printer before writing or linking it (x86_64-linux-gnu
-                  only; a test of the reader)
+                  for testing, run exactly these optimisations; an unknown
+                  name lists them all
+  --roundtrip-ir  pass the IR through hcc's own native back-end's reader
+                  and printer before writing or linking it
+                  (x86_64-linux-gnu only; a test of the reader)
 
 Other:
-  --time-phases   print frontend phase times as JSON on stderr (not with
-                  --link); with --backend=hcc also the back end's phases
+  --time-phases   print frontend phase times as JSON on stderr (not when
+                  linking); with --backend=hcc also the back-end's phases
                   and the functions that cost most to compile
   --version       print the version, the default target and the targets
   -h, --help      show this help
 
 Exit status: 0 success, 1 error in the program, 2 command-line error,
-3 internal compiler error. The user guide is docs/USER_GUIDE.md.",
+3 internal compiler error. The user guide is docs/USER_GUIDE.md.
+hcc is an experiment in agentic software engineering, built in Rust.",
         targets = TARGET_LIST,
         host = crate::target::Target::host().name(),
     )
@@ -158,10 +137,11 @@ fn version_text() -> String {
         .unwrap_or_default();
     format!(
         "hcc {VERSION}{commit}\n\
-         Haviland C Compiler: C11 (and -std=gnu11) to textual LLVM IR\n\
+         Haviland C Compiler: C11 (with GNU extensions) to programs, object files and LLVM IR\n\
          default target: {}\n\
          targets: {TARGET_LIST}\n\
-         backend: LLVM 18 or newer (opaque pointers); --link uses libLLVM or clang\n\
+         backend: LLVM 18 or newer (opaque pointers); programs are built with libLLVM or clang\n\
+         native backend: x86-64 Linux, with --backend=hcc\n\
          license: MIT",
         crate::target::Target::host().name()
     )
@@ -196,6 +176,8 @@ pub(crate) struct Options {
     pub(crate) own_backend: bool,
     /// `-S` (assembly) or `-c` (an object file), with either back end.
     own_output: OwnOutput,
+    /// For `-c` or `-S`: the output file for each entry in `inputs`.
+    unit_outputs: Vec<String>,
     /// `--llvm-driver=`: what finishes a `--link` on the LLVM path.
     pub(crate) llvm_driver: crate::link_llvm::LlvmDriver,
     /// With `--backend=hcc`: the optimisations to run, from the `-O`
@@ -262,6 +244,15 @@ pub fn run(args: &[String]) -> i32 {
     if options.link {
         return crate::link::link(&options);
     }
+    if options.own_output != OwnOutput::None {
+        for (input, output) in options.inputs.iter().zip(&options.unit_outputs) {
+            let status = compile_unit(&options, input, output);
+            if status != 0 {
+                return status;
+            }
+        }
+        return 0;
+    }
     let source = match read_source(options.input()) {
         Ok(text) => text,
         Err(status) => return status,
@@ -275,36 +266,12 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     match compile_source(&options, options.input(), &source) {
-        Ok(compiled) => {
-            let mut compiled = compiled;
-            let dump_ir = options.dump == Some(crate::Stage::Ir);
-            if options.time_phases && options.own_backend && !dump_ir {
-                crate::backend::phase::reset();
-                crate::backend::phase::enable();
-            }
+        Ok(mut compiled) => {
             let start = std::time::Instant::now();
-            let status = if dump_ir {
-                write_to(options.output.as_deref(), &compiled.ir)
-            } else if options.own_backend {
-                let output = options.output.as_deref().expect("checked by parse_args");
-                write_own(&options, &compiled.ir, output)
-            } else if options.own_output != OwnOutput::None {
-                let output = options.output.as_deref().expect("checked by parse_args");
-                crate::link_llvm::write_output(&options, options.input(), &compiled.ir, output)
-            } else {
-                let output = options.output.as_deref().expect("checked by parse_args");
-                write_to(Some(output), &compiled.ir)
-            };
+            let status = write_to(options.output.as_deref(), &compiled.ir);
             compiled.times.write = start.elapsed();
             if options.time_phases {
                 let _ = writeln!(io::stderr(), "time-phases: {}", compiled.times.to_json());
-                if options.own_backend && !dump_ir {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "time-phases-backend: {}",
-                        crate::backend::phase::to_json(8)
-                    );
-                }
             }
             status
         }
@@ -312,16 +279,50 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+/// `-c` or `-S`: compile one C input to an object file or assembly.
+fn compile_unit(options: &Options, input: &str, output: &str) -> i32 {
+    let source = match read_source(input) {
+        Ok(text) => text,
+        Err(status) => return status,
+    };
+    let mut compiled = match compile_source(options, input, &source) {
+        Ok(compiled) => compiled,
+        Err(status) => return status,
+    };
+    if options.time_phases && options.own_backend {
+        crate::backend::phase::reset();
+        crate::backend::phase::enable();
+    }
+    let start = std::time::Instant::now();
+    let status = if options.own_backend {
+        write_own(options, input, &compiled.ir, output)
+    } else {
+        crate::link_llvm::write_output(options, input, &compiled.ir, output)
+    };
+    compiled.times.write = start.elapsed();
+    if options.time_phases {
+        let _ = writeln!(io::stderr(), "time-phases: {}", compiled.times.to_json());
+        if options.own_backend {
+            let _ = writeln!(
+                io::stderr(),
+                "time-phases-backend: {}",
+                crate::backend::phase::to_json(8)
+            );
+        }
+    }
+    status
+}
+
 /// `--backend=hcc -S` or `-c`: generate assembly from the IR and write it,
 /// or assemble it into an object with the system C compiler driver.
-fn write_own(options: &Options, ir: &str, output: &str) -> i32 {
-    let asm = match own_assembly(options, options.input(), ir) {
+fn write_own(options: &Options, input: &str, ir: &str, output: &str) -> i32 {
+    let asm = match own_assembly(options, input, ir) {
         Ok(asm) => asm,
         Err(status) => return status,
     };
     match options.own_output {
         OwnOutput::Object => crate::backend::phase::time("assemble", || {
-            crate::link_own::assemble(&asm, options.input(), output, options.own_passes)
+            crate::link_own::assemble(&asm, input, output, options.own_passes)
         }),
         _ => write_to(Some(output), &asm),
     }
@@ -341,12 +342,40 @@ pub(crate) fn own_assembly(options: &Options, path: &str, ir: &str) -> Result<St
 
 /// Read a source file as UTF-8. On failure the message is printed and the
 /// exit status returned.
+fn looks_like_object_file(path: &str, bytes: &[u8]) -> bool {
+    let ext_is_obj = std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("o") || ext.eq_ignore_ascii_case("obj"));
+    if ext_is_obj {
+        return true;
+    }
+    bytes.starts_with(b"\x7fELF")
+        || matches!(
+            bytes.get(..4),
+            Some(
+                b"\xfe\xed\xfa\xce"
+                    | b"\xce\xfa\xed\xfe"
+                    | b"\xfe\xed\xfa\xcf"
+                    | b"\xcf\xfa\xed\xfe"
+                    | b"\xca\xfe\xba\xbe"
+                    | b"\xbe\xba\xfe\xca"
+            )
+        )
+}
+
 pub(crate) fn read_source(path: &str) -> Result<String, i32> {
     match fs::read(path) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => Ok(text),
-            Err(_) => {
-                let _ = writeln!(io::stderr(), "{path}: error: source is not valid UTF-8");
+            Err(err) => {
+                if looks_like_object_file(path, err.as_bytes()) {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "{path}: error: this is an object file, not C source"
+                    );
+                } else {
+                    let _ = writeln!(io::stderr(), "{path}: error: source is not valid UTF-8");
+                }
                 Err(1)
             }
         },
@@ -709,8 +738,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut dialect = Dialect::default();
     let mut target = crate::target::Target::build_default();
     let mut sysroot: Option<PathBuf> = None;
-    let mut link = false;
-    let mut link_args = Vec::new();
+    let mut explicit_link = false;
     let mut link_line = Vec::new();
     let mut caret = true;
     let mut own_backend = false;
@@ -731,7 +759,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 time_phases = true;
                 crate::timing::enable();
             }
-            "--link" => link = true,
+            "--link" => explicit_link = true,
             "--backend=llvm" => own_backend = false,
             "--backend=hcc" | "--backend=own" => own_backend = true,
             "--roundtrip-ir" => roundtrip_ir = true,
@@ -794,6 +822,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                     .or_else(|| arg.strip_prefix("-target="))
                 {
                     target = parse_target(triple)?;
+                } else if let Some(path) = take_attached(arg, "-o", args, &mut index)? {
+                    output = Some(path);
+                    continue;
                 } else if let Some(dir) = take_attached(arg, "-I", args, &mut index)? {
                     pp.include_dirs.push(PathBuf::from(dir));
                     continue;
@@ -814,11 +845,16 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                             _ => 2,
                         };
                     }
+                    if arg == "-pthread" {
+                        pp.definitions.push(CliMacro::Define {
+                            name: "_REENTRANT".to_string(),
+                            replacement: None,
+                        });
+                    }
                     let mut option = vec![arg.clone()];
                     if takes_value {
                         option.push(value_of(args, &mut index, arg)?);
                     }
-                    link_args.extend(option.iter().cloned());
                     link_line.push(LinkArg::Option(option));
                     if takes_value {
                         continue;
@@ -833,40 +869,38 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
         index += 1;
     }
+    let stops_early = preprocess_only || dump.is_some();
+    let wants_unit = own_output != OwnOutput::None;
+    if preprocess_only && dump.is_some() {
+        return Err("-E and --dump-STAGE cannot be combined".to_string());
+    }
+    if stops_early && wants_unit {
+        return Err("-S and -c cannot be combined with -E or a --dump option".to_string());
+    }
+    if explicit_link && wants_unit {
+        return Err("--link cannot be combined with -S or -c".to_string());
+    }
+    if explicit_link && stops_early {
+        return Err("--link cannot be combined with -E or --dump-STAGE".to_string());
+    }
+    let link = !stops_early && !wants_unit;
+
     if llvm_driver != crate::link_llvm::LlvmDriver::Auto {
         if own_backend {
             return Err("--llvm-driver cannot be combined with --backend=hcc".to_string());
         }
         if !link {
-            return Err("--llvm-driver needs --link".to_string());
+            return Err("--llvm-driver applies only when linking a program".to_string());
         }
     }
-    if own_output != OwnOutput::None && !own_backend {
-        if !crate::link_llvm::supported(target) {
-            return Err(
-                "-S and -c need --backend=hcc or the x86_64-linux-gnu or aarch64-linux-gnu \
-                 target; the LLVM path writes IR with -o FILE.ll"
-                    .to_string(),
-            );
-        }
-        if preprocess_only || dump.is_some() {
-            return Err("-S and -c cannot be combined with -E or a --dump option".to_string());
-        }
-        if link {
-            return Err("--link cannot be combined with -S or -c".to_string());
-        }
-        if own_output == OwnOutput::Object && output.as_deref() == Some("-") {
-            return Err("-c cannot write an object file to standard output".to_string());
-        }
-        link_args.retain(|arg: &String| !is_opt_level(arg));
+    if wants_unit && !own_backend && !crate::link_llvm::supported(target) {
+        return Err(format!(
+            "-c and -S can't build for {} on this computer; use --dump-ir to get LLVM IR instead",
+            target.name()
+        ));
     }
     if own_passes.is_some() && !own_backend {
         return Err("--own-passes needs --backend=hcc".to_string());
-    }
-    if own_backend && !link {
-        // The own back end reads the optimisation level itself; it is a
-        // link option only for the LLVM path.
-        link_args.retain(|arg: &String| !is_opt_level(arg));
     }
     if own_backend {
         if target != crate::target::Target::X86_64Linux {
@@ -878,22 +912,6 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         if roundtrip_ir {
             return Err("--roundtrip-ir cannot be combined with --backend=hcc".to_string());
         }
-        let stops_early = preprocess_only || dump.is_some();
-        if stops_early && own_output != OwnOutput::None {
-            return Err("-S and -c cannot be combined with -E or a --dump option".to_string());
-        }
-        if link && own_output != OwnOutput::None {
-            return Err("--link cannot be combined with -S or -c".to_string());
-        }
-        if !link && !stops_early && own_output == OwnOutput::None {
-            return Err(
-                "--backend=hcc needs -S (assembly), -c (an object file) or --link (a program)"
-                    .to_string(),
-            );
-        }
-        if own_output == OwnOutput::Object && output.as_deref() == Some("-") {
-            return Err("-c cannot write an object file to standard output".to_string());
-        }
     }
     if roundtrip_ir && target != crate::target::Target::X86_64Linux {
         return Err("--roundtrip-ir supports only the x86_64-linux-gnu target".to_string());
@@ -901,39 +919,78 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     if inputs.is_empty() {
         return Err("no input file".to_string());
     }
-    if preprocess_only && dump.is_some() {
-        return Err("-E and --dump-STAGE cannot be combined".to_string());
+    if own_output == OwnOutput::Object && output.as_deref() == Some("-") {
+        return Err("-c cannot write an object file to standard output".to_string());
     }
+
+    let mut unit_outputs = Vec::new();
     if link {
-        if preprocess_only || dump.is_some() {
-            return Err("--link cannot be combined with -E or --dump-STAGE".to_string());
-        }
-        if output.is_none() {
-            return Err("--link needs an output program name: -o PROGRAM".to_string());
-        }
         if time_phases {
-            return Err("--time-phases cannot be combined with --link".to_string());
-        }
-        if output.as_deref() == Some("-") {
             return Err(
-                "--link cannot write a program to standard output; name it with -o PROGRAM"
+                "--time-phases cannot be combined with linking; use -c, -S or --dump-ir"
                     .to_string(),
             );
         }
+        if output.as_deref() == Some("-") {
+            return Err(
+                "cannot write a program to standard output; name it with -o PROGRAM".to_string(),
+            );
+        }
+        let out_name = if let Some(out) = output.as_deref() {
+            if looks_like_llvm_ir_output(out) {
+                return Err(format!(
+                    "'{out}' looks like an LLVM IR file; hcc now builds a program by default; \
+                     use --dump-ir to write IR, or choose another name"
+                ));
+            }
+            out.to_string()
+        } else {
+            let default_name = if matches!(target, crate::target::Target::X86_64Windows { .. }) {
+                "a.exe"
+            } else {
+                "a.out"
+            };
+            output = Some(default_name.to_string());
+            default_name.to_string()
+        };
+        check_no_overwrite(&inputs, &out_name)?;
+    } else if wants_unit {
+        if inputs.len() > 1 && output.is_some() {
+            let flag = if own_output == OwnOutput::Object {
+                "-c"
+            } else {
+                "-S"
+            };
+            return Err(format!(
+                "cannot specify '-o' with '{flag}' and multiple input files"
+            ));
+        }
+        if let Some(out) = output.as_ref() {
+            if out != "-" {
+                check_no_overwrite(&inputs, out)?;
+            }
+            unit_outputs.push(out.clone());
+        } else {
+            for input in &inputs {
+                unit_outputs.push(default_unit_output(input, own_output)?);
+            }
+            for out in &unit_outputs {
+                check_no_overwrite(&inputs, out)?;
+            }
+        }
     } else {
-        if let Some(flag) = link_args.first() {
-            return Err(format!("'{flag}' is a link option; it needs --link"));
+        // `-E` and the dumps read the input and then write the output, so an
+        // output that is the input would replace the source with the result.
+        if let Some(out) = output.as_deref() {
+            if out != "-" {
+                check_no_overwrite(&inputs, out)?;
+            }
         }
         if inputs.len() > 1 {
             return Err(format!(
-                "more than one input file ('{}' and '{}'); compile them one at a time, or use --link",
+                "more than one input file ('{}' and '{}'); -E and --dump-STAGE take one file at a time",
                 inputs[0], inputs[1]
             ));
-        }
-        if !preprocess_only && dump.is_none() && output.is_none() {
-            return Err(
-                "no output file; use -o FILE.ll (or --dump-ir to print the IR)".to_string(),
-            );
         }
     }
     pp.target = target;
@@ -955,6 +1012,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         roundtrip_ir,
         own_backend,
         own_output,
+        unit_outputs,
         llvm_driver,
         own_passes: {
             let mut passes =
@@ -972,7 +1030,72 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     })
 }
 
-/// `-E`, `--dump-pp` and `--dump-STAGE`: what to write instead of IR.
+fn looks_like_llvm_ir_output(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ll") || ext.eq_ignore_ascii_case("bc"))
+}
+
+/// Default output file name in the current directory for `-c` (`.o`) or `-S` (`.s`).
+fn default_unit_output(input: &str, kind: OwnOutput) -> Result<String, String> {
+    let ext = match kind {
+        OwnOutput::Object => "o",
+        OwnOutput::Assembly => "s",
+        OwnOutput::None => unreachable!(),
+    };
+    let file_name = std::path::Path::new(input)
+        .file_name()
+        .ok_or_else(|| format!("cannot derive an output file name from '{input}'; use -o"))?;
+    Ok(PathBuf::from(file_name)
+        .with_extension(ext)
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// Refuse an output path that names any of the input files (including via
+/// symlinks or hard links).
+fn check_no_overwrite(inputs: &[String], out: &str) -> Result<(), String> {
+    for input in inputs {
+        if same_path(input, out) {
+            return Err(format!(
+                "refusing to overwrite input file '{input}' with output '{out}'; \
+                 use -o to choose another name"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True when `input` and `out` name the same file (textually, via symlinks,
+/// or via hard links on Unix).
+fn same_path(input: &str, out: &str) -> bool {
+    fn norm(p: &str) -> Vec<std::path::Component<'_>> {
+        std::path::Path::new(p)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect()
+    }
+    if norm(input) == norm(out) {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(input), fs::canonicalize(out)) {
+        if a == b {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(input), fs::metadata(out)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `-E`, `--dump-pp` and `--dump-STAGE`: what to write instead of linking.
 /// `Ok(false)` when `arg` is none of them.
 fn output_kind(
     arg: &str,
@@ -1482,19 +1605,113 @@ mod tests {
         assert_eq!(err(&["-frobnicate", "a.c"]), "unknown option '-frobnicate'");
         assert_eq!(err(&["a.c", "-o"]), "missing argument to '-o'");
         assert_eq!(err(&["a.c", "-I"]), "missing argument to '-I'");
-        assert!(err(&["a.c"]).contains("no output file"));
-        assert!(err(&["a.c", "b.c", "-o", "x.ll"]).contains("more than one input file"));
-        assert!(err(&["-lm", "a.c", "-o", "a.ll"]).contains("needs --link"));
-        assert!(err(&["-O2", "a.c", "-o", "a.ll"]).contains("needs --link"));
-        assert!(err(&["--link", "a.c"]).contains("-o PROGRAM"));
+        assert!(err(&["--dump-ir", "a.c", "b.c"]).contains("more than one input file"));
+        assert!(err(&["-E", "a.c", "b.c"]).contains("more than one input file"));
+        assert!(err(&["a.c", "-o", "a.ll"]).contains("--dump-ir"));
+        assert!(err(&["a.c", "-o", "a.bc"]).contains("--dump-ir"));
+        assert!(err(&["--link", "a.c", "-o", "a.ll"]).contains("--dump-ir"));
         assert!(err(&["--link", "-E", "a.c", "-o", "a"]).contains("cannot be combined"));
         assert!(err(&["--link", "a.c", "-o", "-"]).contains("standard output"));
+        assert!(err(&["a.c", "-o", "-"]).contains("standard output"));
         assert!(err(&["--link", "--time-phases", "a.c", "-o", "a"])
-            .contains("--time-phases cannot be combined with --link"));
-        assert!(err(&["-target", "mips-linux-gnu", "a.c", "-o", "a.ll"])
+            .contains("--time-phases cannot be combined with linking"));
+        assert!(err(&["--time-phases", "a.c", "-o", "a"])
+            .contains("--time-phases cannot be combined with linking"));
+        assert!(err(&["-target", "mips-linux-gnu", "a.c", "-o", "a"])
             .contains("x86_64-pc-windows-msvc"));
         // A bare run prints the short usage.
         assert_eq!(run(&argv(&[])), 2);
+    }
+
+    #[test]
+    fn default_cc_behaviour_and_names() {
+        let err = |list: &[&str]| parse_args(&argv(list)).err().expect("rejected");
+        let ok = |list: &[&str]| parse_args(&argv(list)).expect("parsed");
+
+        // Link by default, a.out on non-Windows and a.exe on Windows targets.
+        let unix = ok(&["--target=x86_64-linux-gnu", "a.c"]);
+        assert!(unix.link);
+        assert_eq!(unix.output.as_deref(), Some("a.out"));
+        let win_msvc = ok(&["--target=x86_64-pc-windows-msvc", "a.c"]);
+        assert!(win_msvc.link);
+        assert_eq!(win_msvc.output.as_deref(), Some("a.exe"));
+        let win_gnu = ok(&["--target=x86_64-w64-windows-gnu", "a.c"]);
+        assert!(win_gnu.link);
+        assert_eq!(win_gnu.output.as_deref(), Some("a.exe"));
+        // --link without -o also gets the default name.
+        let explicit = ok(&["--target=x86_64-linux-gnu", "--link", "a.c"]);
+        assert!(explicit.link);
+        assert_eq!(explicit.output.as_deref(), Some("a.out"));
+        // -oFILE attached form works.
+        assert_eq!(ok(&["a.c", "-oprog"]).output.as_deref(), Some("prog"));
+        // Multiple inputs and object linking work without --link.
+        let multi = ok(&["a.c", "b.o", "-lm", "-o", "prog"]);
+        assert!(multi.link);
+        assert_eq!(multi.inputs, ["a.c", "b.o"]);
+        // Refusal to overwrite input with default output.
+        assert!(err(&["--target=x86_64-linux-gnu", "a.out"]).contains("refusing to overwrite"));
+
+        // Default names for -c and -S on a target this host supports.
+        let host_target = if cfg!(target_os = "macos") {
+            "--target=arm64-apple-macos"
+        } else if cfg!(windows) {
+            "--target=x86_64-pc-windows-msvc"
+        } else {
+            "--target=x86_64-linux-gnu"
+        };
+        let obj = ok(&[host_target, "-c", "dir/a.c", "b.i", "foo"]);
+        assert!(!obj.link);
+        assert_eq!(obj.unit_outputs, ["a.o", "b.o", "foo.o"]);
+        let asm = ok(&[host_target, "-S", "dir/a.c", "foo"]);
+        assert!(!asm.link);
+        assert_eq!(asm.unit_outputs, ["a.s", "foo.s"]);
+        // -o with -c/-S and multiple inputs is rejected.
+        assert!(
+            err(&[host_target, "-c", "a.c", "b.c", "-o", "out.o"]).contains("cannot specify '-o'")
+        );
+        assert!(
+            err(&[host_target, "-S", "a.c", "b.c", "-o", "out.s"]).contains("cannot specify '-o'")
+        );
+        // Refusal to overwrite input with default or explicit output.
+        assert!(err(&[host_target, "-c", "a.o"]).contains("refusing to overwrite"));
+        assert!(err(&[host_target, "-c", "./a.o"]).contains("refusing to overwrite"));
+        assert!(err(&[host_target, "-S", "a.s"]).contains("refusing to overwrite"));
+        assert!(err(&[host_target, "-c", "a.c", "-o", "a.c"]).contains("refusing to overwrite"));
+        assert!(err(&["a.c", "-o", "a.c"]).contains("refusing to overwrite"));
+        // Link options are accepted/ignored with -c; -pthread defines _REENTRANT.
+        let with_pthread = ok(&[
+            host_target,
+            "-c",
+            "-pthread",
+            "-lm",
+            "-L/tmp",
+            "-Wl,--as-needed",
+            "a.c",
+        ]);
+        assert!(with_pthread.pp.definitions.iter().any(|d| matches!(
+            d,
+            CliMacro::Define { name, replacement: None } if name == "_REENTRANT"
+        )));
+    }
+
+    #[test]
+    fn object_file_detection_and_version_help_text() {
+        assert!(looks_like_object_file("a.o", b"\xff"));
+        assert!(looks_like_object_file("a.OBJ", b"\xff"));
+        assert!(looks_like_object_file("mystery", b"\x7fELF\x02\x01"));
+        assert!(looks_like_object_file("mystery", b"\xcf\xfa\xed\xfe\x00"));
+        assert!(!looks_like_object_file("bad.c", b"\xff\xfe\xfd\xfc"));
+
+        let ver = version_text();
+        assert!(ver.contains("C11 (with GNU extensions) to programs, object files and LLVM IR"));
+        assert!(ver.contains("programs are built with libLLVM or clang"));
+        assert!(ver.contains("native backend: x86-64 Linux, with --backend=hcc"));
+
+        let help = help_text();
+        assert!(
+            help.contains("hcc is an experiment in agentic software engineering, built in Rust.")
+        );
+        assert!(!help.contains("none\n                  or none"));
     }
 
     #[test]
@@ -1513,7 +1730,7 @@ mod tests {
                 let options = parse_args(&argv(list)).expect("parsed");
                 assert_eq!(options.own_output, OwnOutput::Object, "{list:?}");
             } else {
-                assert!(err(list).contains("need --backend=hcc"), "{list:?}");
+                assert!(err(list).contains("can't build for"), "{list:?}");
             }
         };
         linux_objects(&["-c", "-O2", "a.c", "-o", "a.o"]);
@@ -1521,7 +1738,7 @@ mod tests {
             let options = parse_args(&argv(&["-S", "a.c", "-o", "-"])).expect("parsed");
             assert!(options.wants_assembly());
         } else {
-            assert!(err(&["-S", "a.c", "-o", "-"]).contains("need --backend=hcc"));
+            assert!(err(&["-S", "a.c", "-o", "-"]).contains("can't build for"));
         }
         for target in ["--target=x86_64-linux-gnu", "--target=aarch64-linux-gnu"] {
             linux_objects(&[target, "-c", "a.c", "-o", "a.o"]);
@@ -1533,7 +1750,7 @@ mod tests {
                 OwnOutput::Object
             );
         } else {
-            assert!(err(&apple).contains("need --backend=hcc"));
+            assert!(err(&apple).contains("can't build for arm64-apple-macos"));
         }
         for target in [
             "--target=x86_64-pc-windows-msvc",
@@ -1546,7 +1763,7 @@ mod tests {
                     OwnOutput::Object
                 );
             } else {
-                assert!(err(&windows).contains("need --backend=hcc"));
+                assert!(err(&windows).contains("can't build for"));
             }
         }
         // A target whose objects this host can write through the LLVM library.
@@ -1562,9 +1779,15 @@ mod tests {
             err(&[host_target, "-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined")
         );
         assert!(err(&[host_target, "-S", "-E", "a.c"]).contains("-E or a --dump"));
-        assert!(err(&[host_target, "-c", "-lm", "a.c", "-o", "a.o"]).contains("needs --link"));
-        let options = parse_args(&argv(&["--llvm-driver=clang", "--link", "a.c", "-o", "a"]))
-            .expect("parsed");
+        // Link options are accepted and ignored with -c.
+        assert_eq!(
+            parse_args(&argv(&[host_target, "-c", "-lm", "a.c", "-o", "a.o"]))
+                .expect("parsed")
+                .own_output,
+            OwnOutput::Object
+        );
+        let options =
+            parse_args(&argv(&["--llvm-driver=clang", "a.c", "-o", "a"])).expect("parsed");
         assert_eq!(options.llvm_driver, LlvmDriver::Clang);
         let options = parse_args(&argv(&[
             "--llvm-driver=library",
@@ -1576,7 +1799,11 @@ mod tests {
         .expect("parsed");
         assert_eq!(options.llvm_driver, LlvmDriver::Library);
         assert!(err(&["--llvm-driver=gcc", "a.c"]).contains("unknown LLVM driver"));
-        assert!(err(&["--llvm-driver=clang", "a.c", "-o", "a.ll"]).contains("needs --link"));
+        assert!(err(&["--llvm-driver=clang", "-c", host_target, "a.c"])
+            .contains("applies only when linking"));
+        assert!(
+            err(&["--llvm-driver=clang", "--dump-ir", "a.c"]).contains("applies only when linking")
+        );
         assert!(err(&[
             "--llvm-driver=clang",
             "--backend=hcc",

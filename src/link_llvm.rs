@@ -506,7 +506,7 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
         if is_foreign_source(input) {
             return Err(fail_at(
                 input,
-                "hcc --link takes C sources (.c, .i), LLVM IR, objects and libraries; \
+                "hcc takes C sources (.c, .i), LLVM IR, objects and libraries; \
                  this file is not one of them",
             ));
         }

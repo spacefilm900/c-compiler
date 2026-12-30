@@ -507,8 +507,8 @@ mod driver {
         ok(&["--backend=hcc", "-O1", "--link", "a.c", "-o", "prog"]);
         assert!(err(&["--own-passes=dce", "a.c", "-o", "a.ll"]).contains("needs --backend=hcc"));
         assert!(err(&[&s[..], &["--own-passes=foo"]].concat()).contains("unknown"));
-        // The LLVM path still takes -O only with --link.
-        assert!(err(&["-O1", "a.c", "-o", "a.ll"]).contains("needs --link"));
+        // Linking with a .ll output is refused with a --dump-ir hint.
+        assert!(err(&["-O1", "a.c", "-o", "a.ll"]).contains("--dump-ir"));
     }
 
     #[test]
@@ -531,9 +531,14 @@ mod driver {
         if cfg!(target_os = "macos") {
             ok(&apple);
         } else {
-            assert!(err(&apple).contains("need --backend=hcc"));
+            assert!(err(&apple).contains("can't build for arm64-apple-macos"));
         }
-        assert!(err(&["--backend=hcc", "a.c", "-o", "a.s"]).contains("needs -S"));
+        // --backend=hcc links by default without --link.
+        let linked =
+            parse_args(&["hcc".into(), "--backend=hcc".into(), "a.c".into()]).expect("parsed");
+        assert!(linked.own_backend && linked.link);
+        assert_eq!(linked.output.as_deref(), Some("a.out"));
+        ok(&["--backend=hcc", "a.c", "-o", "prog"]);
         assert!(
             err(&["--backend=hcc", "-S", "-c", "a.c", "-o", "a"]).contains("cannot be combined")
         );

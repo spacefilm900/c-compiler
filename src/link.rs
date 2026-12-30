@@ -62,7 +62,7 @@ pub(crate) fn link(options: &Options) -> i32 {
         if is_foreign_source(input) {
             let _ = writeln!(
                 io::stderr(),
-                "{input}: error: hcc --link takes C sources (.c, .i), LLVM IR, objects and \
+                "{input}: error: hcc takes C sources (.c, .i), LLVM IR, objects and \
                  libraries; this file would be compiled by Clang, not hcc"
             );
             return 1;
