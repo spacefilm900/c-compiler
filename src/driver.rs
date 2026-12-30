@@ -7,7 +7,7 @@
 //! `--dump-sema` and `--dump-ir` stop after that stage and write its dump
 //! (to `-o FILE`, or standard output); see `docs/DEBUGGING.md`. `-I`, `-D`, and `-U` are
 //! passed to the preprocessor. A bare `-D NAME` defines `NAME` as `1`.
-//! `-std=c11` (the default) is strict ISO C11; `-std=gnu11` enables the GNU
+//! `-std=gnu11` (the default) enables the GNU extensions listed in [`crate::dialect`]; `-std=c11` is strict ISO C11
 //! extensions listed in [`crate::dialect`]. The last `-std` wins.
 //! `-target TRIPLE` (or `--target=TRIPLE`) selects the machine; the host is
 //! the default. `-isysroot DIR` names the C library headers' root (the
@@ -47,10 +47,10 @@ get LLVM IR instead.
 
 Output:
   -o FILE         write the result to FILE (also -oFILE)
-  -c              write an object file (a.o for a.c, unless -o is given)
+  -c              write an object file (a.o for a.c, .s or .S, unless -o is given)
   -S              write assembly (a.s for a.c, unless -o is given)
   --link          build a program (the default; kept for older commands)
-  -E              preprocess only (also --dump-pp)
+  -E              preprocess only (also --dump-pp; -dM dumps macros, -P accepted)
   --dump-tokens   stop after preprocessing and print the token stream
   --dump-ast      stop after parsing and print the syntax tree
   --dump-sema     stop after semantic analysis and print the checked tree
@@ -81,8 +81,10 @@ Preprocessor:
   -U NAME         undefine NAME
 
 Language:
-  -std=c11        strict ISO C11 (the default)
-  -std=gnu11      C11 plus the GNU extensions this compiler supports
+  -std=gnu11      C11 plus GNU extensions (the default; gnu89..gnu18 accepted)
+  -std=c11        strict ISO C11 (c89..c18 and iso9899:* accepted)
+  -x LANG         set input language (c, cpp-output, assembler, assembler-with-cpp, none)
+  -g              accepted (no debug info yet)
   -trigraphs      replace trigraphs under -std=gnu11 too (-std=c11 always
                   does)
   -fgnu89-inline  GNU89 inline semantics: plain `inline` definitions are
@@ -95,6 +97,8 @@ Target:
                   (DIR/include for the Windows targets)
 
 Diagnostics:
+  -w, -Werror, -Wno-error, -W...
+                  suppress warnings, treat them as errors, or accept known GCC flags
   -fno-caret-diagnostics
                   do not print the source line and a caret under messages
 
@@ -115,6 +119,9 @@ Other:
   --time-phases   print frontend phase times as JSON on stderr (not when
                   linking); with --backend=hcc also the back-end's phases
                   and the functions that cost most to compile
+  @FILE           read extra options and inputs from FILE
+  -v, -dumpmachine, -dumpversion, -print-*
+                  compiler and toolchain queries (also -Wl,--version)
   --version       print the version, the default target and the targets
   -h, --help      show this help
 

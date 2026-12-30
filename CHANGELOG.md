@@ -11,6 +11,7 @@ for each target.
 
 ### Changed
 
+- Step 25, fourth pull request: adds standard `cc` command-line options and switches the default dialect to `-std=gnu11`. It accepts the GCC C warning flags (`-w`, `-Werror`, `-Wno-error`, known `-W...` and unknown `-Wno-...`), `-g`, older `-std=` names, space spellings (`--backend`, `--llvm-driver`, `--own-passes`, `-isysroot=`), `CPATH` and `C_INCLUDE_PATH`, standard input (`-`) with `-x`, `-E -dM` and `-P`, `@file` response files, compiler and linker probes (`-dumpmachine`, `-dumpversion`, `-v`, `-cpp`, `-print-*`, `-Wl,--version`), GNU extensions in system headers under strict modes, and `hcc -c` on `.s` and `.S` assembly on both LLVM and hcc's own native back-end.
 - Step 25, third pull request: hcc now works like `cc` by default. `hcc a.c` builds `a.out` (`a.exe` on Windows), and `--dump-ir` writes LLVM IR. `-c` and `-S` choose their own output names and accept several files. `--link` still works. `--help`, `--version` and the documentation describe the new commands.
 - Step 25, second pull request: `--backend=own` is renamed `--backend=hcc`.
   The old name still works but isn't shown to users. The test scripts
