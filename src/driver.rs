@@ -1237,7 +1237,11 @@ mod tests {
                 "x86_64-apple-macosx13.0.0",
             ),
         ] {
-            let mut args = vec!["hcc".to_string(), "-std=c11".to_string(), "--dump-ir".to_string()];
+            let mut args = vec![
+                "hcc".to_string(),
+                "-std=c11".to_string(),
+                "--dump-ir".to_string(),
+            ];
             args.extend(flags.iter().map(|flag| flag.to_string()));
             args.extend([path.clone(), "-o".to_string(), ll.clone()]);
             assert_eq!(run(&args), 0, "{flags:?}");
@@ -1247,10 +1251,19 @@ mod tests {
                 "{text}"
             );
         }
-        let args: Vec<String> = ["hcc", "-std=c11", "--dump-ir", "-target", "mips-linux-gnu", &path, "-o", &ll]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
+        let args: Vec<String> = [
+            "hcc",
+            "-std=c11",
+            "--dump-ir",
+            "-target",
+            "mips-linux-gnu",
+            &path,
+            "-o",
+            &ll,
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
         assert_eq!(run(&args), 2);
         assert!(parse_target("arm64-apple-macos10.15").is_err());
         let _ = std::fs::remove_file(&src);
@@ -1539,7 +1552,9 @@ mod tests {
             "--target=x86_64-linux-gnu"
         };
         assert!(err(&[host_target, "-c", "a.c", "-o", "-"]).contains("standard output"));
-        assert!(err(&[host_target, "-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined"));
+        assert!(
+            err(&[host_target, "-c", "--link", "a.c", "-o", "a"]).contains("cannot be combined")
+        );
         assert!(err(&[host_target, "-S", "-E", "a.c"]).contains("-E or a --dump"));
         assert!(err(&[host_target, "-c", "-lm", "a.c", "-o", "a.o"]).contains("needs --link"));
         let options = parse_args(&argv(&["--llvm-driver=clang", "--link", "a.c", "-o", "a"]))
@@ -1814,7 +1829,10 @@ mod tests {
         let existed = dash.exists();
         assert_eq!(run(&argv(&["-std=c11", "--dump-ir", &path, "-o", "-"])), 0);
         assert_eq!(run(&argv(&["-std=c11", "-E", &path, "-o", "-"])), 0);
-        assert_eq!(run(&argv(&["-std=c11", "--dump-tokens", &path, "-o", "-"])), 0);
+        assert_eq!(
+            run(&argv(&["-std=c11", "--dump-tokens", &path, "-o", "-"])),
+            0
+        );
         if !existed {
             assert!(!dash.exists());
         }

@@ -275,7 +275,12 @@ fn m5_threads_runtime() {
     let dir = Scratch::new("threads");
     let (ours, reference) = (dir.join("ours"), dir.join("ref"));
     let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=c11", "--backend=own", "--link", "-D__HCC_THREADS_FORCE_SHIM"])
+        .args([
+            "-std=c11",
+            "--backend=own",
+            "--link",
+            "-D__HCC_THREADS_FORCE_SHIM",
+        ])
         .arg(&test)
         .arg(root.join("lib/threads.c"))
         .arg("-o")

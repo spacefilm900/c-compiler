@@ -641,7 +641,14 @@ fn cross_compiles_for_the_other_linux_architecture() {
     std::fs::set_permissions(&clang, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let plain = |path: &Path| {
         Command::new(HCC)
-            .args(["-std=c11", target.as_str(), "--link", &main, "-o", &dir.name("a")])
+            .args([
+                "-std=c11",
+                target.as_str(),
+                "--link",
+                &main,
+                "-o",
+                &dir.name("a"),
+            ])
             .env("PATH", path)
             .env_remove("HCC_LLVM")
             .env_remove("HCC_CLANG")
@@ -694,7 +701,12 @@ fn cross_compiles_for_the_other_linux_architecture() {
     }
     let link = |args: &[&str]| {
         let out = Command::new(HCC)
-            .args(["-std=c11", target.as_str(), "--llvm-driver=library", "--link"])
+            .args([
+                "-std=c11",
+                target.as_str(),
+                "--llvm-driver=library",
+                "--link",
+            ])
             .args(args)
             .env("PATH", &bin)
             .env_remove("HCC_CLANG")
