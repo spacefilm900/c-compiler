@@ -453,7 +453,7 @@ fn load() -> Result<Llvm, String> {
     }
     Err(format!(
         "cannot find libLLVM {MIN_LLVM_MAJOR} or newer{detail}; install the LLVM shared \
-         library (for example libllvm{MIN_LLVM_MAJOR}, or Homebrew's llvm on macOS)          or set HCC_LLVM to its path"
+         library (for example libllvm{MIN_LLVM_MAJOR}, or Homebrew's llvm on macOS) or set HCC_LLVM to its path"
     ))
 }
 

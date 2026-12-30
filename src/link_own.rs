@@ -165,7 +165,7 @@ pub(crate) fn link_own(options: &Options) -> i32 {
         if is_foreign_source(input) || input.ends_with(".ll") || input.ends_with(".bc") {
             let _ = writeln!(
                 io::stderr(),
-                "{input}: error: hcc --backend=hcc --link takes C sources (.c, .i), assembly \
+                "{input}: error: hcc --backend=hcc takes C sources (.c, .i), assembly \
                  (.s), objects and libraries"
             );
             return 1;
