@@ -1378,3 +1378,119 @@ pub(crate) fn run_linker_query(options: &Options) -> i32 {
         Err(err) => fail(&format!("cannot run '{ld}': {err}")),
     }
 }
+
+/// `-c` on an assembly file (`.s`, `.S`, `.sx`, or `-x assembler*`)
+/// through the LLVM library route (all supported platforms: Linux x86-64/ARM64,
+/// macOS, Windows MinGW-w64/MSVC).
+pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, output: &str) -> i32 {
+    let target = options.pp.target;
+    let arch = match arch_of(target) {
+        Some(arch) if supported(target) => arch,
+        _ => {
+            return fail(&format!(
+                "-c on assembly supports Linux targets on Linux, macOS targets on macOS,                  and Windows x64 targets on Windows or Linux, not {} on {}",
+                target.name(),
+                Target::host().name()
+            ));
+        }
+    };
+    let cross = is_cross(target);
+    let darwin = target.is_apple();
+    let windows = target.is_windows();
+    let _scratch;
+    let source_path: PathBuf = if preprocess || input == "-" {
+        let source = match read_source(input) {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let text = if preprocess {
+            let mut pp = options.pp.clone();
+            pp.gnu = true;
+            pp.definitions.insert(
+                0,
+                CliMacro::Define {
+                    name: "__ASSEMBLER__".to_string(),
+                    replacement: Some("1".to_string()),
+                },
+            );
+            let display = if input == "-" { "<stdin>" } else { input };
+            match preprocess_assembly(&source, display, &pp) {
+                Ok(text) => text,
+                Err(diag) => {
+                    let _ = writeln!(io::stderr(), "{diag}");
+                    return 1;
+                }
+            }
+        } else {
+            source
+        };
+        let s = match Scratch::new() {
+            Ok(s) => s,
+            Err(err) => {
+                return fail(&format!(
+                    "cannot create a temporary directory for assembly: {err}"
+                ));
+            }
+        };
+        let path = s.path_with(0, if input == "-" { "stdin" } else { input }, "s");
+        if let Err(err) = std::fs::write(&path, text) {
+            return fail_at(&path.to_string_lossy(), &err.to_string());
+        }
+        _scratch = s;
+        path
+    } else {
+        PathBuf::from(literal_path(input))
+    };
+
+    if windows && tool("HCC_AS", "").is_empty() {
+        let llvm = match library_for(arch) {
+            Ok(llvm) => llvm,
+            Err(message) => return fail(&message),
+        };
+        let text = match std::fs::read(&source_path) {
+            Ok(text) => text,
+            Err(err) => return fail_at(input, &err.to_string()),
+        };
+        let module = crate::link_coff::assembly_module(&text);
+        let level = level_of(&options.link_line);
+        let bytes = match llvm.compile(
+            module.as_bytes(),
+            input,
+            &target.triple(),
+            level,
+            FileType::Object,
+        ) {
+            Ok(bytes) => bytes,
+            Err(message) => return fail_at(input, &message),
+        };
+        return match std::fs::write(output, &bytes) {
+            Ok(()) => 0,
+            Err(err) => fail_at(output, &err.to_string()),
+        };
+    }
+
+    let assembler = tool("HCC_AS", &default_assembler(arch, cross, darwin));
+    let mut command = Command::new(&assembler);
+    if darwin {
+        let mut dirs = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+        if let Some(path) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&path));
+        }
+        if let Ok(path) = std::env::join_paths(dirs) {
+            command.env("PATH", path);
+        }
+        command.args(["-arch", crate::link_macho::macho_arch(arch)]);
+    } else if arch == Arch::X86_64 && !windows {
+        command.arg("--64");
+    }
+    match command.arg(&source_path).arg("-o").arg(output).status() {
+        Ok(status) if status.success() => 0,
+        Ok(status) => fail_at(
+            input,
+            &format!("{assembler} failed to assemble ({status})"),
+        ),
+        Err(err) => fail(&format!(
+            "cannot run '{assembler}' to assemble {input}: {err}; install GNU binutils or set              HCC_AS to an assembler's path"
+        )),
+    }
+}

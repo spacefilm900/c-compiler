@@ -486,8 +486,60 @@ fn probe_library_dirs(options: &Options) -> Vec<PathBuf> {
     dirs
 }
 
-/// `-c` or `-S`: compile one C input to an object file or assembly.
+/// Whether `input` is an assembly file (`Some(false)` for `.s`,
+/// `Some(true)` for `.S`/`.sx` needing preprocessing, `None` for C).
+fn assembly_input(options: &Options, input: &str) -> Option<bool> {
+    match options.input_lang(input) {
+        Some(InputLang::Assembler) => return Some(false),
+        Some(InputLang::AssemblerWithCpp) => return Some(true),
+        Some(InputLang::C | InputLang::CppOutput) => return None,
+        None => {}
+    }
+    match std::path::Path::new(input)
+        .extension()
+        .and_then(|ext| ext.to_str())
+    {
+        Some("s") => Some(false),
+        Some("S" | "sx") => Some(true),
+        _ => None,
+    }
+}
+
+/// `-c` or `-S`: compile one C or assembly input to an object file or assembly.
 fn compile_unit(options: &Options, input: &str, output: &str) -> i32 {
+    if let Some(preprocess) = assembly_input(options, input) {
+        if options.wants_assembly() {
+            let source = match read_source(input) {
+                Ok(text) => text,
+                Err(status) => return status,
+            };
+            if !preprocess {
+                return write_to(Some(output), &source);
+            }
+            let mut pp = options.pp.clone();
+            pp.gnu = true;
+            pp.definitions.insert(
+                0,
+                CliMacro::Define {
+                    name: "__ASSEMBLER__".to_string(),
+                    replacement: Some("1".to_string()),
+                },
+            );
+            let display = if input == "-" { "<stdin>" } else { input };
+            return match crate::pp::preprocess_assembly(&source, display, &pp) {
+                Ok(text) => write_to(Some(output), &text),
+                Err(diag) => {
+                    let _ = writeln!(io::stderr(), "{diag}");
+                    1
+                }
+            };
+        }
+        return if options.own_backend {
+            crate::link_own::assemble_unit(options, input, preprocess, output)
+        } else {
+            crate::link_llvm::assemble_unit(options, input, preprocess, output)
+        };
+    }
     let source = match read_source(input) {
         Ok(text) => text,
         Err(status) => return status,

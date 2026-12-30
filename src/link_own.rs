@@ -296,3 +296,52 @@ pub(crate) fn run_linker_query(options: &Options) -> i32 {
         }
     }
 }
+
+/// `-c` on an assembly file (`.s`, `.S`, `.sx`, or `-x assembler*`).
+pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, output: &str) -> i32 {
+    let _scratch;
+    let source_path: OsString = if preprocess || input == "-" {
+        let source = match read_source(input) {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let text = if preprocess {
+            let mut pp = options.pp.clone();
+            pp.gnu = true;
+            pp.definitions.insert(
+                0,
+                crate::pp::CliMacro::Define {
+                    name: "__ASSEMBLER__".to_string(),
+                    replacement: Some("1".to_string()),
+                },
+            );
+            let display = if input == "-" { "<stdin>" } else { input };
+            match crate::pp::preprocess_assembly(&source, display, &pp) {
+                Ok(text) => text,
+                Err(diag) => {
+                    let _ = writeln!(io::stderr(), "{diag}");
+                    return 1;
+                }
+            }
+        } else {
+            source
+        };
+        let s = match scratch() {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        let path = s.path_with(0, if input == "-" { "stdin" } else { input }, "s");
+        if let Err(err) = std::fs::write(&path, text) {
+            let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+            return 1;
+        }
+        _scratch = s;
+        path.into_os_string()
+    } else if input.starts_with('@') || input.starts_with('-') {
+        format!("./{input}").into()
+    } else {
+        input.into()
+    };
+    let args: Vec<OsString> = vec!["-c".into(), source_path, "-o".into(), output.into()];
+    run_cc(&args, &format!("assemble '{output}'"))
+}
