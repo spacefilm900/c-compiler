@@ -74,7 +74,7 @@ python3 tools/csmith_campaign.py \
 
 ## YARPGen
 
-A second random-program generator (Intel's Yet Another Random Program Generator), used only as a differential input generator, mainly for the own back end (step 18). It is built from a pinned commit and is not vendored.
+A second random-program generator (Intel's Yet Another Random Program Generator), used only as a differential input generator, mainly for hcc's own native back-end (step 18). It is built from a pinned commit and is not vendored.
 
 - Source: https://github.com/intel/yarpgen
 - Pin: `95bbeab657f1dbcbc37d3b55c6f06455aed02b54` (`main` on 2026-12-15)

@@ -29,7 +29,7 @@ x86-64 or AArch64 target; the programs for a seed differ from those
 without it). --int-only leaves out every floating type (scalars and HFAs), for the own
 back end before its floating-point milestone (PLAN.md step 18, M3); the
 programs for a seed differ from those without it. --backend own builds
-this compiler's files with `--backend=own -c` (x86-64 Linux only), so
+this compiler's files with `--backend=hcc -c` (x86-64 Linux only), so
 its objects are linked with Clang's; --own-opt O1 builds them at -O1,
 with the own back end's optimisations.
 --target x86_64-apple-macos builds both compilers' code for
@@ -450,7 +450,7 @@ def build_and_run(work: Path, d: Path, u: Path, ours: set[str], tag: str):
             objs.append(str(obj))
         elif src.name in ours and OPTIONS["own"]:
             obj = work / f"{src.stem}.{tag}.own.o"
-            rc, _, err = run([COMPILER, "-std=c11", "--backend=own", f"-{OPTIONS['own_opt']}", "-c", str(src), "-o", str(obj)])
+            rc, _, err = run([COMPILER, "-std=c11", "--backend=hcc", f"-{OPTIONS['own_opt']}", "-c", str(src), "-o", str(obj)])
             if rc != 0:
                 return f"compiler failed on {src.name} ({rc}): {err.decode(errors='replace')[:300]}"
             objs.append(str(obj))
@@ -504,7 +504,7 @@ def main() -> int:
     ap.add_argument("--int-only", action="store_true",
                     help="no floating types (for the own back end before M4)")
     ap.add_argument("--backend", choices=["llvm", "own"], default="llvm",
-                    help="own: build this compiler's files with --backend=own -c")
+                    help="own: build this compiler's files with --backend=hcc -c")
     ap.add_argument("--own-opt", choices=["O0", "O1"], default=None,
                     help="with --backend own: the -O level (default O0)")
     args = ap.parse_args()

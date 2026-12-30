@@ -230,7 +230,7 @@ impl Reader {
                 }
                 other => {
                     return self.err(format!(
-                        "function attribute {} is not supported by the own back end",
+                        "function attribute {} is not supported by hcc's own native back-end",
                         describe(&other)
                     ))
                 }
@@ -674,7 +674,8 @@ impl Reader {
                 let default = self.layout().align(&ty).or_else(|e| self.err(e))?;
                 let align = self.opt_align(default)?;
                 if ty.is_aggregate() {
-                    return self.err("aggregate loads are not supported by the own back end");
+                    return self
+                        .err("aggregate loads are not supported by hcc's own native back-end");
                 }
                 Ok((
                     Op::Load {
@@ -893,7 +894,7 @@ impl Reader {
                 ))
             }
             _ => self.err(format!(
-                "instruction '{word}' is not supported by the own back end"
+                "instruction '{word}' is not supported by hcc's own native back-end"
             )),
         }
     }

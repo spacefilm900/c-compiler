@@ -151,18 +151,18 @@ class CommandConstructionTests(unittest.TestCase):
 
     def test_own_backend_builds_an_object_and_links_it_unoptimised(self) -> None:
         cand = camp.candidate_compile_cmd("cc", "s.c", "s.o", "/inc", "gnu11", "own")
-        self.assertIn("--backend=own", cand)
+        self.assertIn("--backend=hcc", cand)
         self.assertIn("-c", cand)
         self.assertIn("-std=gnu11", cand)
         self.assertEqual(cand[-2:], ["-o", "s.o"])
         link = camp.candidate_link_cmd("clang", "s.o", "cand.exe", "O2", "own")
         self.assertIn("-lm", link)
         self.assertNotIn("-O2", link)
-        self.assertNotIn("--backend=own", camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11"))
+        self.assertNotIn("--backend=hcc", camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11"))
 
     def test_own_o1_builds_at_o1_and_is_its_own_backend(self) -> None:
         cand = camp.candidate_compile_cmd("cc", "s.c", "s.o", "/inc", "gnu11", "own-O1")
-        self.assertIn("--backend=own", cand)
+        self.assertIn("--backend=hcc", cand)
         self.assertIn("-O1", cand)
         self.assertIn("-c", cand)
         self.assertNotIn("-O1", camp.candidate_compile_cmd("cc", "s.c", "s.o", "/inc", "gnu11", "own"))

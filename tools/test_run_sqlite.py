@@ -214,7 +214,7 @@ class OwnBackend(unittest.TestCase):
             res = run_sqlite.ours_obj(Path("s.c"), Path("out/s.o"), "O0", "gnu11", Path("ir/s.ll"))
         self.assertEqual(res["status"], "ok")
         self.assertEqual(len(calls), 1)
-        self.assertIn("--backend=own", calls[0])
+        self.assertIn("--backend=hcc", calls[0])
         self.assertIn("-c", calls[0])
         self.assertEqual(calls[0][-2:], ["-o", "out/s.o"])
 

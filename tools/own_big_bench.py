@@ -4,8 +4,8 @@
 Builds Lua (the release interpreter), the SQLite shell, and headless
 DOOM four ways, and optionally a Clang -O2 oracle:
 
-  own-O0    hcc --backend=own -O0 -c, linked by Clang
-  own-O1    hcc --backend=own -O1 -c, linked by Clang
+  own-O0    hcc --backend=hcc -O0 -c, linked by Clang
+  own-O1    hcc --backend=hcc -O1 -c, linked by Clang
   llvm-O0   hcc emits LLVM IR; Clang compiles that IR at -O0
   llvm-O2   hcc emits LLVM IR; Clang compiles that IR at -O2
   clang-O2  Clang compiles the C sources at -O2 (oracle; off with --no-clang-oracle)
@@ -253,7 +253,7 @@ def compile_one(kind: str, opt: str, src: Path, obj: Path, std: str,
     """Compile `src` to `obj`. `kind` is own, llvm or clang."""
     obj.parent.mkdir(parents=True, exist_ok=True)
     if kind == "own":
-        cmd = [str(COMPILER), f"-std={std}", "--backend=own", f"-{opt}", "-c",
+        cmd = [str(COMPILER), f"-std={std}", "--backend=hcc", f"-{opt}", "-c",
                *flags, str(src), "-o", str(obj)]
         res = run(cmd, timeout)
         res["cmd"] = cmd
@@ -490,7 +490,7 @@ def markdown(result: dict) -> str:
         "# Own back end, performance against LLVM (M9)",
         "",
         "Four ways of building the same sources with hcc, plus an optional",
-        "Clang `-O2` oracle. `own-*` is `hcc --backend=own -c`; `llvm-*` is",
+        "Clang `-O2` oracle. `own-*` is `hcc --backend=hcc -c`; `llvm-*` is",
         "hcc's LLVM IR compiled by Clang at that level; `clang-O2` compiles",
         "the C sources with Clang. Times are the median of "
         f"{result['repeat']} interleaved runs (build order rotates each sample).",

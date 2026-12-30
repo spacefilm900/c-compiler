@@ -62,11 +62,11 @@ kill only as a backstop, so a timeout still keeps a partial result (as
 C-Vise does).
 
 `--check` tests the input once, writes nothing, and exits 0 when it is
-interesting and 1 when it is not. `--backend own` builds candidates with the
-own back end (`--backend=own --link`, plus `-lm` after the source) in the `ice`, `crash`, `reject`,
+interesting and 1 when it is not. `--backend own` builds candidates with
+hcc's own native back-end (`--backend=hcc --link`, plus `-lm` after the source) in the `ice`, `crash`, `reject`,
 `miscompile` and `run-crash` modes. For `bad-ir` and `link-crash` it writes an
-object (`--backend=own -c`) and Clang links that object, as the Csmith campaign
-does. `--opt O1` or `O2` is also passed to the own back end, and with `--ref-opt`
+object (`--backend=hcc -c`) and Clang links that object, as the Csmith campaign
+does. `--opt O1` or `O2` is also passed to hcc's own native back-end, and with `--ref-opt`
 sets the optimisation level of Clang's link of our IR and of its reference
 (`miscompile`, `bad-ir`, `link-crash`, `run-crash`).
 `tools/auto_reduce.py` uses these to run this predicate under C-Vise and to

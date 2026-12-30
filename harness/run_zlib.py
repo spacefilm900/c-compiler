@@ -58,7 +58,7 @@ VERSION = "1.3.1"
 ZLIB_ROOT = Path(os.environ.get("ZLIB_ROOT", ROOT / "tests" / "external" / "zlib"))
 SRC = ZLIB_ROOT / f"zlib-{VERSION}"
 STD = "gnu11"
-# `--backend own`: hcc's own native back end writes each object (`--backend=own -c`).
+# `--backend own`: hcc's own native back end writes each object (`--backend=hcc -c`).
 OWN_BACKEND = False
 # `--backend llvm-library`: hcc writes and links each object through the
 # LLVM library (PLAN.md step 21).
@@ -101,7 +101,7 @@ def clang_obj(src: Path, obj: Path, opt: str) -> dict:
 def ours_obj(src: Path, obj: Path, opt: str) -> dict:
     ll = obj.with_suffix(".ll")
     if OWN_BACKEND:
-        res = run([str(COMPILER), f"-std={STD}", "--backend=own", f"-{opt}", "-c", *FLAGS, "-I", str(SRC),
+        res = run([str(COMPILER), f"-std={STD}", "--backend=hcc", f"-{opt}", "-c", *FLAGS, "-I", str(SRC),
                    str(src), "-o", str(obj)], 300)
     elif LLVM_LIBRARY:
         res = run([str(COMPILER), f"-std={STD}", *llvm_library.object_flags(opt), *FLAGS, "-I", str(SRC),

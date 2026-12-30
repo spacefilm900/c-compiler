@@ -108,15 +108,15 @@ Diagnostics:
   -fno-caret-diagnostics
                   do not print the source line and a caret under messages
 
-Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
+hcc's own native back-end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
   --backend=llvm  write LLVM IR (the default)
-  --backend=own   generate x86-64 Linux code without LLVM; needs one of:
+  --backend=hcc   generate x86-64 Linux code without LLVM; needs one of:
   -S              write assembly (AT&T syntax for the GNU assembler)
   -c              write an object file (assembled by $HCC_CC, else cc)
   --link          build a program; .c inputs go through the own back end,
                   .s, .o and .a inputs and the link options go to $HCC_CC
-                  (else cc). Experimental: anything the back end does
-                  not handle is an error naming what is missing
+                  (else cc). Anything the back end does not handle is
+                  an error naming what is missing
   -O0             (the default) spill-everything code, no optimisation;
                   -O1 keeps variables and values in registers, folds
                   constants and removes dead code; -O2 and above add
@@ -135,7 +135,7 @@ Experimental own back end (PLAN.md step 18, docs/BACKEND_DESIGN.md):
 
 Other:
   --time-phases   print frontend phase times as JSON on stderr (not with
-                  --link); with --backend=own also the back end's phases
+                  --link); with --backend=hcc also the back end's phases
                   and the functions that cost most to compile
   --version       print the version, the default target and the targets
   -h, --help      show this help
@@ -192,18 +192,18 @@ pub(crate) struct Options {
     /// `--roundtrip-ir`: read the IR into the own back end's form and
     /// print it back before it is written or linked.
     roundtrip_ir: bool,
-    /// `--backend=own`: generate x86-64 assembly without LLVM.
+    /// `--backend=hcc`: generate x86-64 assembly without LLVM.
     pub(crate) own_backend: bool,
     /// `-S` (assembly) or `-c` (an object file), with either back end.
     own_output: OwnOutput,
     /// `--llvm-driver=`: what finishes a `--link` on the LLVM path.
     pub(crate) llvm_driver: crate::link_llvm::LlvmDriver,
-    /// With `--backend=own`: the optimisations to run, from the `-O`
+    /// With `--backend=hcc`: the optimisations to run, from the `-O`
     /// level or `--own-passes=LIST`.
     pub(crate) own_passes: crate::backend::opt::Passes,
 }
 
-/// What `--backend=own` writes without `--link`.
+/// What `--backend=hcc` writes without `--link`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OwnOutput {
     None,
@@ -312,7 +312,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-/// `--backend=own -S` or `-c`: generate assembly from the IR and write it,
+/// `--backend=hcc -S` or `-c`: generate assembly from the IR and write it,
 /// or assemble it into an object with the system C compiler driver.
 fn write_own(options: &Options, ir: &str, output: &str) -> i32 {
     let asm = match own_assembly(options, options.input(), ir) {
@@ -331,7 +331,10 @@ fn write_own(options: &Options, ir: &str, output: &str) -> i32 {
 /// error printed and exit status 1.
 pub(crate) fn own_assembly(options: &Options, path: &str, ir: &str) -> Result<String, i32> {
     crate::backend::compile_with(ir, options.own_passes).map_err(|message| {
-        let _ = writeln!(io::stderr(), "{path}: error: own back end: {message}");
+        let _ = writeln!(
+            io::stderr(),
+            "{path}: error: hcc's own native back-end: {message}"
+        );
         1
     })
 }
@@ -371,7 +374,10 @@ pub(crate) fn compile_source(
                 match crate::backend::roundtrip(&compiled.ir) {
                     Ok(ir) => compiled.ir = ir,
                     Err(message) => {
-                        let _ = writeln!(io::stderr(), "{path}: error: own back end: IR {message}");
+                        let _ = writeln!(
+                            io::stderr(),
+                            "{path}: error: hcc's own native back-end: IR {message}"
+                        );
                         return Err(1);
                     }
                 }
@@ -727,7 +733,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--link" => link = true,
             "--backend=llvm" => own_backend = false,
-            "--backend=own" => own_backend = true,
+            "--backend=hcc" | "--backend=own" => own_backend = true,
             "--roundtrip-ir" => roundtrip_ir = true,
             "--llvm-driver=library" => llvm_driver = crate::link_llvm::LlvmDriver::Library,
             "--llvm-driver=clang" => llvm_driver = crate::link_llvm::LlvmDriver::Clang,
@@ -755,7 +761,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             _ if arg.starts_with("--backend=") => {
                 return Err(format!(
-                    "unknown back end '{}'; use --backend=llvm or --backend=own",
+                    "unknown back end '{}'; use --backend=llvm or --backend=hcc",
                     &arg["--backend=".len()..]
                 ));
             }
@@ -829,7 +835,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     if llvm_driver != crate::link_llvm::LlvmDriver::Auto {
         if own_backend {
-            return Err("--llvm-driver cannot be combined with --backend=own".to_string());
+            return Err("--llvm-driver cannot be combined with --backend=hcc".to_string());
         }
         if !link {
             return Err("--llvm-driver needs --link".to_string());
@@ -838,7 +844,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     if own_output != OwnOutput::None && !own_backend {
         if !crate::link_llvm::supported(target) {
             return Err(
-                "-S and -c need --backend=own or the x86_64-linux-gnu or aarch64-linux-gnu \
+                "-S and -c need --backend=hcc or the x86_64-linux-gnu or aarch64-linux-gnu \
                  target; the LLVM path writes IR with -o FILE.ll"
                     .to_string(),
             );
@@ -855,7 +861,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         link_args.retain(|arg: &String| !is_opt_level(arg));
     }
     if own_passes.is_some() && !own_backend {
-        return Err("--own-passes needs --backend=own".to_string());
+        return Err("--own-passes needs --backend=hcc".to_string());
     }
     if own_backend && !link {
         // The own back end reads the optimisation level itself; it is a
@@ -865,12 +871,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     if own_backend {
         if target != crate::target::Target::X86_64Linux {
             return Err(format!(
-                "--backend=own supports only the x86_64-linux-gnu target, not {}",
+                "--backend=hcc supports only the x86_64-linux-gnu target, not {}",
                 target.name()
             ));
         }
         if roundtrip_ir {
-            return Err("--roundtrip-ir cannot be combined with --backend=own".to_string());
+            return Err("--roundtrip-ir cannot be combined with --backend=hcc".to_string());
         }
         let stops_early = preprocess_only || dump.is_some();
         if stops_early && own_output != OwnOutput::None {
@@ -881,7 +887,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
         if !link && !stops_early && own_output == OwnOutput::None {
             return Err(
-                "--backend=own needs -S (assembly), -c (an object file) or --link (a program)"
+                "--backend=hcc needs -S (assembly), -c (an object file) or --link (a program)"
                     .to_string(),
             );
         }
@@ -1507,7 +1513,7 @@ mod tests {
                 let options = parse_args(&argv(list)).expect("parsed");
                 assert_eq!(options.own_output, OwnOutput::Object, "{list:?}");
             } else {
-                assert!(err(list).contains("need --backend=own"), "{list:?}");
+                assert!(err(list).contains("need --backend=hcc"), "{list:?}");
             }
         };
         linux_objects(&["-c", "-O2", "a.c", "-o", "a.o"]);
@@ -1515,7 +1521,7 @@ mod tests {
             let options = parse_args(&argv(&["-S", "a.c", "-o", "-"])).expect("parsed");
             assert!(options.wants_assembly());
         } else {
-            assert!(err(&["-S", "a.c", "-o", "-"]).contains("need --backend=own"));
+            assert!(err(&["-S", "a.c", "-o", "-"]).contains("need --backend=hcc"));
         }
         for target in ["--target=x86_64-linux-gnu", "--target=aarch64-linux-gnu"] {
             linux_objects(&[target, "-c", "a.c", "-o", "a.o"]);
@@ -1527,7 +1533,7 @@ mod tests {
                 OwnOutput::Object
             );
         } else {
-            assert!(err(&apple).contains("need --backend=own"));
+            assert!(err(&apple).contains("need --backend=hcc"));
         }
         for target in [
             "--target=x86_64-pc-windows-msvc",
@@ -1540,7 +1546,7 @@ mod tests {
                     OwnOutput::Object
                 );
             } else {
-                assert!(err(&windows).contains("need --backend=own"));
+                assert!(err(&windows).contains("need --backend=hcc"));
             }
         }
         // A target whose objects this host can write through the LLVM library.
@@ -1573,13 +1579,33 @@ mod tests {
         assert!(err(&["--llvm-driver=clang", "a.c", "-o", "a.ll"]).contains("needs --link"));
         assert!(err(&[
             "--llvm-driver=clang",
-            "--backend=own",
+            "--backend=hcc",
             "--link",
             "a.c",
             "-o",
             "a"
         ])
-        .contains("--backend=own"));
+        .contains("--backend=hcc"));
+    }
+
+    #[test]
+    fn backend_own_is_a_quiet_alias_of_backend_hcc() {
+        for tail in [
+            &["-S", "a.c", "-o", "a.s"][..],
+            &["-c", "a.c", "-o", "a.o"],
+            &["--link", "a.c", "-o", "prog"],
+        ] {
+            let new =
+                parse_args(&argv(&[&["--backend=hcc"], tail].concat())).expect("--backend=hcc");
+            let old =
+                parse_args(&argv(&[&["--backend=own"], tail].concat())).expect("--backend=own");
+            assert!(new.own_backend && old.own_backend, "{tail:?}");
+            assert_eq!(new.own_output, old.own_output, "{tail:?}");
+            assert_eq!(new.link, old.link, "{tail:?}");
+        }
+        // The alias still works but is not advertised.
+        assert!(!help_text().contains("--backend=own"));
+        assert!(help_text().contains("--backend=hcc"));
     }
 
     #[test]
@@ -1843,7 +1869,7 @@ mod tests {
     fn m59_direct_external_data_only_for_plain_executable_links_at_o2() {
         use crate::backend::opt::Passes;
         let passes = |args: &[&str]| parse_args(&argv(args)).expect("parsed").own_passes;
-        let base = ["--backend=own", "-O2", "--link", "a.c", "-o", "a"];
+        let base = ["--backend=hcc", "-O2", "--link", "a.c", "-o", "a"];
         let with = |extra: &[&str]| {
             let mut args = base.to_vec();
             args.extend_from_slice(extra);
@@ -1852,8 +1878,8 @@ mod tests {
         assert!(with(&[]).rip_global_executable);
         assert!(with(&["-l", "m", "-Wl,-z,relro"]).rip_global_executable);
         // Objects and assembly keep GOT access for external data.
-        assert!(!passes(&["--backend=own", "-O2", "-c", "a.c", "-o", "a.o"]).rip_global_executable);
-        assert!(!passes(&["--backend=own", "-O2", "-S", "a.c", "-o", "a.s"]).rip_global_executable);
+        assert!(!passes(&["--backend=hcc", "-O2", "-c", "a.c", "-o", "a.o"]).rip_global_executable);
+        assert!(!passes(&["--backend=hcc", "-O2", "-S", "a.c", "-o", "a.s"]).rip_global_executable);
         // Shared-library spellings, including those passed with -Wl,.
         for shared in [
             "-shared",
@@ -1885,17 +1911,17 @@ mod tests {
         assert!(with(&["-l", "-r"]).rip_global_executable);
         // -O0 and -O1 keep exactly the pass set they had without --link.
         for level in ["-O0", "-O1"] {
-            let linked = passes(&["--backend=own", level, "--link", "a.c", "-o", "a"]);
-            let object = passes(&["--backend=own", level, "-c", "a.c", "-o", "a.o"]);
+            let linked = passes(&["--backend=hcc", level, "--link", "a.c", "-o", "a"]);
+            let object = passes(&["--backend=hcc", level, "-c", "a.c", "-o", "a.o"]);
             assert_eq!(linked, object, "{level}");
         }
         assert_eq!(
-            passes(&["--backend=own", "-O0", "--link", "a.c", "-o", "a"]),
+            passes(&["--backend=hcc", "-O0", "--link", "a.c", "-o", "a"]),
             Passes::NONE
         );
         assert_eq!(
             passes(&[
-                "--backend=own",
+                "--backend=hcc",
                 "-O2",
                 "--own-passes=none",
                 "--link",

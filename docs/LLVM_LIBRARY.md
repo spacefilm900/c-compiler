@@ -28,7 +28,7 @@ path and reports why it cannot be used; `--llvm-driver=clang`, or setting
 path.
 
 `hcc FILE.c -o FILE.ll` still writes LLVM IR and never loads LLVM.
-`--backend=own` is unchanged: hcc's own native back-end still assembles and
+`--backend=hcc` is unchanged: hcc's own native back-end still assembles and
 links with `$HCC_CC` or `cc`.
 
 ### Cross-compilation

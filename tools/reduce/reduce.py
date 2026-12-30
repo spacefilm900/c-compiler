@@ -57,10 +57,10 @@ A candidate is interesting when a predicate holds. Built-in predicates
 --clang-valid adds a condition to ice, crash, link-crash, run-crash and cmd:
 Clang must accept the candidate as well, so the result stays a valid C program.
 
---backend own builds the candidate with the own back end (`--backend=own
+--backend own builds the candidate with the own back end (`--backend=hcc
 --link`, PLAN.md step 18) instead of IR plus Clang, in the ice, crash,
 reject, miscompile and run-crash modes. For bad-ir and link-crash it
-writes an object (`--backend=own -c`) and Clang links that object, as
+writes an object (`--backend=hcc -c`) and Clang links that object, as
 the Csmith campaign does. --opt O1 or O2 is passed to the own back end
 as well, and makes Clang's link of our IR, and its reference (unless --ref-opt
 says otherwise), use that level (miscompile, bad-ir, link-crash and run-crash). --check tests the input once, writes nothing,
@@ -772,7 +772,7 @@ class Runner:
         Csmith campaign does: (status, stderr, object path)."""
         obj = path.with_suffix(".o")
         status, _, err = self.ours(
-            path, "--backend=own", *self.own_opt(), "-c", "-o", str(obj))
+            path, "--backend=hcc", *self.own_opt(), "-c", "-o", str(obj))
         return status, err, obj
 
     def build_ours(self, path, suffix=".ll"):
@@ -780,7 +780,7 @@ class Runner:
         output is LLVM IR by default, or an executable with --backend own."""
         if self.backend == "own":
             exe = path.with_suffix(".own")
-            extra = ["--backend=own", *self.own_opt(), "--link", "-o", str(exe),
+            extra = ["--backend=hcc", *self.own_opt(), "--link", "-o", str(exe),
                      "-lm"]
             status, _, err = self.ours(path, *extra)
             return status, err, exe
@@ -989,7 +989,7 @@ def parse_args(argv):
                         "else GCC)")
     parser.add_argument("--backend", default="llvm", choices=["llvm", "own"],
                         help="how this compiler builds a candidate: LLVM IR linked by Clang "
-                        "(default) or the own back end (--backend=own --link)")
+                        "(default) or the own back end (--backend=hcc --link)")
     parser.add_argument("--opt", default="O0", choices=["O0", "O1", "O2"],
                         help="miscompile, bad-ir: optimisation level of Clang's reference and "
                         "of its link of our IR (default O0)")

@@ -71,8 +71,8 @@ result even where Clang's build raises FE_INVALID
 (target_arch.expected_result).
 
 With --backend own (PLAN.md step 18, docs/BACKEND_DESIGN.md section 13),
-this compiler's programs are built with `hcc --backend=own --link` (and
-its side of each tests/xabi pair with `--backend=own -c`) instead of IR
+this compiler's programs are built with `hcc --backend=hcc --link` (and
+its side of each tests/xabi pair with `--backend=hcc -c`) instead of IR
 plus Clang, and are compared with the Clang oracle as above. The known
 failures default to harness/own_backend_known_failures.txt: what the own
 back end does not handle yet at its current milestone. `--own-opt O1`
@@ -205,7 +205,7 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
                     + err.decode(errors="replace").strip()[:300])
         extra_lls.append(str(ell))
     if OWN_BACKEND:
-        rc, _, err = run(ours + ["--backend=own", f"-{OWN_OPT}", "--link", str(src),
+        rc, _, err = run(ours + ["--backend=hcc", f"-{OWN_OPT}", "--link", str(src),
                                  *map(str, extra_srcs), "-o", str(a)] + extras)
         if rc != 0:
             # Show the error, not the warnings (and caret lines) before it.
@@ -308,7 +308,7 @@ def test_cross(def_src, use_src, tmp):
             return run([str(COMPILER), "-std=c11", f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
         if OWN_BACKEND:
             # An object file; Clang links it like the .ll below.
-            return run([str(COMPILER), "-std=c11", "--backend=own", f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
+            return run([str(COMPILER), "-std=c11", "--backend=hcc", f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
         return run([str(COMPILER), "-std=c11", "--dump-ir", str(src), "-o", str(ll)])
 
     def clang_obj(src, obj):

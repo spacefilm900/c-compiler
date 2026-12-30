@@ -473,7 +473,7 @@ mod driver {
     #[test]
     fn own_backend_levels_choose_the_passes() {
         use crate::backend::opt::Passes;
-        let s = ["--backend=own", "-S", "a.c", "-o", "a.s"];
+        let s = ["--backend=hcc", "-S", "a.c", "-o", "a.s"];
         assert_eq!(passes(&s), Passes::NONE);
         assert_eq!(passes(&[&s[..], &["-O0"]].concat()), Passes::NONE);
         for level in ["-O", "-O1"] {
@@ -503,9 +503,9 @@ mod driver {
             passes(&[&s[..], &["-O2", "--own-passes=none"]].concat()),
             Passes::NONE
         );
-        ok(&["--backend=own", "-O1", "-c", "a.c", "-o", "a.o"]);
-        ok(&["--backend=own", "-O1", "--link", "a.c", "-o", "prog"]);
-        assert!(err(&["--own-passes=dce", "a.c", "-o", "a.ll"]).contains("needs --backend=own"));
+        ok(&["--backend=hcc", "-O1", "-c", "a.c", "-o", "a.o"]);
+        ok(&["--backend=hcc", "-O1", "--link", "a.c", "-o", "prog"]);
+        assert!(err(&["--own-passes=dce", "a.c", "-o", "a.ll"]).contains("needs --backend=hcc"));
         assert!(err(&[&s[..], &["--own-passes=foo"]].concat()).contains("unknown"));
         // The LLVM path still takes -O only with --link.
         assert!(err(&["-O1", "a.c", "-o", "a.ll"]).contains("needs --link"));
@@ -513,10 +513,10 @@ mod driver {
 
     #[test]
     fn own_backend_options() {
-        ok(&["--backend=own", "-S", "a.c", "-o", "a.s"]);
-        ok(&["--backend=own", "-c", "a.c", "-o", "a.o"]);
+        ok(&["--backend=hcc", "-S", "a.c", "-o", "a.s"]);
+        ok(&["--backend=hcc", "-c", "a.c", "-o", "a.o"]);
         ok(&[
-            "--backend=own",
+            "--backend=hcc",
             "--link",
             "a.c",
             "b.s",
@@ -525,27 +525,27 @@ mod driver {
             "-o",
             "prog",
         ]);
-        ok(&["--backend=own", "--dump-ir", "a.c"]);
+        ok(&["--backend=hcc", "--dump-ir", "a.c"]);
         // On a macOS host the LLVM library path writes assembly for macOS.
         let apple = ["-S", "--target=arm64-apple-macos", "a.c", "-o", "a.s"];
         if cfg!(target_os = "macos") {
             ok(&apple);
         } else {
-            assert!(err(&apple).contains("need --backend=own"));
+            assert!(err(&apple).contains("need --backend=hcc"));
         }
-        assert!(err(&["--backend=own", "a.c", "-o", "a.s"]).contains("needs -S"));
+        assert!(err(&["--backend=hcc", "a.c", "-o", "a.s"]).contains("needs -S"));
         assert!(
-            err(&["--backend=own", "-S", "-c", "a.c", "-o", "a"]).contains("cannot be combined")
+            err(&["--backend=hcc", "-S", "-c", "a.c", "-o", "a"]).contains("cannot be combined")
         );
-        assert!(err(&["--backend=own", "--link", "-S", "a.c", "-o", "a"])
+        assert!(err(&["--backend=hcc", "--link", "-S", "a.c", "-o", "a"])
             .contains("cannot be combined"));
-        assert!(err(&["--backend=own", "-c", "a.c", "-o", "-"]).contains("standard output"));
+        assert!(err(&["--backend=hcc", "-c", "a.c", "-o", "-"]).contains("standard output"));
         assert!(
-            err(&["--backend=own", "--roundtrip-ir", "-S", "a.c", "-o", "a"])
+            err(&["--backend=hcc", "--roundtrip-ir", "-S", "a.c", "-o", "a"])
                 .contains("--roundtrip-ir")
         );
         assert!(err(&[
-            "--backend=own",
+            "--backend=hcc",
             "-S",
             "--target=aarch64-linux-gnu",
             "a.c",
@@ -554,10 +554,10 @@ mod driver {
         ])
         .contains("only the x86_64-linux-gnu target"));
         assert!(
-            err(&["--backend=own", "-c", "--dump-ir", "a.c", "-o", "a.o"])
+            err(&["--backend=hcc", "-c", "--dump-ir", "a.c", "-o", "a.o"])
                 .contains("-E or a --dump")
         );
-        assert!(err(&["--backend=own", "-S", "-E", "a.c"]).contains("-E or a --dump"));
+        assert!(err(&["--backend=hcc", "-S", "-E", "a.c"]).contains("-E or a --dump"));
         assert!(err(&["--backend=fast", "a.c"]).contains("unknown back end"));
     }
 }

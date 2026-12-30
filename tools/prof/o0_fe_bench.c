@@ -15,7 +15,7 @@
  *   gep/union        the same load through a union member: one zero GEP
  *
  * Build it with the compiler to study, for example
- *   build/hcc -std=gnu11 --backend=own -O0 -c tools/prof/o0_fe_bench.c -o b.o && clang b.o -o b
+ *   build/hcc -std=gnu11 --backend=hcc -O0 -c tools/prof/o0_fe_bench.c -o b.o && clang b.o -o b
  *   clang -O0 tools/prof/o0_fe_bench.c -o c
  * and run it pinned: taskset -c 7 ./b [repeat]. It prints JSON: the median
  * CPU nanoseconds per iteration of each loop over --repeat rounds (the order

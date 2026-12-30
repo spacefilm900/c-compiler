@@ -1,5 +1,5 @@
 //! The own back end's program tests (docs/BACKEND_DESIGN.md, sections 13
-//! and 14): each `tests/backend/*.c` built with `hcc --backend=own --link`
+//! and 14): each `tests/backend/*.c` built with `hcc --backend=hcc --link`
 //! must behave exactly like the same program built by the system C
 //! compiler (`$HCC_CC`, else `cc`), a black-box oracle, and like the
 //! LLVM-path build of the same program (the default back end). A few programs
@@ -111,7 +111,7 @@ fn check_units_with(files: &[&str], std: &str, extra: &[&str]) {
         if level == "llvm" {
             cmd.arg("--link");
         } else {
-            cmd.args(["--backend=own", level, "--link"]);
+            cmd.args(["--backend=hcc", level, "--link"]);
         }
         let build = cmd
             .args(&srcs)
@@ -165,7 +165,7 @@ fn object(file: &str, own: bool, out: &Path) {
         .join(file);
     let output = if own {
         Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["-std=c11", "--backend=own", "-c"])
+            .args(["-std=c11", "--backend=hcc", "-c"])
             .arg(&src)
             .arg("-o")
             .arg(out)
@@ -277,7 +277,7 @@ fn m5_threads_runtime() {
     let build = Command::new(env!("CARGO_BIN_EXE_hcc"))
         .args([
             "-std=c11",
-            "--backend=own",
+            "--backend=hcc",
             "--link",
             "-D__HCC_THREADS_FORCE_SHIM",
         ])
@@ -290,7 +290,7 @@ fn m5_threads_runtime() {
         .expect("run hcc");
     assert!(
         build.status.success(),
-        "hcc --backend=own failed: {}",
+        "hcc --backend=hcc failed: {}",
         String::from_utf8_lossy(&build.stderr)
     );
     let symbols = Command::new("nm").arg(&ours).output();
@@ -613,7 +613,7 @@ fn m29_branches_within_32_bytes() {
     let dir = Scratch::new("m29_branches");
     let build = |level: &str, kind: &str, out: &str| {
         let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["-std=gnu11", "--backend=own", level, kind])
+            .args(["-std=gnu11", "--backend=hcc", level, kind])
             .arg(&src)
             .arg("-o")
             .arg(dir.join(out))
@@ -705,7 +705,7 @@ fn m30_cold_blocks_after_the_return() {
     let dir = Scratch::new("m30_cold");
     let listing = |args: &[&str], out: &str| -> String {
         let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["-std=gnu11", "--backend=own", "-S"])
+            .args(["-std=gnu11", "--backend=hcc", "-S"])
             .args(args)
             .arg(&src)
             .arg("-o")
@@ -758,7 +758,7 @@ fn m31_cold_part_in_text_unlikely() {
     let listing = |level: &str| -> String {
         let out = dir.join(&format!("{level}.s"));
         let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["-std=gnu11", "--backend=own", "-S", level])
+            .args(["-std=gnu11", "--backend=hcc", "-S", level])
             .arg(&src)
             .arg("-o")
             .arg(&out)
@@ -805,7 +805,7 @@ fn m31_cold_part_in_text_unlikely() {
     // The program's own objects assemble with the cold part.
     let obj = dir.join("o1.o");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O1", "-c"])
+        .args(["-std=gnu11", "--backend=hcc", "-O1", "-c"])
         .arg(&src)
         .arg("-o")
         .arg(&obj)
@@ -899,7 +899,7 @@ fn m38_phi_moves() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m38_phis.c");
     let dir = Scratch::new("m38_phi_moves");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O1", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O1", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o1.s"))
@@ -960,7 +960,7 @@ fn m39_load_counts() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m39_loads.c");
     let dir = Scratch::new("m39_load_counts");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O1", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O1", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o1.s"))
@@ -1056,7 +1056,7 @@ fn m42_reload_widths() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m42_widths.c");
     let dir = Scratch::new("m42_reload_widths");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=c11", "--backend=own", "-O0", "-S"])
+        .args(["-std=c11", "--backend=hcc", "-O0", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o0.s"))
@@ -1148,7 +1148,7 @@ fn m43_long_double_reloads() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m43_carry.c");
     let dir = Scratch::new("m43_long_double_reloads");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=c11", "--backend=own", "-O0", "-S"])
+        .args(["-std=c11", "--backend=hcc", "-O0", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o0.s"))
@@ -1259,7 +1259,7 @@ fn m56_o2_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m56_o2.c");
     let dir = Scratch::new("m56_o2_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1355,7 +1355,7 @@ fn m55_peephole_o2_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m55_peephole_o2.c");
     let dir = Scratch::new("m55_peephole_o2_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1430,7 +1430,7 @@ fn m54_mem_alu_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m54_mem_alu.c");
     let dir = Scratch::new("m54_mem_alu_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1490,7 +1490,7 @@ fn m54_unroll_addr_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m54_unroll_addr.c");
     let dir = Scratch::new("m54_unroll_addr_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1543,7 +1543,7 @@ fn m53_inline_and_leaf_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m53_inline.c");
     let dir = Scratch::new("m53_inline_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1591,7 +1591,7 @@ fn m53_base_hoist_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m53_base.c");
     let dir = Scratch::new("m53_base_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1652,7 +1652,7 @@ fn m52_sse2_only_opcodes() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m52_fill.c");
     let dir = Scratch::new("m52_sse2_only");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1715,7 +1715,7 @@ fn m57_o2_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m57_o2.c");
     let dir = Scratch::new("m57_o2_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1791,7 +1791,7 @@ fn m58_o2_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m58_o2.c");
     let dir = Scratch::new("m58_o2_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1864,7 +1864,7 @@ fn m59_o2_asm() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/backend/m59_o2.c");
     let dir = Scratch::new("m59_o2_asm");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=gnu11", "--backend=own", "-O2", "-S"])
+        .args(["-std=gnu11", "--backend=hcc", "-O2", "-S"])
         .arg(&src)
         .arg("-o")
         .arg(dir.join("o2.s"))
@@ -1915,7 +1915,7 @@ fn m59_o2_object_links_shared() {
     .unwrap();
     let obj = dir.join("ext.o");
     let built = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=c11", "--backend=own", "-O2", "-c"])
+        .args(["-std=c11", "--backend=hcc", "-O2", "-c"])
         .arg(&src)
         .arg("-o")
         .arg(&obj)
@@ -1979,7 +1979,7 @@ fn m59_o2_link_shared_spellings() {
     for spelling in ["-Wl,-shared", "-Wl,--shared", "-Wl,-Bshareable"] {
         let out = dir.join("ext.so");
         let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["-std=c11", "--backend=own", "-O2", "--link"])
+            .args(["-std=c11", "--backend=hcc", "-O2", "--link"])
             .arg(&src)
             .args([spelling, "-o"])
             .arg(&out)
@@ -2013,7 +2013,7 @@ int *addrv(void) { return &extv; }
     std::fs::write(dir.join("shared.rsp"), "-shared\n").unwrap();
     let out = dir.join("ext.so");
     let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
-        .args(["-std=c11", "--backend=own", "-O2", "--link"])
+        .args(["-std=c11", "--backend=hcc", "-O2", "--link"])
         .arg(&src)
         .arg("-Wl,@shared.rsp")
         .arg("-o")
@@ -2059,7 +2059,7 @@ fn m59_o2_link_nocopyreloc() {
     for extra in [&[][..], &["-Wl,-no-pie"][..]] {
         let prog = dir.join("prog");
         let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["-std=c11", "--backend=own", "-O2", "--link"])
+            .args(["-std=c11", "--backend=hcc", "-O2", "--link"])
             .arg(&src)
             .arg("-L")
             .arg(&dir.0)
@@ -2100,7 +2100,7 @@ fn m59_o0_link_keeps_always_inline() {
     for level in ["-O0", "-O1"] {
         let obj = dir.join("ai.o");
         let compiled = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["-std=c11", "--backend=own", level, "-c"])
+            .args(["-std=c11", "--backend=hcc", level, "-c"])
             .arg(&src)
             .arg("-o")
             .arg(&obj)
@@ -2121,7 +2121,7 @@ fn m59_o0_link_keeps_always_inline() {
         );
         let direct = dir.join("direct");
         let linked = Command::new(env!("CARGO_BIN_EXE_hcc"))
-            .args(["-std=c11", "--backend=own", level, "--link"])
+            .args(["-std=c11", "--backend=hcc", level, "--link"])
             .arg(&src)
             .arg("-o")
             .arg(&direct)

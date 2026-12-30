@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pass-by-pass compile time of the own back end (M17 helper).
 
-Runs `hcc --backend=own -O1 -c --time-phases` on every translation unit of
+Runs `hcc --backend=hcc -O1 -c --time-phases` on every translation unit of
 a program, several times, keeps the median of each region per unit, and
 adds the units up. Output: a JSON file and a Markdown table.
 
@@ -45,7 +45,7 @@ def units(program: str):
 
 
 def one_run(src: Path, flags, std: str, opt: str, tmp: Path) -> dict:
-    cmd = [HCC, f"-std={std}", "--backend=own", f"-{opt}", "-c", "--time-phases", *flags,
+    cmd = [HCC, f"-std={std}", "--backend=hcc", f"-{opt}", "-c", "--time-phases", *flags,
            str(src), "-o", str(tmp / "x.o")]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:

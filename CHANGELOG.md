@@ -11,6 +11,13 @@ for each target.
 
 ### Changed
 
+- Step 25, second pull request: `--backend=own` is renamed `--backend=hcc`.
+  `--backend=own` is still accepted as an undocumented alias. Error
+  messages and `--help` use the new name, and `--help` no longer calls
+  the back-end experimental. The README and the user guide describe
+  hcc's own native back-end, and outdated statements in the developer
+  documents are corrected. Generated code and default behaviour are
+  unchanged.
 - Step 25, first pull request: internal callers (harness, tools, scripts,
   workflows, and integration tests) now pass `--dump-ir` when requesting
   LLVM IR and `-std=c11` where they rely on strict C11, with no change to

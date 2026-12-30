@@ -4,7 +4,7 @@
 Measurement only: nothing here changes the compiler. Three builds of every
 program are compared:
 
-  own-O0    hcc --backend=own -O0
+  own-O0    hcc --backend=hcc -O0
   llvm-O0   hcc's LLVM IR compiled by clang -O0 (hcc's LLVM path)
   clang-O0  Clang compiles the C sources at -O0 (the yardstick)
 
@@ -121,8 +121,8 @@ def build_random(d: Path, srcs: list[Path], inc: list[str], variant: str) -> Pat
             sh([HCC, "--dump-ir", "-std=gnu11", *inc, s, "-o", ll])
             sh([CLANG, "-O0", "-w", "-mcmodel=medium", "-c", ll, "-o", o])
         else:
-            sh([HCC, "-std=gnu11", "--backend=own", "-O0", *inc, "-c", s, "-o", o])
-            sh([HCC, "-std=gnu11", "--backend=own", "-O0", *inc, "-S", s, "-o", out / (s.stem + ".s")])
+            sh([HCC, "-std=gnu11", "--backend=hcc", "-O0", *inc, "-c", s, "-o", o])
+            sh([HCC, "-std=gnu11", "--backend=hcc", "-O0", *inc, "-S", s, "-o", out / (s.stem + ".s")])
         objs.append(o)
     exe = out / "prog"
     sh([CLANG, "-no-pie", "-mcmodel=medium", *objs, "-o", exe, "-lm"])

@@ -36,7 +36,7 @@ fn reports_back_end_phases_without_changing_the_assembly() {
     let timed = scratch("timed");
     let a = hcc(&[
         "-std=c11",
-        "--backend=own",
+        "--backend=hcc",
         "-O1",
         "-S",
         &src,
@@ -47,7 +47,7 @@ fn reports_back_end_phases_without_changing_the_assembly() {
     assert!(backend_line(&a).is_none(), "no timing unless asked for");
     let b = hcc(&[
         "-std=c11",
-        "--backend=own",
+        "--backend=hcc",
         "-O1",
         "--time-phases",
         "-S",

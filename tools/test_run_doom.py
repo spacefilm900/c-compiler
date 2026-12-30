@@ -90,8 +90,8 @@ class Scorecard(unittest.TestCase):
         payload = self.payload(demo("demo end", 50))
         payload["meta"] = {"backend": "own"}
         own = run_doom.render_scorecard(payload, "t")
-        self.assertIn("hcc --backend=own", own)
-        self.assertIn("- Back end: hcc --backend=own", own)
+        self.assertIn("hcc --backend=hcc", own)
+        self.assertIn("- Back end: hcc --backend=hcc", own)
         self.assertIn("own back end writing each object", own)
         self.assertNotIn("Clang turning", own)
         llvm = run_doom.render_scorecard(self.payload(demo("demo end", 50)), "t")
@@ -111,7 +111,7 @@ class OwnBackend(unittest.TestCase):
             res = run_doom.ours_obj(Path("a.c"), Path("out/a.o"), "O0")
         self.assertEqual(res["status"], "ok")
         self.assertEqual(len(calls), 1)
-        self.assertIn("--backend=own", calls[0])
+        self.assertIn("--backend=hcc", calls[0])
         self.assertEqual(calls[0][-2:], ["-o", "out/a.o"])
 
     def test_scorecard_names_the_backend_and_old_payloads_are_llvm(self) -> None:
