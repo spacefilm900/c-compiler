@@ -1,23 +1,20 @@
 # Using hcc on a Mac (Apple Silicon and Intel)
 
 hcc turns C11 source into LLVM IR (`.ll`), a text form of a program that
-LLVM compiles to machine code. Clang then turns that IR into a program. On
+LLVM compiles to machine code. `hcc --link` does that itself through the
+LLVM library when it has one, and otherwise hands the IR to Clang. On
 an Apple Silicon Mac (M1 or later) hcc targets `arm64-apple-macos` by
 default, and on an Intel Mac `x86_64-apple-macos`. The general
 [user guide](USER_GUIDE.md) covers everything that is not Mac-specific.
 
-**The quickest start on Apple Silicon** is the release archive
-`hcc-1.0.1-macos-arm64.tar.gz` ([user guide section 1](USER_GUIDE.md#1-install)):
-it holds a ready-built `bin/hcc`, so you need only the Xcode Command Line
-Tools (step 1 below), not Rust. On an Intel Mac, build hcc from source
-(step 2).
+**The install instructions here apply from the next release after 1.0.1.**
+Replace `VERSION` with that release's number. The 1.0.1 archive carries
+no LLVM library and builds programs through Clang.
 
 ## 1. Install the tools
 
-You need three things.
-
-1. **Xcode Command Line Tools** — Apple's compiler, linker, and the macOS
-   SDK (the C library headers). In Terminal:
+1. **Xcode Command Line Tools** — Apple's linker, compiler and the macOS
+   SDK (the C library headers). Everyone needs them. In Terminal:
 
    ```sh
    xcode-select --install
@@ -26,24 +23,67 @@ You need three things.
    Check it with `xcrun --sdk macosx --show-sdk-path`; it should print a
    path ending in `MacOSX.sdk`.
 
-2. **Rust** — to build hcc. Install it from <https://rustup.rs>,
+2. **On Apple Silicon, the release archive** is the quickest start. It
+   holds a ready-built `bin/hcc` and the LLVM library, so you need neither
+   Rust nor Homebrew. In the directory holding the archive and
+   `SHA256SUMS`:
+
+   ```sh
+   V=VERSION
+   grep "  hcc-$V-macos-arm64.tar.gz$" SHA256SUMS | shasum -a 256 -c - && \
+   tar -xzf hcc-$V-macos-arm64.tar.gz && \
+   cd hcc-$V-macos-arm64 && \
+   bin/hcc --version
+   ```
+
+   If macOS refuses to open `hcc` after a browser download, run
+   `xattr -dr com.apple.quarantine .` in that directory. Then go on to
+   step 3.
+
+3. **To build from source, Rust.** Install it from <https://rustup.rs>,
    then open a new Terminal window and check `cargo --version`. The
    project's CI uses Rust 1.85.1; any later stable release should work.
 
-3. **Optional: Homebrew LLVM** — for `llc` and other LLVM tools. It is
-   not needed to build programs: Apple's Clang 21 (Xcode 26) reads the IR
-   hcc writes for the whole test suite. With an older Xcode, if
-   Apple's Clang rejects a `.ll` file, install LLVM with Homebrew
-   (<https://brew.sh>):
+4. **To build from source, the LLVM library.** Apple's tools do not
+   include one that hcc can use. If hcc finds none, `hcc --link` uses
+   Apple's Clang (`clang` on `PATH`), and `-c` and `-S` do not work.
+
+   On Apple Silicon, install it with Homebrew (<https://brew.sh>):
 
    ```sh
    brew install llvm
+   ```
+
+   On an Intel Mac, where Homebrew no longer provides a prebuilt LLVM,
+   take one from conda-forge and tell hcc where it is:
+
+   ```sh
+   mkdir -p "$HOME/hcc-tools"
+   curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME/hcc-tools" bin/micromamba
+   "$HOME/hcc-tools/bin/micromamba" create -y -p "$HOME/hcc-llvm" -c conda-forge libllvm20
+   export HCC_LLVM="$HOME/hcc-llvm/lib/libLLVM-20.dylib"
+   ```
+
+   Add the `export` line to your shell's start-up file to keep it. While
+   `HCC_LLVM` is set, hcc uses that library for Mac targets or reports an
+   error, and does not fall back to Clang. Setting `HCC_CLANG` as well
+   sends `--link` to Clang instead. If the library goes missing, install it again,
+   or run `unset HCC_LLVM` to let hcc search for another. To use Clang
+   for one command, add `--llvm-driver=clang`.
+
+   Apple's Clang 21 (Xcode 26) reads the IR hcc writes for the whole test
+   suite. With an older Xcode, if Apple's Clang rejects a `.ll` file you
+   link by hand, Homebrew's LLVM also provides a newer Clang:
+
+   ```sh
    export PATH="$(brew --prefix llvm)/bin:$PATH"
    ```
 
    Homebrew's Clang still uses Apple's SDK and linker.
 
 ## 2. Build hcc
+
+Skip this step if you use the release archive.
 
 ```sh
 git clone https://github.com/spacefilm900/c-compiler.git
@@ -92,7 +132,7 @@ harmless; `-target arm64-apple-macos26` in the first command matches them.
 `-isysroot "$(xcrun --sdk macosx --show-sdk-path)"`, or set `SDKROOT`.
 `-target arm64-apple-macos14` sets the minimum macOS version (default 11.0).
 
-Link with `clang` (that is, `/usr/bin/clang`) or `xcrun clang`. Calling the
+When you link `.ll` files by hand, use `clang` (that is, `/usr/bin/clang`) or `xcrun clang`. Calling the
 toolchain's Clang by its full path (what `xcrun -f clang` prints) without
 `SDKROOT` set fails with `ld: library 'System' not found`, because only the
 `/usr/bin` shim tells it where the SDK is.
@@ -136,7 +176,11 @@ link by hand, see [user guide section 7](USER_GUIDE.md#7-threads).
 make
 cargo test --lib
 KNOWN_FAILURES=harness/macos_known_failures.txt python3 harness/run_tests.py
+KNOWN_FAILURES=harness/macos_known_failures.txt python3 harness/run_tests.py --backend llvm-library
 ```
+
+The last command builds through the LLVM library. On an Intel Mac use
+`harness/macos_x86_64_known_failures.txt`.
 
 `run_tests.py` compiles each test program with hcc and with Apple's Clang
 and compares the two programs' output. Every test passes on the CI Mac
@@ -183,11 +227,16 @@ Mach-O linker, and reports which SDK headers compile. A run takes under a
 minute. Started by hand with the `doom` input
 (`gh workflow run macos.yml -f doom=true`), it also runs the DOOM frame-hash
 check against Apple's Clang and builds and launches the SDL2 game from
-[DOOM_ON_MAC.md](https://github.com/spacefilm900/c-compiler/blob/main/docs/DOOM_ON_MAC.md) with no screen. Lua and SQLite are not
-run on Apple Silicon yet. The Intel Mac job in the same workflow, started
+[DOOM_ON_MAC.md](https://github.com/spacefilm900/c-compiler/blob/main/docs/DOOM_ON_MAC.md) with no screen. That workflow does not
+run Lua or SQLite on Apple Silicon. The Intel Mac job in the same workflow, started
 by hand (`gh workflow run macos.yml -f intel=all -f arm64=false`), runs
 the harness, Lua, SQLite, DOOM and the GCC torture tests on GitHub's
 Intel runner.
+
+On the `own-backend` branch, `.github/workflows/step21-macos.yml` checks
+the LLVM library path. Its full suite runs the harness and Lua, SQLite,
+QuickJS, DOOM, zlib and One True AWK on both kinds of Mac
+([LLVM_LIBRARY.md](LLVM_LIBRARY.md)).
 
 This guide is validated by CI on GitHub's macOS runners. It has not yet
 been walked through by hand on a person's own Mac; if a step fails, please

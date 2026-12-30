@@ -9,11 +9,14 @@ and was developed by a Grok Bot, that created the code, its own test suites
 and the majority of documentation without human involvement. There was human
 review at process level.
 
-hcc, the Haviland C Compiler, compiles C11 to textual LLVM IR. LLVM, through
-Clang, turns the IR into machine code. This guide covers installing hcc,
+hcc, the Haviland C Compiler, compiles C11 to textual LLVM IR. LLVM turns
+the IR into machine code, either as a library that hcc calls itself or
+through Clang. This guide covers installing hcc,
 compiling and linking programs, the options, the language dialects, the
 targets, the known limitations, and what to do when something goes wrong.
-It describes version 1.0.1; `hcc --version` prints the version you have.
+It describes version 1.0.1, except that the install instructions and the
+LLVM library path apply from the next release after 1.0.1;
+`hcc --version` prints the version you have.
 
 - [1. Install](#1-install)
 - [2. First program](#2-first-program)
@@ -43,73 +46,161 @@ It describes version 1.0.1; `hcc --version` prints the version you have.
 
 ## 1. Install
 
-hcc needs **Clang/LLVM 18 or newer** to turn its IR into programs. Emitting
-IR alone needs nothing else. On x86-64 and AArch64 Linux, the LLVM shared
-library (`libLLVM`) and the system linker are enough; see
-[LLVM_LIBRARY.md](LLVM_LIBRARY.md).
+**These instructions apply from the next release after 1.0.1.** In the
+commands below, replace `VERSION` with the number of that release.
 
-| Platform | Clang |
-| --- | --- |
-| Linux | your distribution's `clang` package (Debian/Ubuntu: `sudo apt install clang`) |
-| macOS | Xcode Command Line Tools: `xcode-select --install` (keep them up to date) |
-| Windows | LLVM for Windows (<https://releases.llvm.org>) and Visual Studio's C++ tools (the linker and the Windows SDK), or MinGW-w64 |
+hcc turns its IR into programs through the LLVM library and links them
+with the platform's own linker ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). A
+release archive brings the library with it. A build from source needs one
+installed. Either way you need the platform's developer tools for the
+linker, the C library and its headers. Emitting IR alone needs nothing
+else. Clang 18 or newer is optional: `--link` falls back to it when the
+library path cannot be used, and the examples that link `.ll` files by
+hand use it.
 
 ### From a release archive
 
 Each release has one archive per platform and a `SHA256SUMS` list of
-their checksums:
+their checksums. The archives hold a ready-built hcc, its headers and
+LLVM 22.1.8, so you need neither Rust nor a separate LLVM or Clang.
 
-| Archive | Runs on |
-| --- | --- |
-| `hcc-1.0.1-linux-x86_64.tar.gz` | 64-bit Intel/AMD Linux (static binary, any distribution) |
-| `hcc-1.0.1-linux-arm64.tar.gz` | 64-bit Arm Linux (static binary) |
-| `hcc-1.0.1-macos-arm64.tar.gz` | Macs with Apple Silicon (M1 or later), macOS 11 or later |
-| `hcc-1.0.1-windows-x86_64.zip` | 64-bit Windows 10 or later |
+| Archive | Runs on | You also need |
+| --- | --- | --- |
+| `hcc-VERSION-linux-x86_64.tar.gz` | 64-bit Intel/AMD Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12, RHEL 10 or later) | a linker and the C library's development files |
+| `hcc-VERSION-linux-arm64.tar.gz` | 64-bit Arm Linux, with the same requirements | the same |
+| `hcc-VERSION-macos-arm64.tar.gz` | Macs with Apple Silicon (M1 or later), macOS 11 or later | the Xcode Command Line Tools |
+| `hcc-VERSION-windows-x86_64.zip` | 64-bit Windows 10 or later | the Visual Studio C++ build tools, or MinGW-w64 |
 
-Check the download, then unpack it anywhere:
+There is no archive for Intel Macs; build from source there.
+
+Download the archive and `SHA256SUMS` into one directory and run the
+commands for your platform there. On Linux and macOS the commands stop if
+the archive's checksum is missing or wrong. The `PATH` setting lasts for
+the current session.
+
+**Linux.** The Linux binaries need glibc 2.35 or later and `libstdc++`
+from GCC 12 or later. They do not run on musl distributions such as
+Alpine. On Debian and Ubuntu:
 
 ```sh
-sha256sum -c SHA256SUMS --ignore-missing   # macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
-tar -xzf hcc-1.0.1-linux-x86_64.tar.gz
-export PATH="$PWD/hcc-1.0.1-linux-x86_64/bin:$PATH"
+sudo apt install binutils libc6-dev libstdc++6
+V=VERSION
+A=x86_64        # on 64-bit Arm: A=arm64
+grep "  hcc-$V-linux-$A.tar.gz$" SHA256SUMS | sha256sum -c - && \
+tar -xzf hcc-$V-linux-$A.tar.gz && \
+export PATH="$PWD/hcc-$V-linux-$A/bin:$PATH" && \
 hcc --version
 ```
 
-On Windows, unpack the `.zip` (Explorer's "Extract All", or
-`Expand-Archive` in PowerShell) and add its `bin` folder to `PATH` for the
-current PowerShell session:
+**macOS on Apple Silicon.**
+
+```sh
+xcode-select --install
+V=VERSION
+grep "  hcc-$V-macos-arm64.tar.gz$" SHA256SUMS | shasum -a 256 -c - && \
+tar -xzf hcc-$V-macos-arm64.tar.gz && \
+export PATH="$PWD/hcc-$V-macos-arm64/bin:$PATH" && \
+hcc --version
+```
+
+A browser download is quarantined. If macOS refuses to open `hcc`, clear
+the flag once, from the directory you unpacked it in:
+`xattr -dr com.apple.quarantine hcc-$V-macos-arm64`.
+
+**Windows**, in PowerShell. Compare the hash that `Get-FileHash` prints
+with the archive's line in `SHA256SUMS`.
 
 ```powershell
-Expand-Archive hcc-1.0.1-windows-x86_64.zip -DestinationPath .
-$env:Path = "$PWD\hcc-1.0.1-windows-x86_64\bin;$env:Path"
+$V = "VERSION"
+Get-FileHash -Algorithm SHA256 hcc-$V-windows-x86_64.zip
+Select-String -Path SHA256SUMS -Pattern windows-x86_64
+Expand-Archive hcc-$V-windows-x86_64.zip -DestinationPath .
+$env:Path = "$PWD\hcc-$V-windows-x86_64\bin;$env:Path"
 hcc --version
 ```
 
-Keep the directory layout: hcc finds its own headers in `include/`, the
-threads runtime in `lib/` and the bundled LLVM library in `lib/llvm/` next
-to its `bin/` directory.
+Then install one of the two toolchains:
 
-Archives built after 1.0.1 carry the LLVM library, so `hcc --link` needs
-no separate LLVM or Clang installation. You still need the platform's
-developer tools: on Linux the linker, the C library's development files
-and `libstdc++` from GCC 12 or later (Debian/Ubuntu:
-`sudo apt install binutils libc6-dev`), and on macOS the Xcode Command
-Line Tools. On Windows, use either the Visual Studio C++ build tools with
-the Windows SDK, or MinGW-w64 (MSYS2 in `C:\msys64` with
-`mingw-w64-x86_64-gcc`) and add `-target x86_64-w64-windows-gnu` to each
-command. Unlike 1.0.1, the Linux binaries in those later archives need
-glibc 2.35 or later (Ubuntu 22.04, Debian 12) and do not run on
-musl distributions such as Alpine. The bundled components keep their own
-licences, listed in `lib/llvm/NOTICE.txt`.
+- **MSVC**, the default. Install the Visual Studio build tools with the
+  "Desktop development with C++" workload, which includes the Windows SDK:
 
-On macOS, a browser download is quarantined. If macOS refuses to open
-`hcc`, clear the flag once, from the directory you unpacked it in:
-`xattr -dr com.apple.quarantine hcc-1.0.1-macos-arm64`.
+  ```powershell
+  winget install --id Microsoft.VisualStudio.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  hcc --link hello.c -o hello.exe
+  ```
+
+  hcc finds Visual Studio from an ordinary prompt.
+- **MinGW-w64.** Install MSYS2 in its default place, `C:\msys64`, add its
+  GCC, and name the MinGW-w64 target in each command:
+
+  ```powershell
+  winget install --id MSYS2.MSYS2
+  C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc
+  hcc -target x86_64-w64-windows-gnu --link hello.c -o hello.exe
+  ```
+
+**On every platform**, keep the directory layout: hcc finds its own
+headers in `include/`, the threads runtime in `lib/` and the bundled LLVM
+library in `lib/llvm/` next to its `bin/` directory. The bundled
+components keep their own licences, listed in `lib/llvm/NOTICE.txt`. To
+check that the library path works, and to see why if it does not, run
+`hcc --llvm-driver=library --link hello.c -o hello` (`hello.exe` on
+Windows).
+
+The 1.0.1 archives carry no LLVM library and need Clang 18 or newer. Their
+Linux binaries are static and run on any distribution.
 
 ### From source
 
-hcc is Rust with no dependencies beyond the standard library. With Rust 1.85
-or newer (<https://rustup.rs>):
+hcc is Rust with no dependencies beyond the standard library. Install
+Rust 1.85 or newer (<https://rustup.rs>) and Git, then the tools for your
+platform.
+
+**Linux** (Debian 13, Ubuntu 24.04 or later). `build-essential` brings
+`make`, the linker, the C library's development files and GCC's runtime:
+
+```sh
+sudo apt install build-essential libllvm18
+```
+
+On Debian 12 use `libllvm19`. Ubuntu 22.04 packages no LLVM 18 or newer;
+use a release archive there, or set `HCC_LLVM` to the path of a libLLVM 18
+or newer that you installed yourself.
+
+**macOS on Apple Silicon:**
+
+```sh
+xcode-select --install
+brew install llvm       # Homebrew, https://brew.sh
+```
+
+**macOS on Intel.** Homebrew no longer provides a prebuilt LLVM for Intel
+Macs. Take one from conda-forge and name it in `HCC_LLVM`:
+
+```sh
+xcode-select --install
+mkdir -p "$HOME/hcc-tools"
+curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME/hcc-tools" bin/micromamba
+"$HOME/hcc-tools/bin/micromamba" create -y -p "$HOME/hcc-llvm" -c conda-forge libllvm20
+export HCC_LLVM="$HOME/hcc-llvm/lib/libLLVM-20.dylib"
+```
+
+Add the `export` line to your shell's start-up file to keep it. While
+`HCC_LLVM` is set, hcc uses that library for Mac targets or reports an
+error, unless `HCC_CLANG` is also set, which sends `--link` to Clang.
+`unset HCC_LLVM` lets hcc search for another library.
+
+**Windows.** Install one of the toolchains above, then LLVM. The official
+installer puts `LLVM-C.dll` where hcc looks for it:
+
+```powershell
+winget install --id LLVM.LLVM --version 22.1.8
+```
+
+With MinGW-w64, MSYS2's own package is an alternative:
+`C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-llvm-libs`.
+
+**Build** on Linux or macOS:
 
 ```sh
 git clone https://github.com/spacefilm900/c-compiler.git
@@ -120,6 +211,19 @@ build/hcc --version
 
 `make` writes `build/hcc`. Run it from there, or copy `build/hcc` together
 with `include/` and `lib/` (as `bin/hcc`, `include/`, `lib/`) to install it.
+
+On Windows, where `make` is usually absent, build with Cargo and run
+`target\release\hcc.exe` from the checkout:
+
+```powershell
+git clone https://github.com/spacefilm900/c-compiler.git
+cd c-compiler
+cargo build --release
+.\target\release\hcc.exe --version
+```
+
+Rust's default Windows toolchain needs the Visual Studio build tools to
+build hcc, even if you then use hcc with MinGW-w64.
 
 ## 2. First program
 
@@ -412,7 +516,8 @@ file is not created.
 | Problem | What to do |
 | --- | --- |
 | `'stdio.h' file not found` | hcc uses the target's C library headers. Linux: install `libc6-dev` (`build-essential`). macOS: `xcode-select --install`, or pass `-isysroot "$(xcrun --show-sdk-path)"`. Windows: install the Visual Studio C++ tools (MSVC) or MinGW-w64. Cross targets: install that target's headers or pass `-isysroot`. |
-| `cannot find libLLVM 18 or newer` | Install the LLVM shared library (Debian/Ubuntu: `libllvm18` or newer), or set `HCC_LLVM` to its path. |
+| `cannot find libLLVM 18 or newer` (Windows: `cannot find the LLVM library 18 or newer`) | Install the LLVM library for your platform as in [section 1](#from-source), or set `HCC_LLVM` to its path. With a release archive, keep `bin/` and `lib/` side by side. |
+| `cannot use the bundled libLLVM` | The archive's library could not be loaded. Unpack the archive again, and on Linux check that the system meets the requirements in section 1. |
 | `cannot run 'clang' to link` | Install Clang 18 or newer, or set `HCC_CLANG` to its full path. |
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
