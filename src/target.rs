@@ -549,18 +549,22 @@ pub fn set(target: Target) {
 }
 
 thread_local! {
-    /// The system headers the last preprocessing on this thread read, kept
-    /// only for Windows targets (see `in_windows_system_header`).
-    static WINDOWS_SYSTEM_HEADERS: std::cell::RefCell<std::collections::HashSet<String>> =
+    /// The system headers the last preprocessing on this thread read.
+    static SYSTEM_HEADERS: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
-pub(crate) fn forget_windows_system_headers() {
-    WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow_mut().clear());
+pub(crate) fn forget_system_headers() {
+    SYSTEM_HEADERS.with(|files| files.borrow_mut().clear());
 }
 
-pub(crate) fn note_windows_system_header(file: &str) {
-    WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow_mut().insert(file.to_string()));
+pub(crate) fn note_system_header(file: &str) {
+    SYSTEM_HEADERS.with(|files| files.borrow_mut().insert(file.to_string()));
+}
+
+/// Whether `file` is a system header of the translation unit being compiled.
+pub(crate) fn in_system_header(file: &str) -> bool {
+    SYSTEM_HEADERS.with(|files| files.borrow().contains(file))
 }
 
 /// Whether `$` may appear in identifiers: on the MSVC target, whose
@@ -573,7 +577,7 @@ pub(crate) fn dollar_in_identifiers(byte: u8) -> bool {
 /// Whether `file` is a system header of the Windows translation unit being
 /// compiled. Always false on other targets.
 pub(crate) fn in_windows_system_header(file: &str) -> bool {
-    current().is_windows() && WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow().contains(file))
+    current().is_windows() && in_system_header(file)
 }
 
 #[cfg(test)]

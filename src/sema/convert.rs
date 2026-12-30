@@ -109,7 +109,10 @@ impl Sema<'_> {
         {
             return Ok(());
         }
-        if dest.is_pointer() && self.dialect.gnu() && void_function_ptr_mix(dest, &src_ty) {
+        if dest.is_pointer()
+            && self.gnu_at(src.line(), src.column())
+            && void_function_ptr_mix(dest, &src_ty)
+        {
             self.warn(
                 src.line(),
                 src.column(),
@@ -123,7 +126,7 @@ impl Sema<'_> {
             );
             return Ok(());
         }
-        if self.dialect.gnu() && gnu_pointer_sign_or_qual_mix(dest, &src_ty) {
+        if self.gnu_at(src.line(), src.column()) && gnu_pointer_sign_or_qual_mix(dest, &src_ty) {
             self.warn(
                 src.line(),
                 src.column(),
@@ -230,7 +233,7 @@ impl Sema<'_> {
         // C11 6.5.15p3 pairs `void *` only with an object pointer (or a
         // null pointer constant, below). GNU C also pairs it with a function
         // pointer, giving `void *`.
-        if self.dialect.gnu()
+        if self.gnu_at(line, column)
             && void_function_ptr_mix(&left, &right)
             && !is_null_pointer_constant(then_expr)
             && !is_null_pointer_constant(else_expr)

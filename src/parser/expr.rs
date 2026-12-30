@@ -45,7 +45,7 @@ impl Parser<'_> {
             // `x ?: y` (GCC manual, "Conditionals with Omitted Operands"):
             // `x` is evaluated once and is the value when it is nonzero.
             let colon = self.advance();
-            if !self.dialect.gnu() {
+            if !self.gnu_at(&colon.filename) {
                 return Err(self.error_at(
                     colon.line,
                     colon.column,
@@ -251,7 +251,7 @@ impl Parser<'_> {
             // `&&label` (GCC manual, "Labels as Values"). As a unary
             // operator `&&` is not C11, so strict mode rejects it.
             TokenKind::AndAnd if self.lookahead() == TokenKind::Ident => {
-                if !self.dialect.gnu() {
+                if !self.gnu_at(&token.filename) {
                     return Err(self.error_at(
                         token.line,
                         token.column,
@@ -281,7 +281,7 @@ impl Parser<'_> {
         }
         let brace = self.advance();
         if self.current().kind == TokenKind::RBrace {
-            if self.dialect.gnu() {
+            if self.gnu_at(&brace.filename) {
                 // GNU C: `{}` zero-initializes the object, which `{ 0 }`
                 // does for every type that has an initializer.
                 let close = self.advance();
@@ -410,7 +410,7 @@ impl Parser<'_> {
         }
         let bracket = self.advance();
         let expr = self.parse_conditional()?;
-        if self.current().kind == TokenKind::Ellipsis && self.dialect.gnu() {
+        if self.current().kind == TokenKind::Ellipsis && self.gnu_here() {
             self.bump();
             let last = self.parse_conditional()?;
             self.expect_skip(TokenKind::RBrack, "']'")?;
@@ -1089,7 +1089,7 @@ impl Parser<'_> {
                     expr = Expr::member(expr, name.spelling.to_string(), arrow, op.line, op.column);
                 }
                 // `case low ... high:` in GNU C.
-                TokenKind::Ellipsis if self.dialect.gnu() => break,
+                TokenKind::Ellipsis if self.gnu_here() => break,
                 TokenKind::Ellipsis => {
                     return Err(self.error("unexpected '...'"));
                 }
@@ -1207,7 +1207,7 @@ impl Parser<'_> {
     /// lvalue conversion; a block ending in anything else is `void`.
     pub(super) fn parse_stmt_expr(&mut self) -> Result<Expr, Diagnostic> {
         let open = self.advance();
-        if !self.dialect.gnu() {
+        if !self.gnu_at(&open.filename) {
             return Err(self.error_at(
                 open.line,
                 open.column,

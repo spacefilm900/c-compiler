@@ -391,8 +391,8 @@ impl Processor {
         let system = compat
             || self.system_dirs.contains(&found_dir)
             || (quote && parent.system && parent.real_path.parent() == Some(found_dir.as_path()));
-        if system && crate::target::current().is_windows() {
-            crate::target::note_windows_system_header(&display);
+        if system {
+            crate::target::note_system_header(&display);
         }
         self.files.push(FileInfo {
             real_path: path,

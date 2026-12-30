@@ -588,6 +588,17 @@ impl Parser<'_> {
     /// The token that introduced this location. Included files share line
     /// numbers with the main file, so the nearest token at or before the
     /// cursor wins.
+    /// GNU extensions are allowed either in GNU mode or inside a system header
+    /// (so strict modes like `-std=c99` still accept GNU extensions in system
+    /// headers, as GCC does).
+    pub(super) fn gnu_at(&self, file: &str) -> bool {
+        self.dialect.gnu() || crate::target::in_system_header(file)
+    }
+
+    pub(super) fn gnu_here(&self) -> bool {
+        self.gnu_at(&self.current().filename)
+    }
+
     fn file_at(&self, line: usize, column: usize) -> &str {
         let end = (self.index + 1).min(self.tokens.len());
         for token in self.tokens[..end].iter().rev() {

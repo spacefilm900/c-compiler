@@ -219,7 +219,7 @@ fn run(source: &str, filename: &str, options: &PpOptions) -> Result<Vec<PpToken>
     let _spellings = Spellings::scope();
     crate::target::set(options.target);
     if options.target.is_windows() {
-        crate::target::forget_windows_system_headers();
+        crate::target::forget_system_headers();
     }
     let mut processor = Processor::new(options)?;
     processor.push_main(filename);

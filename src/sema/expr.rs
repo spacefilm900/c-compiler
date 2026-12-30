@@ -560,7 +560,7 @@ impl Sema<'_> {
         if pointers_ok {
             return Ok(CType::int_type());
         }
-        if equality && self.dialect.gnu() && void_function_ptr_mix(&left_ty, &right_ty) {
+        if equality && self.gnu_at(line, column) && void_function_ptr_mix(&left_ty, &right_ty) {
             self.warn(
                 line,
                 column,
@@ -574,7 +574,7 @@ impl Sema<'_> {
             );
             return Ok(CType::int_type());
         }
-        if self.dialect.gnu() && gnu_distinct_pointers(&left_ty, &right_ty) {
+        if self.gnu_at(line, column) && gnu_distinct_pointers(&left_ty, &right_ty) {
             self.warn(
                 line,
                 column,
@@ -1079,7 +1079,7 @@ impl Sema<'_> {
                 // GNU C also casts a struct or union to its own type (a
                 // no-op that yields the value; GCC and Clang accept it with
                 // -std=gnu11 and diagnose it in strict ISO C).
-                let same_record = self.dialect.gnu()
+                let same_record = self.gnu_at(line, column)
                     && ty_name.is_record()
                     && src.is_record()
                     && !ty_name.is_atomic()

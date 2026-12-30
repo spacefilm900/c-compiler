@@ -473,12 +473,22 @@ impl Sema<'_> {
         self.scopes.last().and_then(|scope| scope.get(name))
     }
 
-    fn warn(&self, line: usize, column: usize, message: impl Into<String>) {
-        let file = self
-            .locs()
+    fn file_at(&self, line: usize, column: usize) -> &str {
+        self.locs()
             .get(&(line, column))
             .map(|file| &**file)
-            .unwrap_or(self.filename.as_str());
+            .unwrap_or(self.filename.as_str())
+    }
+
+    pub(super) fn gnu_at(&self, line: usize, column: usize) -> bool {
+        self.dialect.gnu() || crate::target::in_system_header(self.file_at(line, column))
+    }
+
+    fn warn(&self, line: usize, column: usize, message: impl Into<String>) {
+        let file = self.file_at(line, column);
+        if crate::target::in_system_header(file) {
+            return;
+        }
         self.warnings
             .borrow_mut()
             .push(Warning(Diagnostic::new(file, line, column, message)));

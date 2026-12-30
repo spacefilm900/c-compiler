@@ -114,7 +114,7 @@ impl Parser<'_> {
         if self.starts_declaration() {
             return Err(self.error("a declaration is not allowed as a statement"));
         }
-        if self.spec_word(&["__asm__", "__asm"]) || self.dialect.gnu() && self.spec_word(&["asm"]) {
+        if self.spec_word(&["__asm__", "__asm"]) || self.gnu_here() && self.spec_word(&["asm"]) {
             return self.parse_asm_stmt();
         }
         match self.current().kind {
@@ -189,7 +189,7 @@ impl Parser<'_> {
         if self.current().kind == TokenKind::Star {
             // `goto *expr;` (GCC manual, "Labels as Values").
             let star = self.advance();
-            if !self.dialect.gnu() {
+            if !self.gnu_at(&star.filename) {
                 return Err(self.error_at(
                     star.line,
                     star.column,
@@ -363,7 +363,7 @@ impl Parser<'_> {
         // `case low ... high:` (GCC manual, "Case Ranges").
         let high = if self.current().kind == TokenKind::Ellipsis {
             let dots = self.advance();
-            if !self.dialect.gnu() {
+            if !self.gnu_at(&dots.filename) {
                 return Err(self.error_at(
                     dots.line,
                     dots.column,

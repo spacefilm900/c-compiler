@@ -829,4 +829,59 @@ mod tests {
         gnu_ok(probe);
         assert!(strict_err(probe).contains("strict"));
     }
+
+    #[test]
+    fn gnu_extensions_in_system_headers_under_strict_c11() {
+        let dir = std::env::temp_dir().join(format!("hcc-sysgnu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sys_gnu.h"),
+            "struct file_handle { unsigned int bytes; unsigned char f_handle[0]; };
+             static inline int sys_helper(int x) {
+                 typeof(x) y = ({ int t = x + 1; t; });
+                 struct file_handle h = {};
+                 return y + (int)h.bytes;
+             }
+",
+        )
+        .unwrap();
+        let options = PpOptions {
+            system_dirs: vec![dir.clone()],
+            ..PpOptions::default()
+        };
+        let ok = compile_dialect(
+            "#include <sys_gnu.h>
+int main(void) { return sys_helper(4); }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("system header GNU extensions should be accepted in strict C11");
+        assert!(
+            ok.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            ok.warnings
+        );
+
+        // User code still rejects zero-length arrays under strict C11.
+        let err = compile_dialect(
+            "struct bad { unsigned char f_handle[0]; };
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("expected strict C11 error");
+        assert!(
+            err.message.contains("zero")
+                || err.message.contains("positive")
+                || err.message.contains("gnu11"),
+            "{}",
+            err
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
