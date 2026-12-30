@@ -30,9 +30,9 @@ no LLVM library and builds programs through Clang.
 
    ```sh
    V=VERSION
-   shasum -a 256 -c SHA256SUMS --ignore-missing
-   tar -xzf hcc-$V-macos-arm64.tar.gz
-   cd hcc-$V-macos-arm64
+   grep "  hcc-$V-macos-arm64.tar.gz$" SHA256SUMS | shasum -a 256 -c - && \
+   tar -xzf hcc-$V-macos-arm64.tar.gz && \
+   cd hcc-$V-macos-arm64 && \
    bin/hcc --version
    ```
 
@@ -45,8 +45,8 @@ no LLVM library and builds programs through Clang.
    project's CI uses Rust 1.85.1; any later stable release should work.
 
 4. **To build from source, the LLVM library.** Apple's tools do not
-   include one that hcc can use. Without it `hcc --link` uses Apple's
-   Clang, and `-c` and `-S` do not work.
+   include one that hcc can use. If hcc finds none, `hcc --link` uses
+   Apple's Clang, and `-c` and `-S` do not work.
 
    On Apple Silicon, install it with Homebrew (<https://brew.sh>):
 
@@ -64,7 +64,11 @@ no LLVM library and builds programs through Clang.
    export HCC_LLVM="$HOME/hcc-llvm/lib/libLLVM-20.dylib"
    ```
 
-   Add the `export` line to your shell's start-up file to keep it.
+   Add the `export` line to your shell's start-up file to keep it. While
+   `HCC_LLVM` is set, hcc uses that library or reports an error, and does
+   not fall back to Clang. If the library goes missing, install it again,
+   or run `unset HCC_LLVM` to let hcc search for another. To use Clang
+   for one command, add `--llvm-driver=clang`.
 
    Apple's Clang 21 (Xcode 26) reads the IR hcc writes for the whole test
    suite. With an older Xcode, if Apple's Clang rejects a `.ll` file you

@@ -74,8 +74,9 @@ LLVM 22.1.8, so you need neither Rust nor a separate LLVM or Clang.
 There is no archive for Intel Macs; build from source there.
 
 Download the archive and `SHA256SUMS` into one directory and run the
-commands for your platform there. The `PATH` setting lasts for the
-current session.
+commands for your platform there. On Linux and macOS the commands stop if
+the archive's checksum is missing or wrong. The `PATH` setting lasts for
+the current session.
 
 **Linux.** The Linux binaries need glibc 2.35 or later and `libstdc++`
 from GCC 12 or later. They do not run on musl distributions such as
@@ -85,9 +86,9 @@ Alpine. On Debian and Ubuntu:
 sudo apt install binutils libc6-dev libstdc++6
 V=VERSION
 A=x86_64        # on 64-bit Arm: A=arm64
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf hcc-$V-linux-$A.tar.gz
-export PATH="$PWD/hcc-$V-linux-$A/bin:$PATH"
+grep "  hcc-$V-linux-$A.tar.gz$" SHA256SUMS | sha256sum -c - && \
+tar -xzf hcc-$V-linux-$A.tar.gz && \
+export PATH="$PWD/hcc-$V-linux-$A/bin:$PATH" && \
 hcc --version
 ```
 
@@ -96,9 +97,9 @@ hcc --version
 ```sh
 xcode-select --install
 V=VERSION
-shasum -a 256 -c SHA256SUMS --ignore-missing
-tar -xzf hcc-$V-macos-arm64.tar.gz
-export PATH="$PWD/hcc-$V-macos-arm64/bin:$PATH"
+grep "  hcc-$V-macos-arm64.tar.gz$" SHA256SUMS | shasum -a 256 -c - && \
+tar -xzf hcc-$V-macos-arm64.tar.gz && \
+export PATH="$PWD/hcc-$V-macos-arm64/bin:$PATH" && \
 hcc --version
 ```
 
@@ -184,7 +185,9 @@ curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME
 export HCC_LLVM="$HOME/hcc-llvm/lib/libLLVM-20.dylib"
 ```
 
-Add the `export` line to your shell's start-up file to keep it.
+Add the `export` line to your shell's start-up file to keep it. While
+`HCC_LLVM` is set, hcc uses that library or reports an error; `unset
+HCC_LLVM` lets it search for another.
 
 **Windows.** Install one of the toolchains above, then LLVM. The official
 installer puts `LLVM-C.dll` where hcc looks for it:
