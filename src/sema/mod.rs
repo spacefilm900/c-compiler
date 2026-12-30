@@ -293,7 +293,7 @@ struct Sema<'t> {
     /// file when they share a coordinate; parser diagnostics resolve this
     /// more precisely from the token cursor.
     /// Built from `tokens` on the first diagnostic.
-    locs: std::cell::OnceCell<HashMap<(usize, usize), std::rc::Rc<str>>>,
+    locs: std::cell::OnceCell<LocMap>,
     tokens: &'t [crate::token::Token],
     /// [`TranslationUnit::uses_atomic`]: false means no type is atomic.
     uses_atomic: bool,
@@ -355,14 +355,18 @@ struct Sema<'t> {
     last_param: Option<String>,
 }
 
+type LocMap = HashMap<(usize, usize), (std::rc::Rc<str>, bool)>;
+
 impl Sema<'_> {
     /// The file of the last token at each line and column.
-    fn locs(&self) -> &HashMap<(usize, usize), std::rc::Rc<str>> {
+    fn locs(&self) -> &LocMap {
         self.locs.get_or_init(|| {
             let mut locs = HashMap::new();
             for token in self.tokens {
                 if token.kind != crate::token::TokenKind::Eof {
-                    locs.insert((token.line, token.column), token.filename.clone());
+                    let sys = token.from_system_header
+                        || crate::target::in_system_header(&token.filename);
+                    locs.insert((token.line, token.column), (token.filename.clone(), sys));
                 }
             }
             locs
@@ -476,19 +480,26 @@ impl Sema<'_> {
     fn file_at(&self, line: usize, column: usize) -> &str {
         self.locs()
             .get(&(line, column))
-            .map(|file| &**file)
+            .map(|(file, _)| &**file)
             .unwrap_or(self.filename.as_str())
     }
 
+    fn in_system_at(&self, line: usize, column: usize) -> bool {
+        self.locs()
+            .get(&(line, column))
+            .map(|(_, sys)| *sys)
+            .unwrap_or_else(|| crate::target::in_system_header(&self.filename))
+    }
+
     pub(super) fn gnu_at(&self, line: usize, column: usize) -> bool {
-        self.dialect.gnu() || crate::target::in_system_header(self.file_at(line, column))
+        self.dialect.gnu() || self.in_system_at(line, column)
     }
 
     fn warn(&self, line: usize, column: usize, message: impl Into<String>) {
-        let file = self.file_at(line, column);
-        if crate::target::in_system_header(file) {
+        if self.in_system_at(line, column) {
             return;
         }
+        let file = self.file_at(line, column);
         self.warnings
             .borrow_mut()
             .push(Warning(Diagnostic::new(file, line, column, message)));
@@ -500,12 +511,12 @@ impl Sema<'_> {
         column: usize,
         message: impl Into<String>,
     ) -> Result<T, Diagnostic> {
-        let file = self
-            .locs()
-            .get(&(line, column))
-            .map(|file| &**file)
-            .unwrap_or(self.filename.as_str());
-        Err(Diagnostic::new(file, line, column, message))
+        Err(Diagnostic::new(
+            self.file_at(line, column),
+            line,
+            column,
+            message,
+        ))
     }
 
     /// The error for a `case` or `default` label with no switch of its own.

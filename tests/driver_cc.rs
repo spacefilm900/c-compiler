@@ -287,3 +287,220 @@ fn dumps_and_preprocess_refuse_to_overwrite_their_input() {
         assert_eq!(fs::read_to_string(dir.path().join("a.c")).unwrap(), source);
     }
 }
+
+#[test]
+fn werror_and_w_across_modes() {
+    let dir = TempDir::new("werror-modes");
+    fs::write(
+        dir.path().join("warn.c"),
+        "int main(void) { int c = 'ab'; return c - c; }\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("ok.c"), "int helper(void) { return 0; }\n").unwrap();
+
+    let out = run_in(dir.path(), &["-Werror", "-c", "warn.c"]);
+    assert_eq!(out.status.code(), Some(1), "expected -Werror -c failure");
+    assert!(!dir.path().join("warn.o").exists());
+
+    let out = run_in(dir.path(), &["-Werror", "warn.c", "-o", "prog"]);
+    assert_eq!(out.status.code(), Some(1), "expected -Werror link failure");
+
+    let out = run_in(dir.path(), &["-Werror", "-c", "ok.c", "warn.c"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected -Werror multi-input -c failure"
+    );
+
+    let out = run_in(dir.path(), &["-w", "-Werror", "-c", "warn.c"]);
+    assert!(
+        out.status.success(),
+        "-w -Werror -c failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).trim().is_empty());
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let out = run_in(
+            dir.path(),
+            &["--backend=hcc", "-Werror", "-c", "warn.c", "-o", "own.o"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected own -Werror -c failure"
+        );
+        let out = run_in(
+            dir.path(),
+            &["--backend=hcc", "-Werror", "warn.c", "-o", "own_prog"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected own -Werror link failure"
+        );
+        let out = run_in(
+            dir.path(),
+            &["--backend=hcc", "-w", "-Werror", "warn.c", "-o", "own_prog"],
+        );
+        assert!(
+            out.status.success(),
+            "own -w -Werror link failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn cpath_stdin_x_and_probes_end_to_end() {
+    let dir = TempDir::new("cpath-stdin-probes");
+    let inc = dir.path().join("inc");
+    fs::create_dir_all(&inc).unwrap();
+    fs::write(inc.join("from_cpath.h"), "#define CPATH_VAL 42\n").unwrap();
+    fs::write(
+        dir.path().join("plain_c"),
+        "#include <from_cpath.h>\nint main(void) { return CPATH_VAL - 42; }\n",
+    )
+    .unwrap();
+
+    let exe = if cfg!(windows) { "prog.exe" } else { "prog" };
+    let out = Command::new(hcc())
+        .current_dir(dir.path())
+        .env("CPATH", &inc)
+        .args(["-x", "c", "plain_c", "-o", exe])
+        .output()
+        .expect("run hcc");
+    assert!(
+        out.status.success(),
+        "CPATH + -x c link failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = Command::new(dir.path().join(exe))
+        .output()
+        .expect("run prog");
+    assert!(run.status.success());
+
+    fs::write(
+        dir.path().join("wp.c"),
+        "int main(void) { return WP_VAL - 7; }\n",
+    )
+    .unwrap();
+    let out = run_in(dir.path(), &["-Wp,-DWP_VAL=7", "wp.c", "-o", exe]);
+    assert!(
+        out.status.success(),
+        "-Wp,-D failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for flag in ["-dumpmachine", "-dumpversion", "--print-search-dirs"] {
+        let out = run_in(dir.path(), &[flag]);
+        assert!(out.status.success(), "{flag} failed");
+        assert!(!String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    }
+    let out = run_in(dir.path(), &["-v"]);
+    assert!(out.status.success(), "-v failed");
+    assert!(!String::from_utf8_lossy(&out.stderr).trim().is_empty());
+
+    let out = run_in(dir.path(), &["-Wl,--as-needed"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no input file"));
+}
+
+#[test]
+fn assemble_s_and_s_files() {
+    let dir = TempDir::new("asm-c");
+    // Generate valid host assembly from a tiny C file with -S, then assemble it with -c.
+    fs::write(
+        dir.path().join("helper.c"),
+        "int add_one(int x) { return x + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.c"),
+        "int add_one(int);\nint main(void) { return add_one(41) - 42; }\n",
+    )
+    .unwrap();
+    let out = run_in(dir.path(), &["-S", "helper.c", "-o", "helper.s"]);
+    assert!(
+        out.status.success(),
+        "-S failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run_in(dir.path(), &["-c", "helper.s"]);
+    assert!(
+        out.status.success(),
+        "-c helper.s failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.path().join("helper.o").exists());
+
+    let asm_body = fs::read_to_string(dir.path().join("helper.s")).unwrap();
+    fs::write(
+        dir.path().join("helper_pp.S"),
+        format!("#ifdef ENABLE_HELPER\n{asm_body}#endif\n"),
+    )
+    .unwrap();
+    let out = run_in(
+        dir.path(),
+        &["-DENABLE_HELPER", "-c", "helper_pp.S", "-o", "helper_pp.o"],
+    );
+    assert!(
+        out.status.success(),
+        "-c helper_pp.S failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exe = if cfg!(windows) { "prog.exe" } else { "prog" };
+    let out = run_in(dir.path(), &["main.c", "helper_pp.o", "-o", exe]);
+    assert!(
+        out.status.success(),
+        "link with assembled .o failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = Command::new(dir.path().join(exe))
+        .output()
+        .expect("run prog");
+    assert!(run.status.success());
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let out = run_in(
+            dir.path(),
+            &["--backend=hcc", "-c", "helper.s", "-o", "own_helper.o"],
+        );
+        assert!(
+            out.status.success(),
+            "own -c helper.s failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = run_in(
+            dir.path(),
+            &[
+                "--backend=hcc",
+                "-DENABLE_HELPER",
+                "-c",
+                "helper_pp.S",
+                "-o",
+                "own_pp.o",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "own -c helper_pp.S failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = run_in(
+            dir.path(),
+            &["--backend=hcc", "main.c", "own_pp.o", "-o", "own_prog"],
+        );
+        assert!(
+            out.status.success(),
+            "own link with assembled .o failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let run = Command::new(dir.path().join("own_prog"))
+            .output()
+            .expect("run own_prog");
+        assert!(run.status.success());
+    }
+}

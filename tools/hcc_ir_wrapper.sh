@@ -7,4 +7,4 @@ for arg in "$@"; do
     --help|-h|--version|--dump-ir|-E|--link|-c|-S|--backend|--backend=*) exec "$HCC" "$@" ;;
   esac
 done
-exec "$HCC" --dump-ir "$@"
+exec "$HCC" --dump-ir -std=c11 "$@"

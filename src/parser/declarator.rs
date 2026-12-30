@@ -714,7 +714,7 @@ impl Parser<'_> {
             // GNU C allows a zero-length array (GCC manual, "Arrays of
             // Length Zero").
             Err(BoundErr::NonPositive)
-                if self.gnu_at(self.file_at(line, column))
+                if self.gnu_at_loc(line, column)
                     && eval_ice(expr, self.env())
                         .is_ok_and(|value| value.bits & value.ty.mask() == 0) =>
             {

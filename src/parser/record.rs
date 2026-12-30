@@ -227,17 +227,14 @@ impl Parser<'_> {
         // MSVC lays a zero-size record out differently (Clang's IR for the
         // MSVC target gives such a struct size 4 and alignment 1); hcc
         // keeps it to the targets where the size is 0.
-        if size == 0
-            && self.gnu_at(self.file_at(line, column))
-            && crate::target::current().is_msvc()
-        {
+        if size == 0 && self.gnu_at_loc(line, column) && crate::target::current().is_msvc() {
             return Err(self.error_at(
                 line,
                 column,
                 format!("{word} '{label}' has size 0, which the MSVC target does not support"),
             ));
         }
-        if size == 0 && !self.gnu_at(self.file_at(line, column)) {
+        if size == 0 && !self.gnu_at_loc(line, column) {
             return Err(self.error_at(line, column, format!("{word} '{label}' has size 0")));
         }
         if irregular {
@@ -382,7 +379,7 @@ impl Parser<'_> {
                     column,
                     format!("'{tag}' defined as a different tag type"),
                 )),
-                None if self.gnu_at(self.file_at(line, column)) => {
+                None if self.gnu_at_loc(line, column) => {
                     let handle = EnumRef::new(self.next_enum, tag.clone());
                     self.next_enum += 1;
                     self.tags
@@ -1093,7 +1090,7 @@ impl Parser<'_> {
             // Zero"); QuickJS nests its allocator block header that way.
             if kind == RecordKind::Struct
                 && field.ty.flexible_carrier()
-                && !self.gnu_at(self.file_at(line, column))
+                && !self.gnu_at_loc(line, column)
                 && !(msvc_header
                     && field
                         .ty

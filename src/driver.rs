@@ -7,8 +7,8 @@
 //! `--dump-sema` and `--dump-ir` stop after that stage and write its dump
 //! (to `-o FILE`, or standard output); see `docs/DEBUGGING.md`. `-I`, `-D`, and `-U` are
 //! passed to the preprocessor. A bare `-D NAME` defines `NAME` as `1`.
-//! `-std=gnu11` (the default) enables the GNU extensions listed in [`crate::dialect`]; `-std=c11` is strict ISO C11
-//! extensions listed in [`crate::dialect`]. The last `-std` wins.
+//! `-std=gnu11` (the default) enables the GNU extensions listed in
+//! [`crate::dialect`]; `-std=c11` is strict ISO C11. The last `-std` wins.
 //! `-target TRIPLE` (or `--target=TRIPLE`) selects the machine; the host is
 //! the default. `-isysroot DIR` names the C library headers' root (the
 //! macOS SDK when compiling for `arm64-apple-macos` or `x86_64-apple-macos`).
@@ -50,7 +50,7 @@ Output:
   -c              write an object file (a.o for a.c, .s or .S, unless -o is given)
   -S              write assembly (a.s for a.c, unless -o is given)
   --link          build a program (the default; kept for older commands)
-  -E              preprocess only (also --dump-pp; -dM dumps macros, -P accepted)
+  -E              preprocess only (also --dump-pp; add -dM to list macros, -P accepted)
   --dump-tokens   stop after preprocessing and print the token stream
   --dump-ast      stop after parsing and print the syntax tree
   --dump-sema     stop after semantic analysis and print the checked tree
@@ -75,16 +75,19 @@ Linking:
   --llvm-driver=clang
                   always build the program with Clang
 
-Preprocessor:
-  -I DIR          add DIR to the include search path
+Preprocessor and input:
+  -I DIR          add DIR to the include search path (also CPATH and C_INCLUDE_PATH)
   -D NAME[=text]  define NAME as text, or as 1 if text is omitted
   -U NAME         undefine NAME
+  -Wp,ARGS        pass comma-separated options to the preprocessor
+  -x LANG         set input kind (c, cpp-output, assembler, assembler-with-cpp, none)
+  -               read source from standard input (with -E or -x)
+  @FILE           read extra options and file names from FILE
 
-Language:
-  -std=gnu11      C11 plus GNU extensions (the default; gnu89..gnu18 accepted)
-  -std=c11        strict ISO C11 (c89..c18 and iso9899:* accepted)
-  -x LANG         set input language (c, cpp-output, assembler, assembler-with-cpp, none)
-  -g              accepted (no debug info yet)
+Language and debug:
+  -std=gnu11      C11 plus GNU extensions (the default; older gnu names accepted)
+  -std=c11        strict ISO C11 (older c89, c99, c17 and iso9899 names accepted)
+  -g              accepted with no effect yet (no debug information yet)
   -trigraphs      replace trigraphs under -std=gnu11 too (-std=c11 always
                   does)
   -fgnu89-inline  GNU89 inline semantics: plain `inline` definitions are
@@ -96,9 +99,10 @@ Target:
   -isysroot DIR   find the C library headers under DIR/usr/include
                   (DIR/include for the Windows targets)
 
-Diagnostics:
-  -w, -Werror, -Wno-error, -W...
-                  suppress warnings, treat them as errors, or accept known GCC flags
+Warnings and messages:
+  -w              hide hcc's warnings
+  -Werror         turn hcc's warnings into errors (-Wno-error turns this off)
+  -Wall, -W...    common GCC warning names and any -Wno-... name are accepted
   -fno-caret-diagnostics
                   do not print the source line and a caret under messages
 
@@ -116,12 +120,12 @@ hcc's own native back-end (x86-64 Linux only):
                   (x86_64-linux-gnu only; a test of the reader)
 
 Other:
+  -Wa,ARGS        pass comma-separated options to the assembler
   --time-phases   print frontend phase times as JSON on stderr (not when
                   linking); with --backend=hcc also the back-end's phases
                   and the functions that cost most to compile
-  @FILE           read extra options and inputs from FILE
   -v, -dumpmachine, -dumpversion, -print-*
-                  compiler and toolchain queries (also -Wl,--version)
+                  print version, target name, or search paths (-Wl,--version for linker)
   --version       print the version, the default target and the targets
   -h, --help      show this help
 
@@ -202,6 +206,8 @@ pub(crate) struct Options {
     /// With `--backend=hcc`: the optimisations to run, from the `-O`
     /// level or `--own-passes=LIST`.
     pub(crate) own_passes: crate::backend::opt::Passes,
+    /// Extra arguments passed via `-Wa,...` for assembly inputs.
+    pub(crate) asm_args: Vec<String>,
 }
 
 /// Source language selected by `-x LANG`.
@@ -269,6 +275,34 @@ impl Options {
             .zip(&self.input_langs)
             .find(|(p, _)| p.as_str() == path)
             .and_then(|(_, lang)| *lang)
+    }
+
+    /// Whether `path` should be compiled as C source (honouring `-x LANG`).
+    pub(crate) fn is_c_input(&self, path: &str) -> bool {
+        match self.input_lang(path) {
+            Some(InputLang::C | InputLang::CppOutput) => true,
+            Some(InputLang::Assembler | InputLang::AssemblerWithCpp) => false,
+            None => crate::link::is_c_source(path),
+        }
+    }
+
+    /// Whether `path` is an assembly input (`Some(false)` for `.s`,
+    /// `Some(true)` for `.S`/`.sx` needing preprocessing, `None` otherwise).
+    pub(crate) fn assembly_input(&self, path: &str) -> Option<bool> {
+        match self.input_lang(path) {
+            Some(InputLang::Assembler) => return Some(false),
+            Some(InputLang::AssemblerWithCpp) => return Some(true),
+            Some(InputLang::C | InputLang::CppOutput) => return None,
+            None => {}
+        }
+        match std::path::Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+        {
+            Some("s") => Some(false),
+            Some("S" | "sx") => Some(true),
+            _ => None,
+        }
     }
 
     /// Whether `-S` was given.
@@ -430,6 +464,12 @@ fn find_program(name: &str) -> Option<PathBuf> {
         if candidate.is_file() {
             return Some(candidate);
         }
+        if cfg!(windows) && std::path::Path::new(name).extension().is_none() {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
     }
     None
 }
@@ -489,32 +529,20 @@ fn probe_library_dirs(options: &Options) -> Vec<PathBuf> {
                 dirs.push(pb);
             }
         }
+    } else if options.pp.target.is_apple() {
+        if let Some(root) = &options.sysroot {
+            let lib = root.join("usr/lib");
+            if lib.is_dir() {
+                dirs.push(lib);
+            }
+        }
     }
     dirs
 }
 
-/// Whether `input` is an assembly file (`Some(false)` for `.s`,
-/// `Some(true)` for `.S`/`.sx` needing preprocessing, `None` for C).
-fn assembly_input(options: &Options, input: &str) -> Option<bool> {
-    match options.input_lang(input) {
-        Some(InputLang::Assembler) => return Some(false),
-        Some(InputLang::AssemblerWithCpp) => return Some(true),
-        Some(InputLang::C | InputLang::CppOutput) => return None,
-        None => {}
-    }
-    match std::path::Path::new(input)
-        .extension()
-        .and_then(|ext| ext.to_str())
-    {
-        Some("s") => Some(false),
-        Some("S" | "sx") => Some(true),
-        _ => None,
-    }
-}
-
 /// `-c` or `-S`: compile one C or assembly input to an object file or assembly.
 fn compile_unit(options: &Options, input: &str, output: &str) -> i32 {
-    if let Some(preprocess) = assembly_input(options, input) {
+    if let Some(preprocess) = options.assembly_input(input) {
         if options.wants_assembly() {
             let source = match read_source(input) {
                 Ok(text) => text,
@@ -1068,6 +1096,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut own_output = OwnOutput::None;
     let mut opt_level = 0u8;
     let mut own_passes = None;
+    let mut asm_args: Vec<String> = Vec::new();
     let mut llvm_driver = crate::link_llvm::LlvmDriver::Auto;
     let mut index = 1;
     while index < args.len() {
@@ -1196,6 +1225,68 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                     sysroot = Some(PathBuf::from(dir));
                 } else if crate::cli_flags::is_debug_info_flag(arg) {
                     // Accepted with no effect until Step 22.
+                } else if let Some(rest) = arg.strip_prefix("-Wp,") {
+                    if rest.is_empty() {
+                        return Err("missing argument to '-Wp,'".to_string());
+                    }
+                    let parts: Vec<&str> = rest.split(',').collect();
+                    let mut pi = 0;
+                    while pi < parts.len() {
+                        let part = parts[pi];
+                        if part == "-P" {
+                            // accepted
+                        } else if part == "-dM" {
+                            dump_macros = true;
+                        } else if part == "-trigraphs" {
+                            pp.trigraphs = true;
+                        } else if part == "-D" {
+                            pi += 1;
+                            let val = parts
+                                .get(pi)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| "missing argument to '-D' in '-Wp,'".to_string())?;
+                            pp.definitions.push(parse_define(val)?);
+                        } else if let Some(val) = part.strip_prefix("-D") {
+                            pp.definitions.push(parse_define(val)?);
+                        } else if part == "-U" {
+                            pi += 1;
+                            let name = parts
+                                .get(pi)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| "missing argument to '-U' in '-Wp,'".to_string())?;
+                            if !is_macro_name(name) {
+                                return Err(format!("invalid macro name '{name}'"));
+                            }
+                            pp.definitions.push(CliMacro::Undef((*name).to_string()));
+                        } else if let Some(name) = part.strip_prefix("-U") {
+                            if !is_macro_name(name) {
+                                return Err(format!("invalid macro name '{name}'"));
+                            }
+                            pp.definitions.push(CliMacro::Undef(name.to_string()));
+                        } else if part == "-I" {
+                            pi += 1;
+                            let dir = parts
+                                .get(pi)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| "missing argument to '-I' in '-Wp,'".to_string())?;
+                            pp.include_dirs.push(PathBuf::from(dir));
+                        } else if let Some(dir) = part.strip_prefix("-I") {
+                            pp.include_dirs.push(PathBuf::from(dir));
+                        } else if let Some(name) = part.strip_prefix("-std=") {
+                            dialect = Dialect::from_std(name)
+                                .ok_or_else(|| format!("unsupported -std value '{name}'"))?;
+                        } else {
+                            return Err(format!(
+                                "unsupported preprocessor option '{part}' in '{arg}'"
+                            ));
+                        }
+                        pi += 1;
+                    }
+                } else if let Some(rest) = arg.strip_prefix("-Wa,") {
+                    if rest.is_empty() {
+                        return Err("missing argument to '-Wa,'".to_string());
+                    }
+                    asm_args.extend(rest.split(',').filter(|s| !s.is_empty()).map(String::from));
                 } else if let Some(wf) = crate::cli_flags::classify_warning(arg) {
                     match wf {
                         Ok(crate::cli_flags::WarningFlag::Suppress) => suppress_warnings = true,
@@ -1308,11 +1399,20 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         return Err("--roundtrip-ir supports only the x86_64-linux-gnu target".to_string());
     }
     if probe.is_none() && inputs.is_empty() {
-        let has_wl = link
+        let has_wl_query = link
             && link_line.iter().any(|item| {
-                matches!(item, LinkArg::Option(opt) if opt.first().is_some_and(|s| s.starts_with("-Wl,")))
+                matches!(item, LinkArg::Option(opt) if opt.iter().any(|s| {
+                    s.strip_prefix("-Wl,").is_some_and(|rest| {
+                        rest.split(',').any(|flag| {
+                            matches!(
+                                flag,
+                                "--version" | "-version" | "-v" | "-V" | "--help" | "-h" | "/?"
+                            )
+                        })
+                    })
+                }))
             });
-        if has_wl {
+        if has_wl_query {
             probe = Some(Probe::LinkerQuery);
         } else if verbose {
             probe = Some(Probe::VersionOnly);
@@ -1349,6 +1449,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             llvm_driver,
             own_passes: own_passes
                 .unwrap_or_else(|| crate::backend::opt::Passes::for_level(opt_level)),
+            asm_args,
         });
     }
     for (input, lang) in inputs.iter().zip(&input_langs) {
@@ -1481,6 +1582,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             passes
         },
+        asm_args,
     })
 }
 
@@ -2845,5 +2947,57 @@ int main(void) { void *v = 0; return v == f; }
             Some(Probe::LinkerQuery)
         );
         assert!(parse(&["hcc", "-cpp", "-E", "-"]).is_ok());
+        // Non-query -Wl, with no input files must still report 'no input file'.
+        let err = parse(&["hcc", "-Wl,--as-needed"]).err().unwrap();
+        assert!(err.contains("no input file"), "got: {err}");
+        let err = parse(&["hcc", "-Wl,-rpath,/tmp"]).err().unwrap();
+        assert!(err.contains("no input file"), "got: {err}");
+    }
+
+    #[test]
+    fn wp_wa_and_response_file_options() {
+        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let opts = parse(&[
+            "hcc",
+            "-Wp,-DFOO=7,-I/inc,-U,BAR,-P",
+            "-Wa,--noexecstack,-W",
+            "-c",
+            "a.c",
+        ])
+        .unwrap();
+        assert_eq!(opts.asm_args, vec!["--noexecstack", "-W"]);
+        assert!(opts
+            .pp
+            .include_dirs
+            .iter()
+            .any(|d| d == std::path::Path::new("/inc")));
+        assert!(parse(&["hcc", "-Wp,", "a.c"]).is_err());
+        assert!(parse(&["hcc", "-Wa,", "a.c"]).is_err());
+        assert!(parse(&["hcc", "-Wp,-Zunknown", "a.c"]).is_err());
+
+        let dir = std::env::temp_dir().join(format!("hcc-rsp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = dir.join("inner.rsp");
+        let outer = dir.join("outer.rsp");
+        let cycle = dir.join("cycle.rsp");
+        std::fs::write(&inner, "-D 'MSG=hi there' \"-DFOO=1\"\n").unwrap();
+        std::fs::write(&outer, format!("@{} -c a.c\n", inner.display())).unwrap();
+        std::fs::write(&cycle, format!("@{}\n", cycle.display())).unwrap();
+
+        let outer_arg = format!("@{}", outer.display());
+        let opts = parse(&["hcc", &outer_arg]).unwrap();
+        assert_eq!(opts.inputs, vec!["a.c"]);
+        assert!(opts.pp.definitions.len() >= 2);
+
+        let cycle_arg = format!("@{}", cycle.display());
+        assert!(parse(&["hcc", &cycle_arg]).is_err());
+
+        let missing = dir.join("does-not-exist.rsp");
+        let missing_arg = format!("@{}", missing.display());
+        let opts = parse(&["hcc", "-E", &missing_arg]).unwrap();
+        assert_eq!(opts.inputs, vec![missing_arg]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -264,6 +264,7 @@ pub fn preprocess_tokens_with_packs(
         line: eof_line,
         column: eof_col,
         filename: eof_file,
+        from_system_header: false,
         value: None,
         float_hi: 0,
         int_ty: None,
@@ -370,6 +371,7 @@ fn convert_token(tok: &PpToken) -> Result<Token, Diagnostic> {
                 line: tok.line,
                 column: tok.column,
                 filename: Rc::clone(&tok.display),
+                from_system_header: tok.from_system_header,
                 value: None,
                 float_hi: 0,
                 int_ty: None,
@@ -391,6 +393,7 @@ fn convert_token(tok: &PpToken) -> Result<Token, Diagnostic> {
             converted.line = tok.line;
             converted.column = tok.column;
             converted.filename = Rc::clone(&tok.display);
+            converted.from_system_header = tok.from_system_header;
             if digraph.is_none() {
                 // Keep the lexer's value and type, and share the spelling.
                 converted.spelling = Rc::clone(&tok.spelling);
@@ -495,6 +498,7 @@ struct PpToken {
     line: usize,
     column: usize,
     leading_space: bool,
+    from_system_header: bool,
     hide: Hide,
 }
 

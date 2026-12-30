@@ -591,12 +591,29 @@ impl Parser<'_> {
     /// GNU extensions are allowed either in GNU mode or inside a system header
     /// (so strict modes like `-std=c99` still accept GNU extensions in system
     /// headers, as GCC does).
-    pub(super) fn gnu_at(&self, file: &str) -> bool {
-        self.dialect.gnu() || crate::target::in_system_header(file)
+    pub(super) fn gnu_at_token(&self, token: &Token) -> bool {
+        self.dialect.gnu()
+            || token.from_system_header
+            || crate::target::in_system_header(&token.filename)
     }
 
     pub(super) fn gnu_here(&self) -> bool {
-        self.gnu_at(&self.current().filename)
+        self.gnu_at_token(self.current())
+    }
+
+    pub(super) fn gnu_at_loc(&self, line: usize, column: usize) -> bool {
+        self.dialect.gnu() || self.in_system_at(line, column)
+    }
+
+    pub(super) fn in_system_at(&self, line: usize, column: usize) -> bool {
+        let end = (self.index + 1).min(self.tokens.len());
+        for token in self.tokens[..end].iter().rev() {
+            if token.line == line && token.column == column {
+                return token.from_system_header
+                    || crate::target::in_system_header(&token.filename);
+            }
+        }
+        crate::target::in_system_header(self.filename)
     }
 
     fn file_at(&self, line: usize, column: usize) -> &str {

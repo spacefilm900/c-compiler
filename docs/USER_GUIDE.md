@@ -305,31 +305,50 @@ hcc --backend=hcc -c hello.c
 
 `hcc --help` lists them all.
 
+**Output and back-end**
+
 | Option | Meaning |
 | --- | --- |
 | `-o FILE`, `-oFILE` | Name the output file. Without it, hcc writes `a.out` (`a.exe` on Windows) |
 | `--link` | Build a program. This is the default, so the option is only kept for older commands |
 | `-c`, `-S` | Write an object file or assembly. Without `-o`, `a.c` gives `a.o` or `a.s`. `-c` also assembles `.s` and `.S` files |
 | `--dump-ir` | Write LLVM IR |
-| `--backend=hcc` | Use hcc's own native back-end instead of LLVM (x86-64 Linux only; section 3) |
+| `--backend=hcc` (or `--backend hcc`) | Use hcc's own native back-end instead of LLVM (x86-64 Linux only; section 3) |
 | `--llvm-driver=library`, `--llvm-driver=clang` (or with a space instead of `=`) | Choose whether the LLVM library or Clang builds the program (section 3). `library` stops with an error if the LLVM library can't be used. Can't be combined with `--backend=hcc` |
-| `-E`, `--dump-pp` | Preprocess only (combine with `-dM` to print `#define` lines, or `-P`) |
+| `-E`, `--dump-pp` | Preprocess only. Add `-dM` to list all defined macros, or `-P` to omit line markers |
 | `--dump-tokens`, `--dump-ast`, `--dump-sema` | Stop after that stage and print it (see [DEBUGGING.md](DEBUGGING.md)) |
-| `-I DIR`, `-IDIR` | Add an include directory, searched before the system headers |
+
+**Preprocessor and input**
+
+| Option | Meaning |
+| --- | --- |
+| `-I DIR`, `-IDIR` | Add an include folder, searched before the system headers. The `CPATH` and `C_INCLUDE_PATH` environment variables add extra folders searched after `-I` and before the system headers |
 | `-D NAME`, `-D NAME=text`, `-D 'F(x)=text'` | Define a macro (`NAME` alone is `1`) |
 | `-U NAME` | Undefine a macro; `-D` and `-U` apply in order |
-| `-std=gnu11` | C11 with the GNU extensions hcc supports, the default (section 5). Older names such as `gnu99` and `gnu17` map here too |
-| `-std=c11` | Strict ISO C11. Older names such as `c89`, `c99`, `c17` and `iso9899:*` map here too |
+| `-Wp,ARGS` | Pass comma-separated options (such as `-D`, `-U`, `-I`) to the preprocessor |
+| `-x LANG`, `-` | Tell hcc what kind of input follows (`c`, `cpp-output`, `assembler`, `assembler-with-cpp`, or `none` to go back to file extensions). Use `-` to read source from standard input |
+| `@FILE` | Read extra options and file names from `FILE` |
+
+**Language, warnings and debug**
+
+| Option | Meaning |
+| --- | --- |
+| `-std=gnu11` | C11 with the GNU extensions hcc supports, the default (section 5). Older GNU names such as `gnu89`, `gnu99` and `gnu17` are treated as `gnu11` |
+| `-std=c11` | Strict ISO C11. Older ISO names such as `c89`, `c99`, `c17` and `iso9899:1999` are treated as `c11` |
 | `-trigraphs` | Replace trigraphs under `-std=gnu11` too (`-std=c11` always does) |
 | `-fgnu89-inline` | GNU89 `inline` semantics |
+| `-Wall`, `-w`, `-Werror`, `-Wno-*` | Warning options. Common GCC warning names and any `-Wno-*` name are accepted. `-w` hides hcc's warnings and `-Werror` turns them into errors (`-Wno-error` turns that off) |
+| `-g` | Accepted with no effect yet (also `-g0` to `-g3`, `-ggdb`, `-gdwarf-2` to `-gdwarf-5`) |
+| `-fno-caret-diagnostics` | Print messages without the source line and caret |
+
+**Target and information**
+
+| Option | Meaning |
+| --- | --- |
 | `-target TRIPLE`, `--target=TRIPLE` | Compile for another target (section 6) |
 | `-isysroot DIR`, `-isysroot=DIR` | Take the C library headers from `DIR/usr/include` (`DIR/include` for Windows). On macOS this is the SDK, which hcc also uses for linking |
-| `-Wall`, `-w`, `-Werror`, `-Wno-*` | Warning options. Known GCC warning flags and unknown `-Wno-*` flags are accepted; `-w` hides hcc's warnings and `-Werror` turns them into errors |
-| `-g` | Accepted with no effect yet (also `-g0`..`-g3`, `-ggdb*`, `-gdwarf*`) |
-| `-x LANG`, `-` | Set the input language (`c`, `cpp-output`, `assembler`, `assembler-with-cpp`, `none`) and read source from standard input (`-`) |
-| `@FILE` | Read extra command-line arguments from `FILE` |
-| `-dumpmachine`, `-dumpversion`, `-v`, `-print-*` | Print target, version, search paths or tool/library paths; `-Wl,--version` queries the linker |
-| `-fno-caret-diagnostics` | Print messages without the source line and caret |
+| `-Wa,ARGS` | Pass comma-separated options to the assembler when assembling `.s` or `.S` files |
+| `-v`, `-dumpmachine`, `-dumpversion`, `-print-*` | Print the version, target name, or search folders and tool paths. `-Wl,--version` prints the linker's version |
 | `--time-phases` | Print the front end's phase times as JSON on standard error (not when linking). With `--backend=hcc`, it also shows the back-end's phases. |
 | `--version` | Version, commit, default target and supported targets |
 | `-h`, `--help` | Help |
@@ -354,7 +373,7 @@ The C11 feature macros are described in section 9.
 
 ## 5. Dialects: -std=c11 and -std=gnu11
 
-**`-std=gnu11`** (the default) is C11 plus the GNU extensions listed below. **`-std=c11`** is strict ISO C11 (N1570); GNU extensions in system headers are still allowed under strict modes. Code that breaks a C11
+**`-std=gnu11`** (the default) is C11 plus the GNU extensions listed below. **`-std=c11`** is strict ISO C11 (N1570), though GNU extensions inside system headers are still allowed. Code that breaks a C11
 constraint is an error. [C11_CONFORMANCE.md](C11_CONFORMANCE.md) is a
 clause-by-clause audit of clauses 5 to 7 and lists the one known gap.
 
@@ -531,7 +550,7 @@ file is not created.
 | `--backend=hcc takes C sources (.c, .i), assembly (.s), objects and libraries` | hcc's own native back-end doesn't accept `.ll` files. Give it the C source, or leave out `--backend=hcc`. |
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
-| A GNU extension is rejected in strict mode | Add `-std=gnu11`. |
+| A GNU extension is rejected | Remove `-std=c11` (or pass `-std=gnu11`); GNU extensions are on by default. |
 | Linking fails with missing `thrd_` or `mtx_` functions | Build the program in one command, such as `hcc prog.c`. If you compile files separately, see section 7. |
 | `internal compiler error` (exit status 3) | A bug in hcc. Please report it (see [CONTRIBUTING.md](../CONTRIBUTING.md)) with the source, the command line and `hcc --version`. `tools/reduce/reduce.py` in the source tree can shrink the source first. |
 | A program behaves differently from a Clang build | Build it with `clang -std=c11` (or `-std=gnu11`) too and compare; if hcc is wrong, that is a bug worth reporting with the smallest program that shows it. |

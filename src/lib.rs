@@ -11,7 +11,7 @@ pub mod backend;
 mod bigint;
 pub mod builtins;
 pub mod cli_flags;
-mod diag;
+pub mod diag;
 pub mod dialect;
 pub mod driver;
 pub mod float;
@@ -837,7 +837,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("sys_gnu.h"),
-            "struct file_handle { unsigned int bytes; unsigned char f_handle[0]; };
+            "#define SYS_STMT(x) ({ int t = (x); t + 1; })
+             #define SYS_ZLA(name) struct name { int n; unsigned char b[0]; }
+             struct file_handle { unsigned int bytes; unsigned char f_handle[0]; };
              static inline int sys_helper(int x) {
                  typeof(x) y = ({ int t = x + 1; t; });
                  struct file_handle h = {};
@@ -852,7 +854,8 @@ mod tests {
         };
         let ok = compile_dialect(
             "#include <sys_gnu.h>
-int main(void) { return sys_helper(4); }
+SYS_ZLA(from_macro);
+int main(void) { return sys_helper(4) + SYS_STMT(2); }
 ",
             "user.c",
             &options,
@@ -865,9 +868,10 @@ int main(void) { return sys_helper(4); }
             ok.warnings
         );
 
-        // User code still rejects zero-length arrays under strict C11.
+        // User code right after #include still rejects GNU extensions under strict C11.
         let err = compile_dialect(
-            "struct bad { unsigned char f_handle[0]; };
+            "#include <sys_gnu.h>
+struct bad { unsigned char f_handle[0]; };
 ",
             "user.c",
             &options,

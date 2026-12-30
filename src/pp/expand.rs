@@ -258,6 +258,7 @@ impl Processor {
                 line: 0,
                 column: 0,
                 leading_space: false,
+                from_system_header: false,
                 hide: hide_empty(),
             };
             let tail = self.tokens.split_off(at);
@@ -596,6 +597,7 @@ pub(super) fn retarget(tokens: &mut [PpToken], inv: &PpToken) {
         tok.file_id = inv.file_id;
         tok.line = inv.line;
         tok.column = inv.column;
+        tok.from_system_header |= inv.from_system_header;
     }
 }
 
@@ -687,6 +689,7 @@ pub(super) fn stringify(arg: &[PpToken], at: &PpToken) -> PpToken {
         line: at.line,
         column: at.column,
         leading_space: at.leading_space,
+        from_system_header: at.from_system_header,
         hide: hide_empty(),
     }
 }
@@ -700,6 +703,7 @@ pub(super) fn placemarker(at: &PpToken) -> PpToken {
         line: at.line,
         column: at.column,
         leading_space: at.leading_space,
+        from_system_header: at.from_system_header,
         hide: hide_empty(),
     }
 }
@@ -775,6 +779,7 @@ pub(super) fn paste_one(
     tok.display = left.display.clone();
     tok.file_id = left.file_id;
     tok.leading_space = left.leading_space;
+    tok.from_system_header = left.from_system_header || right.from_system_header;
     tok.hide = hide_union(&left.hide, &right.hide);
     Ok(tok)
 }

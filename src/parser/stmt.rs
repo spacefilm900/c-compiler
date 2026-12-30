@@ -189,7 +189,7 @@ impl Parser<'_> {
         if self.current().kind == TokenKind::Star {
             // `goto *expr;` (GCC manual, "Labels as Values").
             let star = self.advance();
-            if !self.gnu_at(&star.filename) {
+            if !self.gnu_at_token(&star) {
                 return Err(self.error_at(
                     star.line,
                     star.column,
@@ -363,7 +363,7 @@ impl Parser<'_> {
         // `case low ... high:` (GCC manual, "Case Ranges").
         let high = if self.current().kind == TokenKind::Ellipsis {
             let dots = self.advance();
-            if !self.gnu_at(&dots.filename) {
+            if !self.gnu_at_token(&dots) {
                 return Err(self.error_at(
                     dots.line,
                     dots.column,

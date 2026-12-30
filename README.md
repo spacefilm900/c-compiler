@@ -61,8 +61,8 @@ unpacking the archives, are in the [user guide](docs/USER_GUIDE.md#1-install).
   arrays, `_Atomic` and `<stdatomic.h>`, `<threads.h>`, `_Generic`,
   `_Alignas`, `_Thread_local`, `_Static_assert`, Unicode literals,
   universal character names in identifiers, old-style K&R function
-  definitions and `<tgmath.h>`. By default hcc follows the standard
-  strictly (`-std=c11`). Its other limitations are listed under
+  definitions and `<tgmath.h>`. Use `-std=c11` for strict ISO C11.
+  Its other limitations are listed under
   [known limitations](docs/USER_GUIDE.md#9-known-limitations).
 - **GNU C** (the default, `-std=gnu11`): statement expressions, `typeof`,
   attributes, labels as values, `__int128`, case ranges and the builtins

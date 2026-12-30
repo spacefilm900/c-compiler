@@ -120,6 +120,9 @@ pub struct Token {
     /// Source file this token came from. The preprocessor sets this for
     /// tokens that originated in a `#include`d file.
     pub filename: std::rc::Rc<str>,
+    /// True when this token was lexed in a system header (including macros
+    /// defined in a system header and expanded in user code).
+    pub from_system_header: bool,
     /// Present for [`TokenKind::Int`] and [`TokenKind::Float`]. The low bits
     /// of an integer, a character constant, or a floating constant. The
     /// integer type is [`Token::int_ty`]. A `long double` also stores its

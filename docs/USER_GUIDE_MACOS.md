@@ -132,7 +132,7 @@ toolchain's Clang by its full path (what `xcrun -f clang` prints) without
 `SDKROOT` set fails with `ld: library 'System' not found`, because only the
 `/usr/bin` shim tells it where the SDK is.
 
-`-std=gnu11` turns on the GNU extensions that the big programs need (see
+`-std=gnu11` (the default) turns on the GNU extensions that the big programs need (see
 [LANGUAGE.md](LANGUAGE.md#gnu-extensions)).
 
 ## 4. What works and what does not

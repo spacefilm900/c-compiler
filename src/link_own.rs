@@ -17,8 +17,8 @@ use std::process::Command;
 use crate::backend::opt::Passes;
 use crate::driver::{compile_source, own_assembly, read_source, LinkArg, Options};
 use crate::link::{
-    declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, runtime_ir,
-    threads_runtime, Scratch,
+    declares_c11_threads, is_foreign_source, needs_threads_runtime, runtime_ir, threads_runtime,
+    Scratch,
 };
 
 /// The system C compiler driver.
@@ -170,7 +170,44 @@ pub(crate) fn link_own(options: &Options) -> i32 {
             );
             return 1;
         }
-        if !is_c_source(input) {
+        if !options.is_c_input(input) {
+            if let Some(preprocess) = options.assembly_input(input) {
+                if preprocess || input == "-" {
+                    let source = match read_source(input) {
+                        Ok(text) => text,
+                        Err(status) => return status,
+                    };
+                    let text = if preprocess {
+                        let mut pp = options.pp.clone();
+                        pp.gnu = true;
+                        pp.definitions.insert(
+                            0,
+                            crate::pp::CliMacro::Define {
+                                name: "__ASSEMBLER__".to_string(),
+                                replacement: Some("1".to_string()),
+                            },
+                        );
+                        let display = if input == "-" { "<stdin>" } else { input };
+                        match crate::pp::preprocess_assembly(&source, display, &pp) {
+                            Ok(text) => text,
+                            Err(diag) => {
+                                let _ = writeln!(io::stderr(), "{diag}");
+                                return 1;
+                            }
+                        }
+                    } else {
+                        source
+                    };
+                    let path =
+                        scratch.path_with(index, if input == "-" { "stdin" } else { input }, "s");
+                    if let Err(err) = std::fs::write(&path, text) {
+                        let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+                        return 1;
+                    }
+                    args.push(path.into_os_string());
+                    continue;
+                }
+            }
             // A name starting with '-' or '@' would be read as an option or
             // a response file.
             let literal = if input.starts_with('-') || input.starts_with('@') {
@@ -303,7 +340,11 @@ pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, ou
     } else {
         input.into()
     };
-    let args: Vec<OsString> = vec!["-c".into(), source_path, "-o".into(), output.into()];
+    let mut args: Vec<OsString> = Vec::new();
+    for a in &options.asm_args {
+        args.push(format!("-Wa,{a}").into());
+    }
+    args.extend(["-c".into(), source_path, "-o".into(), output.into()]);
     run_cc(&args, &format!("assemble '{output}'"))
 }
 

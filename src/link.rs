@@ -67,12 +67,7 @@ pub(crate) fn link(options: &Options) -> i32 {
             );
             return 1;
         }
-        if !is_c_source(input)
-            && !matches!(
-                options.input_lang(input),
-                Some(crate::driver::InputLang::C | crate::driver::InputLang::CppOutput)
-            )
-        {
+        if !options.is_c_input(input) {
             // IR from hcc (or anywhere else) may use <threads.h> too. A file
             // that cannot be read is left for Clang to report.
             uses_threads |= ir_input_uses_threads(input);

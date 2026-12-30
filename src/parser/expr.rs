@@ -45,7 +45,7 @@ impl Parser<'_> {
             // `x ?: y` (GCC manual, "Conditionals with Omitted Operands"):
             // `x` is evaluated once and is the value when it is nonzero.
             let colon = self.advance();
-            if !self.gnu_at(&colon.filename) {
+            if !self.gnu_at_token(&colon) {
                 return Err(self.error_at(
                     colon.line,
                     colon.column,
@@ -251,7 +251,7 @@ impl Parser<'_> {
             // `&&label` (GCC manual, "Labels as Values"). As a unary
             // operator `&&` is not C11, so strict mode rejects it.
             TokenKind::AndAnd if self.lookahead() == TokenKind::Ident => {
-                if !self.gnu_at(&token.filename) {
+                if !self.gnu_at_token(&token) {
                     return Err(self.error_at(
                         token.line,
                         token.column,
@@ -281,7 +281,7 @@ impl Parser<'_> {
         }
         let brace = self.advance();
         if self.current().kind == TokenKind::RBrace {
-            if self.gnu_at(&brace.filename) {
+            if self.gnu_at_token(&brace) {
                 // GNU C: `{}` zero-initializes the object, which `{ 0 }`
                 // does for every type that has an initializer.
                 let close = self.advance();
@@ -1207,7 +1207,7 @@ impl Parser<'_> {
     /// lvalue conversion; a block ending in anything else is `void`.
     pub(super) fn parse_stmt_expr(&mut self) -> Result<Expr, Diagnostic> {
         let open = self.advance();
-        if !self.gnu_at(&open.filename) {
+        if !self.gnu_at_token(&open) {
             return Err(self.error_at(
                 open.line,
                 open.column,
