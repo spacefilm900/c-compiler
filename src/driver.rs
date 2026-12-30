@@ -270,28 +270,35 @@ pub fn run(args: &[String]) -> i32 {
         return emit_preprocessed(&options, &source);
     }
     if let Some(stage) = options.dump {
-        return emit_dump(&options, &source, stage);
+        if stage != crate::Stage::Ir {
+            return emit_dump(&options, &source, stage);
+        }
     }
-    let output = options.output.as_deref().expect("checked by parse_args");
     match compile_source(&options, options.input(), &source) {
         Ok(compiled) => {
             let mut compiled = compiled;
-            if options.time_phases && options.own_backend {
+            let dump_ir = options.dump == Some(crate::Stage::Ir);
+            if options.time_phases && options.own_backend && !dump_ir {
                 crate::backend::phase::reset();
                 crate::backend::phase::enable();
             }
             let start = std::time::Instant::now();
-            let status = if options.own_backend {
+            let status = if dump_ir {
+                write_to(options.output.as_deref(), &compiled.ir)
+            } else if options.own_backend {
+                let output = options.output.as_deref().expect("checked by parse_args");
                 write_own(&options, &compiled.ir, output)
             } else if options.own_output != OwnOutput::None {
+                let output = options.output.as_deref().expect("checked by parse_args");
                 crate::link_llvm::write_output(&options, options.input(), &compiled.ir, output)
             } else {
+                let output = options.output.as_deref().expect("checked by parse_args");
                 write_to(Some(output), &compiled.ir)
             };
             compiled.times.write = start.elapsed();
             if options.time_phases {
                 let _ = writeln!(io::stderr(), "time-phases: {}", compiled.times.to_json());
-                if options.own_backend {
+                if options.own_backend && !dump_ir {
                     let _ = writeln!(
                         io::stderr(),
                         "time-phases-backend: {}",
@@ -1092,6 +1099,8 @@ mod tests {
         assert_eq!(
             run(&[
                 "hcc".into(),
+                "-std=c11".into(),
+                "--dump-ir".into(),
                 src.display().to_string(),
                 "-o".into(),
                 out.display().to_string(),
@@ -1109,6 +1118,8 @@ mod tests {
         assert_eq!(
             run(&[
                 "hcc".into(),
+                "-std=c11".into(),
+                "--dump-ir".into(),
                 bad.display().to_string(),
                 "-o".into(),
                 bad_out.display().to_string(),
@@ -1169,6 +1180,7 @@ mod tests {
             let _ = std::fs::remove_file(&dumped);
             let status = run(&[
                 "hcc".into(),
+                "-std=c11".into(),
                 flag.into(),
                 path.clone(),
                 "-o".into(),
@@ -1225,7 +1237,7 @@ mod tests {
                 "x86_64-apple-macosx13.0.0",
             ),
         ] {
-            let mut args = vec!["hcc".to_string()];
+            let mut args = vec!["hcc".to_string(), "-std=c11".to_string(), "--dump-ir".to_string()];
             args.extend(flags.iter().map(|flag| flag.to_string()));
             args.extend([path.clone(), "-o".to_string(), ll.clone()]);
             assert_eq!(run(&args), 0, "{flags:?}");
@@ -1235,7 +1247,7 @@ mod tests {
                 "{text}"
             );
         }
-        let args: Vec<String> = ["hcc", "-target", "mips-linux-gnu", &path, "-o", &ll]
+        let args: Vec<String> = ["hcc", "-std=c11", "--dump-ir", "-target", "mips-linux-gnu", &path, "-o", &ll]
             .iter()
             .map(|arg| arg.to_string())
             .collect();
@@ -1253,6 +1265,7 @@ mod tests {
         assert_eq!(
             run(&[
                 "hcc".into(),
+                "-std=c11".into(),
                 "-DNAME=7".into(),
                 "-E".into(),
                 src.display().to_string(),
@@ -1276,6 +1289,7 @@ mod tests {
         assert_eq!(
             run(&[
                 "hcc".into(),
+                "-std=c11".into(),
                 format!("-I{}", header_dir.display()),
                 "-E".into(),
                 src.display().to_string(),
@@ -1325,6 +1339,7 @@ mod tests {
             assert_eq!(
                 run(&[
                     "hcc".into(),
+                    "-std=c11".into(),
                     "-target".into(),
                     target.into(),
                     "-isysroot".into(),
@@ -1355,6 +1370,7 @@ mod tests {
             assert_eq!(
                 run(&[
                     "hcc".into(),
+                    "-std=c11".into(),
                     "-target".into(),
                     target.into(),
                     "-isysroot".into(),
@@ -1385,7 +1401,7 @@ mod tests {
         .unwrap();
         let compile = |flags: &[&str]| {
             let _ = std::fs::remove_file(&out);
-            let mut args: Vec<String> = vec!["hcc".into()];
+            let mut args: Vec<String> = vec!["hcc".into(), "--dump-ir".into()];
             args.extend(flags.iter().map(|flag| flag.to_string()));
             args.extend([
                 src.display().to_string(),
@@ -1684,6 +1700,8 @@ mod tests {
         std::fs::write(&helper, "int twice(int x) { return 2 * x; }\n").unwrap();
         assert_eq!(
             run(&argv(&[
+                "-std=c11",
+                "--dump-ir",
                 &helper.display().to_string(),
                 "-o",
                 &helper_ll.display().to_string()
@@ -1701,6 +1719,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             run(&argv(&[
+                "-std=c11",
                 "--link",
                 &src.display().to_string(),
                 &helper_ll.display().to_string(),
@@ -1724,7 +1743,7 @@ mod tests {
         // program is a syntax error.
         std::fs::write(&src, "int main(void) { return 0 ??! 0; }\n").unwrap();
         let compile = |flags: &[&str]| {
-            let mut args: Vec<String> = vec!["hcc".into()];
+            let mut args: Vec<String> = vec!["hcc".into(), "--dump-ir".into()];
             args.extend(flags.iter().map(|flag| flag.to_string()));
             args.extend([
                 src.display().to_string(),
@@ -1750,9 +1769,9 @@ mod tests {
         let path = src.display().to_string();
         let dash = std::path::Path::new("-");
         let existed = dash.exists();
-        assert_eq!(run(&argv(&[&path, "-o", "-"])), 0);
-        assert_eq!(run(&argv(&["-E", &path, "-o", "-"])), 0);
-        assert_eq!(run(&argv(&["--dump-tokens", &path, "-o", "-"])), 0);
+        assert_eq!(run(&argv(&["-std=c11", "--dump-ir", &path, "-o", "-"])), 0);
+        assert_eq!(run(&argv(&["-std=c11", "-E", &path, "-o", "-"])), 0);
+        assert_eq!(run(&argv(&["-std=c11", "--dump-tokens", &path, "-o", "-"])), 0);
         if !existed {
             assert!(!dash.exists());
         }

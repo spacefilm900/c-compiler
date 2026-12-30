@@ -63,7 +63,8 @@ def run(compiler, src, timeout, extra):
         c = Path(d) / "t.c"
         c.write_text(src, errors="surrogateescape")
         try:
-            p = subprocess.run([compiler, *extra, str(c), "-o", str(Path(d) / "t.ll")],
+            std = [] if any(a.startswith("-std=") for a in extra) else ["-std=c11"]
+            p = subprocess.run([compiler, *std, "--dump-ir", *extra, str(c), "-o", str(Path(d) / "t.ll")],
                                capture_output=True, timeout=timeout, cwd=d)
         except subprocess.TimeoutExpired:
             return "timeout", None

@@ -109,7 +109,7 @@ def main() -> int:
         stem = src.stem
         ll = out / "ll" / f"{stem}.ll"
         std = sp["std"]
-        sh([HCC, f"-std={std}", *sp["flags"], str(src), "-o", str(ll)])
+        sh([HCC, "--dump-ir", f"-std={std}", *sp["flags"], str(src), "-o", str(ll)])
         for lvl in ("O0", "O1"):
             if f"own-{lvl}" in variants:
                 d = out / f"own-{lvl}"

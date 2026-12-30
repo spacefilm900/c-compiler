@@ -174,7 +174,7 @@ def candidate_compiles(args):
     cmds = []
     for src in SOURCES:
         if args.backend == "llvm":
-            cmds.append([args.compiler, "-std=gnu11", src, "-o", src + ".ll"])
+            cmds.append([args.compiler, "--dump-ir", "-std=gnu11", src, "-o", src + ".ll"])
         else:
             level = ["-O2"] if args.backend == "own-O2" else (["-O1"] if args.backend == "own-O1" else [])
             cmds.append([args.compiler, "-std=gnu11", "--backend=own", *level, "-c",

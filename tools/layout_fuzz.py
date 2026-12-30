@@ -155,7 +155,7 @@ def one(seed, args):
         code, ref, _ = run(["./ref"], work, 20)
         if code != 0:
             return seed, "invalid"
-        code, _, err = run([args.compiler, std, "t.c", "-o", "t.ll"], work)
+        code, _, err = run([args.compiler, "--dump-ir", std, "t.c", "-o", "t.ll"], work)
         if code != 0:
             return seed, keep(seed, work, args, f"{'rejects' if code == 1 else 'crash'}: {err[-600:]}")
         for opt in ("-O0", "-O2"):

@@ -133,16 +133,16 @@ jobs:
           set -euo pipefail
           printf 'int main(void) { return 42; }\n' > build/step21/answer.c
           # The default --link uses the library when it is installed.
-          build/hcc --link build/step21/answer.c -o build/step21/answer
+          build/hcc -std=c11 --link build/step21/answer.c -o build/step21/answer
           rc=0; build/step21/answer || rc=$?; echo "default exit ${rc}"; test "${rc}" = 42
           # --llvm-driver=clang keeps the Clang driver.
-          build/hcc --llvm-driver=clang --link build/step21/answer.c -o build/step21/answer-clang
+          build/hcc -std=c11 --llvm-driver=clang --link build/step21/answer.c -o build/step21/answer-clang
           rc=0; build/step21/answer-clang || rc=$?; echo "clang driver exit ${rc}"; test "${rc}" = 42
           # -isysroot names the SDK for linking too.
-          build/hcc --llvm-driver=library --link -isysroot "${SDKROOT}" build/step21/answer.c -o build/step21/answer-sysroot
+          build/hcc -std=c11 --llvm-driver=library --link -isysroot "${SDKROOT}" build/step21/answer.c -o build/step21/answer-sysroot
           rc=0; build/step21/answer-sysroot || rc=$?; echo "sysroot exit ${rc}"; test "${rc}" = 42
           # A library that cannot be loaded is an error when it was named.
-          if HCC_LLVM=/nonexistent/libLLVM.dylib build/hcc --link build/step21/answer.c -o build/step21/x 2> build/step21/missing.log; then
+          if HCC_LLVM=/nonexistent/libLLVM.dylib build/hcc -std=c11 --link build/step21/answer.c -o build/step21/x 2> build/step21/missing.log; then
             echo "a missing HCC_LLVM library was accepted" >&2; exit 1
           fi
           cat build/step21/missing.log
@@ -151,7 +151,7 @@ jobs:
           # architecture.
           mkdir -p build/step21/no-clang
           ln -s /usr/bin/ld build/step21/no-clang/ld
-          PATH="$PWD/build/step21/no-clang" build/hcc -target "${OTHER_ARCH}-apple-macos" --link build/step21/answer.c -o build/step21/cross
+          PATH="$PWD/build/step21/no-clang" build/hcc -std=c11 -target "${OTHER_ARCH}-apple-macos" --link build/step21/answer.c -o build/step21/cross
           lipo -archs build/step21/cross | tee build/step21/cross.txt
           grep -qx "${OTHER_ARCH}" build/step21/cross.txt
 

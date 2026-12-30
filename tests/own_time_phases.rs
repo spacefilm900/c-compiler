@@ -35,6 +35,7 @@ fn reports_back_end_phases_without_changing_the_assembly() {
     let plain = scratch("plain");
     let timed = scratch("timed");
     let a = hcc(&[
+        "-std=c11",
         "--backend=own",
         "-O1",
         "-S",
@@ -45,6 +46,7 @@ fn reports_back_end_phases_without_changing_the_assembly() {
     assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
     assert!(backend_line(&a).is_none(), "no timing unless asked for");
     let b = hcc(&[
+        "-std=c11",
         "--backend=own",
         "-O1",
         "--time-phases",
@@ -81,7 +83,14 @@ fn reports_back_end_phases_without_changing_the_assembly() {
 #[test]
 fn the_llvm_path_prints_no_back_end_line() {
     let out = scratch("llvm");
-    let r = hcc(&["--time-phases", &source(), "-o", out.to_str().unwrap()]);
+    let r = hcc(&[
+        "-std=c11",
+        "--dump-ir",
+        "--time-phases",
+        &source(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
     let _ = std::fs::remove_file(&out);
     assert!(r.status.success());
     assert!(backend_line(&r).is_none());

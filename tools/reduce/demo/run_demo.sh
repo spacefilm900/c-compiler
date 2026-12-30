@@ -51,7 +51,7 @@ done
 # The current compiler must not reproduce either bug. Each step must
 # succeed for the expected reason; a missing tool or a crash fails the demo.
 clang -w "$OUT/bitfield_mix.reduced.c" -o "$OUT/bitfield.ref"
-"$NEW_COMPILER" "$OUT/bitfield_mix.reduced.c" -o "$OUT/bitfield.ll"
+"$NEW_COMPILER" -std=c11 --dump-ir "$OUT/bitfield_mix.reduced.c" -o "$OUT/bitfield.ll"
 clang -w "$OUT/bitfield.ll" -o "$OUT/bitfield.new"
 # Run both builds directly (not through the shell, whose status cannot
 # tell a signal from a large normal exit): each must start and exit
@@ -72,7 +72,7 @@ if results[0] != results[1]:
              f"(exit {results[1][0]}, Clang's build exit {results[0][0]})")
 PY
 status=0
-"$NEW_COMPILER" "$OUT/wide_address.reduced.c" -o "$OUT/check.ll" 2> "$OUT/wide.err" || status=$?
+"$NEW_COMPILER" -std=c11 --dump-ir "$OUT/wide_address.reduced.c" -o "$OUT/check.ll" 2> "$OUT/wide.err" || status=$?
 if [ "$status" != 1 ] || ! grep -q "wider than a pointer" "$OUT/wide.err"; then
     echo "FAIL: expected the 'wider than a pointer' error (exit 1), got exit $status:" >&2
     cat "$OUT/wide.err" >&2

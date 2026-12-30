@@ -268,7 +268,7 @@ def compile_one(kind: str, opt: str, src: Path, obj: Path, std: str,
         res["backend_wall"] = res["wall"]
         return res
     ll = obj.with_suffix(".ll")
-    front_cmd = [str(COMPILER), f"-std={std}", *flags, str(src), "-o", str(ll)]
+    front_cmd = [str(COMPILER), "--dump-ir", f"-std={std}", *flags, str(src), "-o", str(ll)]
     front = run(front_cmd, timeout)
     if front["rc"] != 0 or front["timed_out"]:
         front["cmd"] = front_cmd

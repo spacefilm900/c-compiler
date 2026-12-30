@@ -70,7 +70,7 @@ def compile_harness(work: Path) -> dict:
     ours_fail = 0
     clang_fail = 0
     for src in sources:
-        dt, rc, _out = time_call([COMPILER_COMMAND, str(src), "-o", str(work / f"{src.stem}.ll")])
+        dt, rc, _out = time_call([COMPILER_COMMAND, "-std=c11", "--dump-ir", str(src), "-o", str(work / f"{src.stem}.ll")])
         ours += dt
         ours_fail += rc != 0
         dt, rc, _out = time_call(
@@ -116,7 +116,7 @@ def run_harness(work: Path) -> dict:
             "check": False,
         }
         try:
-            if subprocess.run([COMPILER_COMMAND, str(src), "-o", str(ll)], **quiet).returncode != 0:
+            if subprocess.run([COMPILER_COMMAND, "-std=c11", "--dump-ir", str(src), "-o", str(ll)], **quiet).returncode != 0:
                 continue
             if subprocess.run([CLANG, "-O0", "-w", str(ll), "-o", str(mine), "-lm"], **quiet).returncode != 0:
                 continue

@@ -189,8 +189,9 @@ class Toolchain:
             cmd += mode
         elif self.library_env is not None:
             cmd += ["-c", *self.level]
-        if std != "c11":
-            cmd.append(f"-std={std}")
+        else:
+            cmd.append("--dump-ir")
+        cmd.append(f"-std={std}")
         return run(cmd + [str(src), "-o", str(ll)], env=self.library_env)
 
     def use_library(self, opt):
@@ -269,7 +270,7 @@ class Toolchain:
 
     def link(self, objs, out, pthread=False):
         if self.library_env is not None and not str(out).endswith(".refbin"):
-            return run([str(COMPILER), "-target", self.target, *win.ours_flags(self.target),
+            return run([str(COMPILER), "-std=c11", "-target", self.target, *win.ours_flags(self.target),
                         "--llvm-driver=library", "--link", *[str(o) for o in objs], "-o", f"{out}.exe"],
                        env=self.library_env)
         if self.windows:
@@ -412,7 +413,7 @@ def optimisation_explains(tc, srcs, base, std, got, exp):
     same, plain = [], []
     for i, src in enumerate(srcs):
         stem = f"{base}.opt{i}"
-        if tc.ours(src, f"{stem}.ll", std, mode=[])[0] != 0:
+        if tc.ours(src, f"{stem}.ll", std, mode=["--dump-ir"])[0] != 0:
             return False
         if run([CLANG, "-target", tc.target, "-w", *tc.level, "-c", f"{stem}.ll", "-o", f"{stem}.o"])[0] != 0:
             return False

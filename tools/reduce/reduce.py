@@ -785,7 +785,7 @@ class Runner:
             status, _, err = self.ours(path, *extra)
             return status, err, exe
         out = path.with_suffix(suffix)
-        status, _, err = self.ours(path, "-o", str(out))
+        status, _, err = self.ours(path, "--dump-ir", "-o", str(out))
         return status, err, out
 
     def clang_syntax(self, path, pedantic):
@@ -884,7 +884,7 @@ class Runner:
         return self.clang_syntax(path, pedantic=True)[0] == 0
 
     def mode_accept(self, path):
-        status, _, _ = self.ours(path, "-o", str(path.with_suffix(".ll")))
+        status, _, _ = self.ours(path, "--dump-ir", "-o", str(path.with_suffix(".ll")))
         if status != 0:
             return False
         status, _, err = self.clang_syntax(path, pedantic=True)
@@ -904,7 +904,7 @@ class Runner:
                     and not self._status_is_signal_or_panic(status, err)
                     and self.message_in(err))
         ll = path.with_suffix(".ll")
-        status, _, _ = self.ours(path, "-o", str(ll))
+        status, _, _ = self.ours(path, "--dump-ir", "-o", str(ll))
         if status != 0:
             return False
         status, _, err = self.run([self.clang, self.opt, "-c", "-w", str(ll), "-o",

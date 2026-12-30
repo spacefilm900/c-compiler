@@ -251,7 +251,7 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, ll: Path) -> dict:
             result.update(status="ok", stderr="")
         return result
     if not ll.is_file():
-        cmd = [str(COMPILER), f"-std={std}", *flags(), str(src), "-o", str(ll)]
+        cmd = [str(COMPILER), "--dump-ir", f"-std={std}", *flags(), str(src), "-o", str(ll)]
         rc, err, front, rss, timed_out = run_text(cmd, COMPILE_TIMEOUT)
         result["frontend_seconds"] = front
         result["frontend_max_rss_kb"] = rss

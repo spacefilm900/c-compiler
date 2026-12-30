@@ -66,14 +66,14 @@ test -f "$library" || fail "no bundled LLVM library"
 run_hcc() {
     if [ "$system" = windows ]; then
         if command -v clang > /dev/null; then fail "clang is on PATH"; fi
-        "$hcc" "$@"
+        "$hcc" -std=c11 "$@"
     else
-        PATH="$work/bin" "$hcc" "$@"
+        PATH="$work/bin" "$hcc" -std=c11 "$@"
     fi
 }
 
 printf '#include <stdio.h>\nint main(void) { printf("hello from hcc\\n"); return 0; }\n' > "$work/hello.c"
-run_hcc "$work/hello.c" -o "$work/hello.ll"
+run_hcc --dump-ir "$work/hello.c" -o "$work/hello.ll"
 grep -q 'define i32 @main' "$work/hello.ll"
 
 # The library hcc loads is the bundled one.
@@ -175,7 +175,7 @@ SRC
         if [ "$how" = library ]; then driver=(--llvm-driver=library); fi
         rm -f "$work/mingw.exe"
         env -u INCLUDE -u LIB -u LIBPATH -u VCToolsInstallDir -u WindowsSdkDir -u UCRTVersion \
-            PATH=/usr/bin:/bin:/c/Windows/System32 "$hcc" -target x86_64-w64-windows-gnu \
+            PATH=/usr/bin:/bin:/c/Windows/System32 "$hcc" -std=c11 -target x86_64-w64-windows-gnu \
             ${driver[@]+"${driver[@]}"} --link -O2 "$work/mingw.c" -o "$work/mingw.exe"
         "$work/mingw.exe" | tee "$work/mingw.txt"
         grep -q 'mingw ok' "$work/mingw.txt"

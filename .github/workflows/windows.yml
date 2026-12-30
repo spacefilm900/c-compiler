@@ -93,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '#include <stdio.h>\nint main(void) { printf("hello from %%s\\n", "msvc"); return 0; }\n' > hello.c
-          build/hcc.exe -target x86_64-pc-windows-msvc hello.c -o hello.ll
+          build/hcc.exe -std=c11 --dump-ir -target x86_64-pc-windows-msvc hello.c -o hello.ll
           clang -target x86_64-pc-windows-msvc hello.ll -o hello.exe
           ./hello.exe
 

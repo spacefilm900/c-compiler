@@ -72,7 +72,9 @@ def show_diff(expected, actual, label):
 def check_file(source, update, tmp):
     """Returns the list of failure labels for one test program."""
     failures = []
-    flags = TARGET + file_flags(source)
+    extra = file_flags(source)
+    std = [] if any(f.startswith("-std=") for f in extra) else ["-std=c11"]
+    flags = TARGET + std + extra
     name = source.name
     for suffix, flag in STAGES:
         label = f"{source.stem}.{suffix}"
@@ -105,9 +107,9 @@ def check_file(source, update, tmp):
             failures.append(label)
             continue
         print(f"ok   {label}")
-    # --dump-ir must not change the IR a normal compilation writes.
+    # --dump-ir -o must match --dump-ir to standard output.
     normal = Path(tmp) / f"{source.stem}.normal.ll"
-    status, _, err = run([*flags, name, "-o", str(normal)])
+    status, _, err = run([*flags, "--dump-ir", name, "-o", str(normal)])
     dump_status, dumped, dump_err = run([*flags, "--dump-ir", name])
     label = f"{source.stem}: --dump-ir vs -o"
     if status != 0 or dump_status != 0 or normal.read_bytes() != dumped:

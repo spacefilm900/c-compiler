@@ -112,6 +112,9 @@ fn discover() -> Result<Tools, String> {
 
 fn command(dir: &Dir, tools: &Tools, args: &[&str]) -> Command {
     let mut command = Command::new(HCC);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        command.arg("-std=c11");
+    }
     command.args(["-target", tools.target]);
     if let Some(root) = &tools.sysroot {
         command.args(["-isysroot", root]);
@@ -613,7 +616,7 @@ fn bundled_library_comes_before_installed_ones() {
     let compile = |named: Option<&str>| {
         let mut command = Command::new(&exe);
         command
-            .args(["-c", &src, "-o", &dir.name("a.obj")])
+            .args(["-std=c11", "-c", &src, "-o", &dir.name("a.obj")])
             .env("PATH", dir.0.join("empty"))
             .env_remove("HCC_LLVM");
         if let Some(named) = named {
@@ -642,6 +645,7 @@ mod headers {
         let src = dir.write("u.c", &format!("#include <sys_under_test.h>\n{body}"));
         Command::new(HCC)
             .args([
+                "--dump-ir",
                 "-target",
                 target,
                 mode,

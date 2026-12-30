@@ -306,7 +306,7 @@ def run_one(task: dict) -> dict:
         tmp = Path(directory)
         ll = tmp / "out.ll"
         rc, _out, err = run_cmd(
-            [task["compiler"], task["path"], "-o", str(ll)],
+            [task["compiler"], "-std=c11", "--dump-ir", task["path"], "-o", str(ll)],
             task["timeout"],
             task["cwd"],
         )

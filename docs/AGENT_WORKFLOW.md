@@ -165,6 +165,13 @@ The gates, their expected results and their run times are listed in
 them, including `o0-identity` (own `-O0` output must stay byte-identical
 unless the owner approved a change to it).
 
+### Own back-end documentation
+
+Whenever hcc's own native back-end gains or changes a supported platform
+or option, update every user-facing description of it in the same pull
+request: `README.md`, `docs/USER_GUIDE.md`, `docs/USER_GUIDE_MACOS.md`
+where relevant, `--help`, and `--version`.
+
 ### All pull requests
 
 CI must be green (or skipped only for the docs-only case above) and

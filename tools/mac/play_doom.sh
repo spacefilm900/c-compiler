@@ -187,7 +187,7 @@ compile() {
         return 0
     fi
     # shellcheck disable=SC2086 # DEFINES and the SDL flags are word lists.
-    if ! "$COMPILER" -std=gnu11 $DEFINES "$@" -I "$SRC" "$src" -o "$ll"; then
+    if ! "$COMPILER" --dump-ir -std=gnu11 $DEFINES "$@" -I "$SRC" "$src" -o "$ll"; then
         say "This compiler could not compile $src (see the message above)."
         say "Please report it, with the message, on the project's GitHub page."
         exit 1

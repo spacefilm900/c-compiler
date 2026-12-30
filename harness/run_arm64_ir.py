@@ -278,7 +278,7 @@ def check_signatures(target, tmp, sysroot):
         std = "gnu11" if "gnu" in src.parts else "c11"
         tag = f"{target}-{src.parent.name}-{src.stem}"
         ours, ref = tmp / f"{tag}.sig.ll", tmp / f"{tag}.sigref.ll"
-        cmd = [str(COMPILER), f"-std={std}", "-target", target, "-I", str(src.parent), str(src),
+        cmd = [str(COMPILER), "--dump-ir", f"-std={std}", "-target", target, "-I", str(src.parent), str(src),
                "-o", str(ours)]
         oracle = [CLANG, "-target", clang_triple, f"-std={std}", "-O0", "-S", "-emit-llvm", "-w",
                   "-I", str(src.parent), str(src), "-o", str(ref)]
@@ -339,13 +339,13 @@ def check_llc(target, tmp, llc, sysroot):
         if uses_system_headers(src) and not headers_found(target, sysroot):
             return "skip", None
         std = "gnu11" if "gnu" in src.parts else "c11"
-        x86 = run([str(COMPILER), f"-std={std}", "-I", str(src.parent), str(src), "-o", os.devnull])
+        x86 = run([str(COMPILER), "--dump-ir", f"-std={std}", "-I", str(src.parent), str(src), "-o", os.devnull])
         if crashed(x86[0], x86[2]):
             return "fail", f"{src.relative_to(ROOT)}: x86_64 compile crashed ({x86[0]})"
         if x86[0]:
             return "skip", None  # an expected-error test
         ll = tmp / f"{target}-{src.parent.name}-{src.stem}.ll"
-        cmd = [str(COMPILER), f"-std={std}", "-target", target, "-I", str(src.parent), str(src), "-o", str(ll)]
+        cmd = [str(COMPILER), "--dump-ir", f"-std={std}", "-target", target, "-I", str(src.parent), str(src), "-o", str(ll)]
         if sysroot is not None:
             cmd[1:1] = ["-isysroot", str(sysroot), *proxy_flags(target)]
         rc, _, err = run(cmd)

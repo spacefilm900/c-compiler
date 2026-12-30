@@ -238,6 +238,8 @@ class CommandConstructionTests(unittest.TestCase):
 
     def test_strict_mode_uses_c11(self) -> None:
         cand = camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "strict")
+        self.assertIn("-std=c11", cand)
+        self.assertIn("--dump-ir", cand)
         self.assertNotIn("-std=gnu11", cand)
         ref = camp.reference_compile_cmd("gcc", "s.c", "a.exe", "O2", "/inc", "strict")
         self.assertIn("-std=c11", ref)

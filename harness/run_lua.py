@@ -196,7 +196,7 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, flags: list[str]) -> dict
     elif LLVM_LIBRARY:
         cmd = [str(COMPILER), f"-std={std}", *llvm_library.object_flags(opt), *flags, str(src), "-o", str(obj)]
     else:
-        cmd = [str(COMPILER), f"-std={std}", *flags, str(src), "-o", str(ll)]
+        cmd = [str(COMPILER), "--dump-ir", f"-std={std}", *flags, str(src), "-o", str(ll)]
     rc, err, front = run(cmd, 300)
     result = {"file": src.name, "frontend_seconds": front, "backend_seconds": 0.0}
     if rc != 0:

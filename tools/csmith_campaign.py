@@ -129,15 +129,15 @@ def candidate_compile_cmd(
     backend: str = "llvm",
 ) -> list[str]:
     """The candidate's compile: IR (llvm) or an object file (own)."""
-    cmd = [compiler]
-    if mode == "gnu11":
-        cmd.append("-std=gnu11")
+    cmd = [compiler, "-std=gnu11" if mode == "gnu11" else "-std=c11"]
     if backend == "own":
         cmd += ["--backend=own", "-c"]
     elif backend == "own-O1":
         cmd += ["--backend=own", "-O1", "-c"]
     elif backend == "own-O2":
         cmd += ["--backend=own", "-O2", "-c"]
+    else:
+        cmd.append("--dump-ir")
     if include:
         cmd += ["-I", include]
     cmd += [source, "-o", output]

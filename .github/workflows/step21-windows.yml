@@ -157,7 +157,7 @@ jobs:
           cd build/step21
           printf 'int main(void) { return 42; }\n' > answer.c
           check() { rc=0; "./$1.exe" || rc=$?; echo "$1 exit $rc"; test "$rc" = 42; }
-          t="-target $HCC_WINDOWS_TARGET"
+          t="-std=c11 -target $HCC_WINDOWS_TARGET"
           # The default --link finds the toolchain itself.
           ../hcc.exe $t --link answer.c -o default.exe; check default
           # Outside a developer prompt, hcc finds Visual Studio itself.

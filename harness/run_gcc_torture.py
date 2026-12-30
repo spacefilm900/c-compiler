@@ -262,7 +262,7 @@ def one_test(src: str, own: bool = False, own_opt: str = "O0") -> tuple[str, str
                 return rel, "fail", f"compiler failed ({rc}): {clip(err)}"
             return run_exe(rel, exe, work)
         rc, _, err = run(
-            [str(COMPILER), "-std=gnu11", *dg_flags(path), str(path), "-o", str(ll)],
+            [str(COMPILER), "--dump-ir", "-std=gnu11", *dg_flags(path), str(path), "-o", str(ll)],
             COMPILE_TIMEOUT,
         )
         err_text = err.decode(errors="replace")

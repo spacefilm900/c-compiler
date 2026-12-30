@@ -133,7 +133,7 @@ class YarpgenBackends(unittest.TestCase):
     def test_llvm_path_links_ir_at_two_levels(self):
         args = self.args("llvm")
         self.assertEqual(yarpgen_campaign.candidate_compiles(args)[0],
-                         ["/opt/hcc", "-std=gnu11", "driver.c", "-o", "driver.c.ll"])
+                         ["/opt/hcc", "--dump-ir", "-std=gnu11", "driver.c", "-o", "driver.c.ll"])
         self.assertEqual([label for label, _ in yarpgen_campaign.candidate_links(args)], ["O0", "O2"])
 
     def test_own_back_end_writes_objects_at_its_level(self):

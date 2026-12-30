@@ -18,7 +18,7 @@ for h in assert ctype errno fenv float inttypes iso646 limits locale math \
          copyfile os/lock; do
     for std in c11 gnu11; do
         printf '#include <%s.h>\nint main(void) { return 0; }\n' "$h" > "$tmp/t.c"
-        if err="$("$compiler" -std=$std "$tmp/t.c" -o "$tmp/t.ll" 2>&1)"; then
+        if err="$("$compiler" --dump-ir -std=$std "$tmp/t.c" -o "$tmp/t.ll" 2>&1)"; then
             ok=$((ok + 1))
         else
             bad=$((bad + 1))

@@ -121,7 +121,8 @@ def speed(work: Path, levels: list[str], repeat: int) -> list[dict]:
             builds[f"clang-{opt}"] = exe if code == 0 else err
         for level in levels:
             exe = work / f"{stem}.own{level}"
-            code, err = run([str(COMPILER), "--backend=own", f"-{level}", "--link", *flags,
+            std = [] if any(f.startswith("-std=") for f in flags) else ["-std=c11"]
+            code, err = run([str(COMPILER), *std, "--backend=own", f"-{level}", "--link", *flags,
                              str(src), "-o", str(exe), "-lm"])
             builds[f"own-{level}"] = exe if code == 0 else err
         row = {"program": label, "seconds": {}, "match": {}, "reference": "ok",
@@ -175,7 +176,7 @@ def sizes(work: Path, levels: list[str], jobs: int) -> dict:
         got = {}
         for level in levels:
             obj = work / f"size_{src.stem}.{level}.o"
-            code, _ = run([str(COMPILER), "--backend=own", f"-{level}", "-c", str(src), "-o", str(obj)])
+            code, _ = run([str(COMPILER), "-std=c11", "--backend=own", f"-{level}", "-c", str(src), "-o", str(obj)])
             got[level] = text_size(obj) if code == 0 else None
         return src.name, got
 

@@ -209,11 +209,10 @@ class Runner:
         return ["-target", self.target] if self.target else []
 
     def ours_cmd(self, src, ll, mode, defines):
-        cmd = [COMPILER, *self.target_flags()]
+        cmd = [COMPILER, "--dump-ir", *self.target_flags()]
         if self.windows:
             cmd += win.ours_flags(self.target)
-        if mode != "c11":
-            cmd.append(f"-std={mode}")
+        cmd.append(f"-std={mode}")
         return cmd + defines + [src, "-o", ll]
 
     def ll_obj_cmd(self, ll, obj, opt):

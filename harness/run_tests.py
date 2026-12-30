@@ -195,11 +195,11 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
     extras = link if link is not None else ["-lm"]
     extra_srcs = list(extra_srcs or [])
     oracle_flags = list(oracle_flags or [])
-    ours = [str(COMPILER)] + ([f"-std={std}"] if std != "c11" else [])
+    ours = [str(COMPILER), f"-std={std}"]
     extra_lls = []
     for i, es in enumerate(extra_srcs if not (OWN_BACKEND or LLVM_LIBRARY) else []):
         ell = tmp / f"{name}.extra{i}.ll"
-        rc, _, err = run(ours + [str(es), "-o", str(ell)])
+        rc, _, err = run(ours + ["--dump-ir", str(es), "-o", str(ell)])
         if rc != 0:
             return (f"compiler failed on {es.name} ({rc}): "
                     + err.decode(errors="replace").strip()[:300])
@@ -218,7 +218,7 @@ def test(src, tmp, std="c11", link=None, extra_srcs=None, oracle_flags=None):
         if rc != 0:
             return f"LLVM library build failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
     else:
-        rc, _, err = run(ours + [str(src), "-o", str(ll)])
+        rc, _, err = run(ours + ["--dump-ir", str(src), "-o", str(ll)])
         if rc != 0:
             return f"compiler failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
         rc, _, err = run([CLANG, "-w", str(ll), *extra_lls, "-o", str(a)] + extras)
@@ -264,7 +264,7 @@ def optimisation_explains(ours, srcs, extras, tmp, got, exp):
     lls = []
     for i, s in enumerate(srcs):
         ll = tmp / f"{name}.opt{i}.ll"
-        rc, _, _ = run(ours + [str(s), "-o", str(ll)])
+        rc, _, _ = run(ours + ["--dump-ir", str(s), "-o", str(ll)])
         if rc != 0:
             return False
         lls.append(str(ll))
@@ -280,7 +280,7 @@ def optimisation_explains(ours, srcs, extras, tmp, got, exp):
 def test_gnu(src, tmp):
     """GNU C: differential at -std=gnu11, and rejected in strict C11."""
     ll = tmp / f"{src.stem}.strict.ll"
-    rc, _, err = run([str(COMPILER), str(src), "-o", str(ll)])
+    rc, _, err = run([str(COMPILER), "-std=c11", "--dump-ir", str(src), "-o", str(ll)])
     if rc == 0:
         return "strict C11 accepted a GNU-only program"
     if not isinstance(rc, int) or rc < 0 or rc >= 100:
@@ -305,11 +305,11 @@ def test_cross(def_src, use_src, tmp):
 
     def compile_ours(src, ll):
         if LLVM_LIBRARY:
-            return run([str(COMPILER), f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
+            return run([str(COMPILER), "-std=c11", f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
         if OWN_BACKEND:
             # An object file; Clang links it like the .ll below.
-            return run([str(COMPILER), "--backend=own", f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
-        return run([str(COMPILER), str(src), "-o", str(ll)])
+            return run([str(COMPILER), "-std=c11", "--backend=own", f"-{OWN_OPT}", "-c", str(src), "-o", str(ll)])
+        return run([str(COMPILER), "-std=c11", "--dump-ir", str(src), "-o", str(ll)])
 
     def clang_obj(src, obj):
         return run([CLANG, "-w", "-std=c11", "-c", str(src), "-o", str(obj)])
@@ -334,7 +334,7 @@ def test_cross(def_src, use_src, tmp):
         if rc != 0:
             return f"{label}: clang failed ({rc}): {err.decode(errors='replace').strip()[:300]}"
         if LLVM_LIBRARY:
-            rc, _, err = run([str(COMPILER), "--llvm-driver=library", "--link", str(ll), str(obj),
+            rc, _, err = run([str(COMPILER), "-std=c11", "--llvm-driver=library", "--link", str(ll), str(obj),
                               "-o", str(binary), "-lm"])
         else:
             rc, _, err = run([CLANG, "-w", str(ll), str(obj), "-o", str(binary), "-lm"])
@@ -369,7 +369,7 @@ def test_source_date_epoch(tmp):
             return None, [], str(e)
         return done.returncode, re.findall(r'"[^"]*"', done.stdout), done.stderr
 
-    ours = [str(COMPILER), "-E", str(src)]
+    ours = [str(COMPILER), "-std=c11", "-E", str(src)]
     ref = [CLANG, "-E", "-P", str(src)]
     # The epoch, a leap day in a century year, a one-digit day, the maximum.
     for epoch in ("0", "951827696", "1772323200", "253402300799"):
@@ -412,7 +412,7 @@ def test_ucn_constraints(tmp):
     for name, text in UCN_INVALID.items():
         src = tmp / f"ucn_{name}.c"
         src.write_bytes(text.encode("utf-8"))
-        rc, _, err = run([str(COMPILER), str(src), "-o", str(tmp / f"ucn_{name}.ll")])
+        rc, _, err = run([str(COMPILER), "-std=c11", "--dump-ir", str(src), "-o", str(tmp / f"ucn_{name}.ll")])
         if rc != 1 or b"panicked" in err or b"error:" not in err:
             problems.append(f"{name}: this compiler exit={rc} {err.decode(errors='replace')[:160]!r}")
         crc, _, _ = run([CLANG, "-std=c11", "-fsyntax-only", str(src)])
