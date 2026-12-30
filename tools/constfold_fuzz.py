@@ -173,7 +173,7 @@ def one(seed, args):
         src = work / "t.c"
         own = args.backend == "own"
         src.write_text(program(seed, literal=own))
-        code, _, _ = run([args.clang, "-O0", "-w", "-fsanitize=undefined",
+        code, _, _ = run([args.clang, "-std=c11", "-O0", "-w", "-fsanitize=undefined",
                           "-fno-sanitize-recover=all", str(src), "-o", "ref"], work)
         if code != 0:
             return seed, "invalid"

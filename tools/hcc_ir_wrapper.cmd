@@ -7,6 +7,11 @@ for %%A in (%*) do (
   if "%%~A"=="--version" goto passthrough
   if "%%~A"=="--dump-ir" goto passthrough
   if "%%~A"=="-E" goto passthrough
+  if "%%~A"=="--link" goto passthrough
+  if "%%~A"=="-c" goto passthrough
+  if "%%~A"=="-S" goto passthrough
+  if "%%~A"=="--backend" goto passthrough
+  echo %%~A| findstr /b /c:"--backend=" >nul && goto passthrough
 )
 "%HCC%" --dump-ir %*
 exit /b %ERRORLEVEL%
