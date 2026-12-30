@@ -159,6 +159,7 @@ class CommandConstructionTests(unittest.TestCase):
         self.assertIn("-lm", link)
         self.assertNotIn("-O2", link)
         self.assertNotIn("--backend=hcc", camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11"))
+        self.assertNotIn("--backend=own", camp.candidate_compile_cmd("cc", "s.c", "s.ll", "/inc", "gnu11"))
 
     def test_own_o1_builds_at_o1_and_is_its_own_backend(self) -> None:
         cand = camp.candidate_compile_cmd("cc", "s.c", "s.o", "/inc", "gnu11", "own-O1")
