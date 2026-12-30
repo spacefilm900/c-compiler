@@ -240,45 +240,6 @@ pub(crate) fn link_own(options: &Options) -> i32 {
     run_cc(&args, &format!("link '{output}'"))
 }
 
-#[cfg(test)]
-mod m29_tests {
-    use super::*;
-
-    #[test]
-    fn branch_alignment_option_fits_the_driver() {
-        let align = Passes {
-            align: true,
-            ..Passes::NONE
-        };
-        assert_eq!(
-            branch_alignment(align, false),
-            vec![OsString::from("-Wa,-mbranches-within-32B-boundaries")]
-        );
-        assert_eq!(
-            branch_alignment(align, true),
-            vec![OsString::from("-mbranches-within-32B-boundaries")]
-        );
-        assert!(branch_alignment(Passes::NONE, true).is_empty());
-        assert_eq!(
-            branch_alignment(Passes::O1, false),
-            vec![OsString::from("-Wa,-mbranches-within-32B-boundaries")]
-        );
-        assert_eq!(
-            branch_alignment(Passes::O1, true),
-            vec![OsString::from("-mbranches-within-32B-boundaries")]
-        );
-        assert!(branch_alignment(Passes::O2, false).is_empty());
-        assert!(branch_alignment(Passes::O2, true).is_empty());
-        let o2_align = Passes {
-            align: true,
-            align_o2: true,
-            ..Passes::NONE
-        };
-        assert!(branch_alignment(o2_align, false).is_empty());
-        assert!(branch_alignment(o2_align, true).is_empty());
-    }
-}
-
 /// Run a linker query with no input files (such as `hcc --backend=hcc -Wl,--version`).
 pub(crate) fn run_linker_query(options: &Options) -> i32 {
     let mut args: Vec<OsString> = Vec::new();
@@ -344,4 +305,43 @@ pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, ou
     };
     let args: Vec<OsString> = vec!["-c".into(), source_path, "-o".into(), output.into()];
     run_cc(&args, &format!("assemble '{output}'"))
+}
+
+#[cfg(test)]
+mod m29_tests {
+    use super::*;
+
+    #[test]
+    fn branch_alignment_option_fits_the_driver() {
+        let align = Passes {
+            align: true,
+            ..Passes::NONE
+        };
+        assert_eq!(
+            branch_alignment(align, false),
+            vec![OsString::from("-Wa,-mbranches-within-32B-boundaries")]
+        );
+        assert_eq!(
+            branch_alignment(align, true),
+            vec![OsString::from("-mbranches-within-32B-boundaries")]
+        );
+        assert!(branch_alignment(Passes::NONE, true).is_empty());
+        assert_eq!(
+            branch_alignment(Passes::O1, false),
+            vec![OsString::from("-Wa,-mbranches-within-32B-boundaries")]
+        );
+        assert_eq!(
+            branch_alignment(Passes::O1, true),
+            vec![OsString::from("-mbranches-within-32B-boundaries")]
+        );
+        assert!(branch_alignment(Passes::O2, false).is_empty());
+        assert!(branch_alignment(Passes::O2, true).is_empty());
+        let o2_align = Passes {
+            align: true,
+            align_o2: true,
+            ..Passes::NONE
+        };
+        assert!(branch_alignment(o2_align, false).is_empty());
+        assert!(branch_alignment(o2_align, true).is_empty());
+    }
 }
