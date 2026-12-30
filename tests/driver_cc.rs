@@ -504,3 +504,120 @@ fn assemble_s_and_s_files() {
         assert!(run.status.success());
     }
 }
+
+#[test]
+fn assembler_options_are_refused_where_they_cannot_apply() {
+    let dir = TempDir::new("wa-refused");
+    fs::write(dir.path().join("prog.c"), "int f(void) { return 1; }\n").unwrap();
+    let out = run_in(dir.path(), &["-S", "prog.c", "-o", "prog.s"]);
+    assert!(
+        out.status.success(),
+        "-S failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // C input: -c, linking, -S, -E and mixed -c are refused with exit status 2.
+    for args in [
+        vec!["-Wa,--noexecstack", "-c", "prog.c"],
+        vec!["-Wa,--noexecstack", "prog.c", "-o", "prog"],
+        vec!["-Wa,--noexecstack", "-S", "prog.c", "-o", "prog2.s"],
+        vec!["-Wa,--noexecstack", "-E", "prog.c"],
+        vec!["-Wa,--noexecstack", "-c", "prog.s", "prog.c"],
+        vec!["-Wa,--noexecstack", "-x", "c", "-c", "prog.s"],
+    ] {
+        let out = run_in(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?} should be refused");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("-Wa, passes options to the assembler"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!dir.path().join("prog.o").exists());
+
+    // Assembly input with -c still accepts -Wa, and a bad assembler option is reported.
+    let out = run_in(
+        dir.path(),
+        &["-Wa,--noexecstack", "-c", "prog.s", "-o", "prog_s.o"],
+    );
+    assert!(
+        out.status.success(),
+        "-Wa, -c prog.s failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run_in(
+        dir.path(),
+        &[
+            "-x",
+            "assembler",
+            "-Wa,--noexecstack",
+            "-c",
+            "prog.s",
+            "-o",
+            "prog_x.o",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "-x assembler -Wa, failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let out = run_in(
+            dir.path(),
+            &[
+                "--backend=hcc",
+                "-Wa,--noexecstack",
+                "-c",
+                "prog.c",
+                "-o",
+                "own.o",
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "own -Wa, with C input should be refused"
+        );
+        let out = run_in(
+            dir.path(),
+            &[
+                "--backend=hcc",
+                "-Wa,--noexecstack",
+                "-c",
+                "prog.s",
+                "-o",
+                "own_s.o",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "own -Wa, -c prog.s failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn dump_macros_without_preprocess_only_is_ignored_like_gcc() {
+    let dir = TempDir::new("dm-no-e");
+    fs::write(dir.path().join("prog.c"), "int main(void) { return 0; }\n").unwrap();
+    let out = run_in(dir.path(), &["-dM", "-c", "prog.c", "-o", "prog.o"]);
+    assert!(
+        out.status.success(),
+        "-dM -c failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.path().join("prog.o").exists());
+    assert!(out.stdout.is_empty(), "-dM -c should not print macros");
+    let exe = if cfg!(windows) { "prog.exe" } else { "prog" };
+    let out = run_in(dir.path(), &["-dM", "prog.c", "-o", exe]);
+    assert!(
+        out.status.success(),
+        "-dM link failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.path().join(exe).exists());
+}

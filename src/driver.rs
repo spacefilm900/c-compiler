@@ -47,10 +47,11 @@ get LLVM IR instead.
 
 Output:
   -o FILE         write the result to FILE (also -oFILE)
-  -c              write an object file (a.o for a.c, .s or .S, unless -o is given)
+  -c              write an object file from C or assembly (a.o for a.c, unless -o is given)
   -S              write assembly (a.s for a.c, unless -o is given)
   --link          build a program (the default; kept for older commands)
-  -E              preprocess only (also --dump-pp; add -dM to list macros, -P accepted)
+  -E              preprocess only (also --dump-pp)
+  -dM             with -E, list the defined macros instead
   --dump-tokens   stop after preprocessing and print the token stream
   --dump-ast      stop after parsing and print the syntax tree
   --dump-sema     stop after semantic analysis and print the checked tree
@@ -76,18 +77,18 @@ Linking:
                   always build the program with Clang
 
 Preprocessor and input:
-  -I DIR          add DIR to the include search path (also CPATH and C_INCLUDE_PATH)
+  -I DIR          add DIR to the include search path (CPATH and C_INCLUDE_PATH also work)
   -D NAME[=text]  define NAME as text, or as 1 if text is omitted
   -U NAME         undefine NAME
-  -Wp,ARGS        pass comma-separated options to the preprocessor
-  -x LANG         set input kind (c, cpp-output, assembler, assembler-with-cpp, none)
-  -               read source from standard input (with -E or -x)
-  @FILE           read extra options and file names from FILE
+  -Wp,ARGS        pass options to the preprocessor
+  -x LANG         set the kind of input: c, cpp-output, assembler, assembler-with-cpp or none
+  -               read the source from standard input (with -E or -x)
+  @FILE           read more options and file names from FILE
 
 Language and debug:
-  -std=gnu11      C11 plus GNU extensions (the default; older gnu names accepted)
-  -std=c11        strict ISO C11 (older c89, c99, c17 and iso9899 names accepted)
-  -g              accepted with no effect yet (no debug information yet)
+  -std=gnu11      C11 plus GNU extensions (the default; gnu89 to gnu18 treated as gnu11)
+  -std=c11        strict ISO C11 (c89 to c18 treated as c11)
+  -g              accepted, but adds no debugging information yet
   -trigraphs      replace trigraphs under -std=gnu11 too (-std=c11 always
                   does)
   -fgnu89-inline  GNU89 inline semantics: plain `inline` definitions are
@@ -101,8 +102,8 @@ Target:
 
 Warnings and messages:
   -w              hide hcc's warnings
-  -Werror         turn hcc's warnings into errors (-Wno-error turns this off)
-  -Wall, -W...    common GCC warning names and any -Wno-... name are accepted
+  -Werror         treat hcc's warnings as errors (-Wno-error undoes this)
+  -Wall, -W...    accept common GCC warning options and any -Wno-... option
   -fno-caret-diagnostics
                   do not print the source line and a caret under messages
 
@@ -120,12 +121,15 @@ hcc's own native back-end (x86-64 Linux only):
                   (x86_64-linux-gnu only; a test of the reader)
 
 Other:
-  -Wa,ARGS        pass comma-separated options to the assembler
+  -Wa,ARGS        pass options to the assembler (.s and .S files only)
   --time-phases   print frontend phase times as JSON on stderr (not when
                   linking); with --backend=hcc also the back-end's phases
                   and the functions that cost most to compile
-  -v, -dumpmachine, -dumpversion, -print-*
-                  print version, target name, or search paths (-Wl,--version for linker)
+  -v              show hcc's version and settings
+  -dumpmachine    print the target
+  -dumpversion    print hcc's version
+  -print-...      print where hcc looks for tools and libraries
+  -Wl,--version   print the linker's version
   --version       print the version, the default target and the targets
   -h, --help      show this help
 
@@ -311,6 +315,43 @@ impl Options {
     }
 }
 
+/// `-Wa,ARGS` reaches an assembler only with `-c` on assembly inputs, and
+/// not when the LLVM library assembles Windows assembly itself. Everywhere
+/// else it would be ignored, so it is refused instead.
+fn unhonoured_asm_args(options: &Options) -> Option<String> {
+    if options.asm_args.is_empty() {
+        return None;
+    }
+    let only_assembly = options.probe.is_none()
+        && options.own_output == OwnOutput::Object
+        && !options.inputs.is_empty()
+        && options
+            .inputs
+            .iter()
+            .all(|input| options.assembly_input(input).is_some());
+    if !only_assembly {
+        return Some(
+            "-Wa, passes options to the assembler, which hcc uses only with -c on assembly \
+             files (.s, .S); it cannot be used with C input or other commands"
+                .to_string(),
+        );
+    }
+    let target = options.pp.target;
+    let clang = std::env::var_os("HCC_CLANG").is_some();
+    let library_assembles_windows = target.is_windows()
+        && !options.own_backend
+        && !clang
+        && std::env::var_os("HCC_AS").is_none_or(|path| path.is_empty());
+    if library_assembles_windows {
+        return Some(
+            "-Wa, cannot be passed on to the assembler hcc uses for Windows assembly; \
+             set HCC_AS to an assembler that accepts these options"
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// Run the compiler with the command-line `args` (`args[0]` is the program
 /// name). Returns the exit status.
 pub fn run(args: &[String]) -> i32 {
@@ -347,6 +388,13 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Some(message) = unhonoured_asm_args(&options) {
+        let _ = writeln!(
+            io::stderr(),
+            "hcc: error: {message}\nRun 'hcc --help' for the options."
+        );
+        return 2;
+    }
     if options.verbose {
         let _ = writeln!(io::stderr(), "{}", version_text());
     }

@@ -45,7 +45,7 @@ Reaching the closing brace of an integer function lowers to a return of 0 of tha
 
 These follow the public GCC manual, with GCC 14 and Clang 19 used only as black boxes. No compiler source was read.
 
-**Only with `-std=gnu11`.** Strict C11 rejects each of these with an `error:` that names `-std=gnu11` (or, for `typeof`, treats the plain word as an identifier):
+**Common GNU extensions are on by default.** With `-std=c11`, hcc doesn't allow these in your own code, but still allows them in system headers:
 
 - `typeof` and `__typeof__` (`__typeof`), with a type name or an expression operand. The expression is not evaluated. A bit-field operand is an error.
 - Statement expressions `({ ... })`. The value is the last expression statement's value (unqualified, after lvalue conversion), or `void`. They are allowed only inside a function. Labels and `goto` inside one work.
