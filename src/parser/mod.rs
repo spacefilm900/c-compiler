@@ -591,6 +591,17 @@ impl Parser<'_> {
     /// GNU extensions are allowed either in GNU mode or inside a system header
     /// (so strict modes like `-std=c99` still accept GNU extensions in system
     /// headers, as GCC does).
+    /// Whether `token` was written in a system header.
+    pub(super) fn token_is_system(&self, token: &Token) -> bool {
+        token.from_system_header || crate::target::in_system_header(&token.filename)
+    }
+
+    /// Record on a new expression whether it comes from a system header.
+    pub(super) fn mark_expr(&self, mut expr: crate::ast::Expr, system: bool) -> crate::ast::Expr {
+        expr.set_in_system_header(system);
+        expr
+    }
+
     pub(super) fn gnu_at_token(&self, token: &Token) -> bool {
         self.dialect.gnu()
             || token.from_system_header

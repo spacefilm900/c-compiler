@@ -301,6 +301,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// A floating constant (C11 6.4.4.2). `bits` are `f32` bits in the low
     /// 32 for [`FloatKind::Float`], `f64` bits for `double`, and the 80-bit
@@ -311,6 +313,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     Var {
         name: String,
@@ -318,6 +322,8 @@ pub enum Expr {
         column: usize,
         resolved: Option<VarRes>,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     Bin {
         op: BinOp,
@@ -326,6 +332,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     Unary {
         op: UnaryOp,
@@ -333,6 +341,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     Assign {
         target: Box<Expr>,
@@ -340,6 +350,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     Call {
         callee: Box<Expr>,
@@ -348,6 +360,8 @@ pub enum Expr {
         column: usize,
         resolved: Option<CallRes>,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// `E1 op= E2`. `target` is the lvalue, evaluated once.
     CompoundAssign {
@@ -357,6 +371,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     IncDec {
         op: IncOp,
@@ -364,6 +380,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     Cond {
         cond: Box<Expr>,
@@ -372,6 +390,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     Comma {
         left: Box<Expr>,
@@ -379,12 +399,16 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     Sizeof {
         operand: SizeofOperand,
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// `(type)expr`, including `(void)expr`.
     Cast {
@@ -393,6 +417,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// `base[index]`, an lvalue of the element type. The base is decayed.
     Index {
@@ -401,6 +427,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// Array-to-pointer decay inserted by semantic analysis. The inner
     /// expression keeps its array type; this node's type is the pointer.
@@ -409,6 +437,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// A string literal. `bytes` does not include the implicit NUL. The
     /// encoding selects the element type and the width of each code unit.
@@ -421,6 +451,8 @@ pub enum Expr {
         column: usize,
         symbol: Option<String>,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// `base.field` or `base->field`. `arrow` selects `->`. Semantic analysis
     /// fills `index` and `offset` from the struct's layout.
@@ -450,6 +482,8 @@ pub enum Expr {
         /// converts a nonzero value to 1 before the field is masked.
         bit_declared: TypeName,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// `__builtin_va_arg(ap, type)`.
     VaArg {
@@ -458,6 +492,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// `__builtin_va_start`, `__builtin_va_end`, or `__builtin_va_copy`.
     /// The result type is `void`.
@@ -467,6 +503,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// `_Generic ( assignment-expression , generic-assoc-list )`
     /// (C11 6.5.1.1). Semantic analysis replaces the node with the selected
@@ -477,6 +515,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// A compound literal `( type-name ) { initializer-list }` (C11 6.5.2.5).
     /// `decl` is the unnamed object it creates. In a function body the
@@ -489,6 +529,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// A GNU statement expression `({ ... })` (GCC manual, "Statements and
     /// Declarations in Expressions"). Its value is that of the last item when
@@ -501,6 +543,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// The GNU conditional with the middle operand omitted, `cond ?: else`
     /// (GCC manual, "Conditionals with Omitted Operands"). `cond` is
@@ -511,6 +555,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
     /// The GNU unary `&&label`, the address of a label in the current
     /// function (GCC manual, "Labels as Values"). Its type is `void *`.
@@ -522,6 +568,8 @@ pub enum Expr {
         line: usize,
         column: usize,
         ty: Option<CType>,
+        /// Written in a system header (or expanded from a macro invoked there).
+        in_system_header: bool,
     },
 }
 
@@ -555,6 +603,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -565,6 +614,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -575,6 +625,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -585,6 +636,7 @@ impl Expr {
             column,
             resolved: None,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -596,6 +648,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -606,6 +659,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -616,6 +670,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -627,6 +682,7 @@ impl Expr {
             column,
             resolved: None,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -638,6 +694,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -648,6 +705,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -659,6 +717,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -669,6 +728,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -678,6 +738,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -687,6 +748,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -697,6 +759,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -708,6 +771,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -727,6 +791,7 @@ impl Expr {
             abs_bit: 0,
             bit_declared: TypeName::Int,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -737,6 +802,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -747,6 +813,7 @@ impl Expr {
             line,
             column,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -758,6 +825,7 @@ impl Expr {
             column,
             symbol: None,
             ty: None,
+            in_system_header: false,
         }
     }
 
@@ -816,6 +884,162 @@ impl Expr {
             | Expr::StmtExpr { column, .. }
             | Expr::CondShort { column, .. }
             | Expr::LabelAddr { column, .. } => *column,
+        }
+    }
+
+    /// Whether this expression was written in a system header (or expanded
+    /// from a macro invoked in one). The parser fills this in.
+    pub fn in_system_header(&self) -> bool {
+        match self {
+            Expr::Int {
+                in_system_header, ..
+            }
+            | Expr::Float {
+                in_system_header, ..
+            }
+            | Expr::Var {
+                in_system_header, ..
+            }
+            | Expr::Bin {
+                in_system_header, ..
+            }
+            | Expr::Unary {
+                in_system_header, ..
+            }
+            | Expr::Assign {
+                in_system_header, ..
+            }
+            | Expr::Call {
+                in_system_header, ..
+            }
+            | Expr::CompoundAssign {
+                in_system_header, ..
+            }
+            | Expr::IncDec {
+                in_system_header, ..
+            }
+            | Expr::Cond {
+                in_system_header, ..
+            }
+            | Expr::Comma {
+                in_system_header, ..
+            }
+            | Expr::Sizeof {
+                in_system_header, ..
+            }
+            | Expr::Cast {
+                in_system_header, ..
+            }
+            | Expr::Index {
+                in_system_header, ..
+            }
+            | Expr::Decay {
+                in_system_header, ..
+            }
+            | Expr::Str {
+                in_system_header, ..
+            }
+            | Expr::Member {
+                in_system_header, ..
+            }
+            | Expr::VaArg {
+                in_system_header, ..
+            }
+            | Expr::VaOp {
+                in_system_header, ..
+            }
+            | Expr::Generic {
+                in_system_header, ..
+            }
+            | Expr::CompoundLit {
+                in_system_header, ..
+            }
+            | Expr::StmtExpr {
+                in_system_header, ..
+            }
+            | Expr::CondShort {
+                in_system_header, ..
+            }
+            | Expr::LabelAddr {
+                in_system_header, ..
+            } => *in_system_header,
+        }
+    }
+
+    pub fn set_in_system_header(&mut self, value: bool) {
+        match self {
+            Expr::Int {
+                in_system_header, ..
+            }
+            | Expr::Float {
+                in_system_header, ..
+            }
+            | Expr::Var {
+                in_system_header, ..
+            }
+            | Expr::Bin {
+                in_system_header, ..
+            }
+            | Expr::Unary {
+                in_system_header, ..
+            }
+            | Expr::Assign {
+                in_system_header, ..
+            }
+            | Expr::Call {
+                in_system_header, ..
+            }
+            | Expr::CompoundAssign {
+                in_system_header, ..
+            }
+            | Expr::IncDec {
+                in_system_header, ..
+            }
+            | Expr::Cond {
+                in_system_header, ..
+            }
+            | Expr::Comma {
+                in_system_header, ..
+            }
+            | Expr::Sizeof {
+                in_system_header, ..
+            }
+            | Expr::Cast {
+                in_system_header, ..
+            }
+            | Expr::Index {
+                in_system_header, ..
+            }
+            | Expr::Decay {
+                in_system_header, ..
+            }
+            | Expr::Str {
+                in_system_header, ..
+            }
+            | Expr::Member {
+                in_system_header, ..
+            }
+            | Expr::VaArg {
+                in_system_header, ..
+            }
+            | Expr::VaOp {
+                in_system_header, ..
+            }
+            | Expr::Generic {
+                in_system_header, ..
+            }
+            | Expr::CompoundLit {
+                in_system_header, ..
+            }
+            | Expr::StmtExpr {
+                in_system_header, ..
+            }
+            | Expr::CondShort {
+                in_system_header, ..
+            }
+            | Expr::LabelAddr {
+                in_system_header, ..
+            } => *in_system_header = value,
         }
     }
 

@@ -888,4 +888,75 @@ struct bad { unsigned char f_handle[0]; };
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Included files keep their own line numbers, so a user token can sit at
+    /// the same line and column as a token in a system header. Strict mode
+    /// must still judge each expression by where it was written: a GNU
+    /// comparison in the header stays accepted, and one in user code stays
+    /// rejected.
+    #[test]
+    fn system_header_provenance_ignores_shared_positions() {
+        let dir = std::env::temp_dir().join(format!("hcc-syspos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = PpOptions {
+            system_dirs: vec![dir.clone()],
+            ..PpOptions::default()
+        };
+        // Header line 5, column 15 is the `<`.
+        std::fs::write(
+            dir.join("cmp.h"),
+            "#ifndef CMP_H
+#define CMP_H
+static int hdr_cmp(void) {
+    int a; double b;
+    return &a < &b;
+}
+#endif
+",
+        )
+        .unwrap();
+        // User line 5, column 15 is the `a`.
+        compile_dialect(
+            "#include <cmp.h>
+int x;
+int y;
+int z;
+int           a;
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("header comparison stays accepted when a user token shares its position");
+
+        // Header line 5, column 15 is the `q`; user line 5, column 15 is the `<`.
+        std::fs::write(
+            dir.join("pos.h"),
+            "#ifndef POS_H
+#define POS_H
+int x1;
+int x2;
+int           q;
+#endif
+",
+        )
+        .unwrap();
+        let err = compile_dialect(
+            "#include <pos.h>
+int a;
+double b;
+int f(void) {
+    return &a < &b;
+}
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("user comparison stays rejected when a header token shares its position");
+        assert!(err.message.contains("invalid operands"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

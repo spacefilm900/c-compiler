@@ -306,6 +306,7 @@ impl Sema<'_> {
             column: callee_column,
             resolved: None,
             ty: None,
+            in_system_header: false,
         };
         self.check_call(expr)?;
         let ty = expr.ty();
@@ -318,6 +319,7 @@ impl Sema<'_> {
                     line,
                     column,
                     ty: None,
+                    in_system_header: false,
                 },
             );
             let discarded = Expr::Cast {
@@ -326,6 +328,7 @@ impl Sema<'_> {
                 line,
                 column,
                 ty: Some(CType::Void),
+                in_system_header: false,
             };
             *expr = Expr::Comma {
                 left: Box::new(discarded),
@@ -333,6 +336,7 @@ impl Sema<'_> {
                 line,
                 column,
                 ty: ty.clone(),
+                in_system_header: false,
             };
         }
         Ok(())
@@ -399,6 +403,7 @@ impl Sema<'_> {
             line,
             column,
             ty: Some(CType::Int(size_t)),
+            in_system_header: false,
         };
         Ok(())
     }
@@ -712,6 +717,7 @@ impl Sema<'_> {
             if !arg.ty().expect("typed").is_pointer() && super::expr::is_null_pointer_constant(arg)
             {
                 let (arg_line, arg_column) = (arg.line(), arg.column());
+                let system = arg.in_system_header();
                 let inner = std::mem::replace(
                     arg,
                     Expr::Int {
@@ -720,6 +726,7 @@ impl Sema<'_> {
                         line: arg_line,
                         column: arg_column,
                         ty: None,
+                        in_system_header: false,
                     },
                 );
                 *arg = Expr::Cast {
@@ -728,6 +735,7 @@ impl Sema<'_> {
                     line: arg_line,
                     column: arg_column,
                     ty: Some(CType::pointer(CType::Void)),
+                    in_system_header: system,
                 };
             }
         }

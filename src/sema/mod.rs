@@ -509,8 +509,12 @@ impl Sema<'_> {
             .unwrap_or_else(|| crate::target::in_system_header(&self.filename))
     }
 
-    pub(super) fn gnu_at(&self, line: usize, column: usize) -> bool {
-        self.dialect.gnu() || self.in_system_at(line, column)
+    /// Whether GNU extensions are allowed for `expr`, judged by where that
+    /// expression itself was written. Positions alone are not enough:
+    /// included files keep their own line numbers, so a user token can share
+    /// a position with a header token.
+    pub(super) fn gnu_expr(&self, expr: &crate::ast::Expr) -> bool {
+        self.dialect.gnu() || expr.in_system_header()
     }
 
     fn warn(&self, line: usize, column: usize, message: impl Into<String>) {
