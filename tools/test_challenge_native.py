@@ -91,6 +91,19 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(cn.report_kinds(two), {"ThreadSanitizer: data race in main",
                                                 "ThreadSanitizer: data race in worker"})
 
+    def test_macos_function_offset_is_not_part_of_the_site(self):
+        # Apple's ThreadSanitizer names the offset inside the function.
+        clang = (b"WARNING: ThreadSanitizer: data race (pid=1)\n"
+                 b"SUMMARY: ThreadSanitizer: data race (reference.exe:arm64+0x10000093c) in main+0xb0\n")
+        ours = (b"WARNING: ThreadSanitizer: data race (pid=2)\n"
+                b"SUMMARY: ThreadSanitizer: data race (native.exe:arm64+0x100000aa8) in main+0xd0\n")
+        self.assertEqual(cn.report_kinds(clang), {"ThreadSanitizer: data race in main"})
+        self.assertEqual(cn.report_kinds(ours), cn.report_kinds(clang))
+        other = (b"WARNING: ThreadSanitizer: data race (pid=3)\n"
+                 b"SUMMARY: ThreadSanitizer: data race (native.exe:arm64+0x10000097c) in f+0x18\n")
+        self.assertEqual(cn.report_kinds(other), {"ThreadSanitizer: data race in f"})
+        self.assertNotEqual(cn.report_kinds(other), cn.report_kinds(clang))
+
     def test_windows_line_ends_match_the_kit(self):
         self.assertEqual(cn.normal(b"ok\r\n"), "ok\n")
 
