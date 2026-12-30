@@ -52,7 +52,7 @@ with the platform's own linker ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). A
 release archive brings the library with it. A build from source needs one
 installed. Either way you need the platform's developer tools for the
 linker, the C library and its headers. Emitting IR alone needs nothing
-else. Clang 18 or newer is optional: `--link` falls back to it when the
+else. Clang 18 or newer is optional: hcc falls back to it when the
 library path cannot be used, and the examples that link `.ll` files by
 hand use it.
 
@@ -460,8 +460,9 @@ C11 `<threads.h>` (`thrd_create`, `mtx_lock`, `cnd_wait`, `tss_get`,
   `lib/threads.c` with hcc and link it with the program.
 
 `hcc` does both automatically when one invocation compiles and links a
-program that uses a `<threads.h>` function. When linking separately
-compiled objects (or linking by hand), build `lib/threads.c` too:
+program that uses a `<threads.h>` function. When you link separately
+compiled objects, add `-pthread` on Linux; on macOS, Windows and older
+Linux, also compile and link `lib/threads.c`:
 
 ```sh
 hcc --dump-ir prog.c -o prog.ll
@@ -533,7 +534,7 @@ file is not created.
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
 | A GNU extension is rejected in strict mode | Add `-std=gnu11`. |
-| Undefined `thrd_*` or `mtx_*` symbols when linking by hand | Compile and link `lib/threads.c` (section 7), or let hcc compile and link the program in one invocation. |
+| Undefined `thrd_*` or `mtx_*` symbols when linking by hand | On Linux, link with `-pthread`. On macOS, Windows and older Linux, compile and link `lib/threads.c` (section 7). Or let hcc compile and link the program in one invocation. |
 | `internal compiler error` (exit status 3) | A bug in hcc. Please report it (see [CONTRIBUTING.md](../CONTRIBUTING.md)) with the source, the command line and `hcc --version`. `tools/reduce/reduce.py` in the source tree can shrink the source first. |
 | A program behaves differently from a Clang build | Build it with `clang -std=c11` (or `-std=gnu11`) too and compare; if hcc is wrong, that is a bug worth reporting with the smallest program that shows it. |
 

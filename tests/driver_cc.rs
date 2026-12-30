@@ -248,3 +248,42 @@ fn default_link_and_object_workflow_own_backend() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--dump-ir"));
 }
+
+#[test]
+fn dumps_and_preprocess_refuse_to_overwrite_their_input() {
+    let dir = TempDir::new("dump-overwrite");
+    let source = "int x;\n";
+    for stage in [
+        "--dump-ir",
+        "-E",
+        "--dump-tokens",
+        "--dump-ast",
+        "--dump-sema",
+    ] {
+        fs::write(dir.path().join("a.c"), source).unwrap();
+        let out = run_in(dir.path(), &[stage, "a.c", "-o", "a.c"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{stage} -o a.c should be refused: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to overwrite"));
+        assert_eq!(fs::read_to_string(dir.path().join("a.c")).unwrap(), source);
+
+        // `-o -` and a different output name still work.
+        let out = run_in(dir.path(), &[stage, "a.c", "-o", "-"]);
+        assert!(out.status.success(), "{stage} -o - failed");
+        let out = run_in(dir.path(), &[stage, "a.c", "-o", "a.out.txt"]);
+        assert!(out.status.success(), "{stage} -o a.out.txt failed");
+    }
+    // An output that is a symlink to the input is refused too.
+    #[cfg(unix)]
+    {
+        fs::write(dir.path().join("a.c"), source).unwrap();
+        std::os::unix::fs::symlink("a.c", dir.path().join("link.ll")).unwrap();
+        let out = run_in(dir.path(), &["--dump-ir", "a.c", "-o", "link.ll"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(fs::read_to_string(dir.path().join("a.c")).unwrap(), source);
+    }
+}

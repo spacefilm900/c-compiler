@@ -978,11 +978,20 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 check_no_overwrite(&inputs, out)?;
             }
         }
-    } else if inputs.len() > 1 {
-        return Err(format!(
-            "more than one input file ('{}' and '{}'); -E and --dump-STAGE take one file at a time",
-            inputs[0], inputs[1]
-        ));
+    } else {
+        // `-E` and the dumps read the input and then write the output, so an
+        // output that is the input would replace the source with the result.
+        if let Some(out) = output.as_deref() {
+            if out != "-" {
+                check_no_overwrite(&inputs, out)?;
+            }
+        }
+        if inputs.len() > 1 {
+            return Err(format!(
+                "more than one input file ('{}' and '{}'); -E and --dump-STAGE take one file at a time",
+                inputs[0], inputs[1]
+            ));
+        }
     }
     pp.target = target;
     pp.gnu = dialect.gnu();
