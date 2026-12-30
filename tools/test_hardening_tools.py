@@ -140,7 +140,7 @@ class YarpgenBackends(unittest.TestCase):
         for backend, level in (("own", []), ("own-O1", ["-O1"])):
             args = self.args(backend)
             cmd = yarpgen_campaign.candidate_compiles(args)[1]
-            self.assertEqual(cmd, ["/opt/hcc", "-std=gnu11", "--backend=own", *level, "-c",
+            self.assertEqual(cmd, ["/opt/hcc", "-std=gnu11", "--backend=hcc", *level, "-c",
                                    "func.c", "-o", "func.c.o"])
             self.assertEqual(cmd[-3], "func.c")
             (link,) = yarpgen_campaign.candidate_links(args)
@@ -153,7 +153,7 @@ class YarpgenBackends(unittest.TestCase):
             text = (Path(tmp) / "repro.sh").read_text()
         self.assertIn("--seed=42", text)
         self.assertIn("--max-array-dims=4", text)
-        self.assertIn('"$HCC" -std=gnu11 --backend=own -O1 -c driver.c -o driver.c.o', text)
+        self.assertIn('"$HCC" -std=gnu11 --backend=hcc -O1 -c driver.c -o driver.c.o', text)
         self.assertIn("cmp reference.out candidate.out", text)
         self.assertIn('[ "$status" -eq 0 ] ||', text)
 

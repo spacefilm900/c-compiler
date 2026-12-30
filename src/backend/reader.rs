@@ -173,7 +173,7 @@ impl Reader {
                         "triple" if TRIPLES.contains(&value.as_str()) => {}
                         _ => {
                             return self.err(format!(
-                                "the own back end supports only x86-64 Linux, not target {what} \"{value}\""
+                                "hcc's own native back-end supports only x86-64 Linux, not target {what} \"{value}\""
                             ))
                         }
                     }
@@ -194,7 +194,7 @@ impl Reader {
                     self.module.types[id.0 as usize].body = body;
                 }
                 Tok::Comdat(_) => {
-                    return self.err("COMDATs are not supported by the own back end");
+                    return self.err("COMDATs are not supported by hcc's own native back-end");
                 }
                 Tok::Global(name) => {
                     self.next();
@@ -246,7 +246,7 @@ impl Reader {
                         Ok(Ty::Int(bits))
                     }
                     _ => self.err(format!(
-                        "type '{word}' is not supported by the own back end"
+                        "type '{word}' is not supported by hcc's own native back-end"
                     )),
                 },
             },
@@ -306,7 +306,7 @@ impl Reader {
                 "available_externally" => Linkage::AvailableExternally,
                 "linkonce_odr" | "weak_odr" | "common" | "linkonce" | "appending" => {
                     return self.err(format!(
-                        "linkage '{w}' is not supported by the own back end"
+                        "linkage '{w}' is not supported by hcc's own native back-end"
                     ))
                 }
                 _ => return Ok(Linkage::External),
@@ -512,7 +512,7 @@ impl Reader {
                         Ok(Val::BlockAddr(func, label))
                     }
                     _ => self.err(format!(
-                        "operand '{word}' is not supported by the own back end"
+                        "operand '{word}' is not supported by hcc's own native back-end"
                     )),
                 }
             }
@@ -797,7 +797,7 @@ impl Reader {
                 Ok(())
             }
             other => self.err(format!(
-                "constant {} is not supported by the own back end",
+                "constant {} is not supported by hcc's own native back-end",
                 describe(&other)
             )),
         }

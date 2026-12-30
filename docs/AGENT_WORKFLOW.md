@@ -152,7 +152,7 @@ neither `ci.yml` nor the documentation-claims job, so check the claims
 locally. Do not take a skipped compiler suite as evidence that the
 compiler was tested.
 
-### Own back end (`src/backend/`, or any milestone of step 18)
+### hcc's own native back-end (`src/backend/`, or any milestone of step 18)
 
 Run every gate on the final head and quote the `GATES: k/n OK` line:
 

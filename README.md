@@ -77,6 +77,7 @@ unpacking the archives, are in the [user guide](docs/USER_GUIDE.md#1-install).
   kits, fuzzing, coverage and mutation testing, and big programs with
   scorecards. [Test evidence](#test-evidence) gives the numbers, with what
   each one counts.
+- **hcc's own native back-end**: on x86-64 Linux, `--backend=hcc` makes hcc generate and optimise the machine code itself, without LLVM. It builds programs, object files and assembly. LLVM remains the default. See the [user guide](docs/USER_GUIDE.md).
 
 **Play DOOM on a Mac:** [docs/DOOM_ON_MAC.md](docs/DOOM_ON_MAC.md) is a
 step-by-step guide for an Apple Silicon Mac. One command,
@@ -111,7 +112,7 @@ repository.
 LLVM turns hcc's IR into programs: on every supported platform hcc calls the LLVM
 library through its documented C API ([docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)),
 and Clang is the back end when that path is unavailable. hcc does not call Clang's or GCC's
-front end. The test programs and suites
+front end. hcc's own native back-end, which can generate the machine code instead of LLVM on x86-64 Linux, was written from public documentation only. The references are listed in [PLAN.md](PLAN.md). The test programs and suites
 (Csmith, YARPGen, the GCC torture tests, the Writing a C Compiler suite,
 the adversarial kits, and the big programs) are test inputs, and nothing
 from them is in the compiler.
@@ -158,6 +159,7 @@ in the commands below.
 Emitting IR does not need Clang; running the result needs the LLVM library
 or Clang, **18 or newer** (opaque pointers, and LLVM 18's fix for passing `__int128` on
 the stack). The harness and CI refuse an older Clang.
+On x86-64 Linux, `--backend=hcc` needs neither LLVM nor Clang. To build object files and programs, it needs the system's `cc` command.
 
 ```sh
 build/hcc [options] INPUT.c -o OUTPUT.ll
@@ -190,6 +192,8 @@ and `make perf`; QuickJS and zlib with `harness/run_quickjs.py` and
 tests for arm64 under qemu and for Windows under Wine.
 
 ### Test evidence
+
+These results are for hcc using LLVM. How hcc's own native back-end is tested, and its results, are in [docs/BACKEND_TESTING.md](docs/BACKEND_TESTING.md).
 
 The first seven rows come from the release-candidate rerun on commit
 `2e80ec0` ([reports/release-1.0/README.md](reports/release-1.0/README.md)).
@@ -249,6 +253,7 @@ Job tokens have read-only access to the repository contents.
 - `step21-macos.yml` and `step21-windows.yml` check the LLVM library path
   on `own-backend`: a quick check on most pull requests, the full suite
   after merges and for changes to that path.
+- On `own-backend`, `ci.yml` also tests hcc's own native back-end at `-O0`, `-O1` and `-O2`, and `own-backend-nightly.yml` runs longer tests at `-O0` and `-O1`.
 - `release.yml` builds the release archives on a version tag
   ([docs/RELEASING.md](docs/RELEASING.md)).
 
@@ -259,7 +264,7 @@ pinned actions and the Cargo dependencies.
 ## Key files
 
 - `src/`: hcc itself: `pp` (preprocessor), `lexer`, `parser`, `ast`,
-  `sema`, `irgen`, `abi`, `target`, `aapcs64`, `win64`, `link` and `driver`
+  `sema`, `irgen`, `abi`, `target`, `aapcs64`, `win64`, `link`, `backend` and `driver`
 - `include/`: the headers hcc supplies (`stddef.h`, `stdarg.h`,
   `stdatomic.h`, `threads.h`, `tgmath.h`, ...); `lib/threads.c`: the C11
   threads runtime for C libraries without one

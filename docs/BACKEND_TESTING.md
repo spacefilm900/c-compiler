@@ -1,6 +1,6 @@
-# Testing the own back end
+# Testing hcc's own native back-end
 
-This is how the own x86-64 back end (PLAN.md step 18, `--backend=own`) is
+This is how hcc's own native back-end (PLAN.md step 18, `--backend=hcc`) is
 tested: what runs on every pull request, what runs every night, what a
 milestone must pass locally before it is offered for review, and how to
 reproduce a failure from any of them. It was written for M40, the testing
@@ -94,7 +94,7 @@ The same commands can be run locally on x86-64 Linux after `make` and the
 `.github/workflows/own-backend-nightly.yml` runs whole programs and fresh
 random programs that are too slow for every pull request. Every job
 builds hcc in release mode on the public ubuntu-24.04 runner (4 cores) and
-compares the own back end at `-O0` and `-O1` with Clang:
+compares hcc's own native back-end at `-O0` and `-O1` with Clang:
 
 | Job | What it checks | Time (M40 runs) |
 | --- | --- | --- |
@@ -249,9 +249,9 @@ Times are from the M40 run on the M39 compiler (`e2fa7f1`), 8-core box,
 | --- | --- | --- | --- |
 | ci-form | `cargo fmt --check`, clippy with `-D warnings`, the debug unit tests, the documentation links (the same commands as CI) | `test result: ok. 651 passed` (the count grows with the tests) | 1m04s |
 | cargo-release | the release back-end unit tests, the back-end test programs and the phase-time guard | all pass | 1m38s |
-| harness-own-o0 | the differential harness, own back end at `-O0` | `231/231 passed` | 0m29s |
+| harness-own-o0 | the differential harness, hcc's own native back-end at `-O0` | `231/231 passed` | 0m29s |
 | harness-llvm | the differential harness, LLVM path | `231/231 passed` | 0m28s |
-| harness-own-o1 | the differential harness, own back end at `-O1` | `231/231 passed` | 0m22s |
+| harness-own-o1 | the differential harness, hcc's own native back-end at `-O1` | `231/231 passed` | 0m22s |
 | torture-own-o0 | GCC torture execute tests, own `-O0` | 1413 passed, 333 known failures, 0 unexpected | 0m20s |
 | torture-own-o1 | GCC torture execute tests, own `-O1` | 1415 passed, 331 known failures, 0 unexpected | 0m22s |
 | csmith-ci-own-o0 | the 40 fixed CI Csmith seeds, own `-O0` | 34 passed, 6 known, 0 unexpected | 1m44s |
@@ -290,7 +290,7 @@ nothing of it is vendored. `tools/yarpgen_campaign.py` runs
 `yarpgen --std=c`, builds the program with Clang at `-O0` and `-O2` as the
 references and with hcc, and compares the printed checksums.
 `--backend own` and `--backend own-O1` compile both source files with the
-own back end and only link with Clang. The generator runs with
+hcc's own native back-end and only link with Clang. The generator runs with
 `--max-array-dims=4` by default (`--yarpgen-option` adds options,
 `--no-default-yarpgen-options` drops it): with YARPGen's own defaults
 about one program in five declares arrays of several gigabytes that
@@ -303,9 +303,9 @@ and the front-end fuzz targets.
 
 ### Timeouts
 
-A program gets 8 seconds of CPU time by default. Own `-O0` code can be
-tens of times slower than Clang's `-O0` code on a hot loop (see the
-limitations below), so the nightly gives own `-O0` Csmith programs 60
+A program gets 8 seconds of CPU time by default. Own `-O0` code was once
+much slower than Clang's `-O0` code on a hot loop (see the limitations
+below), so the nightly gives own `-O0` Csmith programs 60
 seconds (`--candidate-timeout 60`; the references keep 8) and own `-O0`
 YARPGen programs 300 seconds. Since M40 the runners set the CPU limit
 with a hard limit one second above the soft one, so a program that runs
@@ -348,7 +348,7 @@ No hcc miscompile was found. Every candidate failure was triaged:
 - YARPGen seeds 4123 and 4488 at own `-O0` ran out of the default 60 s
   (they take 59.5 s and 79.7 s; Clang's `-O0` builds take 1.3 s and
   2.2 s). Run to completion, they print exactly Clang's checksum. This is
-  the slow `-O0` code described below; the nightly gives own `-O0` YARPGen
+  the slow `-O0` code that milestones M42 to M45b later fixed (see below); the nightly gives own `-O0` YARPGen
   programs 300 s.
 - Csmith seed 20802273 (the first nightly run on the pull request, 400
   seeds) was reported as a candidate crash. The own `-O0` program takes
@@ -366,15 +366,15 @@ No hcc miscompile was found. Every candidate failure was triaged:
 
 ## Known limitations
 
-- **Slow `-O0` code.** Own `-O0` code stores values with narrow writes
-  and reloads them with wide reads, which stalls the processor's store
-  forwarding. On a hot loop this is tens of times slower than Clang's
-  `-O0` (Csmith seed 20802273: 27 s against 0.7 s; YARPGen seed 4488:
-  80 s against 2.2 s), though the output is right. Fixing it changes
-  `-O0` output, which every milestone so far has kept byte-identical, so
-  it needs the owner's decision; until then the timeouts above allow for
-  it.
-- **No position-independent code.** The own back end has no `-fPIC`, so
-  the QuickJS gate builds QuickJS's two native test modules (`bjson.so`,
-  `point.so`) with Clang and says so in its summary.
+- **`-O0` speed.** Own `-O0` code was once much slower than Clang's
+  `-O0`, because narrow stores followed by wide reloads stalled the
+  processor. Milestones M42 to M45b fixed this. At M45b, the total time
+  for each set of real programs was 1.04 to 1.56 times Clang's `-O0` time
+  (DOOM 1.04x, Lua 1.15x, SQLite 1.39x, QuickJS 1.56x). The nightly
+  keeps the longer timeouts set before that.
+- **`-fPIC` is not accepted as an option.** hcc's own native back-end
+  always writes position-independent code, so its objects can go into
+  shared libraries. The QuickJS gate still builds QuickJS's two native
+  test modules (`bjson.so`, `point.so`) with Clang and says so in its
+  summary.
 - **Scheduled runs need the dispatcher on main** (above).

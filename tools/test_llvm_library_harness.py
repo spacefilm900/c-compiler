@@ -44,6 +44,7 @@ class Commands(unittest.TestCase):
         self.assertEqual(calls[0][0], str(compiler))
         self.assertIn("-O2", calls[0])
         self.assertIn("-c", calls[0])
+        self.assertNotIn("--backend=hcc", calls[0])
         self.assertNotIn("--backend=own", calls[0])
         self.assertEqual(calls[0][-2:], ["-o", "out/a.o"])
 

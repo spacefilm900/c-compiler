@@ -14,7 +14,7 @@ programs inside a few seconds. They leave packed structs off: `#pragma
 pack` is ignored, so a packed layout would not match Clang.
 
 `--backend own` builds the candidate with the own back end
-(`--backend=own --link`, PLAN.md step 18) instead of IR plus Clang; the
+(`--backend=hcc --link`, PLAN.md step 18) instead of IR plus Clang; the
 oracle is still Clang -O0, and the known-failure list is the same.
 
 harness/csmith_known_failures.txt lists seeds that still fail, with a
@@ -186,7 +186,7 @@ def own_cmd(
     compiler: str | Path, src: str | Path, include: str | Path, out: str | Path, opt: str = "O0"
 ) -> list[str]:
     return [
-        str(compiler), "-std=gnu11", "--backend=own", f"-{opt}", "--link", str(src),
+        str(compiler), "-std=gnu11", "--backend=hcc", f"-{opt}", "--link", str(src),
         "-I", str(include), "-o", str(out), "-lm",
     ]
 

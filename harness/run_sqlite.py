@@ -41,7 +41,7 @@ Exit status is 0 only when every requested level built with this compiler
 alone and every comparison matched.
 
 `--backend own` builds every object of ours with hcc's own back end
-(`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
+(`--backend=hcc -c`, PLAN.md step 18) instead of Clang compiling hcc's
 IR, at -O0 (the default) or -O1, which runs its optimisations.
 
 `--backend llvm-library` builds every object of ours with hcc through the
@@ -71,7 +71,7 @@ import llvm_library  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 COMPILER = Path(os.environ.get("CC_UNDER_TEST", ROOT / "build" / "hcc"))
 CLANG = os.environ.get("CLANG", "clang")
-# `--backend own`: hcc's own back end writes each object (`--backend=own
+# `--backend own`: hcc's own back end writes each object (`--backend=hcc
 # -c`, PLAN.md step 18) instead of Clang compiling hcc's IR.
 OWN_BACKEND = False
 # `--backend llvm-library`: hcc writes and links each object through the
@@ -234,7 +234,7 @@ def ours_obj(src: Path, obj: Path, opt: str, std: str, ll: Path) -> dict:
         "backend_max_rss_kb": None if llvm_library.WINDOWS else 0,
     }
     if OWN_BACKEND or LLVM_LIBRARY:
-        mode = ["--backend=own", f"-{opt}", "-c"] if OWN_BACKEND else llvm_library.object_flags(opt)
+        mode = ["--backend=hcc", f"-{opt}", "-c"] if OWN_BACKEND else llvm_library.object_flags(opt)
         cmd = [str(COMPILER), f"-std={std}", *mode, *flags(), str(src), "-o", str(obj)]
         rc, err, front, rss, timed_out = run_text(cmd, COMPILE_TIMEOUT)
         result["frontend_seconds"] = front
@@ -619,7 +619,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         f"- Language mode: `-std={meta.get('std', '')}` for this compiler and for the reference;"
         f" `{meta.get('defines', '')}`, linked with {f'`{libs}`' if libs else 'no extra libraries'}, no readline",
         f"- Reference: {meta.get('clang', 'clang')}, same flags and optimisation level",
-        f"- Back end: {'hcc --backend=own (O1 folds constants and removes dead code)' if own else llvm_library.SCORECARD if meta.get('backend') == llvm_library.BACKEND else 'hcc IR compiled by Clang'}",
+        f"- Back end: {'hcc --backend=hcc (O1 folds constants and removes dead code)' if own else llvm_library.SCORECARD if meta.get('backend') == llvm_library.BACKEND else 'hcc IR compiled by Clang'}",
         f"- Compile jobs: {payload.get('jobs', '')}",
         "",
         f"| | {head} |",
@@ -637,7 +637,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
         *(
             [
                 "Compile time is this compiler's own back end writing each object",
-                "(`--backend=own -c`, at the level shown), against Clang compiling",
+                "(`--backend=hcc -c`, at the level shown), against Clang compiling",
                 "the C directly. Run times",
             ]
             if own

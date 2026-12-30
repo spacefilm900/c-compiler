@@ -23,7 +23,7 @@ For each optimisation level the harness does three graded steps:
 1. Per-file: every translation unit is compiled by this compiler
    (-std=gnu11) to LLVM IR, and Clang turns that IR into an object at the
    same level. With `--backend own`, this compiler writes each object
-   itself (`--backend=own -c`) at -O0 or -O1. Each file is recorded as
+   itself (`--backend=hcc -c`) at -O0 or -O1. Each file is recorded as
    ok, reject (a diagnostic), ice (the compiler crashed), bad-ir (Clang
    refused the IR; LLVM path only), or timeout.
 2. Mixed: if some files failed, they are replaced by Clang-compiled
@@ -46,7 +46,7 @@ Exit status is 0 only when every requested level built with this compiler
 alone and every frame hash of every demo matched the reference.
 
 `--backend own` builds every object of ours with hcc's own back end
-(`--backend=own -c`, PLAN.md step 18) instead of Clang compiling hcc's
+(`--backend=hcc -c`, PLAN.md step 18) instead of Clang compiling hcc's
 IR. The own back end has levels -O0 and -O1 only; the default is -O0.
 
 `--backend llvm-library` builds every object of ours with hcc through the
@@ -107,7 +107,7 @@ if llvm_library.WINDOWS:
         DEFINES += ["-D__USE_MINGW_ANSI_STDIO=1"] + [
             f"-D{name}=dg_{name}" for name in ("malloc", "calloc", "realloc", "free", "strdup")]
 TIMED = re.compile(r"timed (\d+) gametics")
-# `--backend own`: hcc's own back end writes each object (`--backend=own
+# `--backend own`: hcc's own back end writes each object (`--backend=hcc
 # -c`) at -O0 or -O1. The default path still emits IR for Clang to compile.
 OWN_BACKEND = False
 # `--backend llvm-library`: hcc writes and links each object through the
@@ -178,7 +178,7 @@ def clang_obj(src: Path, obj: Path, opt: str) -> dict:
 def ours_obj(src: Path, obj: Path, opt: str) -> dict:
     ll = obj.with_suffix(".ll")
     if OWN_BACKEND:
-        cmd = [str(COMPILER), "-std=gnu11", "--backend=own", f"-{opt}", "-c",
+        cmd = [str(COMPILER), "-std=gnu11", "--backend=hcc", f"-{opt}", "-c",
                *DEFINES, "-I", str(SRC), str(src), "-o", str(obj)]
     elif LLVM_LIBRARY:
         cmd = [str(COMPILER), "-std=gnu11", *llvm_library.object_flags(opt),
@@ -487,7 +487,7 @@ def render_scorecard(payload: dict, title: str, notes: str = "") -> str:
             else f"- Some demos stopped at the frame cap of {payload['frames']}: prefix only, not a full demo"
         ),
         f"- Reference: {meta.get('clang', 'clang')}, `-std=gnu11`, same optimisation level",
-        f"- Back end: {'hcc --backend=own (-O1 keeps values in registers)' if meta.get('backend', 'llvm') == 'own' else llvm_library.SCORECARD if meta.get('backend') == llvm_library.BACKEND else 'hcc IR compiled by Clang'}",
+        f"- Back end: {'hcc --backend=hcc (-O1 keeps values in registers)' if meta.get('backend', 'llvm') == 'own' else llvm_library.SCORECARD if meta.get('backend') == llvm_library.BACKEND else 'hcc IR compiled by Clang'}",
         f"- Frame cap per demo: {payload['frames']}; translation units: {total}; compile jobs: {payload.get('jobs', '')};"
         f" demo runs at once: {payload.get('play_jobs', 1)}",
         "",

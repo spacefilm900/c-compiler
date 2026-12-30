@@ -36,8 +36,8 @@ gives its reason. On macOS (an `-apple-` triple),
 harness/gcc_torture_known_failures_macos_<arch>.txt then adjusts the
 result the same way, for what the macOS SDK and C library change.
 
-`--backend own` builds each test with the experimental own back end
-(`--backend=own --link`, PLAN.md step 18) instead of IR plus Clang. A
+`--backend own` builds each test with hcc's own native back-end
+(`--backend=hcc --link`, PLAN.md step 18) instead of IR plus Clang. A
 test the back end rejects with its "not supported yet (milestone Mx)"
 error is counted as deferred, not failed; every other result is judged
 against the same list, adjusted by harness/gcc_torture_known_failures_own.txt
@@ -235,7 +235,7 @@ def dg_flags(path: Path) -> list[str]:
     return ["-fgnu89-inline"] if "-fgnu89-inline" in words else []
 
 
-MILESTONE = re.compile(r"own back end: .*not supported yet \(milestone (M\d)\)")
+MILESTONE = re.compile(r"hcc's own native back-end: .*not supported yet \(milestone (M\d)\)")
 
 
 def one_test(src: str, own: bool = False, own_opt: str = "O0") -> tuple[str, str, str]:
@@ -249,7 +249,7 @@ def one_test(src: str, own: bool = False, own_opt: str = "O0") -> tuple[str, str
         exe = work / "t"
         if own:
             rc, _, err = run(
-                [str(COMPILER), "-std=gnu11", *dg_flags(path), "--backend=own", f"-{own_opt}", "--link",
+                [str(COMPILER), "-std=gnu11", *dg_flags(path), "--backend=hcc", f"-{own_opt}", "--link",
                  str(path), "-o", str(exe), "-lm"],
                 COMPILE_TIMEOUT,
             )
@@ -296,7 +296,7 @@ def main() -> int:
     parser.add_argument("--record", type=Path, help="write the known-failure list from this run")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("TORTURE_JOBS", "8")))
     parser.add_argument("--backend", choices=["llvm", "own"], default="llvm",
-                        help="own: build with the experimental own back end")
+                        help="own: build with hcc's own native back-end")
     parser.add_argument("--own-opt", choices=["O0", "O1", "O2"], default=None,
                         help="with --backend own: the -O level (default O0; O1 runs its optimisations)")
     args = parser.parse_args()

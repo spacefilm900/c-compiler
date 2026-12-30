@@ -13,7 +13,7 @@ results. For each seed:
    -O0 and at -O2, and each run must print the reference output.
 
 With `--backend own` or `--backend own-O1`, step 2 builds each file with
-this compiler's own x86-64 back end instead (`--backend=own -c`, at -O0 or
+this compiler's own x86-64 back end instead (`--backend=hcc -c`, at -O0 or
 -O1, PLAN.md step 18), Clang links the two objects, and the single run
 must print the reference output.
 
@@ -177,7 +177,7 @@ def candidate_compiles(args):
             cmds.append([args.compiler, "--dump-ir", "-std=gnu11", src, "-o", src + ".ll"])
         else:
             level = ["-O2"] if args.backend == "own-O2" else (["-O1"] if args.backend == "own-O1" else [])
-            cmds.append([args.compiler, "-std=gnu11", "--backend=own", *level, "-c",
+            cmds.append([args.compiler, "-std=gnu11", "--backend=hcc", *level, "-c",
                          src, "-o", src + ".o"])
     return cmds
 

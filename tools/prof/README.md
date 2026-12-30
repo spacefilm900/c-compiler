@@ -1,6 +1,6 @@
-# tools/prof: profiling own -O1 against LLVM -O0/-O2, and timing the own back end's compile passes
+# tools/prof: profiling own -O1 against LLVM -O0/-O2, and timing the compile passes of hcc's own native back-end
 
-Helper scripts for the callgrind profiles of the own back end (M14, M17); no compiler code. They need valgrind (callgrind); the box has no hardware PMU, so perf cannot count cycles. valgrind was unpacked from the Debian .deb into /workspace/tools-prof (set VALGRIND_LIB accordingly in run_cg.py).
+Helper scripts for the callgrind profiles of hcc's own native back-end (M14, M17); no compiler code. They need valgrind (callgrind); the box has no hardware PMU, so perf cannot count cycles. valgrind was unpacked from the Debian .deb into /workspace/tools-prof (set VALGRIND_LIB accordingly in run_cg.py).
 
 Run from a checkout that has `tests/external` (Lua, SQLite, DOOM, QuickJS, zlib, one-true-awk sources and the freedoom WAD) and `build/hcc`; `CC_UNDER_TEST` names the compiler to profile. `PROF_DIR` (default `/workspace/backend-notes/profile`) is where run_cg.py and the report scripts read and write `build/`, `cg/`, `awk_input.txt` and the timing files.
 
@@ -72,4 +72,4 @@ o0_fe_bench.c times two front-end habits (unfolded constant arithmetic, zero-ind
 
 Workloads: zbench.c (zlib), qjs_work.js (QuickJS), awk_work.awk (one-true-awk over `awk_input.txt`); Lua, SQLite and DOOM reuse the repo's harness inputs.
 
-`compile_phases.py` reads `hcc --backend=own -O1 -c --time-phases`, which prints a second line, `time-phases-backend: {...}`, with the back end's regions (`opt/*`, `regalloc/*`, `codegen/*`, `emit`, `assemble`) and the functions that cost most to compile (`src/backend/phase.rs`). Timing never changes the generated code.
+`compile_phases.py` reads `hcc --backend=hcc -O1 -c --time-phases`, which prints a second line, `time-phases-backend: {...}`, with the back end's regions (`opt/*`, `regalloc/*`, `codegen/*`, `emit`, `assemble`) and the functions that cost most to compile (`src/backend/phase.rs`). Timing never changes the generated code.

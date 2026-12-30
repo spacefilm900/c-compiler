@@ -15,7 +15,7 @@
 #
 # clang-O1 and clang-O2 build the Clang reference at -O1 and -O2. own-O0, own-O1 and own-O2
 # compile each awk source with hcc's own native back end
-# (`--backend=own -c`) at that level and link the objects with Clang.
+# (`--backend=hcc -c`) at that level and link the objects with Clang.
 # library-O0, library-O1 and library-O2 compile each awk source with hcc
 # through the LLVM library (`hcc -c`) at that level and link the objects
 # with `hcc --llvm-driver=library --link`.
@@ -64,7 +64,7 @@ for src in $sources; do
     base=${src%.c}
     case "$MODE" in
     own-O0 | own-O1 | own-O2)
-        if ! "$COMPILER" -std=c11 -D_DEFAULT_SOURCE -I "$SRC" --backend=own "-${MODE#own-}" -c             "$SRC/$src" -o "$DEST/$base.o"; then
+        if ! "$COMPILER" -std=c11 -D_DEFAULT_SOURCE -I "$SRC" --backend=hcc "-${MODE#own-}" -c             "$SRC/$src" -o "$DEST/$base.o"; then
             echo "compiler failed to compile $src with its own native back end" >&2
             failed=1
         fi

@@ -30,7 +30,7 @@ assistant. Clang and GCC may be run as black boxes.
 When a test fails, a program miscompares with Clang, or the compiler
 crashes, do not guess a fix. Reproduce the failure, reduce the input,
 then locate the phase at fault (preprocessor, parser, semantic analysis,
-IR generation, or, on the `own-backend` branch, the own back end) before
+IR generation, or, on the `own-backend` branch, hcc's own native back-end) before
 changing code. The recipe is in [docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md)
 and the tool details in [docs/DEBUGGING.md](docs/DEBUGGING.md).
 

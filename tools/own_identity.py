@@ -3,7 +3,7 @@
 
 The own back end's -O0 output must not change unless a milestone means it
 to (PLAN.md step 18). This tool compiles one corpus with an old and a new
-hcc (`--backend=own -S`, -std=gnu11) at -O0 and at -O1 and compares the
+hcc (`--backend=hcc -S`, -std=gnu11; an older baseline that knows only `--backend=own` is run with that alias) at -O0 and at -O1 and compares the
 assembly byte for byte.
 
 Corpus: every tests/**/*.c outside tests/external, every harness/**/*.c,
@@ -88,12 +88,20 @@ def corpus() -> tuple[list[tuple[str, Path, list[str]]], list[str]]:
 
 
 def assemble(hcc: str, src: Path, flags: list[str], opt: str, out: Path) -> str | None:
-    """SHA-256 of the assembly, or None when the compiler rejects the file."""
+    """SHA-256 of the assembly, or None when the compiler rejects the file.
+
+    The baseline may be an older hcc that knows only --backend=own, so the
+    alias is tried when --backend=hcc is not accepted."""
     out.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        [hcc, "-std=gnu11", "--backend=own", f"-{opt}", "-S", *flags, str(src), "-o", str(out)],
+        [hcc, "-std=gnu11", "--backend=hcc", f"-{opt}", "-S", *flags, str(src), "-o", str(out)],
         capture_output=True, check=False,
     )
+    if proc.returncode == 2 and b"unknown back end 'hcc'" in proc.stderr:
+        proc = subprocess.run(
+            [hcc, "-std=gnu11", "--backend=own", f"-{opt}", "-S", *flags, str(src), "-o", str(out)],
+            capture_output=True, check=False,
+        )
     if proc.returncode != 0:
         return None
     return hashlib.sha256(out.read_bytes()).hexdigest()

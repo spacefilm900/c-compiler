@@ -479,13 +479,13 @@ class CommandLineTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which(os.environ.get("CLANG", "clang")), "needs clang")
     def test_miscompile_with_the_own_backend_and_separate_opt_levels(self):
-        # The stand-in builds an executable directly when given --backend=own
+        # The stand-in builds an executable directly when given --backend=hcc
         # --link; it differs from Clang only where the source tests OURS.
         clang = os.environ.get("CLANG", "clang")
         fake = write_script(self.dir, "owncc", f'''\
             import subprocess, sys
             args = sys.argv[1:]
-            assert "--backend=own" in args and "--link" in args, args
+            assert "--backend=hcc" in args and "--link" in args, args
             out = args[args.index("-o") + 1]
             src = [a for a in args if a.endswith(".c")][0]
             sys.exit(subprocess.run([{clang!r}, "-w", "-DOURS=1", src, "-o", out, "-lm"]).returncode)
@@ -526,7 +526,7 @@ class CommandLineTests(unittest.TestCase):
         fake = write_script(self.dir, "owncc", '''\
             import os, stat, sys
             args = sys.argv[1:]
-            assert "--backend=own" in args and "--link" in args, args
+            assert "--backend=hcc" in args and "--link" in args, args
             out = args[args.index("-o") + 1]
             src = [a for a in args if a.endswith(".c")][0]
             text = open(src).read()
@@ -566,7 +566,7 @@ class CommandLineTests(unittest.TestCase):
             import sys
             from pathlib import Path
             args = sys.argv[1:]
-            assert "--backend=own" in args and "-c" in args, args
+            assert "--backend=hcc" in args and "-c" in args, args
             out = args[args.index("-o") + 1]
             src = [a for a in args if a.endswith(".c")][0]
             text = open(src).read()
@@ -592,7 +592,7 @@ class CommandLineTests(unittest.TestCase):
             import sys
             from pathlib import Path
             args = sys.argv[1:]
-            assert "--backend=own" in args and "-c" in args, args
+            assert "--backend=hcc" in args and "-c" in args, args
             out = args[args.index("-o") + 1]
             src = [a for a in args if a.endswith(".c")][0]
             text = open(src).read()

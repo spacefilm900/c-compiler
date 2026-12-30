@@ -23,7 +23,7 @@ Usage (from the repository root, after `make` and `scripts/fetch_csmith.sh`):
     --out /tmp/csmith-coverage
 
 `--backend own` builds the candidate with the own back end
-(`--backend=own -c`, PLAN.md step 18) and links its object with Clang.
+(`--backend=hcc -c`, PLAN.md step 18) and links its object with Clang.
 The candidate is built once, at -O0 (`--backend own`) or at -O1, which
 runs the own back end's optimisations (`--backend own-O1`); the default
 level is then O0 only, and `--opt O2` still compares the same candidate
@@ -131,11 +131,11 @@ def candidate_compile_cmd(
     """The candidate's compile: IR (llvm) or an object file (own)."""
     cmd = [compiler, "-std=gnu11" if mode == "gnu11" else "-std=c11"]
     if backend == "own":
-        cmd += ["--backend=own", "-c"]
+        cmd += ["--backend=hcc", "-c"]
     elif backend == "own-O1":
-        cmd += ["--backend=own", "-O1", "-c"]
+        cmd += ["--backend=hcc", "-O1", "-c"]
     elif backend == "own-O2":
-        cmd += ["--backend=own", "-O2", "-c"]
+        cmd += ["--backend=hcc", "-O2", "-c"]
     else:
         cmd.append("--dump-ir")
     if include:

@@ -15,7 +15,7 @@ evaluates the expression a third time, written with its literals inside
 it writes the IR (leaving undefined cases such as division by zero to run
 time), so that copy checks the front end's emission-time folding; before
 M44 the own back end's constant folding computed it. The candidate is then
-built with `hcc --backend=own --link` at -O0 and at -O1. A program this
+built with `hcc --backend=hcc --link` at -O0 and at -O1. A program this
 compiler's front end rejects is counted as `frontend-rejects` and not
 compared (the LLVM-path run reports those).
 
@@ -207,7 +207,7 @@ def own_builds(seed, work, args, ref):
     if code == 1:
         return "frontend-rejects"
     for opt in ("-O0", "-O1"):
-        code, _, err = run([args.compiler, "-std=c11", "--backend=own", opt, "--link", "t.c", "-o", "c", "-lm"], work)
+        code, _, err = run([args.compiler, "-std=c11", "--backend=hcc", opt, "--link", "t.c", "-o", "c", "-lm"], work)
         if code != 0:
             status = "rejects" if code == 1 else "crash"
             return keep(seed, work, args, f"{status} {opt}: {err[-500:]}")

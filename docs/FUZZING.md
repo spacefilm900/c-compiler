@@ -2,8 +2,8 @@
 
 Step 14 of `PLAN.md` (hardening). Most of this does not run in pull-request
 CI. It runs locally, or by hand through the manual-only `fuzz` workflow, so
-it costs nothing unless someone starts it. The exceptions are the own back
-end's fixed Csmith and YARPGen seeds, which run on every pull request into
+it costs nothing unless someone starts it. The exceptions are the fixed Csmith and YARPGen seeds of hcc's own native
+back-end, which run on every pull request into
 `own-backend`, and its nightly fresh seeds; see
 [BACKEND_TESTING.md](BACKEND_TESTING.md).
 
@@ -95,7 +95,7 @@ locally in shards:
 Clang at `-O0` and `-O2` as the reference, then with this compiler, and
 compares the printed checksums. `--backend llvm` (the default) links this
 compiler's IR with Clang at `-O0` and `-O2`; `--backend own` and
-`--backend own-O1` build objects with the own back end (step 18) at `-O0`
+`--backend own-O1` build objects with hcc's own native back-end (step 18) at `-O0`
 or `-O1` and only link them with Clang. YARPGen (Apache License 2.0) is
 fetched and built at a pinned commit by `scripts/fetch_yarpgen.sh` (needs
 CMake and a C++17 compiler); it is not vendored. The generator is run with
@@ -109,7 +109,7 @@ keeps its sources, both outputs and a `repro.sh` in `OUT/fail/<seed>/`. A rerun 
     python3 tools/yarpgen_campaign.py --backend own-O1 --count 500 --jobs 4 \
         --out /tmp/yarpgen-own-O1
 
-How these campaigns fit into the own back end's testing (the per-PR seeds,
+How these campaigns fit into the testing of hcc's own native back-end (the per-PR seeds,
 the nightly fresh seeds and the local gates) is described in
 [BACKEND_TESTING.md](BACKEND_TESTING.md).
 
@@ -183,11 +183,11 @@ not a guarantee: two panics can occur in the same source file, and the
 `crash` predicate accepts either one. For every mode, check the reduced
 program against the original symptom.
 
-The own back end (`--backend own`, on the `own-backend` branch) works in the
+hcc's own native back-end (`--backend own`, on the `own-backend` branch) works in the
 same way: `python3 tools/auto_reduce.py failing.c --mode miscompile --backend
-own` builds each candidate with `--backend=own --link` instead of IR plus
+own` builds each candidate with `--backend=hcc --link` instead of IR plus
 Clang. `harness/run_csmith.py --reduce` and `tools/csmith_campaign.py` pass
-`--backend own` on, and `-O1` to the own back end when that was the level that
+`--backend own` on, and `-O1` to hcc's own native back-end when that was the level that
 failed, so their Csmith failures reduce the same way. Check a reduction of an
 `-O1` failure at `-O0` too: if it still fails there, the bug is older than M8's
 register work. `tools/abi_fuzz.py` (two-file cases) and the cargo-fuzz targets are not

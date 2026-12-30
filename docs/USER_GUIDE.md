@@ -58,6 +58,8 @@ else. Clang 18 or newer is optional: `--link` falls back to it when the
 library path cannot be used, and the examples that link `.ll` files by
 hand use it.
 
+On x86-64 Linux, hcc's own native back-end (`--backend=hcc`) doesn't need LLVM. To build object files and programs it needs the system's `cc` command, usually GCC, which assembles and links them. Writing assembly with `-S` needs nothing else.
+
 ### From a release archive
 
 Each release has one archive per platform and a `SHA256SUMS` list of
@@ -324,7 +326,7 @@ standard output (or `-o FILE.i`).
 | `-target TRIPLE`, `--target=TRIPLE` | Compile for another target (section 6) |
 | `-isysroot DIR` | Take the C library headers from `DIR/usr/include` (`DIR/include` for Windows); on macOS the SDK, which `--link` passes to Clang too |
 | `-fno-caret-diagnostics` | Print messages without the source line and caret |
-| `--time-phases` | Print the front end's phase times as JSON on standard error (not with `--link`) |
+| `--time-phases` | Print the front end's phase times as JSON on standard error (not with `--link`). With `--backend=hcc`, it also shows the back-end's phases. |
 | `--version` | Version, commit, default target and supported targets |
 | `-h`, `--help` | Help |
 
@@ -507,6 +509,7 @@ file is not created.
   internal linkage, is not diagnosed (C11 6.7.4p3 requires a diagnostic).
 - **Platforms.** The targets in section 6 only. A pointer is 64 bits on all
   of them.
+- **hcc's own native back-end** works only on x86-64 Linux and doesn't accept `.ll` files. Use LLVM for other systems.
 - **A GNU forward-declared enum completed inside a function body** counts as
   complete for that whole function (a use before the definition in the
   same function is not diagnosed).
@@ -519,6 +522,9 @@ file is not created.
 | `cannot find libLLVM 18 or newer` (Windows: `cannot find the LLVM library 18 or newer`) | Install the LLVM library for your platform as in [section 1](#from-source), or set `HCC_LLVM` to its path. With a release archive, keep `bin/` and `lib/` side by side. |
 | `cannot use the bundled libLLVM` | The archive's library could not be loaded. Unpack the archive again, and on Linux check that the system meets the requirements in section 1. |
 | `cannot run 'clang' to link` | Install Clang 18 or newer, or set `HCC_CLANG` to its full path. |
+| `cannot run 'cc' to assemble` or `to link` | Install GCC (`sudo apt install build-essential` on Debian or Ubuntu), or set `HCC_CC` to the path of another C compiler. |
+| `--backend=hcc supports only the x86_64-linux-gnu target` | Leave out `--backend=hcc` to build with LLVM. |
+| `--backend=hcc takes C sources (.c, .i), assembly (.s), objects and libraries` | hcc's own native back-end doesn't accept `.ll` files. Give it the C source, or leave out `--backend=hcc`. |
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
 | A GNU extension is rejected in strict mode | Add `-std=gnu11`. |

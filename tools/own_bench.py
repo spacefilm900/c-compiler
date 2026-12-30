@@ -4,7 +4,7 @@
 docs/BACKEND_DESIGN.md (section 14) fixes a benchmark set at milestone M7
 for the M8 speed gate: the longest-running harness and torture programs
 plus a few Csmith programs. This tool builds each of them with
-`hcc --backend=own` at every level asked for (default -O0 and -O1) and
+`hcc --backend=hcc` at every level asked for (default -O0 and -O1) and
 with Clang at -O0 and -O2 (reported, not gated), checks that every build
 prints what Clang's -O0 build prints, and reports the median CPU time of
 `--repeat` runs, rotating the build order from one run to the next
@@ -12,7 +12,7 @@ prints what Clang's -O0 build prints, and reports the median CPU time of
 harness/run_sqlite.py, which run their own workloads.
 
 It also reports code size: the total size of the `.text` sections of
-the object files `hcc --backend=own -c` writes for every harness program
+the object files `hcc --backend=hcc -c` writes for every harness program
 (`tests/*.c`) at each level, which is the M7 gate "generated code is
 measurably smaller on the harness".
 
@@ -122,7 +122,7 @@ def speed(work: Path, levels: list[str], repeat: int) -> list[dict]:
         for level in levels:
             exe = work / f"{stem}.own{level}"
             std = [] if any(f.startswith("-std=") for f in flags) else ["-std=c11"]
-            code, err = run([str(COMPILER), *std, "--backend=own", f"-{level}", "--link", *flags,
+            code, err = run([str(COMPILER), *std, "--backend=hcc", f"-{level}", "--link", *flags,
                              str(src), "-o", str(exe), "-lm"])
             builds[f"own-{level}"] = exe if code == 0 else err
         row = {"program": label, "seconds": {}, "match": {}, "reference": "ok",
@@ -176,7 +176,7 @@ def sizes(work: Path, levels: list[str], jobs: int) -> dict:
         got = {}
         for level in levels:
             obj = work / f"size_{src.stem}.{level}.o"
-            code, _ = run([str(COMPILER), "-std=c11", "--backend=own", f"-{level}", "-c", str(src), "-o", str(obj)])
+            code, _ = run([str(COMPILER), "-std=c11", "--backend=hcc", f"-{level}", "-c", str(src), "-o", str(obj)])
             got[level] = text_size(obj) if code == 0 else None
         return src.name, got
 

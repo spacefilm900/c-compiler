@@ -1,5 +1,5 @@
 //! Optional wall-clock timing of the own back end's phases, for
-//! `--time-phases` together with `--backend=own` (M17).
+//! `--time-phases` together with `--backend=hcc` (M17).
 //!
 //! Every timed region is named `group/step`, for example `opt/gvn` or
 //! `regalloc/liveness`. A region can contain others, and the names are

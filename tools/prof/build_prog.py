@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build one big program several ways for profiling (profile-m14 helper).
 
-  own-O1   hcc --backend=own -O1 (-c for the object, -S for the listing)
+  own-O1   hcc --backend=hcc -O1 (-c for the object, -S for the listing)
   llvm-O0  hcc IR, then clang -O0
   llvm-O2  hcc IR, then clang -O2
-  own-O0   hcc --backend=own -O0 (-c and -S), added for the M41 -O0 profile
+  own-O0   hcc --backend=hcc -O0 (-c and -S), added for the M41 -O0 profile
   clang-O0 Clang compiles the C sources at -O0 (-c and -S, plus Clang's own
            -O0 IR in clang-ll/ for comparison with hcc's IR in ll/)
 
@@ -113,8 +113,8 @@ def main() -> int:
         for lvl in ("O0", "O1"):
             if f"own-{lvl}" in variants:
                 d = out / f"own-{lvl}"
-                sh([HCC, f"-std={std}", "--backend=own", f"-{lvl}", *sp["flags"], "-S", str(src), "-o", str(d / f"{stem}.s")])
-                sh([HCC, f"-std={std}", "--backend=own", f"-{lvl}", *sp["flags"], "-c", str(src), "-o", str(d / f"{stem}.o")])
+                sh([HCC, f"-std={std}", "--backend=hcc", f"-{lvl}", *sp["flags"], "-S", str(src), "-o", str(d / f"{stem}.s")])
+                sh([HCC, f"-std={std}", "--backend=hcc", f"-{lvl}", *sp["flags"], "-c", str(src), "-o", str(d / f"{stem}.o")])
         if "clang-O0" in variants:
             d = out / "clang-O0"
             base = [CLANG, "-O0", "-w", f"-std={std}", *sp["flags"]]
