@@ -45,7 +45,7 @@ Step 25 is in progress on the `own-backend` branch. The first pull request migra
 
 The second pull request renames `--backend=own` to `--backend=hcc`. The old name still works but isn't shown to users. The test scripts pass the new name to hcc, and text for users no longer calls the back-end experimental. The README and the user guide now describe hcc's own native back-end, and outdated statements in the developer documents are corrected. Generated code and default behaviour are unchanged.
 
-The third pull request switches the driver to standard `cc` defaults: `hcc a.c` builds `a.out` (`a.exe` on Windows), `-c` and `-S` choose default `.o`/`.s` names in the current directory and accept multiple inputs, object files link directly, `--link` stays accepted, link outputs ending in `.ll` or `.bc` are refused with a `--dump-ir` hint, `-pthread` defines `_REENTRANT` with `-c`, and `--help`, `--version` and the documentation reflect the new command line.
+The third pull request makes hcc work like `cc` by default. `hcc a.c` builds `a.out` (`a.exe` on Windows), and `--dump-ir` writes LLVM IR. `-c` and `-S` choose their own output names and accept several files. `--link` still works. `--help`, `--version` and the documentation describe the new commands.
 
 ## hcc's own native back-end (step 18)
 

@@ -52,9 +52,7 @@ with the platform's own linker ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). A
 release archive brings the library with it. A build from source needs one
 installed. Either way you need the platform's developer tools for the
 linker, the C library and its headers. Emitting IR alone needs nothing
-else. Clang 18 or newer is optional: hcc falls back to it when the
-library path cannot be used, and the examples that link `.ll` files by
-hand use it.
+else. Clang 18 or newer is optional: hcc uses it to build programs when the library path cannot be used, and the examples that link `.ll` files by hand use it.
 
 On x86-64 Linux, hcc's own native back-end (`--backend=hcc`) doesn't need LLVM. To build object files and programs it needs the system's `cc` command, usually GCC, which assembles and links them. Writing assembly with `-S` needs nothing else.
 
@@ -253,8 +251,7 @@ On Windows the program is `hello.exe`.
 
 ## 3. Compiling and linking
 
-**Building a program.** By default, hcc compiles your C files and links
-them into a program (`a.out`, or `a.exe` on Windows, unless `-o` is given):
+**Building a program.** By default, hcc compiles your C files and links them into one program. The program is called `a.out` (`a.exe` on Windows) unless you name it with `-o`:
 
 ```sh
 hcc -O2 main.c util.c -lm -o prog
@@ -265,14 +262,9 @@ compiled by hcc. (Output from another preprocessor starts with line
 markers such as `# 1 "main.c"`, which hcc does not accept.) Every other input (`.ll`, `.o`, `.a`, `.so`, `.obj`, `.lib`) is passed on unchanged, so a program can mix hcc's code with objects from another compiler. Sources in
 other languages that Clang would compile itself (C++ such as `.cpp`,
 Objective-C, headers) are refused. hcc checks and compiles only the C
-sources; IR, objects and libraries go to the back end unchecked. A link
-whose `-o` name ends in `.ll` or `.bc` is refused with a hint to use
-`--dump-ir`.
+sources; IR, objects and libraries go to the back end unchecked. If you name the program with `-o` ending in `.ll` or `.bc`, hcc stops and suggests `--dump-ir` instead.
 
-**Writing LLVM IR.** `hcc --dump-ir FILE.c -o FILE.ll` compiles one
-translation unit to textual LLVM IR for the target, with its triple and
-data layout, which `clang`, `llc` and `opt` accept. Without `-o` (or with
-`-o -`), `--dump-ir` and `-E` write to standard output.
+**Writing LLVM IR.** `hcc --dump-ir FILE.c -o FILE.ll` turns one C file into LLVM IR for the target, which `clang`, `llc` and `opt` accept. Without `-o`, or with `-o -`, `--dump-ir` and `-E` print to standard output.
 
 On x86-64 and AArch64 Linux, and on macOS (Apple Silicon and Intel), hcc
 compiles the IR with the LLVM library (`libLLVM` 18 or newer) and links with
@@ -337,15 +329,18 @@ hcc --backend=hcc -c hello.c
 | `--version` | Version, commit, default target and supported targets |
 | `-h`, `--help` | Help |
 
-These options go to the back end and linker when building a program:
-`-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`, `-l NAME`, `-lNAME`, `-L DIR`,
-`-LDIR`, `-Wl,ARGS`, `-pthread`, `-static`, `-shared` and `-rdynamic`.
-`-shared` links a shared library, and `-rdynamic` exports the program's
-symbols to libraries it loads. The `-O` levels also work with `-c` and
-`-S`; `-pthread` defines `_REENTRANT` when compiling, and linker-only
-options such as `-l`, `-L` and `-Wl,` are ignored with `-c` and `-S`.
-Inputs and these options reach the linker in the order you wrote them, so
-`-Wl,--whole-archive lib.a -Wl,--no-whole-archive` works.
+`-O0`, `-O1`, `-O2`, `-O3`, `-Os` and `-Oz` set how much hcc optimises. They work when building a program and with `-c` and `-S`.
+
+These options are for linking:
+
+- `-l NAME` or `-lNAME` adds a library. `-L DIR` or `-LDIR` adds a folder to search for libraries.
+- `-Wl,ARGS` passes options straight to the linker.
+- `-pthread` links the threads library. It also defines `_REENTRANT` when compiling.
+- `-static` puts the libraries inside the program (not available on macOS).
+- `-shared` builds a shared library instead of a program.
+- `-rdynamic` lets libraries the program loads see its symbols.
+
+`-c` and `-S` ignore linking options such as `-l`, `-L` and `-Wl,`. Files and options reach the linker in the order you give them.
 
 hcc defines the usual predefined macros for the target: `__STDC__`,
 `__STDC_VERSION__` (`201112L`), `__STDC_HOSTED__`, and the target's own,
@@ -459,15 +454,12 @@ C11 `<threads.h>` (`thrd_create`, `mtx_lock`, `cnd_wait`, `tss_get`,
   runtime over POSIX threads or the Win32 thread API) implements it. Compile
   `lib/threads.c` with hcc and link it with the program.
 
-`hcc` does both automatically when one invocation compiles and links a
-program that uses a `<threads.h>` function. When you link separately
-compiled objects, add `-pthread` on Linux; on macOS, Windows and older
-Linux, also compile and link `lib/threads.c`:
+hcc does this automatically when it compiles and links the program in one command. If you compile files separately, add `-pthread` when linking on Linux and macOS. Where `lib/threads.c` is needed, compile and link it too:
 
 ```sh
-hcc --dump-ir prog.c -o prog.ll
-hcc --dump-ir /path/to/hcc/lib/threads.c -o threads.ll  # macOS, Windows, old Linux
-clang -w prog.ll threads.ll -pthread -o prog
+hcc -c prog.c
+hcc -c /path/to/hcc/lib/threads.c -o threads.o   # only where needed
+hcc prog.o threads.o -pthread -o prog            # leave out -pthread on Windows
 ```
 
 `<stdatomic.h>` and `_Atomic` need nothing extra.
@@ -500,7 +492,7 @@ file is not created.
 
 - **Complex numbers.** `_Complex` and `<complex.h>` are not supported
   (C11 makes them optional; hcc defines `__STDC_NO_COMPLEX__`).
-- **No debug information.** hcc doesn't emit debugging information yet.
+- **No debug information.** hcc doesn't add debugging information yet.
 - **Inline assembly.** Only `asm` statements with no operands are accepted
   (in GNU mode); `__asm__("name")` sets a symbol's linker name.
 - **GNU attributes that change behaviour** are errors rather than ignored:
@@ -534,7 +526,7 @@ file is not created.
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
 | A GNU extension is rejected in strict mode | Add `-std=gnu11`. |
-| Undefined `thrd_*` or `mtx_*` symbols when linking by hand | On Linux, link with `-pthread`. On macOS, Windows and older Linux, compile and link `lib/threads.c` (section 7). Or let hcc compile and link the program in one invocation. |
+| Linking fails with missing `thrd_` or `mtx_` functions | Build the program in one command, such as `hcc prog.c`. If you compile files separately, see section 7. |
 | `internal compiler error` (exit status 3) | A bug in hcc. Please report it (see [CONTRIBUTING.md](../CONTRIBUTING.md)) with the source, the command line and `hcc --version`. `tools/reduce/reduce.py` in the source tree can shrink the source first. |
 | A program behaves differently from a Clang build | Build it with `clang -std=c11` (or `-std=gnu11`) too and compare; if hcc is wrong, that is a bug worth reporting with the smallest program that shows it. |
 

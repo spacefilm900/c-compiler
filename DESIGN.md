@@ -113,7 +113,7 @@ The first version of this rule was "follow the gcc and clang majority". With onl
 
 Six targets are supported: x86-64 Linux (System V AMD64), arm64 Linux (AAPCS64), arm64 and x86-64 macOS (Apple's arm64 rules and System V), and x64 Windows with the MinGW-w64 or MSVC headers (the Windows x64 convention). They were added in that order after x86-64 Linux: macOS on Apple Silicon first, because it is the owner's own device (reordered on 2026-11-12), then Linux on Arm, macOS on Intel and Windows x64. A pointer is 64 bits on every target.
 
-The plan is in `PLAN.md`: the C11 work, the GNU-compatibility layer, the big programs (DOOM, Lua, SQLite, QuickJS, zlib), the platforms, hardening, Release 1.0 (step 15), the rebuild specification (step 16) and further performance tuning (step 17) are done, and the experimental own back end (step 18, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md)) follows, and then the remaining GNU extensions (step 20). C23, WebAssembly and RISC-V may come later. (See `PLAN.md` for the current step order.)
+The plan is in `PLAN.md`: the C11 work, the GNU-compatibility layer, the big programs (DOOM, Lua, SQLite, QuickJS, zlib), the platforms, hardening, Release 1.0 (step 15), the rebuild specification (step 16) and further performance tuning (step 17) are done. hcc's own native back-end (step 18, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md)) is also done. `PLAN.md` gives the current order of the remaining steps.
 
 ## LLVM library driver
 
