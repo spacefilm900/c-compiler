@@ -169,6 +169,10 @@ pub(crate) struct Options {
     pub(crate) sysroot: Option<PathBuf>,
     /// Print the source line and a caret under each diagnostic.
     caret: bool,
+    /// `-w`: suppress hcc's own warnings.
+    suppress_warnings: bool,
+    /// `-Werror`: treat hcc's own warnings as errors.
+    warnings_as_errors: bool,
     /// `--roundtrip-ir`: read the IR into the own back end's form and
     /// print it back before it is written or linked.
     roundtrip_ir: bool,
@@ -396,8 +400,8 @@ pub(crate) fn compile_source(
     match compile_and_exit(source, path, &options.pp, options.dialect) {
         Ok(mut compiled) => {
             let mut snippets = Snippets::new(path, source);
-            for warning in &compiled.warnings {
-                report(options, &mut snippets, &warning.to_string(), &warning.0);
+            if report_warnings(options, &mut snippets, &compiled.warnings) != 0 {
+                return Err(1);
             }
             if options.roundtrip_ir {
                 match crate::backend::roundtrip(&compiled.ir) {
@@ -474,6 +478,29 @@ fn report(options: &Options, snippets: &mut Snippets, text: &str, diag: &crate::
     if let Some(snippet) = snippets.snippet(diag) {
         let _ = writeln!(stderr, "{snippet}");
     }
+}
+
+/// Print warnings unless `-w` was given. With `-Werror` (and not `-w`),
+/// print each warning as an error and return 1.
+fn report_warnings(
+    options: &Options,
+    snippets: &mut Snippets<'_>,
+    warnings: &[crate::Warning],
+) -> i32 {
+    if options.suppress_warnings || warnings.is_empty() {
+        return 0;
+    }
+    if options.warnings_as_errors {
+        for warning in warnings {
+            let text = format!("{} [-Werror]", warning.0);
+            report(options, snippets, &text, &warning.0);
+        }
+        return 1;
+    }
+    for warning in warnings {
+        report(options, snippets, &warning.to_string(), &warning.0);
+    }
+    0
 }
 
 /// Where each line of a text starts, so line `n` is found without scanning
@@ -584,8 +611,8 @@ fn emit_dump(options: &Options, source: &str, stage: crate::Stage) -> i32 {
     match crate::dump_stage(source, options.input(), &options.pp, options.dialect, stage) {
         Ok(dumped) => {
             let mut snippets = Snippets::new(options.input(), source);
-            for warning in &dumped.warnings {
-                report(options, &mut snippets, &warning.to_string(), &warning.0);
+            if report_warnings(options, &mut snippets, &dumped.warnings) != 0 {
+                return 1;
             }
             write_text(options, &dumped.ir)
         }
@@ -735,12 +762,14 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut dump = None;
     let mut time_phases = false;
     let mut pp = PpOptions::default();
-    let mut dialect = Dialect::default();
+    let mut dialect = Dialect::Gnu11;
     let mut target = crate::target::Target::build_default();
     let mut sysroot: Option<PathBuf> = None;
     let mut explicit_link = false;
     let mut link_line = Vec::new();
     let mut caret = true;
+    let mut suppress_warnings = false;
+    let mut warnings_as_errors = false;
     let mut own_backend = false;
     let mut roundtrip_ir = false;
     let mut own_output = OwnOutput::None;
@@ -762,14 +791,45 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--link" => explicit_link = true,
             "--backend=llvm" => own_backend = false,
             "--backend=hcc" | "--backend=own" => own_backend = true,
+            "--backend" => {
+                let value = value_of(args, &mut index, "--backend")?;
+                match value.as_str() {
+                    "llvm" => own_backend = false,
+                    "hcc" | "own" => own_backend = true,
+                    _ => {
+                        return Err(format!(
+                            "unknown back end '{value}'; use --backend=llvm or --backend=hcc"
+                        ));
+                    }
+                }
+                continue;
+            }
             "--roundtrip-ir" => roundtrip_ir = true,
             "--llvm-driver=library" => llvm_driver = crate::link_llvm::LlvmDriver::Library,
             "--llvm-driver=clang" => llvm_driver = crate::link_llvm::LlvmDriver::Clang,
+            "--llvm-driver" => {
+                let value = value_of(args, &mut index, "--llvm-driver")?;
+                llvm_driver = match value.as_str() {
+                    "library" => crate::link_llvm::LlvmDriver::Library,
+                    "clang" => crate::link_llvm::LlvmDriver::Clang,
+                    _ => {
+                        return Err(format!(
+                            "unknown LLVM driver '{value}'; use --llvm-driver=library or --llvm-driver=clang"
+                        ));
+                    }
+                };
+                continue;
+            }
             _ if arg.starts_with("--llvm-driver=") => {
                 return Err(format!(
                     "unknown LLVM driver '{}'; use --llvm-driver=library or --llvm-driver=clang",
                     &arg["--llvm-driver=".len()..]
                 ));
+            }
+            "--own-passes" => {
+                let value = value_of(args, &mut index, "--own-passes")?;
+                own_passes = Some(crate::backend::opt::Passes::parse(&value)?);
+                continue;
             }
             _ if arg.starts_with("--own-passes=") => {
                 own_passes = Some(crate::backend::opt::Passes::parse(
@@ -814,9 +874,23 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             _ => {
                 if let Some(name) = arg.strip_prefix("-std=") {
-                    dialect = Dialect::from_std(name).ok_or_else(|| {
-                        format!("unsupported -std value '{name}'; use c11 or gnu11")
-                    })?;
+                    dialect = Dialect::from_std(name)
+                        .ok_or_else(|| format!("unsupported -std value '{name}'"))?;
+                } else if let Some(dir) = arg.strip_prefix("-isysroot=") {
+                    if dir.is_empty() {
+                        return Err("missing argument to '-isysroot'".to_string());
+                    }
+                    sysroot = Some(PathBuf::from(dir));
+                } else if crate::cli_flags::is_debug_info_flag(arg) {
+                    // Accepted with no effect until Step 22.
+                } else if let Some(wf) = crate::cli_flags::classify_warning(arg) {
+                    match wf {
+                        Ok(crate::cli_flags::WarningFlag::Suppress) => suppress_warnings = true,
+                        Ok(crate::cli_flags::WarningFlag::ErrorOn) => warnings_as_errors = true,
+                        Ok(crate::cli_flags::WarningFlag::ErrorOff) => warnings_as_errors = false,
+                        Ok(crate::cli_flags::WarningFlag::Accept) => {}
+                        Err(()) => return Err(format!("unknown warning option '{arg}'")),
+                    }
                 } else if let Some(triple) = arg
                     .strip_prefix("--target=")
                     .or_else(|| arg.strip_prefix("-target="))
@@ -1009,6 +1083,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         link_line,
         sysroot,
         caret,
+        suppress_warnings,
+        warnings_as_errors,
         roundtrip_ir,
         own_backend,
         own_output,
@@ -1552,17 +1628,25 @@ mod tests {
             ]);
             run(&args)
         };
-        // Strict C11 is the default and can be named explicitly.
-        assert_eq!(compile(&[]), 1);
+        // GNU11 is the driver default; strict C11 can be selected with -std=c11.
+        assert_eq!(compile(&[]), 0);
+        assert!(out.exists());
         assert_eq!(compile(&["-std=c11"]), 1);
         assert!(!out.exists());
-        // GNU mode accepts the comparison (with a warning) and writes IR.
+        // Older strict standards map to C11; gnu forms map to GNU11.
+        assert_eq!(compile(&["-std=c99"]), 1);
+        assert_eq!(compile(&["-std=c89"]), 1);
+        assert_eq!(compile(&["-std=c17"]), 1);
         assert_eq!(compile(&["-std=gnu11"]), 0);
-        assert!(out.exists());
+        assert_eq!(compile(&["-std=gnu99"]), 0);
+        assert_eq!(compile(&["-std=gnu17"]), 0);
         // The last -std wins, as with other drivers.
         assert_eq!(compile(&["-std=gnu11", "-std=c11"]), 1);
-        // Other standards are not supported.
-        assert_eq!(compile(&["-std=c99"]), 2);
+        assert_eq!(compile(&["-std=c11", "-std=gnu17"]), 0);
+        // C23 and unknown values are rejected.
+        assert_eq!(compile(&["-std=c23"]), 2);
+        assert_eq!(compile(&["-std=c2x"]), 2);
+        assert_eq!(compile(&["-std=gnu23"]), 2);
         assert_eq!(compile(&["-std="]), 2);
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
@@ -2063,7 +2147,8 @@ mod tests {
             ]);
             run(&args)
         };
-        assert_eq!(compile(&[]), 0);
+        assert_eq!(compile(&["-std=c11"]), 0);
+        assert_eq!(compile(&[]), 1);
         assert_eq!(compile(&["-std=gnu11"]), 1);
         assert_eq!(compile(&["-std=gnu11", "-trigraphs"]), 0);
         assert_eq!(compile(&["-trigraphs", "-std=gnu11"]), 0);
@@ -2158,5 +2243,125 @@ mod tests {
             ]),
             Passes::NONE
         );
+    }
+
+    #[test]
+    fn space_spellings_and_isysroot_equals() {
+        let err = |list: &[&str]| parse_args(&argv(list)).err().expect("expected error");
+        let host_target = format!("-target={}", crate::target::Target::host().name());
+        let opts = parse_args(&argv(&[
+            "--backend",
+            "hcc",
+            "--own-passes",
+            "o1",
+            "-target",
+            "x86_64-linux-gnu",
+            "-S",
+            "a.c",
+        ]))
+        .expect("parsed");
+        assert!(opts.own_backend);
+
+        let opts = parse_args(&argv(&[
+            "--backend",
+            "own",
+            "-target",
+            "x86_64-linux-gnu",
+            "-S",
+            "a.c",
+        ]))
+        .expect("parsed");
+        assert!(opts.own_backend);
+
+        let opts = parse_args(&argv(&[
+            "--backend",
+            "llvm",
+            "--llvm-driver",
+            "clang",
+            "a.c",
+        ]))
+        .expect("parsed");
+        assert!(!opts.own_backend);
+        assert_eq!(opts.llvm_driver, crate::link_llvm::LlvmDriver::Clang);
+
+        let opts = parse_args(&argv(&["--llvm-driver", "library", "a.c"])).expect("parsed");
+        assert_eq!(opts.llvm_driver, crate::link_llvm::LlvmDriver::Library);
+
+        let opts =
+            parse_args(&argv(&["-isysroot=/tmp/sdk", &host_target, "-E", "a.c"])).expect("parsed");
+        assert_eq!(
+            opts.sysroot.as_deref(),
+            Some(std::path::Path::new("/tmp/sdk"))
+        );
+
+        assert!(err(&["--backend"]).contains("missing argument"));
+        assert!(err(&["--backend", "gcc", "a.c"]).contains("unknown back end"));
+        assert!(err(&["--llvm-driver"]).contains("missing argument"));
+        assert!(err(&["--llvm-driver", "gcc", "a.c"]).contains("unknown LLVM driver"));
+        assert!(err(&["--own-passes"]).contains("missing argument"));
+        assert!(err(&["-isysroot=", "a.c"]).contains("missing argument"));
+    }
+
+    #[test]
+    fn warning_flags_and_debug_info_options() {
+        let err = |list: &[&str]| parse_args(&argv(list)).err().expect("expected error");
+        let (src, out) = temp_paths();
+        // Triggers a warning in gnu11 mode (void * == function pointer).
+        std::fs::write(
+            &src,
+            "int f(void);
+int main(void) { void *v = 0; return v == f; }
+",
+        )
+        .unwrap();
+        let path = src.display().to_string();
+        let out_s = out.display().to_string();
+
+        // -g and known -W options are accepted; unknown -Wno- is accepted; unknown -W is rejected.
+        assert_eq!(
+            run(&argv(&[
+                "--dump-ir",
+                "-g",
+                "-g2",
+                "-gdwarf-4",
+                "-Wall",
+                "-Wextra",
+                "-Wshadow",
+                "-Wformat=2",
+                "-pedantic",
+                "-Wno-unused-function",
+                "-Wno-not-a-real-warning",
+                &path,
+                "-o",
+                &out_s,
+            ])),
+            0
+        );
+        assert!(err(&["-Wnot-a-real-warning", &path]).contains("unknown warning option"));
+        assert!(err(&["-Werror=not-a-real-warning", &path]).contains("unknown warning option"));
+
+        // -Werror turns hcc's warning into an error; -Wno-error turns it off; -w suppresses it.
+        assert_eq!(
+            run(&argv(&["--dump-ir", "-Werror", &path, "-o", &out_s])),
+            1
+        );
+        assert_eq!(
+            run(&argv(&[
+                "--dump-ir",
+                "-Werror",
+                "-Wno-error",
+                &path,
+                "-o",
+                &out_s
+            ])),
+            0
+        );
+        assert_eq!(
+            run(&argv(&["--dump-ir", "-w", "-Werror", &path, "-o", &out_s])),
+            0
+        );
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 }

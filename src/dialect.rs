@@ -53,8 +53,13 @@ impl Dialect {
     /// The dialect named by the value of `-std=`, if it is supported.
     pub fn from_std(name: &str) -> Option<Self> {
         match name {
-            "c11" => Some(Self::C11),
-            "gnu11" => Some(Self::Gnu11),
+            "c89" | "c90" | "iso9899:1990" | "iso9899:199409" | "c99" | "c9x" | "iso9899:1999"
+            | "c11" | "c1x" | "iso9899:2011" | "c17" | "c18" | "iso9899:2017" | "iso9899:2018" => {
+                Some(Self::C11)
+            }
+            "gnu89" | "gnu90" | "gnu99" | "gnu9x" | "gnu11" | "gnu1x" | "gnu17" | "gnu18" => {
+                Some(Self::Gnu11)
+            }
             _ => None,
         }
     }
