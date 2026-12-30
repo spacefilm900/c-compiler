@@ -517,7 +517,7 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                  this file is not one of them",
             ));
         }
-        if options.is_c_input(input) {
+        if options.is_c_input(options.input_index_of_link_file(index), input) {
             let source = read_source(input)?;
             let compiled = compile_source(options, input, &source)?;
             uses_threads |= declares_c11_threads(&compiled.ir);
@@ -525,7 +525,7 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                 .push(builder.object(index, input, compiled.ir.as_bytes())?.into());
             continue;
         }
-        let kind = match options.assembly_input(input) {
+        let kind = match options.assembly_input(options.input_index_of_link_file(index), input) {
             Some(false) => Input::Assembly,
             Some(true) => Input::PreprocessedAssembly,
             None => input_kind(input),

@@ -959,4 +959,133 @@ int f(void) {
         assert!(err.message.contains("invalid operands"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn system_header_rewrites_keep_provenance() {
+        let dir = std::env::temp_dir().join(format!("hcc-sysrw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = PpOptions {
+            system_dirs: vec![dir.clone()],
+            ..PpOptions::default()
+        };
+        std::fs::write(
+            dir.join("m.h"),
+            "#define SYS_ONE 1
+#define SYS_P p
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cond.h"),
+            "static void hc(void) { void (*q)(void) = 1 ? (void *)1 : (void (*)(void))1; (void)q; }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cl.h"),
+            "static int *hdr_p = (const int[]){0};
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("chk.h"),
+            "static void take(void (*f)(void)) { (void)f; }
+static void hf(void) { take(__builtin___memcpy_chk((void *)0, (void *)0, 0, 8)); }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("as.h"),
+            "extern void *p;
+extern void *one;
+static void hf(void) { void (*hq)(void) = (p = one); (void)hq; }
+",
+        )
+        .unwrap();
+
+        compile_dialect(
+            "#include <m.h>
+int f(void) { void *p = SYS_ONE ? (void *)1 : (void (*)(void))1; return p != 0; }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("user ?: stays rejected when the condition comes from a system header");
+        compile_dialect(
+            "#include <cond.h>
+int x;
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("conditional written in a system header stays accepted");
+
+        compile_dialect(
+            "#include <m.h>
+void *p;
+void *one = (void *)1;
+void f(void) { void (*q)(void) = (SYS_P = one); (void)q; }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("user assignment stays rejected when the left operand comes from a system header");
+        compile_dialect(
+            "#include <as.h>
+void *p;
+void *one;
+int main(void) { return 0; }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("assignment written in a system header stays accepted");
+
+        compile_dialect(
+            "#include <cl.h>
+int x;
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("file-scope compound literal in a system header keeps its provenance");
+        compile_dialect(
+            "static int *hdr_p = (const int[]){0};
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("file-scope compound literal in user code stays rejected");
+
+        compile_dialect(
+            "#include <chk.h>
+int main(void) { hf(); return 0; }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("checked builtin rewritten in a system header keeps its provenance");
+        compile_dialect(
+            "static void take(void (*f)(void)) { (void)f; }
+void hf(void) { take(__builtin___memcpy_chk((void *)0, (void *)0, 0, 8)); }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("checked builtin in user code stays rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

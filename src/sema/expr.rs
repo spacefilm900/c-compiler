@@ -6,7 +6,11 @@ use super::*;
 impl Sema<'_> {
     pub(super) fn check_expr(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
         let implicit_func_name = if let Expr::Var {
-            name, line, column, ..
+            name,
+            line,
+            column,
+            in_system_header,
+            ..
         } = expr
         {
             if matches!(
@@ -24,7 +28,9 @@ impl Sema<'_> {
                 let bytes = self.fn_name.as_bytes().to_vec();
                 let line = *line;
                 let column = *column;
+                let system = *in_system_header;
                 *expr = Expr::str_lit(bytes, StrEnc::Byte, line, column);
+                expr.set_in_system_header(system);
                 true
             } else {
                 false
@@ -226,12 +232,16 @@ impl Sema<'_> {
     /// constant, and the node becomes a reference to a private global.
     pub(super) fn check_compound_lit(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
         let Expr::CompoundLit {
-            decl, line, column, ..
+            decl,
+            line,
+            column,
+            in_system_header,
+            ..
         } = expr
         else {
             unreachable!("compound literal");
         };
-        let (line, column) = (*line, *column);
+        let (line, column, system) = (*line, *column, *in_system_header);
         if decl.ty.is_func() {
             return self.err(line, column, "compound literal has function type");
         }
@@ -285,7 +295,7 @@ impl Sema<'_> {
                 slot: format!("@{symbol}"),
             }),
             ty: Some(ty),
-            in_system_header: false,
+            in_system_header: system,
         };
         Ok(())
     }

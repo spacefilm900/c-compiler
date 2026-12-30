@@ -268,6 +268,7 @@ impl Sema<'_> {
         checked: crate::builtins::CheckedBuiltin,
     ) -> Result<(), Diagnostic> {
         let (line, column) = (expr.line(), expr.column());
+        let system = expr.in_system_header();
         let Expr::Call { callee, args, .. } = expr else {
             unreachable!("checked builtin");
         };
@@ -336,7 +337,7 @@ impl Sema<'_> {
                 line,
                 column,
                 ty: ty.clone(),
-                in_system_header: false,
+                in_system_header: system,
             };
         }
         Ok(())
@@ -869,8 +870,10 @@ impl Sema<'_> {
             }
             let line = expr.line();
             let column = expr.column();
+            let system = expr.in_system_header();
             let inner = std::mem::replace(expr, Expr::int(0, TypeName::Int, line, column));
             *expr = Expr::unary(UnaryOp::Addr, inner, line, column);
+            expr.set_in_system_header(system);
             expr.set_ty(CType::pointer(ty));
             return Ok(());
         }

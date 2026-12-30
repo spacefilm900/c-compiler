@@ -67,8 +67,10 @@ pub(crate) fn link(options: &Options) -> i32 {
             );
             return 1;
         }
-        if !options.is_c_input(input) {
-            if let Some(preprocess) = options.assembly_input(input) {
+        if !options.is_c_input(options.input_index_of_link_file(index), input) {
+            if let Some(preprocess) =
+                options.assembly_input(options.input_index_of_link_file(index), input)
+            {
                 // Clang chooses the language from the file name, and -x is
                 // not passed on, so give it a .s file (preprocessed for .S).
                 let source = match read_source(input) {

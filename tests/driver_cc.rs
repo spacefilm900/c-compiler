@@ -631,3 +631,90 @@ fn dump_macros_without_preprocess_only_is_ignored_like_gcc() {
     );
     assert!(dir.path().join(exe).exists());
 }
+
+#[test]
+fn repeated_input_keeps_each_x_language() {
+    let dir = TempDir::new("repeat-x");
+    fs::write(dir.path().join("unit"), "int f(void) { return 0; }\n").unwrap();
+    // The second occurrence is assembly, so assembling C text must fail.
+    let out = run_in(
+        dir.path(),
+        &["-c", "-x", "c", "unit", "-x", "assembler", "unit"],
+    );
+    assert!(
+        !out.status.success(),
+        "second occurrence marked -x assembler was compiled as C"
+    );
+    // The reverse order fails on the first occurrence, which is assembly.
+    let out = run_in(
+        dir.path(),
+        &["-c", "-x", "assembler", "unit", "-x", "c", "unit"],
+    );
+    assert!(!out.status.success());
+}
+
+#[test]
+fn preprocess_assembly_defines_assembler() {
+    let dir = TempDir::new("asm-e");
+    let body = "#ifdef __ASSEMBLER__\nYES\n#else\nNO\n#endif\n";
+    fs::write(dir.path().join("a.s"), body).unwrap();
+    fs::write(dir.path().join("a.S"), body).unwrap();
+    for args in [
+        ["-E", "-x", "assembler-with-cpp", "a.s"].as_slice(),
+        ["-E", "a.S"].as_slice(),
+    ] {
+        let out = run_in(dir.path(), args);
+        assert!(out.status.success(), "{args:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("YES"), "{args:?}: {text}");
+        assert!(!text.contains("NO"), "{args:?}: {text}");
+    }
+    for args in [
+        ["-E", "-dM", "-x", "assembler-with-cpp", "a.s"].as_slice(),
+        ["-E", "-dM", "a.S"].as_slice(),
+    ] {
+        let out = run_in(dir.path(), args);
+        assert!(out.status.success(), "{args:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("#define __ASSEMBLER__ 1"), "{args:?}: {text}");
+    }
+    let out = run_in(dir.path(), &["-E", "-x", "c", "a.s"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("NO"));
+}
+
+#[test]
+fn c_include_path_headers_are_system_headers() {
+    let dir = TempDir::new("c-include-path");
+    let sys = dir.path().join("sys");
+    fs::create_dir_all(&sys).unwrap();
+    fs::write(
+        sys.join("cmp.h"),
+        "static int hdr_cmp(void) { int a; double b; return &a < &b; }\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("u.c"), "#include <cmp.h>\nint x;\n").unwrap();
+    let out = Command::new(hcc())
+        .current_dir(dir.path())
+        .env("C_INCLUDE_PATH", &sys)
+        .env_remove("CPATH")
+        .args(["-std=c11", "-c", "u.c"])
+        .output()
+        .expect("run hcc");
+    assert!(
+        out.status.success(),
+        "C_INCLUDE_PATH header should be a system header: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(hcc())
+        .current_dir(dir.path())
+        .env("CPATH", &sys)
+        .env_remove("C_INCLUDE_PATH")
+        .args(["-std=c11", "-c", "u.c"])
+        .output()
+        .expect("run hcc");
+    assert!(
+        !out.status.success(),
+        "CPATH header should not be a system header"
+    );
+}

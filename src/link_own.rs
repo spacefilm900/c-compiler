@@ -170,8 +170,10 @@ pub(crate) fn link_own(options: &Options) -> i32 {
             );
             return 1;
         }
-        if !options.is_c_input(input) {
-            if let Some(preprocess) = options.assembly_input(input) {
+        if !options.is_c_input(options.input_index_of_link_file(index), input) {
+            if let Some(preprocess) =
+                options.assembly_input(options.input_index_of_link_file(index), input)
+            {
                 // Stage every assembly input as a .s file, so that cc treats
                 // it as assembly even when -x assembler named a file such as
                 // helper.c, or the input is standard input.

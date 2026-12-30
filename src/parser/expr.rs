@@ -25,17 +25,16 @@ impl Parser<'_> {
         let Some(kind) = assign_kind(self.current().kind) else {
             return Ok(left);
         };
-        self.bump();
+        // The assignment is judged by where its operator was written, not by
+        // the left operand, which may come from a header macro.
+        let op = self.advance();
         let line = left.line();
         let column = left.column();
         let value = self.parse_assignment()?;
+        let system = self.token_is_system(&op);
         Ok(match kind {
-            AssignKind::Plain => {
-                let system = left.in_system_header();
-                self.mark_expr(Expr::assign(left, value, line, column), system)
-            }
+            AssignKind::Plain => self.mark_expr(Expr::assign(left, value, line, column), system),
             AssignKind::Compound(binop) => {
-                let system = left.in_system_header();
                 self.mark_expr(Expr::compound(binop, left, value, line, column), system)
             }
         })
@@ -45,9 +44,11 @@ impl Parser<'_> {
     /// so it may contain a comma; the third operand may not.
     pub(super) fn parse_conditional(&mut self) -> Result<Expr, Diagnostic> {
         let cond = self.parse_logical_or()?;
-        if !self.match_kind(TokenKind::Question) {
+        if self.current().kind != TokenKind::Question {
             return Ok(cond);
         }
+        // The conditional is judged by where its `?` was written.
+        let question = self.advance();
         let line = cond.line();
         let column = cond.column();
         if self.current().kind == TokenKind::Colon {
@@ -62,7 +63,7 @@ impl Parser<'_> {
                 ));
             }
             let else_expr = self.parse_conditional()?;
-            let system = cond.in_system_header();
+            let system = self.token_is_system(&colon);
             return Ok(Expr::CondShort {
                 cond: Box::new(cond),
                 else_expr: Box::new(else_expr),
@@ -76,7 +77,7 @@ impl Parser<'_> {
         self.expect_skip(TokenKind::Colon, "':'")?;
         let else_expr = self.parse_conditional()?;
         {
-            let system = cond.in_system_header();
+            let system = self.token_is_system(&question);
             Ok(self.mark_expr(Expr::cond(cond, then_expr, else_expr, line, column), system))
         }
     }
@@ -528,7 +529,7 @@ impl Parser<'_> {
             self.expect_skip(TokenKind::RParen, "')'")?;
             if self.current().kind == TokenKind::LBrace {
                 // `sizeof (T){...}` is `sizeof` of a compound literal.
-                let literal = self.parse_compound_literal(ty, lparen.line, lparen.column)?;
+                let literal = self.parse_compound_literal(ty, &lparen)?;
                 let expr = self.parse_postfix_tail(literal)?;
                 return Ok(self.mark_expr(
                     Expr::sizeof_expr(expr, line, column),
@@ -620,7 +621,7 @@ impl Parser<'_> {
         let ty = self.parse_type_name()?;
         self.expect_skip(TokenKind::RParen, "')'")?;
         if self.current().kind == TokenKind::LBrace {
-            let literal = self.parse_compound_literal(ty, lparen.line, lparen.column)?;
+            let literal = self.parse_compound_literal(ty, &lparen)?;
             return self.parse_postfix_tail(literal);
         }
         let expr = self.parse_unary()?;
@@ -636,9 +637,10 @@ impl Parser<'_> {
     pub(super) fn parse_compound_literal(
         &mut self,
         ty: CType,
-        line: usize,
-        column: usize,
+        lparen: &Token,
     ) -> Result<Expr, Diagnostic> {
+        let (line, column) = (lparen.line, lparen.column);
+        let system = self.token_is_system(lparen);
         if ty.is_vla() {
             return Err(self.error_at(
                 line,
@@ -665,7 +667,7 @@ impl Parser<'_> {
             line,
             column,
             ty: None,
-            in_system_header: self.in_system_at(line, column),
+            in_system_header: system,
         })
     }
 

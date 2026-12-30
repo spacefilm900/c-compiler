@@ -272,18 +272,24 @@ impl Options {
         &self.inputs[0]
     }
 
-    /// Explicit `-x LANG` for `path`, if any.
-    pub(crate) fn input_lang(&self, path: &str) -> Option<InputLang> {
-        self.inputs
+    /// Explicit `-x LANG` for the input at `index`, if any. The same file
+    /// name can appear twice with different `-x` settings, so the language
+    /// belongs to the occurrence, not to the name.
+    pub(crate) fn input_lang_at(&self, index: usize) -> Option<InputLang> {
+        self.input_langs.get(index).copied().flatten()
+    }
+
+    /// Index in `inputs` of the file entry at `link_index` of `link_line`.
+    pub(crate) fn input_index_of_link_file(&self, link_index: usize) -> usize {
+        self.link_line[..link_index]
             .iter()
-            .zip(&self.input_langs)
-            .find(|(p, _)| p.as_str() == path)
-            .and_then(|(_, lang)| *lang)
+            .filter(|item| matches!(item, LinkArg::File(_)))
+            .count()
     }
 
     /// Whether `path` should be compiled as C source (honouring `-x LANG`).
-    pub(crate) fn is_c_input(&self, path: &str) -> bool {
-        match self.input_lang(path) {
+    pub(crate) fn is_c_input(&self, index: usize, path: &str) -> bool {
+        match self.input_lang_at(index) {
             Some(InputLang::C | InputLang::CppOutput) => true,
             Some(InputLang::Assembler | InputLang::AssemblerWithCpp) => false,
             None => crate::link::is_c_source(path),
@@ -292,8 +298,8 @@ impl Options {
 
     /// Whether `path` is an assembly input (`Some(false)` for `.s`,
     /// `Some(true)` for `.S`/`.sx` needing preprocessing, `None` otherwise).
-    pub(crate) fn assembly_input(&self, path: &str) -> Option<bool> {
-        match self.input_lang(path) {
+    pub(crate) fn assembly_input(&self, index: usize, path: &str) -> Option<bool> {
+        match self.input_lang_at(index) {
             Some(InputLang::Assembler) => return Some(false),
             Some(InputLang::AssemblerWithCpp) => return Some(true),
             Some(InputLang::C | InputLang::CppOutput) => return None,
@@ -328,7 +334,8 @@ fn unhonoured_asm_args(options: &Options) -> Option<String> {
         && options
             .inputs
             .iter()
-            .all(|input| options.assembly_input(input).is_some());
+            .enumerate()
+            .all(|(index, input)| options.assembly_input(index, input).is_some());
     if !only_assembly {
         return Some(
             "-Wa, passes options to the assembler, which hcc uses only with -c on assembly \
@@ -405,8 +412,9 @@ pub fn run(args: &[String]) -> i32 {
         return crate::link::link(&options);
     }
     if options.own_output != OwnOutput::None {
-        for (input, output) in options.inputs.iter().zip(&options.unit_outputs) {
-            let status = compile_unit(&options, input, output);
+        for (index, (input, output)) in options.inputs.iter().zip(&options.unit_outputs).enumerate()
+        {
+            let status = compile_unit(&options, index, input, output);
             if status != 0 {
                 return status;
             }
@@ -589,8 +597,8 @@ fn probe_library_dirs(options: &Options) -> Vec<PathBuf> {
 }
 
 /// `-c` or `-S`: compile one C or assembly input to an object file or assembly.
-fn compile_unit(options: &Options, input: &str, output: &str) -> i32 {
-    if let Some(preprocess) = options.assembly_input(input) {
+fn compile_unit(options: &Options, index: usize, input: &str, output: &str) -> i32 {
+    if let Some(preprocess) = options.assembly_input(index, input) {
         if options.wants_assembly() {
             let source = match read_source(input) {
                 Ok(text) => text,
@@ -952,10 +960,30 @@ fn emit_preprocessed(options: &Options, source: &str) -> i32 {
     } else {
         options.input()
     };
-    let result = if options.dump_macros {
-        crate::pp::preprocess_dump_macros(source, display, &options.pp)
+    // Assembly input (`-x assembler-with-cpp`, `.S`) is preprocessed as
+    // assembly, which defines `__ASSEMBLER__`.
+    let assembly = options.assembly_input(0, options.input()).is_some();
+    let mut asm_pp;
+    let pp = if assembly {
+        asm_pp = options.pp.clone();
+        asm_pp.gnu = true;
+        asm_pp.definitions.insert(
+            0,
+            CliMacro::Define {
+                name: "__ASSEMBLER__".to_string(),
+                replacement: Some("1".to_string()),
+            },
+        );
+        &asm_pp
     } else {
-        preprocess(source, display, &options.pp)
+        &options.pp
+    };
+    let result = if options.dump_macros {
+        crate::pp::preprocess_dump_macros(source, display, pp)
+    } else if assembly {
+        crate::pp::preprocess_assembly(source, display, pp)
+    } else {
+        preprocess(source, display, pp)
     };
     match result {
         Ok(text) => write_text(options, &text),
@@ -1589,10 +1617,15 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
     }
     append_env_include_dirs(&mut pp.include_dirs, "CPATH");
-    append_env_include_dirs(&mut pp.include_dirs, "C_INCLUDE_PATH");
+    // GCC treats C_INCLUDE_PATH like `-isystem`: searched after the `-I`
+    // and CPATH folders, before the default system folders, and headers
+    // found there are system headers.
+    let mut system_dirs = Vec::new();
+    append_env_include_dirs(&mut system_dirs, "C_INCLUDE_PATH");
+    system_dirs.extend(crate::pp::system_dirs_for(target, sysroot.as_deref()));
     pp.target = target;
     pp.gnu = dialect.gnu();
-    pp.system_dirs = crate::pp::system_dirs_for(target, sysroot.as_deref());
+    pp.system_dirs = system_dirs;
     let executable_link = link && own_backend && !links_without_direct_external_data(&link_line);
     Ok(Options {
         inputs,
