@@ -936,29 +936,24 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 "cannot write a program to standard output; name it with -o PROGRAM".to_string(),
             );
         }
-        if let Some(out) = output.as_deref() {
+        let out_name = if let Some(out) = output.as_deref() {
             if looks_like_llvm_ir_output(out) {
                 return Err(format!(
                     "'{out}' looks like an LLVM IR file; hcc now builds a program by default; \
                      use --dump-ir to write IR, or choose another name"
                 ));
             }
+            out.to_string()
         } else {
             let default_name = if matches!(target, crate::target::Target::X86_64Windows { .. }) {
                 "a.exe"
             } else {
                 "a.out"
             };
-            for input in &inputs {
-                if same_path(input, default_name) {
-                    return Err(format!(
-                        "refusing to overwrite input file '{input}' with default output \
-                         '{default_name}'; use -o to choose another name"
-                    ));
-                }
-            }
             output = Some(default_name.to_string());
-        }
+            default_name.to_string()
+        };
+        check_no_overwrite(&inputs, &out_name)?;
     } else if wants_unit {
         if inputs.len() > 1 && output.is_some() {
             let flag = if own_output == OwnOutput::Object {
@@ -971,10 +966,16 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             ));
         }
         if let Some(out) = output.as_ref() {
+            if out != "-" {
+                check_no_overwrite(&inputs, out)?;
+            }
             unit_outputs.push(out.clone());
         } else {
             for input in &inputs {
                 unit_outputs.push(default_unit_output(input, own_output)?);
+            }
+            for out in &unit_outputs {
+                check_no_overwrite(&inputs, out)?;
             }
         }
     } else if inputs.len() > 1 {
@@ -1036,21 +1037,28 @@ fn default_unit_output(input: &str, kind: OwnOutput) -> Result<String, String> {
     let file_name = std::path::Path::new(input)
         .file_name()
         .ok_or_else(|| format!("cannot derive an output file name from '{input}'; use -o"))?;
-    let out = PathBuf::from(file_name)
+    Ok(PathBuf::from(file_name)
         .with_extension(ext)
         .to_string_lossy()
-        .into_owned();
-    if same_path(input, &out) {
-        return Err(format!(
-            "refusing to overwrite input file '{input}' with default output '{out}'; \
-             use -o to choose another name"
-        ));
-    }
-    Ok(out)
+        .into_owned())
 }
 
-/// True when `input` and a default output file `out` in the current directory
-/// name the same file.
+/// Refuse an output path that names any of the input files (including via
+/// symlinks or hard links).
+fn check_no_overwrite(inputs: &[String], out: &str) -> Result<(), String> {
+    for input in inputs {
+        if same_path(input, out) {
+            return Err(format!(
+                "refusing to overwrite input file '{input}' with output '{out}'; \
+                 use -o to choose another name"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True when `input` and `out` name the same file (textually, via symlinks,
+/// or via hard links on Unix).
 fn same_path(input: &str, out: &str) -> bool {
     fn norm(p: &str) -> Vec<std::path::Component<'_>> {
         std::path::Path::new(p)
@@ -1061,9 +1069,18 @@ fn same_path(input: &str, out: &str) -> bool {
     if norm(input) == norm(out) {
         return true;
     }
-    if let (Ok(a), Ok(cwd)) = (fs::canonicalize(input), std::env::current_dir()) {
-        if let Ok(b) = fs::canonicalize(cwd.join(out)) {
-            return a == b;
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(input), fs::canonicalize(out)) {
+        if a == b {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(input), fs::metadata(out)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
         }
     }
     false
@@ -1646,10 +1663,12 @@ mod tests {
         assert!(
             err(&[host_target, "-S", "a.c", "b.c", "-o", "out.s"]).contains("cannot specify '-o'")
         );
-        // Refusal to overwrite input with default -c/-S output.
+        // Refusal to overwrite input with default or explicit output.
         assert!(err(&[host_target, "-c", "a.o"]).contains("refusing to overwrite"));
         assert!(err(&[host_target, "-c", "./a.o"]).contains("refusing to overwrite"));
         assert!(err(&[host_target, "-S", "a.s"]).contains("refusing to overwrite"));
+        assert!(err(&[host_target, "-c", "a.c", "-o", "a.c"]).contains("refusing to overwrite"));
+        assert!(err(&["a.c", "-o", "a.c"]).contains("refusing to overwrite"));
         // Link options are accepted/ignored with -c; -pthread defines _REENTRANT.
         let with_pthread = ok(&[
             host_target,

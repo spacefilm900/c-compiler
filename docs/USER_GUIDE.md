@@ -459,8 +459,9 @@ C11 `<threads.h>` (`thrd_create`, `mtx_lock`, `cnd_wait`, `tss_get`,
   runtime over POSIX threads or the Win32 thread API) implements it. Compile
   `lib/threads.c` with hcc and link it with the program.
 
-`hcc` does both automatically when the program uses a `<threads.h>`
-function. By hand:
+`hcc` does both automatically when one invocation compiles and links a
+program that uses a `<threads.h>` function. When linking separately
+compiled objects (or linking by hand), build `lib/threads.c` too:
 
 ```sh
 hcc --dump-ir prog.c -o prog.ll
@@ -532,7 +533,7 @@ file is not created.
 | Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
 | A GNU extension is rejected in strict mode | Add `-std=gnu11`. |
-| Undefined `thrd_*` or `mtx_*` symbols when linking by hand | Compile and link `lib/threads.c` (section 7), or let hcc link the program. |
+| Undefined `thrd_*` or `mtx_*` symbols when linking by hand | Compile and link `lib/threads.c` (section 7), or let hcc compile and link the program in one invocation. |
 | `internal compiler error` (exit status 3) | A bug in hcc. Please report it (see [CONTRIBUTING.md](../CONTRIBUTING.md)) with the source, the command line and `hcc --version`. `tools/reduce/reduce.py` in the source tree can shrink the source first. |
 | A program behaves differently from a Clang build | Build it with `clang -std=c11` (or `-std=gnu11`) too and compare; if hcc is wrong, that is a bug worth reporting with the smallest program that shows it. |
 
