@@ -81,7 +81,8 @@ jobs:
       # The Visual Studio developer environment (INCLUDE, LIB, PATH), as
       # vcvars64.bat sets it, for every later step.
       - name: MSVC environment
-        if: env.WIN_TARGET != 'mingw'
+        id: msvc-env
+        if: env.WIN_TARGET != 'mingw' && !cancelled()
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -93,7 +94,7 @@ jobs:
           }
 
       - name: MSVC hello, world
-        if: env.WIN_TARGET != 'mingw'
+        if: env.WIN_TARGET != 'mingw' && !cancelled() && steps.msvc-env.outcome == 'success'
         run: |
           set -euo pipefail
           printf '#include <stdio.h>\nint main(void) { printf("hello from %%s\\n", "msvc"); return 0; }\n' > hello.c

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
@@ -160,6 +164,43 @@ Test project /tmp/build
             self.assertFalse(ok)
             self.assertIn("stdout mismatch", msg)
 
+
+    def test_awk_regress_detects_timing_test_mismatches(self) -> None:
+        def check(stderr: str) -> list[str]:
+            return m.awk_regress_problems(subprocess.CompletedProcess([], 0, "", stderr))
+
+        self.assertEqual(check("tt.1 (old vs new):\n"), [])
+        for diagnostic in (
+            "foo1 foo2 differ: byte 3, line 1",
+            "foo1 foo2 differ: char 3, line 1",
+            "cmp: EOF on foo1 after byte 3, line 1",
+            "t.1: BAD",
+        ):
+            self.assertEqual(check(diagnostic), [diagnostic])
+
+    def test_zlib_cmake_forwards_windows_target(self) -> None:
+        with patch.object(m, "compare_cmake_project", return_value=(True, "ok")) as compare:
+            p = Path("unused")
+            m.compare_zlib_cmake(p, p, "2", p, p, 1, "Ninja", "x86_64-w64-windows-gnu")
+        self.assertEqual(compare.call_args.args[-1], "x86_64-w64-windows-gnu")
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need extra privileges on Windows")
+    def test_meson_target_path_with_symlinked_build_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            real = Path(td) / "real"
+            (real / "lib").mkdir(parents=True)
+            link = Path(td) / "link"
+            link.symlink_to(real, target_is_directory=True)
+            filename = str(real.resolve() / "lib" / "liblz4.1.dylib")
+            self.assertEqual(m.meson_target_path(filename, link), os.path.join("lib", "liblz4.1.dylib"))
+
+    def test_empty_selections_are_rejected(self) -> None:
+        exe = sys.executable
+        for extra in (["--projects", ""], ["--opt", ","]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    m.main(["--compiler", exe, "--clang", exe, *extra])
+            self.assertEqual(raised.exception.code, 2)
 
 if __name__ == "__main__":
     unittest.main()

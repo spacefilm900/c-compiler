@@ -147,7 +147,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2))
         });
         let json = to_json(1);
-        assert!(json.contains("\"a/x\": {\"s\": 0.00"), "{json}");
+        // Check the format without assuming how long the sleep took.
+        let seconds = json
+            .split("\"a/x\": {\"s\": ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .unwrap_or_else(|| panic!("{json}"));
+        let (whole, fraction) = seconds.split_once('.').unwrap_or_else(|| panic!("{json}"));
+        assert!(
+            !whole.is_empty()
+                && whole.bytes().all(|b| b.is_ascii_digit())
+                && fraction.len() == 6
+                && fraction.bytes().all(|b| b.is_ascii_digit()),
+            "{json}"
+        );
         assert!(json.contains("\"n\": 2}"), "{json}");
         assert!(json.contains("\"a\": {\"s\""), "{json}");
         assert!(json.contains("\"functions\": 2"), "{json}");

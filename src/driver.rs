@@ -3240,7 +3240,18 @@ int main(void) { void *v = 0; return v == f; }
     }
     #[test]
     fn stdin_x_dm_and_p_flags() {
-        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // Unit tests otherwise use the Linux target on every machine.
+        let host_target = format!("-target={}", crate::target::Target::host().name());
+        let parse = |a: &[&str]| {
+            let mut args: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            if !args
+                .iter()
+                .any(|s| s == "-target" || s.starts_with("-target=") || s.starts_with("--target="))
+            {
+                args.insert(1, host_target.clone());
+            }
+            parse_args(&args)
+        };
         let opts = parse(&["hcc", "-E", "-P", "-dM", "-"]).unwrap();
         assert!(opts.preprocess_only);
         assert!(opts.dump_macros);
@@ -3332,7 +3343,18 @@ int main(void) { void *v = 0; return v == f; }
 
     #[test]
     fn wp_wa_and_response_file_options() {
-        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // Unit tests otherwise use the Linux target on every machine.
+        let host_target = format!("-target={}", crate::target::Target::host().name());
+        let parse = |a: &[&str]| {
+            let mut args: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            if !args
+                .iter()
+                .any(|s| s == "-target" || s.starts_with("-target=") || s.starts_with("--target="))
+            {
+                args.insert(1, host_target.clone());
+            }
+            parse_args(&args)
+        };
         let opts = parse(&[
             "hcc",
             "-Wp,-DFOO=7,-I/inc,-U,BAR,-P",
@@ -3354,7 +3376,18 @@ int main(void) { void *v = 0; return v == f; }
 
     #[test]
     fn f_options_visibility_and_stack_protector() {
-        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // Unit tests otherwise use the Linux target on every machine.
+        let host_target = format!("-target={}", crate::target::Target::host().name());
+        let parse = |a: &[&str]| {
+            let mut args: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            if !args
+                .iter()
+                .any(|s| s == "-target" || s.starts_with("-target=") || s.starts_with("--target="))
+            {
+                args.insert(1, host_target.clone());
+            }
+            parse_args(&args)
+        };
         let opts = parse(&[
             "hcc",
             "-fPIC",

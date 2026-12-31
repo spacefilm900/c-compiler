@@ -409,6 +409,19 @@ def run_awk_bugs_fixed(binary: Path, bugs_dir: Path) -> dict[str, tuple[int, byt
     return out
 
 
+def awk_regress_problems(proc: subprocess.CompletedProcess[str]) -> list[str]:
+    problems: list[str] = []
+    for line in (proc.stdout + "\n" + proc.stderr).splitlines():
+        if "BAD" in line or "bad:" in line:
+            problems.append(line)
+        # Compare.tt prints only the diagnostic from cmp when outputs differ.
+        elif "foo1 foo2 differ" in line or ("EOF on foo1" in line or "EOF on foo2" in line):
+            problems.append(line)
+        elif line.startswith("cmp:"):
+            problems.append(line)
+    return problems
+
+
 def compare_onetrueawk(hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int) -> tuple[bool, str]:
     del jobs
     archive = ensure_archive("onetrueawk", cache)
@@ -435,7 +448,7 @@ def compare_onetrueawk(hcc: Path, clang: Path, opt: str, work: Path, cache: Path
         "PATH": str(testdir) + os.pathsep + os.environ.get("PATH", ""),
     }
     reg_h = run_cmd([str(testdir / "REGRESS")], cwd=testdir, env=env, timeout=240)
-    bad_h = [ln for ln in (reg_h.stdout + "\n" + reg_h.stderr).splitlines() if "BAD" in ln or "bad:" in ln]
+    bad_h = awk_regress_problems(reg_h)
     if bad_h:
         # Compare against clang-vs-clang to filter any upstream golden-file-only noise.
         c_testdir = c_src / "testdir"
@@ -445,7 +458,7 @@ def compare_onetrueawk(hcc: Path, clang: Path, opt: str, work: Path, cache: Path
             "PATH": str(c_testdir) + os.pathsep + os.environ.get("PATH", ""),
         }
         reg_c = run_cmd([str(c_testdir / "REGRESS")], cwd=c_testdir, env=c_env, timeout=240)
-        bad_c = [ln for ln in (reg_c.stdout + "\n" + reg_c.stderr).splitlines() if "BAD" in ln or "bad:" in ln]
+        bad_c = awk_regress_problems(reg_c)
         if bad_h != bad_c:
             return False, f"testdir REGRESS mismatch: hcc={bad_h[:5]} clang={bad_c[:5]}"
 
@@ -705,7 +718,11 @@ def compare_cjson(
 ) -> tuple[bool, str]:
     return compare_cmake_project(
         "cjson",
-        ["-DENABLE_CJSON_TEST=ON", "-DENABLE_CJSON_UTILS=ON", "-DBUILD_SHARED_LIBS=OFF"],
+        [
+            # cJSON 1.7.18 asks for CMake 3.0, which CMake 4 no longer accepts.
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+            "-DENABLE_CJSON_TEST=ON", "-DENABLE_CJSON_UTILS=ON", "-DBUILD_SHARED_LIBS=OFF",
+        ],
         hcc, clang, opt, work, cache, jobs, cmake_generator, target,
     )
 
@@ -714,7 +731,7 @@ def compare_zlib_cmake(
     hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int, cmake_generator: str | None = None, target: str | None = None
 ) -> tuple[bool, str]:
     return compare_cmake_project(
-        "zlib", [], hcc, clang, opt, work, cache, jobs, cmake_generator
+        "zlib", [], hcc, clang, opt, work, cache, jobs, cmake_generator, target
     )
 
 
@@ -791,7 +808,7 @@ def build_and_test_lz4(
         if t.get("name") == "freestanding":
             continue
         for fn in t.get("filename", []):
-            targets.append(os.path.relpath(fn, bld))
+            targets.append(meson_target_path(fn, bld))
 
     build = run_cmd(["ninja", "-C", str(bld), f"-j{jobs}", *targets], cwd=work, timeout=300)
     if build.returncode != 0:
@@ -806,6 +823,14 @@ def build_and_test_lz4(
     if len(parsed) != len(tests):
         return False, parsed, f"unexpected meson test output:\n{tail_output(test)}"
     return True, parsed, "ok"
+
+
+def meson_target_path(filename: str, build_dir: Path) -> str:
+    # macOS temporary folders are under /var, a symbolic link to /private/var.
+    path = Path(filename)
+    if not path.is_absolute():
+        path = build_dir / path
+    return os.path.relpath(path.parent.resolve() / path.name, build_dir.resolve())
 
 
 def compare_lz4(hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int) -> tuple[bool, str]:
@@ -935,6 +960,12 @@ def main(argv: list[str] | None = None) -> int:
 
     projects = expand_projects(args.projects)
     opts = [o.strip().lstrip("-O") for o in args.opt.split(",") if o.strip()]
+    if not projects:
+        ap.error("--projects must name at least one project or group")
+    if not opts:
+        ap.error("--opt must name at least one optimisation level")
+    if any(o not in ("0", "1", "2") for o in opts):
+        ap.error("--opt accepts only 0, 1 and 2")
 
     temp_ctx: tempfile.TemporaryDirectory[str] | None = None
     if args.work_dir is not None:
