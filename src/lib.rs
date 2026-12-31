@@ -1246,7 +1246,7 @@ struct S (*p)(void) = f;
         assert!(
             bad.warnings
                 .iter()
-                .any(|w| w.0.message.contains("visibility attribute ignored")),
+                .any(|w| w.0.message == "visibility attribute must be default, hidden, internal or protected; ignoring it"),
             "{:?}",
             bad.warnings
         );

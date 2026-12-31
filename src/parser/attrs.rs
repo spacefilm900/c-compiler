@@ -269,7 +269,7 @@ impl Parser<'_> {
                     self.warn_at(
                         tok.line,
                         tok.column,
-                        "visibility attribute ignored; expected \"default\", \"hidden\", \"internal\", or \"protected\"",
+                        "visibility attribute must be default, hidden, internal or protected; ignoring it",
                     );
                 }
             }
