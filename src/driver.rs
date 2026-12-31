@@ -94,13 +94,14 @@ Language and debug:
   -fgnu89-inline  GNU89 inline semantics: plain `inline` definitions are
                   external, `extern inline` ones are only for inlining
   -fPIC, -fPIE, -pie
-                  accepted (hcc always builds position-independent code)
+                  accepted (hcc always builds code that can be loaded at any address)
   -fvisibility=MODE
-                  set default symbol visibility (default, hidden, internal
-                  or protected; no effect on Windows)
+                  set whether functions and variables can be seen outside a
+                  shared library (default, hidden, internal or protected; no
+                  effect on Windows)
   -fstack-protector, -fstack-protector-strong, -fstack-protector-all
-                  add stack protection (LLVM only; -fno-stack-protector
-                  turns it off)
+                  add checks for writes past the end of local arrays (LLVM
+                  only; -fno-stack-protector turns them off)
 
 Target:
   -target TRIPLE  compile for TRIPLE (also --target=TRIPLE): {targets};
@@ -1506,8 +1507,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         }
         if codegen.stack_protector != crate::StackProtector::None {
             return Err(
-                "hcc's own native back-end does not support stack protection (-fstack-protector);                  leave out --backend=hcc to use LLVM"
-                    .to_string(),
+                "stack protection only works with LLVM; leave out --backend=hcc".to_string(),
             );
         }
     }
@@ -3133,7 +3133,7 @@ int main(void) { void *v = 0; return v == f; }
         // Non-PIC flags are rejected with a clear message.
         for bad in ["-fno-PIC", "-fno-pic", "-fno-PIE", "-fno-pie", "-no-pie"] {
             let err = parse(&["hcc", bad, "a.c"]).err().expect(bad);
-            assert!(err.contains("position-independent"), "{bad}: {err}");
+            assert!(err.contains("isn't supported"), "{bad}: {err}");
         }
         // Own back-end rejects stack protection, allows -fno-stack-protector, -fPIC, -fvisibility.
         for sp in [

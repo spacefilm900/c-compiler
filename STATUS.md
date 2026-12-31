@@ -49,7 +49,7 @@ The third pull request makes hcc work like `cc` by default. `hcc a.c` builds `a.
 
 The fourth pull request makes `-std=gnu11` the default. hcc now accepts common GCC warning options, `-g` (with no effect yet) and other `-std=` settings. It can read source from standard input and options from a file, and it answers the questions build tools ask about the compiler. `-c` also works on assembly files.
 
-The fifth pull request adds common `-f` options: `-fPIC` and related options are accepted (while `-fno-PIC` and `-no-pie` are rejected), `-fvisibility=` and `__attribute__((visibility(...)))` control symbol visibility on both LLVM and hcc's own native back-end, and `-fstack-protector` options add stack protection when using LLVM (and are rejected with `--backend=hcc`). The QuickJS gate now builds its native test modules with hcc's own native back-end too.
+The fifth pull request adds common `-f` options. `-fPIC` and similar options are accepted, and `-fno-PIC` and `-no-pie` are refused. `-fvisibility=` and the `visibility` attribute set which functions and variables can be seen outside a shared library, with either back-end. `-fstack-protector` options add stack checks with LLVM and are refused with `--backend=hcc`. The QuickJS tests now build their native modules with hcc's own native back-end too.
 
 ## hcc's own native back-end (step 18)
 

@@ -339,10 +339,10 @@ hcc --backend=hcc -c hello.c
 | `-std=c11` | Strict ISO C11. Other settings, such as `c89`, `c99` and `c17`, are treated as `c11` |
 | `-trigraphs` | Replace trigraphs under `-std=gnu11` too (`-std=c11` always does) |
 | `-fgnu89-inline` | GNU89 `inline` semantics |
-| `-fPIC`, `-fpic`, `-fPIE`, `-fpie`, `-pie` | Accepted; hcc always builds position-independent code. `-fno-PIC`, `-fno-pic`, `-fno-PIE`, `-fno-pie` and `-no-pie` are rejected |
-| `-fvisibility=MODE` | Set default symbol visibility: `default`, `hidden`, `internal` or `protected` (no effect on Windows). `__attribute__((visibility(...)))` overrides it |
-| `-fstack-protector`, `-fstack-protector-strong`, `-fstack-protector-all` | Add stack protection (LLVM only; rejected with `--backend=hcc`). `-fno-stack-protector` turns it off |
-| `-fwrapv`, `-fno-wrapv`, `-fno-strict-aliasing`, `-fstrict-aliasing`, `-fno-strict-overflow`, `-fdiagnostics-color`, `-fno-rtti`, `-fno-exceptions` | Accepted; either already what hcc does or has no effect |
+| `-fPIC`, `-fpic`, `-fPIE`, `-fpie`, `-pie` | Accepted. hcc always builds code that can be loaded at any memory address, which is what these options ask for. `-fno-PIC`, `-fno-pic`, `-fno-PIE`, `-fno-pie` and `-no-pie` are refused. |
+| `-fvisibility=MODE` | Set whether functions and variables can be seen from outside the shared library they are built into. MODE is `default`, `hidden`, `internal` or `protected`. A `visibility` attribute on a function or variable overrides it. No effect on Windows. |
+| `-fstack-protector`, `-fstack-protector-strong`, `-fstack-protector-all` | Add checks that stop the program if a function writes past the end of its local arrays. Only works with LLVM, so these are refused with `--backend=hcc`. `-fno-stack-protector` turns the checks off. |
+| `-fwrapv`, `-fno-wrapv`, `-fno-strict-aliasing`, `-fstrict-aliasing`, `-fno-strict-overflow`, `-fdiagnostics-color`, `-fno-rtti`, `-fno-exceptions` | Accepted so that existing build scripts work. Each one either asks for what hcc already does or makes no difference. |
 | `-w` | Hide hcc's warnings |
 | `-Werror` | Treat hcc's warnings as errors. `-Wno-error` undoes this |
 | `-Wall`, `-W...` | Common GCC warning options and any `-Wno-...` option are accepted, but don't change which warnings hcc gives |

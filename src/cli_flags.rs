@@ -53,9 +53,9 @@ pub(crate) fn classify_f_flag(arg: &str) -> Option<Result<FFlag, String>> {
         | "-fdiagnostics-color=never"
         | "-fno-rtti"
         | "-fno-exceptions" => Some(Ok(FFlag::Accept)),
-        "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" | "-no-pie" => Some(Err(format!(
-            "'{arg}' is not supported; hcc always produces position-independent code"
-        ))),
+        "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" | "-no-pie" => {
+            Some(Err(format!("'{arg}' isn't supported")))
+        }
         "-fstack-protector" => Some(Ok(FFlag::StackProtector(
             crate::irgen::StackProtector::Standard,
         ))),
@@ -76,16 +76,13 @@ pub(crate) fn classify_f_flag(arg: &str) -> Option<Result<FFlag, String>> {
                         Some(Ok(FFlag::Visibility(crate::ast::Visibility::Hidden)))
                     }
                     "protected" => Some(Ok(FFlag::Visibility(crate::ast::Visibility::Protected))),
-                    _ => Some(Err(format!(
-                        "unsupported -fvisibility value '{val}'; expected 'default', 'hidden', 'internal', or 'protected'"
-                    ))),
+                    _ => Some(Err(
+                        "-fvisibility must be default, hidden, internal or protected".to_string(),
+                    )),
                 }
             } else {
-                arg.strip_prefix("-fdiagnostics-color=").map(|val| {
-                    Err(format!(
-                        "unsupported -fdiagnostics-color value '{val}'; expected 'auto', 'always', or 'never'"
-                    ))
-                })
+                arg.strip_prefix("-fdiagnostics-color=")
+                    .map(|_| Err("-fdiagnostics-color must be auto, always or never".to_string()))
             }
         }
     }
@@ -584,7 +581,7 @@ mod tests {
         }
         for bad_pic in ["-fno-PIC", "-fno-pic", "-fno-PIE", "-fno-pie", "-no-pie"] {
             let err = classify_f_flag(bad_pic).expect(bad_pic).expect_err(bad_pic);
-            assert!(err.contains("position-independent"), "{bad_pic}: {err}");
+            assert!(err.contains("isn't supported"), "{bad_pic}: {err}");
         }
         assert_eq!(
             classify_f_flag("-fvisibility=default"),
