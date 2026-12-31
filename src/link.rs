@@ -77,6 +77,7 @@ pub(crate) fn link(options: &Options) -> i32 {
                     Ok(text) => text,
                     Err(status) => return status,
                 };
+                crate::driver::dep_begin(options);
                 let text = if preprocess {
                     let mut pp = options.pp.clone();
                     pp.gnu = true;
@@ -104,6 +105,11 @@ pub(crate) fn link(options: &Options) -> i32 {
                     let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
                     return 1;
                 }
+                let status =
+                    crate::driver::dep_end(options, options.input_index_of_link_file(index), input);
+                if status != 0 {
+                    return status;
+                }
                 clang_args.push(path.into());
                 continue;
             }
@@ -117,10 +123,16 @@ pub(crate) fn link(options: &Options) -> i32 {
             Ok(text) => text,
             Err(status) => return status,
         };
+        crate::driver::dep_begin(options);
         let compiled = match compile_source(options, input, &source) {
             Ok(compiled) => compiled,
             Err(status) => return status,
         };
+        let status =
+            crate::driver::dep_end(options, options.input_index_of_link_file(index), input);
+        if status != 0 {
+            return status;
+        }
         uses_threads |= declares_c11_threads(&compiled.ir);
         let ll = scratch.path(index, input);
         if let Err(err) = std::fs::write(&ll, &compiled.ir) {

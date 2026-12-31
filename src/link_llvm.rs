@@ -519,7 +519,13 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
         }
         if options.is_c_input(options.input_index_of_link_file(index), input) {
             let source = read_source(input)?;
+            crate::driver::dep_begin(options);
             let compiled = compile_source(options, input, &source)?;
+            let status =
+                crate::driver::dep_end(options, options.input_index_of_link_file(index), input);
+            if status != 0 {
+                return Err(status);
+            }
             uses_threads |= declares_c11_threads(&compiled.ir);
             user.items
                 .push(builder.object(index, input, compiled.ir.as_bytes())?.into());
@@ -551,6 +557,7 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
             }
             Input::PreprocessedAssembly => {
                 let source = read_source(input)?;
+                crate::driver::dep_begin(options);
                 let mut pp = options.pp.clone();
                 pp.gnu = true;
                 pp.definitions.insert(
@@ -569,6 +576,11 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                     .map_err(|err| fail_at(&path.to_string_lossy(), &err.to_string()))?;
                 user.items
                     .push(builder.assemble(index, input, &path)?.into());
+                let status =
+                    crate::driver::dep_end(options, options.input_index_of_link_file(index), input);
+                if status != 0 {
+                    return Err(status);
+                }
             }
             Input::Object => user.items.push(literal_path(input)),
         }
