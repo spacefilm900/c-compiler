@@ -401,6 +401,8 @@ fn assembly_dependency_files_when_compiling_and_linking() {
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(flat(&dir.read("prog.d")), "prog: d.c inc/a.h inc/b.h");
 
+        // The earlier `-c` wrote `s.d`; remove it so a stale file cannot pass.
+        fs::remove_file(dir.path().join("s.d")).unwrap();
         let out = run_in(dir.path(), &[backend, "-MMD", "-Iinc", "s.S", "d.c"]);
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(flat(&dir.read("s.d")), "s.o: s.S inc/a.h inc/b.h");
