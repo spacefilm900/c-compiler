@@ -1030,3 +1030,45 @@ jobs:
           scripts/fetch_zlib.sh
           make
           python3 harness/run_zlib.py --backend llvm-library --opt O0 --opt O2 --jobs "$(nproc)"
+
+  cc-acceptance:
+    name: CC=hcc real projects (make, autotools, CMake, Meson)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Install Clang, LLVM, make, CMake, Meson, Ninja, and Python
+        run: |
+          set -euo pipefail
+          scripts/ci-apt-install.sh clang llvm make cmake meson ninja-build python3
+          major="$(clang --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          if [ -z "${major}" ] || [ "${major}" -lt 18 ]; then
+            echo "Clang/LLVM >= 18 is required. Got: $(clang --version | head -n 1)" >&2
+            exit 1
+          fi
+
+      - name: Cache the pinned upstream tarballs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/cc-acceptance/cache
+          key: cc-acceptance-${{ runner.os }}-${{ hashFiles('harness/run_cc_acceptance.py') }}
+
+      - name: Acceptance harness unit tests
+        run: python3 -m unittest tools/test_run_cc_acceptance.py
+
+      - name: Build hcc and run CC=hcc acceptance projects at -O2
+        run: |
+          set -euo pipefail
+          make
+          python3 harness/run_cc_acceptance.py --compiler build/hcc --projects ci --opt 2 --jobs "$(nproc)"
