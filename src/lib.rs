@@ -1216,6 +1216,25 @@ int use_all(void) { return f_stat() + f_ext() + f_ext_hid(); }
         assert!(!win_out.ir.contains("hidden "), "{}", win_out.ir);
         assert!(!win_out.ir.contains("protected "), "{}", win_out.ir);
 
+        // A declaration whose signature is not callable yet (incomplete
+        // return type) keeps its explicit visibility.
+        let inc = compile_with_options(
+            r#"
+struct S;
+struct S f(void) __attribute__((visibility("hidden")));
+struct S (*p)(void) = f;
+"#,
+            "inc.c",
+            &PpOptions {
+                target: Target::X86_64Linux,
+                ..PpOptions::default()
+            },
+            Dialect::Gnu11,
+            CodegenOptions::default(),
+        )
+        .unwrap();
+        assert!(inc.ir.contains("declare hidden void @f()"), "{}", inc.ir);
+
         // Invalid visibility string warns and is ignored.
         let bad = compile_dialect(
             r#"__attribute__((visibility("bogus"))) int f(void) { return 0; }"#,
@@ -1280,10 +1299,34 @@ __attribute__((stack_protect)) int force_ssp(void) { return 3; }
             "{}",
             none_out.ir
         );
+        // Without a -fstack-protector option, `stack_protect` adds nothing,
+        // as in GCC.
         assert!(
-            none_out.ir.contains("define i32 @force_ssp() ssp {"),
+            none_out.ir.contains("define i32 @force_ssp() {"),
             "{}",
             none_out.ir
         );
+        for sp in [
+            StackProtector::Standard,
+            StackProtector::Strong,
+            StackProtector::All,
+        ] {
+            let out = compile_with_options(
+                src,
+                "ssp.c",
+                &pp,
+                Dialect::Gnu11,
+                CodegenOptions {
+                    visibility: None,
+                    stack_protector: sp,
+                },
+            )
+            .unwrap();
+            assert!(
+                out.ir.contains("define i32 @force_ssp() sspreq {"),
+                "{sp:?}: {}",
+                out.ir
+            );
+        }
     }
 }

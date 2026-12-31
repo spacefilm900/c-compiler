@@ -471,7 +471,8 @@ pub(super) fn render_declare(
     // return would use `%st0`, has no callable signature yet. The symbol
     // still has to exist when its address is taken.
     let Ok(sig) = function_sig(&decl.ret, &decl.params) else {
-        return format!("declare void {}()", llvm_global(&decl.name));
+        let vis = visibility_prefix(attrs.and_then(|a| a.visibility), false, false, codegen);
+        return format!("declare {vis}void {}()", llvm_global(&decl.name));
     };
     let mut params = sig_params(&sig, decl.variadic, None);
     if msvc_setjmp(&decl.name) && params == "ptr" {
@@ -548,14 +549,20 @@ fn fn_attrs(
         }
     }
     if definition && !attrs.is_some_and(|attrs| attrs.no_stack_protector) {
-        match codegen.stack_protector {
-            StackProtector::Standard => parts.push("ssp".to_string()),
-            StackProtector::Strong => parts.push("sspstrong".to_string()),
-            StackProtector::All => parts.push("sspreq".to_string()),
-            StackProtector::None => {
-                if attrs.is_some_and(|attrs| attrs.stack_protect) {
-                    parts.push("ssp".to_string());
-                }
+        // `stack_protect` protects the function whenever a
+        // `-fstack-protector*` option is on, even when that option's
+        // heuristic would not choose it (GCC 14.2, checked as a black box);
+        // without such an option it has no effect.
+        let forced = attrs.is_some_and(|attrs| attrs.stack_protect)
+            && codegen.stack_protector != StackProtector::None;
+        if forced {
+            parts.push("sspreq".to_string());
+        } else {
+            match codegen.stack_protector {
+                StackProtector::Standard => parts.push("ssp".to_string()),
+                StackProtector::Strong => parts.push("sspstrong".to_string()),
+                StackProtector::All => parts.push("sspreq".to_string()),
+                StackProtector::None => {}
             }
         }
     }

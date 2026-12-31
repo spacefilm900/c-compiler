@@ -768,6 +768,7 @@ fn preprocess_plain_asm_is_empty_and_dm_asm_handles_apostrophe() {
 #[test]
 fn fvisibility_hidden_and_stack_protector_end_to_end() {
     let dir = TempDir::new("fopts-e2e");
+    let llvm = llvm_library_available(dir.path());
     fs::write(
         dir.path().join("lib.c"),
         r#"
@@ -782,6 +783,9 @@ int visible_fn(void) { return hidden_fn() + visible_var; }
 
     // Test both LLVM and hcc's own native back-end for -shared -fPIC -fvisibility=hidden.
     for (name, extra) in [("llvm", &[][..]), ("own", &["--backend=hcc"][..])] {
+        if name == "llvm" && !llvm {
+            continue;
+        }
         let so = format!("lib_{name}.so");
         let mut args = vec![
             "-shared",
@@ -817,25 +821,27 @@ int visible_fn(void) { return hidden_fn() + visible_var; }
         "void touch(char *p);\nint f(void) { char buf[32]; touch(buf); return buf[0]; }\n",
     )
     .unwrap();
-    let out = run_in(
-        dir.path(),
-        &["-fstack-protector-strong", "-c", "ssp.c", "-o", "ssp.o"],
-    );
-    assert!(
-        out.status.success(),
-        "ssp build failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let nm = Command::new("nm")
-        .current_dir(dir.path())
-        .args(["-u", "ssp.o"])
-        .output()
-        .expect("run nm");
-    let syms = String::from_utf8_lossy(&nm.stdout);
-    assert!(
-        syms.contains("__stack_chk_fail"),
-        "expected __stack_chk_fail in ssp.o: {syms}"
-    );
+    if llvm {
+        let out = run_in(
+            dir.path(),
+            &["-fstack-protector-strong", "-c", "ssp.c", "-o", "ssp.o"],
+        );
+        assert!(
+            out.status.success(),
+            "ssp build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let nm = Command::new("nm")
+            .current_dir(dir.path())
+            .args(["-u", "ssp.o"])
+            .output()
+            .expect("run nm");
+        let syms = String::from_utf8_lossy(&nm.stdout);
+        assert!(
+            syms.contains("__stack_chk_fail"),
+            "expected __stack_chk_fail in ssp.o: {syms}"
+        );
+    }
 
     let own_ssp = run_in(
         dir.path(),
