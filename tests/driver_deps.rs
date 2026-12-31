@@ -347,3 +347,75 @@ fn assembly_inputs() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(flat(&stdout(&out)), "s.o: s.S inc/a.h inc/b.h");
 }
+
+#[test]
+fn mm_skips_object_and_archive_inputs() {
+    let dir = TempDir::new("linker-inputs");
+    let out = run_in(dir.path(), &["-c", "e.c", "-o", "helper.o"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::write(dir.path().join("libh.a"), b"!<arch>\n\0\0\0\0").unwrap();
+    let out = run_in(dir.path(), &["-MM", "-Iinc", "d.c", "helper.o", "libh.a"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(flat(&stdout(&out)), "d.o: d.c inc/a.h inc/b.h");
+}
+
+#[test]
+fn mm_with_c_from_stdin_needs_no_output_name() {
+    let dir = TempDir::new("stdin-c");
+    let out = run_stdin(
+        dir.path(),
+        &["-MM", "-Iinc", "-c", "-x", "c", "-"],
+        "#include \"inc/b.h\"\nint s;\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(flat(&stdout(&out)), "-.o: inc/b.h");
+}
+
+#[test]
+fn dependency_file_does_not_replace_the_compiled_output() {
+    let dir = TempDir::new("collide");
+    let out = run_in(dir.path(), &["-MMD", "-c", "e.c", "-MF", "e.o"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let bytes = fs::read(dir.path().join("e.o")).unwrap();
+    assert!(!bytes.starts_with(b"e.o: e.c"), "object was replaced");
+
+    let out = run_in(dir.path(), &["-MMD", "-c", "e.c", "-o", "e.d"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let bytes = fs::read(dir.path().join("e.d")).unwrap();
+    assert!(!bytes.starts_with(b"e.d: e.c"), "object was replaced");
+}
+
+#[test]
+fn assembly_dependency_files_when_compiling_and_linking() {
+    for backend in backends() {
+        let dir = TempDir::new("asm-md");
+        dir.write("s.S", ".text\n#include \"inc/a.h\"\n");
+        let out = run_in(dir.path(), &[backend, "-MMD", "-Iinc", "-c", "s.S"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(flat(&dir.read("s.d")), "s.o: s.S inc/a.h inc/b.h");
+
+        let out = run_in(
+            dir.path(),
+            &[backend, "-MMD", "-Iinc", "s.S", "d.c", "-o", "prog"],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(flat(&dir.read("prog.d")), "prog: d.c inc/a.h inc/b.h");
+
+        let out = run_in(dir.path(), &[backend, "-MMD", "-Iinc", "s.S", "d.c"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(flat(&dir.read("s.d")), "s.o: s.S inc/a.h inc/b.h");
+    }
+}
+
+#[test]
+fn dependency_file_errors_show_the_plain_system_reason() {
+    let dir = TempDir::new("errors");
+    let out = run_in(dir.path(), &["-MM", "e.c", "-MF", "nodir/x.d"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("cannot write the dependency file 'nodir/x.d': "),
+        "{err}"
+    );
+    assert!(!err.contains("os error"), "{err}");
+}

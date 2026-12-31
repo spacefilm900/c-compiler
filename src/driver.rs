@@ -1698,7 +1698,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         } else {
             for input in &inputs {
                 if input == "-" {
-                    if own_output == OwnOutput::Assembly {
+                    // `-M`/`-MM` write no object, so standard input needs no `-o`.
+                    if own_output == OwnOutput::Assembly || deps_only {
                         unit_outputs.push("-".to_string());
                         continue;
                     }
@@ -2015,6 +2016,39 @@ fn dep_error(message: String) -> i32 {
     1
 }
 
+/// The file this command writes for input `index`, if it writes one.
+fn compiled_output(options: &Options, index: usize) -> Option<String> {
+    if options.own_output != OwnOutput::None {
+        return options.unit_outputs.get(index).cloned();
+    }
+    if options.link {
+        return options.output.clone();
+    }
+    options.output.clone()
+}
+
+/// Whether `path` is an object file, archive or shared library rather
+/// than source.
+fn is_linker_input(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("o")
+        || ext.eq_ignore_ascii_case("obj")
+        || ext == "a"
+        || ext == "so"
+        || ext == "dylib"
+        || ext == "lib"
+    {
+        return true;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    looks_like_object_file(path, &bytes) || bytes.starts_with(b"!<arch>\n")
+}
+
 /// Start recording headers for the next input when `-MD`/`-MMD` is on.
 pub(crate) fn dep_begin(options: &Options) {
     if options.deps.active() && !options.deps.only {
@@ -2034,6 +2068,18 @@ pub(crate) fn dep_end(options: &Options, index: usize, input: &str) -> i32 {
     }
     let rule = dep_rule(options, index, input);
     let file = dep_file(options, input);
+    // A dependency file that is the compiled output itself would replace
+    // it. GCC and Clang write the dependency file first in this case, so
+    // the output stays and the dependency file is lost; do the same.
+    if let Some(path) = file.as_deref() {
+        if path != "-" {
+            if let Some(out) = compiled_output(options, index) {
+                if out != "-" && same_path(&out, path) {
+                    return 0;
+                }
+            }
+        }
+    }
     match crate::deps::write_deps(file.as_deref(), &rule, false) {
         Ok(()) => 0,
         Err(message) => dep_error(message),
@@ -2051,6 +2097,11 @@ fn emit_dependencies(options: &Options) -> i32 {
     let mut text = String::new();
     for (index, input) in options.inputs.iter().enumerate() {
         if options.assembly_input(index, input) == Some(false) {
+            continue;
+        }
+        // Objects, archives and other linker inputs are not preprocessed,
+        // so they get no rule, as with GCC and Clang.
+        if input != "-" && is_linker_input(input) {
             continue;
         }
         let source = match read_source(input) {
