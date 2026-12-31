@@ -11,6 +11,7 @@ for each target.
 
 ### Changed
 
+- Step 25, fifth pull request: hcc accepts common `-f` options found in build scripts, such as `-fPIC`, `-fwrapv` and `-fno-strict-aliasing`, and refuses `-fno-PIC` and `-no-pie`. `-fvisibility=` and the `visibility` attribute work with either back-end. `-fstack-protector` options work with LLVM and are refused with `--backend=hcc`. The QuickJS tests build their native modules with hcc's own native back-end.
 - Step 25, fourth pull request: `-std=gnu11` is now the default. hcc now accepts common GCC warning options, `-g` (with no effect yet) and other `-std=` settings. It can read source from standard input and options from a file, and it answers the questions build tools ask about the compiler. `-c` also works on assembly files.
 - Step 25, third pull request: hcc now works like `cc` by default. `hcc a.c` builds `a.out` (`a.exe` on Windows), and `--dump-ir` writes LLVM IR. `-c` and `-S` choose their own output names and accept several files. `--link` still works. `--help`, `--version` and the documentation describe the new commands.
 - Step 25, second pull request: `--backend=own` is renamed `--backend=hcc`.

@@ -635,6 +635,49 @@ fn sections_aliases_constructors_and_narrow_addresses() {
 }
 
 #[test]
+fn visibility_directives_and_roundtrip() {
+    let ir = r#"
+@g_hid = hidden global i32 1, align 4
+@g_prot = protected global i32 2, align 4
+@g_ext = external hidden global i32, align 4
+@a_hid = hidden alias i32, ptr @g_hid
+declare hidden i32 @ext_f()
+define hidden i32 @f_hid() {
+entry:
+  %0 = call i32 @ext_f()
+  %1 = load i32, ptr @g_ext, align 4
+  %2 = add i32 %0, %1
+  ret i32 %2
+}
+define protected i32 @f_prot() {
+entry:
+  ret i32 7
+}
+"#;
+    let rt = crate::backend::roundtrip(ir).expect("roundtrip");
+    assert!(rt.contains("@g_hid = hidden global"), "{rt}");
+    assert!(rt.contains("@g_prot = protected global"), "{rt}");
+    assert!(rt.contains("@g_ext = external hidden global"), "{rt}");
+    assert!(rt.contains("@a_hid = hidden alias"), "{rt}");
+    assert!(rt.contains("declare hidden i32 @ext_f()"), "{rt}");
+    assert!(rt.contains("define hidden i32 @f_hid()"), "{rt}");
+    assert!(rt.contains("define protected i32 @f_prot()"), "{rt}");
+
+    let text = asm(ir);
+    for want in [
+        "\t.globl\tg_hid\n\t.hidden\tg_hid\n",
+        "\t.globl\tg_prot\n\t.protected\tg_prot\n",
+        "\t.hidden\tg_ext\n",
+        "\t.globl\ta_hid\n\t.hidden\ta_hid\n",
+        "\t.hidden\text_f\n",
+        "\t.globl\tf_hid\n\t.hidden\tf_hid\n",
+        "\t.globl\tf_prot\n\t.protected\tf_prot\n",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
 fn computed_goto_and_block_addresses() {
     let text = asm("@tab = internal constant [2 x ptr] [ptr blockaddress(@f, %a), ptr blockaddress(@f, %b)], align 16\n\
          define i32 @f(i64 %i) {\nentry:\n  %p = getelementptr [2 x ptr], ptr @tab, i64 0, i64 %i\n  \

@@ -92,6 +92,15 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
             if func.linkage == Linkage::ExternWeak {
                 let _ = writeln!(out, "\t.weak\t{sym}");
             }
+            match func.visibility {
+                Visibility::Default => {}
+                Visibility::Hidden => {
+                    let _ = writeln!(out, "\t.hidden\t{sym}");
+                }
+                Visibility::Protected => {
+                    let _ = writeln!(out, "\t.protected\t{sym}");
+                }
+            }
             continue;
         }
         if func.linkage == Linkage::AvailableExternally && !local_copy(func) {
@@ -125,6 +134,20 @@ pub fn module(module: &Module, passes: Passes) -> Result<String, String> {
             }
             _ => {
                 let _ = writeln!(out, "\t.globl\t{sym}");
+            }
+        }
+        if !matches!(
+            func.linkage,
+            Linkage::Internal | Linkage::Private | Linkage::AvailableExternally
+        ) {
+            match func.visibility {
+                Visibility::Default => {}
+                Visibility::Hidden => {
+                    let _ = writeln!(out, "\t.hidden\t{sym}");
+                }
+                Visibility::Protected => {
+                    let _ = writeln!(out, "\t.protected\t{sym}");
+                }
             }
         }
         let _ = writeln!(out, "\t.p2align\t4");
@@ -354,6 +377,17 @@ fn alias_directives(out: &mut String, module: &Module, alias: &Alias) -> Result<
         }
         _ => {
             let _ = writeln!(out, "\t.globl\t{sym}");
+        }
+    }
+    if !matches!(alias.linkage, Linkage::Internal | Linkage::Private) {
+        match alias.visibility {
+            Visibility::Default => {}
+            Visibility::Hidden => {
+                let _ = writeln!(out, "\t.hidden\t{sym}");
+            }
+            Visibility::Protected => {
+                let _ = writeln!(out, "\t.protected\t{sym}");
+            }
         }
     }
     let kind = if module.funcs.iter().any(|f| f.name == alias.target) {

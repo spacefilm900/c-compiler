@@ -317,6 +317,17 @@ impl Reader {
         Ok(linkage)
     }
 
+    pub(super) fn visibility(&mut self) -> Visibility {
+        if self.eat_word("hidden") {
+            Visibility::Hidden
+        } else if self.eat_word("protected") {
+            Visibility::Protected
+        } else {
+            let _ = self.eat_word("default");
+            Visibility::Default
+        }
+    }
+
     /// `@name = ...` after the name.
     fn global(&mut self, name: String) -> Res<()> {
         self.expect_punct('=')?;
@@ -324,6 +335,7 @@ impl Reader {
             return self.special_global(&name);
         }
         let linkage = self.linkage()?;
+        let visibility = self.visibility();
         let mut thread_local = false;
         let mut unnamed_addr = false;
         loop {
@@ -347,6 +359,7 @@ impl Reader {
             self.module.aliases.push(Alias {
                 name,
                 linkage,
+                visibility,
                 target,
                 offset,
             });
@@ -397,6 +410,7 @@ impl Reader {
         self.module.globals.push(Global {
             name,
             linkage,
+            visibility,
             thread_local,
             constant,
             unnamed_addr,

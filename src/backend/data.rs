@@ -45,6 +45,15 @@ pub fn global(out: &mut String, global: &Global, ctx: &Context) -> Result<(), St
         if global.linkage == Linkage::ExternWeak {
             let _ = writeln!(out, "\t.weak\t{sym}");
         }
+        match global.visibility {
+            Visibility::Default => {}
+            Visibility::Hidden => {
+                let _ = writeln!(out, "\t.hidden\t{sym}");
+            }
+            Visibility::Protected => {
+                let _ = writeln!(out, "\t.protected\t{sym}");
+            }
+        }
         return Ok(());
     };
     if global.linkage == Linkage::AvailableExternally {
@@ -110,6 +119,17 @@ pub fn global(out: &mut String, global: &Global, ctx: &Context) -> Result<(), St
         }
         _ => {
             let _ = writeln!(out, "\t.globl\t{sym}");
+        }
+    }
+    if !matches!(global.linkage, Linkage::Internal | Linkage::Private) {
+        match global.visibility {
+            Visibility::Default => {}
+            Visibility::Hidden => {
+                let _ = writeln!(out, "\t.hidden\t{sym}");
+            }
+            Visibility::Protected => {
+                let _ = writeln!(out, "\t.protected\t{sym}");
+            }
         }
     }
     let align = global.align.max(1);

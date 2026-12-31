@@ -4,7 +4,32 @@
 
 use super::*;
 
-pub(super) fn render_module(unit: &TranslationUnit, filename: &str) -> Result<String, Ice> {
+fn visibility_prefix(
+    explicit: Option<Visibility>,
+    is_definition: bool,
+    is_internal: bool,
+    codegen: CodegenOptions,
+) -> &'static str {
+    if is_internal || crate::target::current().is_windows() {
+        return "";
+    }
+    let effective = explicit.or(if is_definition {
+        codegen.visibility
+    } else {
+        None
+    });
+    match effective {
+        Some(Visibility::Hidden) => "hidden ",
+        Some(Visibility::Protected) => "protected ",
+        Some(Visibility::Default) | None => "",
+    }
+}
+
+pub(super) fn render_module(
+    unit: &TranslationUnit,
+    filename: &str,
+    codegen: CodegenOptions,
+) -> Result<String, Ice> {
     let mut out = String::new();
     out.push_str(&format!("source_filename = {}\n", llvm_string(filename)));
     let target = crate::target::current();
@@ -17,18 +42,22 @@ pub(super) fn render_module(unit: &TranslationUnit, filename: &str) -> Result<St
     // Function bodies are rendered first because they decide which library
     // functions IR lowering calls. An internal object that shares such a
     // name is then given a private symbol and the bodies are rendered again.
-    let (mut functions, mut needs) = render_functions(unit, &Renames::new())?;
+    let (mut functions, mut needs) = render_functions(unit, &Renames::new(), codegen)?;
     let renames = library_renames(unit, &needs);
     if !renames.is_empty() {
-        (functions, needs) = render_functions(unit, &renames)?;
+        (functions, needs) = render_functions(unit, &renames, codegen)?;
     }
     for global in &unit.globals {
-        out.push_str(&render_global(global, &renames)?);
+        out.push_str(&render_global(global, &renames, codegen)?);
         out.push('\n');
         wrote_prelude = true;
     }
     for decl in &unit.func_decls {
-        out.push_str(&render_declare(decl, unit.fn_attrs.get(&decl.name)));
+        out.push_str(&render_declare(
+            decl,
+            unit.fn_attrs.get(&decl.name),
+            codegen,
+        ));
         out.push('\n');
         wrote_prelude = true;
     }
@@ -210,6 +239,7 @@ pub(super) const MEMORY_LIBCALLS: [&str; 3] = ["memcpy", "memmove", "memset"];
 pub(super) fn render_functions(
     unit: &TranslationUnit,
     renames: &Renames,
+    codegen: CodegenOptions,
 ) -> Result<(Vec<String>, LowerNeeds), Ice> {
     let mut functions = Vec::new();
     let mut needs = LowerNeeds::default();
@@ -221,6 +251,7 @@ pub(super) fn render_functions(
                     renames,
                     unit.fn_attrs.get(&func.symbol),
                     &unit.vla_sizes,
+                    codegen,
                 )?;
                 needs.merge(fn_needs);
                 functions.push(text);
@@ -300,7 +331,11 @@ pub(super) fn renamed<'a>(name: &'a str, renames: &'a Renames) -> &'a str {
     renames.get(name).map_or(name, String::as_str)
 }
 
-pub(super) fn render_global(global: &IrGlobal, renames: &Renames) -> Result<String, Ice> {
+pub(super) fn render_global(
+    global: &IrGlobal,
+    renames: &Renames,
+    codegen: CodegenOptions,
+) -> Result<String, Ice> {
     let name = llvm_global(renamed(&global.name, renames));
     let ir = global.ty.ir_type();
     let align = global.ty.align().max(global.attrs.align.unwrap_or(0));
@@ -330,6 +365,12 @@ pub(super) fn render_global(global: &IrGlobal, renames: &Renames) -> Result<Stri
             Linkage::External if global.attrs.weak => "weak ",
             Linkage::External => "",
         };
+        let vis = visibility_prefix(
+            global.attrs.visibility,
+            true,
+            global.linkage == Linkage::Internal,
+            codegen,
+        );
         // An address inside a union or bit-field image needs a constant of
         // its own shape. The global then has that type instead of `ir`;
         // every access goes through an opaque `ptr`, so only the size and
@@ -339,19 +380,23 @@ pub(super) fn render_global(global: &IrGlobal, renames: &Renames) -> Result<Stri
             // Clang (black box) puts a selectany object in a COMDAT of its
             // own name.
             return Ok(format!(
-                "${} = comdat any\n{name} = {linkage}{tls}{kind} {ir} {spelled}{section}, comdat, align {align}",
+                "${} = comdat any\n{name} = {linkage}{vis}{tls}{kind} {ir} {spelled}{section}, comdat, align {align}",
                 &name[1..]
             ));
         }
         Ok(format!(
-            "{name} = {linkage}{tls}{kind} {ir} {spelled}{section}, align {align}"
+            "{name} = {linkage}{vis}{tls}{kind} {ir} {spelled}{section}, align {align}"
         ))
     } else if global.attrs.weak {
+        let vis = visibility_prefix(global.attrs.visibility, false, false, codegen);
         Ok(format!(
-            "{name} = extern_weak {tls}{kind} {ir}, align {align}"
+            "{name} = extern_weak {vis}{tls}{kind} {ir}, align {align}"
         ))
     } else {
-        Ok(format!("{name} = external {tls}{kind} {ir}, align {align}"))
+        let vis = visibility_prefix(global.attrs.visibility, false, false, codegen);
+        Ok(format!(
+            "{name} = external {vis}{tls}{kind} {ir}, align {align}"
+        ))
     }
 }
 
@@ -417,12 +462,17 @@ pub(super) fn msvc_setjmp(name: &str) -> bool {
         )
 }
 
-pub(super) fn render_declare(decl: &IrFunc, attrs: Option<&FnAttrs>) -> String {
+pub(super) fn render_declare(
+    decl: &IrFunc,
+    attrs: Option<&FnAttrs>,
+    codegen: CodegenOptions,
+) -> String {
     // An unused prototype whose aggregate is still incomplete, or whose
     // return would use `%st0`, has no callable signature yet. The symbol
     // still has to exist when its address is taken.
     let Ok(sig) = function_sig(&decl.ret, &decl.params) else {
-        return format!("declare void {}()", llvm_global(&decl.name));
+        let vis = visibility_prefix(attrs.and_then(|a| a.visibility), false, false, codegen);
+        return format!("declare {vis}void {}()", llvm_global(&decl.name));
     };
     let mut params = sig_params(&sig, decl.variadic, None);
     if msvc_setjmp(&decl.name) && params == "ptr" {
@@ -450,8 +500,9 @@ pub(super) fn render_declare(decl: &IrFunc, attrs: Option<&FnAttrs>) -> String {
     } else {
         ""
     };
+    let vis = visibility_prefix(attrs.and_then(|a| a.visibility), false, false, codegen);
     format!(
-        "declare {weak}{}{} {}({params}){twice}{}",
+        "declare {weak}{vis}{}{} {}({params}){twice}{}",
         sig.ret_prefix,
         sig.ret_type,
         llvm_global(&decl.name),
@@ -463,12 +514,17 @@ pub(super) fn render_declare(decl: &IrFunc, attrs: Option<&FnAttrs>) -> String {
 /// "Function Attributes"), with a leading space, and the section of a
 /// definition.
 pub(super) fn fn_attr_suffix(attrs: Option<&FnAttrs>, definition: bool) -> String {
-    fn_attrs(attrs, definition, false)
+    fn_attrs(attrs, definition, false, CodegenOptions::default())
 }
 
 /// Function attributes, then optional `+cx16`, then `section`. LLVM
 /// places function attributes before `section` and `comdat`.
-fn fn_attrs(attrs: Option<&FnAttrs>, definition: bool, cx16: bool) -> String {
+fn fn_attrs(
+    attrs: Option<&FnAttrs>,
+    definition: bool,
+    cx16: bool,
+    codegen: CodegenOptions,
+) -> String {
     let target_attrs = crate::target::current().function_attrs();
     const CX16: &str = "\"target-features\"=\"+cx16\"";
     let mut parts = Vec::new();
@@ -492,6 +548,24 @@ fn fn_attrs(attrs: Option<&FnAttrs>, definition: bool, cx16: bool) -> String {
             parts.push("memory(read)".to_string());
         }
     }
+    if definition && !attrs.is_some_and(|attrs| attrs.no_stack_protector) {
+        // `stack_protect` protects the function whenever a
+        // `-fstack-protector*` option is on, even when that option's
+        // heuristic would not choose it (GCC 14.2, checked as a black box);
+        // without such an option it has no effect.
+        let forced = attrs.is_some_and(|attrs| attrs.stack_protect)
+            && codegen.stack_protector != StackProtector::None;
+        if forced {
+            parts.push("sspreq".to_string());
+        } else {
+            match codegen.stack_protector {
+                StackProtector::Standard => parts.push("ssp".to_string()),
+                StackProtector::Strong => parts.push("sspstrong".to_string()),
+                StackProtector::All => parts.push("sspreq".to_string()),
+                StackProtector::None => {}
+            }
+        }
+    }
     if definition && !target_attrs.is_empty() {
         parts.push(target_attrs.to_string());
     }
@@ -510,20 +584,23 @@ fn fn_attrs(attrs: Option<&FnAttrs>, definition: bool, cx16: bool) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn define_header(
     linkage: &str,
+    vis: &str,
     sig: &FnSig,
     global: &str,
     params: &str,
     attrs: Option<&FnAttrs>,
     comdat: &str,
     cx16: bool,
+    codegen: CodegenOptions,
 ) -> String {
     format!(
-        "define {linkage}{}{} {global}({params}){}{comdat} {{",
+        "define {linkage}{vis}{}{} {global}({params}){}{comdat} {{",
         sig.ret_prefix,
         sig.ret_type,
-        fn_attrs(attrs, true, cx16)
+        fn_attrs(attrs, true, cx16, codegen)
     )
 }
 
@@ -562,6 +639,7 @@ pub(super) fn render_function(
     renames: &Renames,
     attrs: Option<&FnAttrs>,
     vla_sizes: &[VlaBound],
+    codegen: CodegenOptions,
 ) -> Result<(String, LowerNeeds), Ice> {
     let ice = |message: &str| Ice::new(func.line, func.column, message);
     let body = func
@@ -627,9 +705,15 @@ pub(super) fn render_function(
     } else {
         ""
     };
+    let vis = visibility_prefix(
+        attrs.and_then(|a| a.visibility),
+        !attrs.is_some_and(|a| a.available_externally),
+        func.linkage == Linkage::Internal,
+        codegen,
+    );
     let define_at = gen.lines.len();
     gen.emit(&define_header(
-        linkage, &sig, &global, &params, attrs, comdat, false,
+        linkage, vis, &sig, &global, &params, attrs, comdat, false, codegen,
     ));
     gen.emit("entry:");
     gen.cur = "entry".to_string();
@@ -710,7 +794,9 @@ pub(super) fn render_function(
         return Err(ice);
     }
     if gen.needs_cx16 {
-        gen.lines[define_at] = define_header(linkage, &sig, &global, &params, attrs, comdat, true);
+        gen.lines[define_at] = define_header(
+            linkage, vis, &sig, &global, &params, attrs, comdat, true, codegen,
+        );
     }
     gen.emit("}");
     Ok((

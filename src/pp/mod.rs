@@ -159,6 +159,25 @@ pub(crate) fn preprocess_assembly(
     preprocess(source, filename, options)
 }
 
+/// Like [`preprocess_dump_macros`], but in assembly mode (for `.S` and
+/// `-x assembler-with-cpp`), so `#` comments and unmatched apostrophes do
+/// not fail lexing.
+pub(crate) fn preprocess_dump_macros_assembly(
+    source: &str,
+    filename: &str,
+    options: &PpOptions,
+) -> Result<String, Diagnostic> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ASSEMBLY.with(|mode| mode.set(false));
+        }
+    }
+    ASSEMBLY.with(|mode| mode.set(true));
+    let _reset = Reset;
+    preprocess_dump_macros(source, filename, options)
+}
+
 /// Preprocess `source` and return `#define` lines for all macros defined at
 /// the end of preprocessing (sorted by name), as `-E -dM` outputs.
 pub fn preprocess_dump_macros(

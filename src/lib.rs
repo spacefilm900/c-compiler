@@ -37,9 +37,11 @@ pub mod token;
 pub mod ucn;
 pub mod win64;
 
+pub use ast::Visibility;
 pub use diag::{Diagnostic, Warning};
 pub use dialect::Dialect;
 pub use driver::run;
+pub use irgen::{CodegenOptions, StackProtector};
 pub use pp::PpOptions;
 pub use target::Target;
 
@@ -79,7 +81,26 @@ pub fn compile_dialect(
     options: &PpOptions,
     dialect: Dialect,
 ) -> Result<Output, Diagnostic> {
-    compile_impl(source, filename, options, dialect, false, None)
+    compile_impl(
+        source,
+        filename,
+        options,
+        dialect,
+        CodegenOptions::default(),
+        false,
+        None,
+    )
+}
+
+/// Like [`compile_dialect`], with explicit code-generation options.
+pub fn compile_with_options(
+    source: &str,
+    filename: &str,
+    options: &PpOptions,
+    dialect: Dialect,
+    codegen: CodegenOptions,
+) -> Result<Output, Diagnostic> {
+    compile_impl(source, filename, options, dialect, codegen, false, None)
 }
 
 /// Like [`compile_dialect`] for a process that exits right afterwards: the
@@ -92,7 +113,26 @@ pub fn compile_and_exit(
     options: &PpOptions,
     dialect: Dialect,
 ) -> Result<Output, Diagnostic> {
-    compile_impl(source, filename, options, dialect, true, None)
+    compile_impl(
+        source,
+        filename,
+        options,
+        dialect,
+        CodegenOptions::default(),
+        true,
+        None,
+    )
+}
+
+/// Like [`compile_and_exit`], with explicit code-generation options.
+pub fn compile_and_exit_with_options(
+    source: &str,
+    filename: &str,
+    options: &PpOptions,
+    dialect: Dialect,
+    codegen: CodegenOptions,
+) -> Result<Output, Diagnostic> {
+    compile_impl(source, filename, options, dialect, codegen, true, None)
 }
 
 /// A frontend stage whose result `--dump-*` prints instead of compiling on.
@@ -121,7 +161,35 @@ pub fn dump_stage(
     dialect: Dialect,
     stage: Stage,
 ) -> Result<Output, Diagnostic> {
-    compile_impl(source, filename, options, dialect, false, Some(stage))
+    compile_impl(
+        source,
+        filename,
+        options,
+        dialect,
+        CodegenOptions::default(),
+        false,
+        Some(stage),
+    )
+}
+
+/// Like [`dump_stage`], with explicit code-generation options.
+pub fn dump_stage_with_options(
+    source: &str,
+    filename: &str,
+    options: &PpOptions,
+    dialect: Dialect,
+    codegen: CodegenOptions,
+    stage: Stage,
+) -> Result<Output, Diagnostic> {
+    compile_impl(
+        source,
+        filename,
+        options,
+        dialect,
+        codegen,
+        false,
+        Some(stage),
+    )
 }
 
 fn compile_impl(
@@ -129,6 +197,7 @@ fn compile_impl(
     filename: &str,
     options: &PpOptions,
     dialect: Dialect,
+    codegen: CodegenOptions,
     leak: bool,
     stop: Option<Stage>,
 ) -> Result<Output, Diagnostic> {
@@ -181,7 +250,8 @@ fn compile_impl(
         });
     }
     let start = Instant::now();
-    let ir = irgen::render(&unit, filename).map_err(|diag| in_source_file(diag, &tokens))?;
+    let ir = irgen::render_with_options(&unit, filename, codegen)
+        .map_err(|diag| in_source_file(diag, &tokens))?;
     parser::skipped::check_reach(&ir, filename, &tokens)?;
     times.irgen = start.elapsed();
     if leak {
@@ -1087,5 +1157,176 @@ void hf(void) { take(__builtin___memcpy_chk((void *)0, (void *)0, 0, 8)); }
         .err()
         .expect("checked builtin in user code stays rejected");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visibility_option_and_attribute_in_both_dialects() {
+        let src = r#"
+int g_def = 1;
+static int g_stat = 2;
+extern int g_ext;
+extern int g_ext_hid __attribute__((visibility("hidden")));
+__attribute__((visibility("default"))) int g_exp = 3;
+__attribute__((visibility("hidden"))) int g_hid = 4;
+__attribute__((visibility("internal"))) int g_int = 5;
+__attribute__((visibility("protected"))) int g_prot = 6;
+__attribute__((visibility("default"))) int f_exp(void);
+int f_exp(void) { return g_ext + g_ext_hid + g_def + g_stat + g_exp + g_hid + g_int + g_prot; }
+int f_def(void) { return 1; }
+static int f_stat(void) { return 2; }
+extern int f_ext(void);
+extern int f_ext_hid(void) __attribute__((visibility("hidden")));
+int use_all(void) { return f_stat() + f_ext() + f_ext_hid(); }
+"#;
+        let codegen = CodegenOptions {
+            visibility: Some(Visibility::Hidden),
+            stack_protector: StackProtector::None,
+        };
+        for dialect in [Dialect::C11, Dialect::Gnu11] {
+            let pp = PpOptions {
+                target: Target::X86_64Linux,
+                ..PpOptions::default()
+            };
+            let out = compile_with_options(src, "vis.c", &pp, dialect, codegen).unwrap();
+            assert!(out.warnings.is_empty(), "{dialect:?}: {:?}", out.warnings);
+            let ir = &out.ir;
+            assert!(ir.contains("@g_def = hidden global i32 1"), "{ir}");
+            assert!(ir.contains("@g_stat = internal global i32 2"), "{ir}");
+            assert!(ir.contains("@g_ext = external global i32"), "{ir}");
+            assert!(
+                ir.contains("@g_ext_hid = external hidden global i32"),
+                "{ir}"
+            );
+            assert!(ir.contains("@g_exp = global i32 3"), "{ir}");
+            assert!(ir.contains("@g_hid = hidden global i32 4"), "{ir}");
+            assert!(ir.contains("@g_int = hidden global i32 5"), "{ir}");
+            assert!(ir.contains("@g_prot = protected global i32 6"), "{ir}");
+            assert!(ir.contains("define i32 @f_exp()"), "{ir}");
+            assert!(ir.contains("define hidden i32 @f_def()"), "{ir}");
+            assert!(ir.contains("define internal i32 @f_stat()"), "{ir}");
+            assert!(ir.contains("declare i32 @f_ext()"), "{ir}");
+            assert!(ir.contains("declare hidden i32 @f_ext_hid()"), "{ir}");
+        }
+        // On Windows, visibility has no effect.
+        let win_pp = PpOptions {
+            target: Target::X86_64Windows { msvc: false },
+            ..PpOptions::default()
+        };
+        let win_out = compile_with_options(src, "vis.c", &win_pp, Dialect::Gnu11, codegen).unwrap();
+        assert!(!win_out.ir.contains("hidden "), "{}", win_out.ir);
+        assert!(!win_out.ir.contains("protected "), "{}", win_out.ir);
+
+        // A declaration whose signature is not callable yet (incomplete
+        // return type) keeps its explicit visibility.
+        let inc = compile_with_options(
+            r#"
+struct S;
+struct S f(void) __attribute__((visibility("hidden")));
+struct S (*p)(void) = f;
+"#,
+            "inc.c",
+            &PpOptions {
+                target: Target::X86_64Linux,
+                ..PpOptions::default()
+            },
+            Dialect::Gnu11,
+            CodegenOptions::default(),
+        )
+        .unwrap();
+        assert!(inc.ir.contains("declare hidden void @f()"), "{}", inc.ir);
+
+        // Invalid visibility string warns and is ignored.
+        let bad = compile_dialect(
+            r#"__attribute__((visibility("bogus"))) int f(void) { return 0; }"#,
+            "bad.c",
+            &PpOptions::default(),
+            Dialect::Gnu11,
+        )
+        .unwrap();
+        assert!(
+            bad.warnings
+                .iter()
+                .any(|w| w.0.message == "visibility attribute must be default, hidden, internal or protected; ignoring it"),
+            "{:?}",
+            bad.warnings
+        );
+    }
+
+    #[test]
+    fn stack_protector_ir_attributes() {
+        let src = r#"
+int normal(void) { return 1; }
+__attribute__((no_stack_protector)) int nossp(void) { return 2; }
+__attribute__((stack_protect)) int force_ssp(void) { return 3; }
+"#;
+        let pp = PpOptions {
+            target: Target::X86_64Linux,
+            ..PpOptions::default()
+        };
+        for (sp, expected) in [
+            (StackProtector::Standard, "ssp"),
+            (StackProtector::Strong, "sspstrong"),
+            (StackProtector::All, "sspreq"),
+        ] {
+            let out = compile_with_options(
+                src,
+                "ssp.c",
+                &pp,
+                Dialect::Gnu11,
+                CodegenOptions {
+                    visibility: None,
+                    stack_protector: sp,
+                },
+            )
+            .unwrap();
+            assert!(
+                out.ir
+                    .contains(&format!("define i32 @normal() {expected} {{")),
+                "{sp:?}: {}",
+                out.ir
+            );
+            assert!(
+                out.ir.contains("define i32 @nossp() {"),
+                "{sp:?}: {}",
+                out.ir
+            );
+        }
+        let none_out =
+            compile_with_options(src, "ssp.c", &pp, Dialect::Gnu11, CodegenOptions::default())
+                .unwrap();
+        assert!(
+            none_out.ir.contains("define i32 @normal() {"),
+            "{}",
+            none_out.ir
+        );
+        // Without a -fstack-protector option, `stack_protect` adds nothing,
+        // as in GCC.
+        assert!(
+            none_out.ir.contains("define i32 @force_ssp() {"),
+            "{}",
+            none_out.ir
+        );
+        for sp in [
+            StackProtector::Standard,
+            StackProtector::Strong,
+            StackProtector::All,
+        ] {
+            let out = compile_with_options(
+                src,
+                "ssp.c",
+                &pp,
+                Dialect::Gnu11,
+                CodegenOptions {
+                    visibility: None,
+                    stack_protector: sp,
+                },
+            )
+            .unwrap();
+            assert!(
+                out.ir.contains("define i32 @force_ssp() sspreq {"),
+                "{sp:?}: {}",
+                out.ir
+            );
+        }
     }
 }

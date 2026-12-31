@@ -243,6 +243,7 @@ impl Reader {
     pub(super) fn function(&mut self, define: bool) -> Res<Function> {
         let line = self.line();
         let linkage = self.linkage()?;
+        let visibility = self.visibility();
         self.eat_word("dso_local");
         let ret_attrs = self.arg_attrs()?;
         let ret = self.parse_type()?;
@@ -294,6 +295,7 @@ impl Reader {
         let mut func = Function {
             name,
             linkage,
+            visibility,
             ret,
             ret_attrs,
             params,

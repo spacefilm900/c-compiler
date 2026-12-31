@@ -17,9 +17,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use crate::compile_and_exit;
 use crate::dialect::Dialect;
 use crate::pp::{preprocess, CliMacro, PpOptions};
+use crate::{compile_and_exit_with_options, CodegenOptions};
 
 /// The release version, from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -93,6 +93,15 @@ Language and debug:
                   does)
   -fgnu89-inline  GNU89 inline semantics: plain `inline` definitions are
                   external, `extern inline` ones are only for inlining
+  -fPIC, -fPIE, -pie
+                  accepted (hcc always builds code that can be loaded at any address)
+  -fvisibility=MODE
+                  set whether functions and variables can be seen outside a
+                  shared library (default, hidden, internal or protected; no
+                  effect on Windows)
+  -fstack-protector, -fstack-protector-strong, -fstack-protector-all
+                  add checks for writes past the end of local arrays (LLVM
+                  only; -fno-stack-protector turns them off)
 
 Target:
   -target TRIPLE  compile for TRIPLE (also --target=TRIPLE): {targets};
@@ -212,6 +221,7 @@ pub(crate) struct Options {
     pub(crate) own_passes: crate::backend::opt::Passes,
     /// Extra arguments passed via `-Wa,...` for assembly inputs.
     pub(crate) asm_args: Vec<String>,
+    pub(crate) codegen: CodegenOptions,
 }
 
 /// Source language selected by `-x LANG`.
@@ -757,7 +767,8 @@ pub(crate) fn compile_source(
     path: &str,
     source: &str,
 ) -> Result<crate::Output, i32> {
-    match compile_and_exit(source, path, &options.pp, options.dialect) {
+    match compile_and_exit_with_options(source, path, &options.pp, options.dialect, options.codegen)
+    {
         Ok(mut compiled) => {
             let mut snippets = Snippets::new(path, source);
             if report_warnings(options, &mut snippets, &compiled.warnings) != 0 {
@@ -960,9 +971,15 @@ fn emit_preprocessed(options: &Options, source: &str) -> i32 {
     } else {
         options.input()
     };
-    // Assembly input (`-x assembler-with-cpp`, `.S`) is preprocessed as
-    // assembly, which defines `__ASSEMBLER__`.
-    let assembly = options.assembly_input(0, options.input()).is_some();
+    // Plain assembler (`.s`, `-x assembler`) is not preprocessed: GCC and
+    // Clang write nothing and succeed. Assembly with preprocessing (`.S`,
+    // `-x assembler-with-cpp`) is preprocessed in assembly mode with
+    // `__ASSEMBLER__` defined.
+    let asm_kind = options.assembly_input(0, options.input());
+    if asm_kind == Some(false) {
+        return write_text(options, "");
+    }
+    let assembly = asm_kind == Some(true);
     let mut asm_pp;
     let pp = if assembly {
         asm_pp = options.pp.clone();
@@ -979,7 +996,11 @@ fn emit_preprocessed(options: &Options, source: &str) -> i32 {
         &options.pp
     };
     let result = if options.dump_macros {
-        crate::pp::preprocess_dump_macros(source, display, pp)
+        if assembly {
+            crate::pp::preprocess_dump_macros_assembly(source, display, pp)
+        } else {
+            crate::pp::preprocess_dump_macros(source, display, pp)
+        }
     } else if assembly {
         crate::pp::preprocess_assembly(source, display, pp)
     } else {
@@ -998,7 +1019,14 @@ fn emit_preprocessed(options: &Options, source: &str) -> i32 {
 /// `--dump-STAGE`: run the frontend up to the stage and write its dump.
 /// Warnings and errors are reported as in a normal compilation.
 fn emit_dump(options: &Options, source: &str, stage: crate::Stage) -> i32 {
-    match crate::dump_stage(source, options.input(), &options.pp, options.dialect, stage) {
+    match crate::dump_stage_with_options(
+        source,
+        options.input(),
+        &options.pp,
+        options.dialect,
+        options.codegen,
+        stage,
+    ) {
         Ok(dumped) => {
             let mut snippets = Snippets::new(options.input(), source);
             if report_warnings(options, &mut snippets, &dumped.warnings) != 0 {
@@ -1173,6 +1201,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut opt_level = 0u8;
     let mut own_passes = None;
     let mut asm_args: Vec<String> = Vec::new();
+    let mut codegen = CodegenOptions::default();
     let mut llvm_driver = crate::link_llvm::LlvmDriver::Auto;
     let mut index = 1;
     while index < args.len() {
@@ -1363,6 +1392,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                         return Err("missing argument to '-Wa,'".to_string());
                     }
                     asm_args.extend(rest.split(',').filter(|s| !s.is_empty()).map(String::from));
+                } else if let Some(ff) = crate::cli_flags::classify_f_flag(arg) {
+                    match ff? {
+                        crate::cli_flags::FFlag::Accept => {}
+                        crate::cli_flags::FFlag::Visibility(vis) => codegen.visibility = Some(vis),
+                        crate::cli_flags::FFlag::StackProtector(sp) => codegen.stack_protector = sp,
+                    }
                 } else if let Some(wf) = crate::cli_flags::classify_warning(arg) {
                     match wf {
                         Ok(crate::cli_flags::WarningFlag::Suppress) => suppress_warnings = true,
@@ -1470,6 +1505,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         if roundtrip_ir {
             return Err("--roundtrip-ir cannot be combined with --backend=hcc".to_string());
         }
+        if codegen.stack_protector != crate::StackProtector::None {
+            return Err(
+                "stack protection only works with LLVM; leave out --backend=hcc".to_string(),
+            );
+        }
     }
     if roundtrip_ir && target != crate::target::Target::X86_64Linux {
         return Err("--roundtrip-ir supports only the x86_64-linux-gnu target".to_string());
@@ -1526,6 +1566,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             own_passes: own_passes
                 .unwrap_or_else(|| crate::backend::opt::Passes::for_level(opt_level)),
             asm_args,
+            codegen,
         });
     }
     for (input, lang) in inputs.iter().zip(&input_langs) {
@@ -1664,6 +1705,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             passes
         },
         asm_args,
+        codegen,
     })
 }
 
@@ -3055,6 +3097,76 @@ int main(void) { void *v = 0; return v == f; }
         assert!(parse(&["hcc", "-Wp,", "a.c"]).is_err());
         assert!(parse(&["hcc", "-Wa,", "a.c"]).is_err());
         assert!(parse(&["hcc", "-Wp,-Zunknown", "a.c"]).is_err());
+    }
+
+    #[test]
+    fn f_options_visibility_and_stack_protector() {
+        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let opts = parse(&[
+            "hcc",
+            "-fPIC",
+            "-fwrapv",
+            "-fno-strict-aliasing",
+            "-fno-strict-overflow",
+            "-fdiagnostics-color=always",
+            "-fno-rtti",
+            "-fno-exceptions",
+            "-fvisibility=hidden",
+            "-fvisibility=protected",
+            "-fstack-protector-strong",
+            "-c",
+            "a.c",
+        ])
+        .unwrap();
+        assert_eq!(opts.codegen.visibility, Some(crate::Visibility::Protected));
+        assert_eq!(opts.codegen.stack_protector, crate::StackProtector::Strong);
+        // -fno-stack-protector overrides an earlier -fstack-protector-strong.
+        let opts = parse(&[
+            "hcc",
+            "-fstack-protector-strong",
+            "-fno-stack-protector",
+            "-c",
+            "a.c",
+        ])
+        .unwrap();
+        assert_eq!(opts.codegen.stack_protector, crate::StackProtector::None);
+        // Non-PIC flags are rejected with a clear message.
+        for bad in ["-fno-PIC", "-fno-pic", "-fno-PIE", "-fno-pie", "-no-pie"] {
+            let err = parse(&["hcc", bad, "a.c"]).err().expect(bad);
+            assert!(err.contains("isn't supported"), "{bad}: {err}");
+        }
+        // Own back-end rejects stack protection, allows -fno-stack-protector, -fPIC, -fvisibility.
+        for sp in [
+            "-fstack-protector",
+            "-fstack-protector-strong",
+            "-fstack-protector-all",
+        ] {
+            let err = parse(&[
+                "hcc",
+                "-target",
+                "x86_64-linux-gnu",
+                "--backend=hcc",
+                sp,
+                "-c",
+                "a.c",
+            ])
+            .err()
+            .expect(sp);
+            assert!(err.contains("stack protection"), "{sp}: {err}");
+        }
+        assert!(parse(&[
+            "hcc",
+            "-target",
+            "x86_64-linux-gnu",
+            "--backend=hcc",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-fstack-protector-strong",
+            "-fno-stack-protector",
+            "-c",
+            "a.c",
+        ])
+        .is_ok());
 
         let dir = std::env::temp_dir().join(format!("hcc-rsp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
