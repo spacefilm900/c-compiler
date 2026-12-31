@@ -760,7 +760,9 @@ jobs:
           set -euo pipefail
           sdk="$(xcrun --sdk macosx --show-sdk-path)"
           echo "SDKROOT=${sdk}" >> "$GITHUB_ENV"
-          brew install --quiet cmake meson ninja
+          brew install --quiet cmake meson ninja coreutils
+          # lz4's Meson build runs `ln --symbolic`, which macOS /bin/ln rejects.
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
           /usr/bin/clang --version
           cmake --version
           meson --version

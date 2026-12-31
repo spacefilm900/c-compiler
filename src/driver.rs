@@ -3527,8 +3527,14 @@ int main(void) { void *v = 0; return v == f; }
         let outer = dir.join("outer.rsp");
         let cycle = dir.join("cycle.rsp");
         std::fs::write(&inner, "-D 'MSG=hi there' \"-DFOO=1\"\n").unwrap();
-        std::fs::write(&outer, format!("@{} -c a.c\n", inner.display())).unwrap();
-        std::fs::write(&cycle, format!("@{}\n", cycle.display())).unwrap();
+        let rsp_path = |p: &std::path::Path| {
+            p.display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
+        std::fs::write(&outer, format!("@\"{}\" -c a.c\n", rsp_path(&inner))).unwrap();
+        std::fs::write(&cycle, format!("@\"{}\"\n", rsp_path(&cycle))).unwrap();
 
         let outer_arg = format!("@{}", outer.display());
         let opts = parse(&["hcc", &outer_arg]).unwrap();
