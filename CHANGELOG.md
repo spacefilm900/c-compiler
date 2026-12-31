@@ -11,6 +11,7 @@ for each target.
 
 ### Changed
 
+- TODO-WORDING: Step 25 part 6 (seventh pull request) changelog entry
 - Step 25, sixth pull request: hcc can write dependency files for `make` with `-MD` and `-MMD`, and supports `-M`, `-MM`, `-MF`, `-MT`, `-MQ` and `-MP`, with either back-end.
 - Step 25, fifth pull request: hcc accepts common `-f` options found in build scripts, such as `-fPIC`, `-fwrapv` and `-fno-strict-aliasing`, and refuses `-fno-PIC` and `-no-pie`. `-fvisibility=` and the `visibility` attribute work with either back-end. `-fstack-protector` options work with LLVM and are refused with `--backend=hcc`. The QuickJS tests build their native modules with hcc's own native back-end.
 - Step 25, fourth pull request: `-std=gnu11` is now the default. hcc now accepts common GCC warning options, `-g` (with no effect yet) and other `-std=` settings. It can read source from standard input and options from a file, and it answers the questions build tools ask about the compiler. `-c` also works on assembly files.

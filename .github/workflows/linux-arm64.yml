@@ -178,6 +178,12 @@ jobs:
             cache: tests/external/sqlite
             key: arm64-suites-guard
             timeout: 90
+          - group: cc-acceptance
+            suites: cc-acceptance
+            apt: clang llvm make bison cmake meson ninja-build python3
+            cache: build/cc-acceptance/cache
+            key: arm64-cc-acceptance
+            timeout: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -250,6 +256,8 @@ jobs:
                   python3 harness/run_doom.py --backend llvm-library --opt O0 --opt O2 --play-jobs "$(nproc)" ;;
               perf)
                 scripts/fetch_onetrueawk.sh && python3 harness/perf.py ;;
+              cc-acceptance)
+                python3 harness/run_cc_acceptance.py --compiler build/hcc --projects all --opt 0,1,2 --jobs "$(nproc)" ;;
               *)
                 echo "unknown suite ${suite}" >&2; false ;;
             esac; then

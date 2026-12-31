@@ -268,6 +268,51 @@ def tail_output(proc: subprocess.CompletedProcess[str], n: int = 25) -> str:
     return "\n".join(combined[-n:])
 
 
+def same_executable(recorded: str, expected: Path) -> bool:
+    rec = Path(recorded.strip())
+    try:
+        return rec.resolve() == expected.resolve()
+    except OSError:
+        return str(rec) == str(expected)
+
+
+def verify_cmake_compiler(cache_file: Path, expected_cc: Path) -> tuple[bool, str]:
+    if not cache_file.is_file():
+        return False, f"missing {cache_file.name}"
+    for line in cache_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("CMAKE_C_COMPILER:"):
+            _, _, val = line.partition("=")
+            if same_executable(val, expected_cc):
+                return True, val.strip()
+            return False, f"CMake used {val.strip()!r}, expected {str(expected_cc)!r}"
+    return False, "CMAKE_C_COMPILER not found in CMakeCache.txt"
+
+
+def verify_meson_compiler(intro_file: Path, expected_cc: Path) -> tuple[bool, str]:
+    if not intro_file.is_file():
+        return False, f"missing {intro_file.name}"
+    data = json.loads(intro_file.read_text(encoding="utf-8"))
+    exelist = data.get("host", {}).get("c", {}).get("exelist", [])
+    if not exelist:
+        return False, "host.c.exelist missing in intro-compilers.json"
+    if same_executable(exelist[0], expected_cc):
+        return True, exelist[0]
+    return False, f"Meson used {exelist[0]!r}, expected {str(expected_cc)!r}"
+
+
+def verify_makefile_cc(makefile: Path, expected_cc: Path) -> tuple[bool, str]:
+    if not makefile.is_file():
+        return False, f"missing {makefile.name}"
+    for line in makefile.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^\s*CC\s*=\s*(.+?)\s*$", line)
+        if m:
+            val = m.group(1).strip()
+            if same_executable(val, expected_cc):
+                return True, val
+            return False, f"Makefile CC={val!r}, expected {str(expected_cc)!r}"
+    return False, "CC= not found in Makefile"
+
+
 def make_compiler_wrapper(hcc: Path, backend: str, work_dir: Path) -> Path:
     if backend == "llvm":
         return hcc
@@ -507,6 +552,9 @@ def build_and_test_libjpeg(
     )
     if conf.returncode != 0:
         return False, {}, f"configure failed:\n{tail_output(conf)}"
+    cc_ok, cc_msg = verify_makefile_cc(bld / "Makefile", cc)
+    if not cc_ok:
+        return False, {}, f"compiler check failed: {cc_msg}"
     build = run_cmd(["make", f"-j{jobs}"], cwd=bld, timeout=240)
     if build.returncode != 0:
         return False, {}, f"make failed:\n{tail_output(build)}"
@@ -547,6 +595,9 @@ def build_and_test_zlib_configure(
     )
     if conf.returncode != 0:
         return False, "", f"./configure failed:\n{tail_output(conf)}"
+    cc_ok, cc_msg = verify_makefile_cc(src / "Makefile", cc)
+    if not cc_ok:
+        return False, "", f"compiler check failed: {cc_msg}"
     build = run_cmd(["make", f"-j{jobs}"], cwd=src, timeout=180)
     if build.returncode != 0:
         return False, "", f"make failed:\n{tail_output(build)}"
@@ -588,17 +639,19 @@ def build_and_test_cmake(
     jobs: int,
     extra_args: list[str],
     cmake_generator: str | None = None,
+    target: str | None = None,
 ) -> tuple[bool, dict[str, str], str]:
     src = extract_archive(archive, work / "src")
     bld = work / "build"
+    cflags = f"-target {target} -O{opt}" if target else f"-O{opt}"
     cmd = [
         "cmake",
         "-S",
         str(src),
         "-B",
         str(bld),
-        f"-DCMAKE_C_COMPILER={cc}",
-        f"-DCMAKE_C_FLAGS=-O{opt}",
+        f"-DCMAKE_C_COMPILER={cc.as_posix()}",
+        f"-DCMAKE_C_FLAGS={cflags}",
         *extra_args,
     ]
     if cmake_generator:
@@ -606,6 +659,9 @@ def build_and_test_cmake(
     conf = run_cmd(cmd, cwd=work, timeout=240)
     if conf.returncode != 0:
         return False, {}, f"cmake configure failed:\n{tail_output(conf)}"
+    cc_ok, cc_msg = verify_cmake_compiler(bld / "CMakeCache.txt", cc)
+    if not cc_ok:
+        return False, {}, f"compiler check failed: {cc_msg}"
     build = run_cmd(["cmake", "--build", str(bld), f"-j{jobs}"], cwd=work, timeout=300)
     if build.returncode != 0:
         return False, {}, f"cmake --build failed:\n{tail_output(build)}"
@@ -626,15 +682,16 @@ def compare_cmake_project(
     cache: Path,
     jobs: int,
     cmake_generator: str | None = None,
+    target: str | None = None,
 ) -> tuple[bool, str]:
     archive = ensure_archive(archive_key, cache)
     h_ok, h_tests, h_msg = build_and_test_cmake(
-        hcc, opt, archive, work / "hcc", jobs, extra_args, cmake_generator
+        hcc, opt, archive, work / "hcc", jobs, extra_args, cmake_generator, target
     )
     if not h_ok:
         return False, f"hcc: {h_msg}"
     c_ok, c_tests, c_msg = build_and_test_cmake(
-        clang, opt, archive, work / "clang", jobs, extra_args, cmake_generator
+        clang, opt, archive, work / "clang", jobs, extra_args, cmake_generator, target
     )
     if not c_ok:
         return False, f"clang: {c_msg}"
@@ -644,17 +701,17 @@ def compare_cmake_project(
 
 
 def compare_cjson(
-    hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int, cmake_generator: str | None = None
+    hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int, cmake_generator: str | None = None, target: str | None = None
 ) -> tuple[bool, str]:
     return compare_cmake_project(
         "cjson",
         ["-DENABLE_CJSON_TEST=ON", "-DENABLE_CJSON_UTILS=ON", "-DBUILD_SHARED_LIBS=OFF"],
-        hcc, clang, opt, work, cache, jobs, cmake_generator,
+        hcc, clang, opt, work, cache, jobs, cmake_generator, target,
     )
 
 
 def compare_zlib_cmake(
-    hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int, cmake_generator: str | None = None
+    hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int, cmake_generator: str | None = None, target: str | None = None
 ) -> tuple[bool, str]:
     return compare_cmake_project(
         "zlib", [], hcc, clang, opt, work, cache, jobs, cmake_generator
@@ -662,7 +719,7 @@ def compare_zlib_cmake(
 
 
 def compare_expat(
-    hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int, cmake_generator: str | None = None
+    hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int, cmake_generator: str | None = None, target: str | None = None
 ) -> tuple[bool, str]:
     return compare_cmake_project(
         "expat",
@@ -672,7 +729,7 @@ def compare_expat(
             "-DEXPAT_BUILD_TESTS=ON",
             "-DEXPAT_SHARED_LIBS=OFF",
         ],
-        hcc, clang, opt, work, cache, jobs, cmake_generator,
+        hcc, clang, opt, work, cache, jobs, cmake_generator, target,
     )
 
 
@@ -713,6 +770,9 @@ def build_and_test_lz4(
     )
     if setup.returncode != 0:
         return False, {}, f"meson setup failed:\n{tail_output(setup)}"
+    cc_ok, cc_msg = verify_meson_compiler(bld / "meson-info" / "intro-compilers.json", cc)
+    if not cc_ok:
+        return False, {}, f"compiler check failed: {cc_msg}"
 
     # List tests to find all hosted tests. On x86-64 Linux, upstream's
     # tests/freestanding.c uses inline assembly operands and -ffreestanding
@@ -774,6 +834,7 @@ def run_one(
     work_root: Path,
     jobs: int,
     cmake_generator: str | None,
+    target: str | None = None,
 ) -> RunResult:
     t0 = time.monotonic()
     pwork = work_root / f"{project}-O{opt}-{backend}"
@@ -796,11 +857,11 @@ def run_one(
         elif project == "zlib-configure":
             ok, detail = compare_zlib_configure(cc, clang, opt, pwork, cache_dir, jobs)
         elif project == "cjson":
-            ok, detail = compare_cjson(cc, clang, opt, pwork, cache_dir, jobs, cmake_generator)
+            ok, detail = compare_cjson(cc, clang, opt, pwork, cache_dir, jobs, cmake_generator, target)
         elif project == "zlib-cmake":
-            ok, detail = compare_zlib_cmake(cc, clang, opt, pwork, cache_dir, jobs, cmake_generator)
+            ok, detail = compare_zlib_cmake(cc, clang, opt, pwork, cache_dir, jobs, cmake_generator, target)
         elif project == "expat":
-            ok, detail = compare_expat(cc, clang, opt, pwork, cache_dir, jobs, cmake_generator)
+            ok, detail = compare_expat(cc, clang, opt, pwork, cache_dir, jobs, cmake_generator, target)
         elif project == "lz4":
             ok, detail = compare_lz4(cc, clang, opt, pwork, cache_dir, jobs)
         else:
@@ -847,6 +908,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
     ap.add_argument("--work-dir", type=Path, default=None)
     ap.add_argument("--cmake-generator", default=None, help="Optional CMake -G generator (e.g. Ninja).")
+    ap.add_argument("--target", default=None, help="Optional target triple passed via -target (e.g. Windows MSVC/MinGW).")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 2))
     ap.add_argument("--json", type=Path, default=None, help="Write JSON results to this path.")
     ap.add_argument("--list", action="store_true", help="List available projects and groups, then exit.")
@@ -897,6 +959,7 @@ def main(argv: list[str] | None = None) -> int:
                     work_root,
                     args.jobs,
                     args.cmake_generator,
+                    args.target,
                 )
                 results.append(res)
                 status = "PASS" if res.ok else "FAIL"
