@@ -293,7 +293,7 @@ struct Sema<'t> {
     /// file when they share a coordinate; parser diagnostics resolve this
     /// more precisely from the token cursor.
     /// Built from `tokens` on the first diagnostic.
-    locs: std::cell::OnceCell<HashMap<(usize, usize), std::rc::Rc<str>>>,
+    locs: std::cell::OnceCell<LocMap>,
     tokens: &'t [crate::token::Token],
     /// [`TranslationUnit::uses_atomic`]: false means no type is atomic.
     uses_atomic: bool,
@@ -355,14 +355,36 @@ struct Sema<'t> {
     last_param: Option<String>,
 }
 
+/// For each position: the file to name (the first user file there, if any),
+/// and whether every token there is from a system header.
+type LocMap = HashMap<(usize, usize), (std::rc::Rc<str>, bool)>;
+
 impl Sema<'_> {
     /// The file of the last token at each line and column.
-    fn locs(&self) -> &HashMap<(usize, usize), std::rc::Rc<str>> {
+    fn locs(&self) -> &LocMap {
         self.locs.get_or_init(|| {
-            let mut locs = HashMap::new();
+            let mut locs: LocMap = HashMap::new();
             for token in self.tokens {
                 if token.kind != crate::token::TokenKind::Eof {
-                    locs.insert((token.line, token.column), token.filename.clone());
+                    let sys = token.from_system_header
+                        || crate::target::in_system_header(&token.filename);
+                    // Included files keep their own line numbers, so tokens
+                    // from different files can share a position. When they
+                    // disagree, treat the position as user code, so strict
+                    // checking of user code is never relaxed by a header.
+                    match locs.entry((token.line, token.column)) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            let (file, all_sys) = entry.get_mut();
+                            // Name the first user file at this position.
+                            if *all_sys && !sys {
+                                *file = token.filename.clone();
+                            }
+                            *all_sys &= sys;
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert((token.filename.clone(), sys));
+                        }
+                    }
                 }
             }
             locs
@@ -473,12 +495,33 @@ impl Sema<'_> {
         self.scopes.last().and_then(|scope| scope.get(name))
     }
 
-    fn warn(&self, line: usize, column: usize, message: impl Into<String>) {
-        let file = self
-            .locs()
+    fn file_at(&self, line: usize, column: usize) -> &str {
+        self.locs()
             .get(&(line, column))
-            .map(|file| &**file)
-            .unwrap_or(self.filename.as_str());
+            .map(|(file, _)| &**file)
+            .unwrap_or(self.filename.as_str())
+    }
+
+    fn in_system_at(&self, line: usize, column: usize) -> bool {
+        self.locs()
+            .get(&(line, column))
+            .map(|(_, sys)| *sys)
+            .unwrap_or_else(|| crate::target::in_system_header(&self.filename))
+    }
+
+    /// Whether GNU extensions are allowed for `expr`, judged by where that
+    /// expression itself was written. Positions alone are not enough:
+    /// included files keep their own line numbers, so a user token can share
+    /// a position with a header token.
+    pub(super) fn gnu_expr(&self, expr: &crate::ast::Expr) -> bool {
+        self.dialect.gnu() || expr.in_system_header()
+    }
+
+    fn warn(&self, line: usize, column: usize, message: impl Into<String>) {
+        if self.in_system_at(line, column) {
+            return;
+        }
+        let file = self.file_at(line, column);
         self.warnings
             .borrow_mut()
             .push(Warning(Diagnostic::new(file, line, column, message)));
@@ -490,12 +533,12 @@ impl Sema<'_> {
         column: usize,
         message: impl Into<String>,
     ) -> Result<T, Diagnostic> {
-        let file = self
-            .locs()
-            .get(&(line, column))
-            .map(|file| &**file)
-            .unwrap_or(self.filename.as_str());
-        Err(Diagnostic::new(file, line, column, message))
+        Err(Diagnostic::new(
+            self.file_at(line, column),
+            line,
+            column,
+            message,
+        ))
     }
 
     /// The error for a `case` or `default` label with no switch of its own.

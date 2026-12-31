@@ -391,8 +391,8 @@ impl Processor {
         let system = compat
             || self.system_dirs.contains(&found_dir)
             || (quote && parent.system && parent.real_path.parent() == Some(found_dir.as_path()));
-        if system && crate::target::current().is_windows() {
-            crate::target::note_windows_system_header(&display);
+        if system {
+            crate::target::note_system_header(&display);
         }
         self.files.push(FileInfo {
             real_path: path,
@@ -403,6 +403,11 @@ impl Processor {
         });
         let text = self.phase_one(&text);
         let mut included = crate::timing::lexing(|| lex_source(&text, &display, file_id))?;
+        if system {
+            for tok in &mut included {
+                tok.from_system_header = true;
+            }
+        }
         // A header that does not end in a new-line must not continue into the
         // next line of the file that included it. Clang treats that end of
         // file as the end of the line.
@@ -418,6 +423,7 @@ impl Processor {
                     line,
                     column,
                     leading_space: false,
+                    from_system_header: system,
                     hide: hide_empty(),
                 });
             }
@@ -857,6 +863,7 @@ pub(super) fn cond_token(frame: &Cond) -> PpToken {
         line: frame.line,
         column: frame.column,
         leading_space: false,
+        from_system_header: false,
         hide: hide_empty(),
     }
 }
@@ -870,6 +877,7 @@ pub(super) fn command_token() -> PpToken {
         line: 1,
         column: 1,
         leading_space: false,
+        from_system_header: false,
         hide: hide_empty(),
     }
 }
@@ -987,6 +995,7 @@ pub(super) fn number_token(at: &PpToken, spelling: &str) -> PpToken {
         line: at.line,
         column: at.column,
         leading_space: at.leading_space,
+        from_system_header: at.from_system_header,
         hide: hide_empty(),
     }
 }

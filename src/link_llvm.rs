@@ -18,8 +18,8 @@ use std::process::Command;
 
 use crate::driver::{compile_source, read_source, LinkArg, Options};
 use crate::link::{
-    declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, runtime_ir,
-    threads_runtime, Scratch,
+    declares_c11_threads, is_foreign_source, needs_threads_runtime, runtime_ir, threads_runtime,
+    Scratch,
 };
 use crate::llvm_lib::{llvm, Arch, FileType, Level, Llvm};
 use crate::pp::{preprocess_assembly, CliMacro};
@@ -383,6 +383,7 @@ struct Builder<'a> {
     windows: bool,
     triple: String,
     level: Level,
+    asm_args: Vec<String>,
     scratch: Scratch,
 }
 
@@ -430,7 +431,12 @@ impl Builder<'_> {
         } else if self.arch == Arch::X86_64 && !self.windows {
             command.arg("--64");
         }
-        let status = command.arg(source).arg("-o").arg(&path).status();
+        let status = command
+            .args(&self.asm_args)
+            .arg(source)
+            .arg("-o")
+            .arg(&path)
+            .status();
         match status {
             Ok(status) if status.success() => Ok(path),
             Ok(status) => Err(fail_at(
@@ -475,6 +481,7 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
         windows,
         triple: target.triple(),
         level: level_of(&options.link_line),
+        asm_args: options.asm_args.clone(),
         scratch,
     };
     let mut user = UserLink::default();
@@ -510,7 +517,7 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                  this file is not one of them",
             ));
         }
-        if is_c_source(input) {
+        if options.is_c_input(options.input_index_of_link_file(index), input) {
             let source = read_source(input)?;
             let compiled = compile_source(options, input, &source)?;
             uses_threads |= declares_c11_threads(&compiled.ir);
@@ -518,14 +525,27 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                 .push(builder.object(index, input, compiled.ir.as_bytes())?.into());
             continue;
         }
-        match input_kind(input) {
+        let kind = match options.assembly_input(options.input_index_of_link_file(index), input) {
+            Some(false) => Input::Assembly,
+            Some(true) => Input::PreprocessedAssembly,
+            None => input_kind(input),
+        };
+        match kind {
             Input::Ir => {
                 let ir = std::fs::read(input).map_err(|err| fail_at(input, &err.to_string()))?;
                 uses_threads |= std::str::from_utf8(&ir).is_ok_and(declares_c11_threads);
                 user.items.push(builder.object(index, input, &ir)?.into());
             }
             Input::Assembly => {
-                let source = PathBuf::from(literal_path(input));
+                let source = if input == "-" {
+                    let text = read_source(input)?;
+                    let path = builder.scratch.path_with(index, "stdin", "s");
+                    std::fs::write(&path, text)
+                        .map_err(|err| fail_at(&path.to_string_lossy(), &err.to_string()))?;
+                    path
+                } else {
+                    PathBuf::from(literal_path(input))
+                };
                 user.items
                     .push(builder.assemble(index, input, &source)?.into());
             }
@@ -1331,5 +1351,197 @@ mod tests {
                 builtins: per_target.join("libclang_rt.builtins.a"),
             })
         );
+    }
+}
+
+/// Run a linker query with no input files (such as `hcc -Wl,--version`).
+pub(crate) fn run_linker_query(options: &Options) -> i32 {
+    let target = options.pp.target;
+    let mut ld_args: Vec<String> = Vec::new();
+    for item in &options.link_line {
+        if let LinkArg::Option(opt) = item {
+            for a in opt {
+                if let Some(rest) = a.strip_prefix("-Wl,") {
+                    ld_args.extend(rest.split(',').map(String::from));
+                }
+            }
+        }
+    }
+    match choose(options) {
+        Ok(Some((_llvm, toolchain))) => {
+            let (mut cmd, name) = match &toolchain {
+                Toolchain::Linux(linux) => (Command::new(&linux.linker), linux.linker.as_str()),
+                Toolchain::Darwin(darwin) => (Command::new(darwin.linker()), darwin.linker()),
+                Toolchain::Coff(coff) => (coff.command(), coff.linker()),
+            };
+            match cmd.args(&ld_args).status() {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(err) => fail(&format!("cannot run '{name}': {err}")),
+            }
+        }
+        Ok(None) => {
+            let clang = std::env::var("HCC_CLANG").unwrap_or_else(|_| "clang".to_string());
+            let mut cmd = Command::new(&clang);
+            cmd.arg(format!("--target={}", target.triple()));
+            for item in &options.link_line {
+                if let LinkArg::Option(opt) = item {
+                    cmd.args(opt);
+                }
+            }
+            match cmd.status() {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(err) => fail(&format!("cannot run '{clang}': {err}")),
+            }
+        }
+        Err(status) => status,
+    }
+}
+
+/// `-c` on an assembly file (`.s`, `.S`, `.sx`, or `-x assembler*`)
+/// through the LLVM library route (all supported platforms: Linux x86-64/ARM64,
+/// macOS, Windows MinGW-w64/MSVC).
+pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, output: &str) -> i32 {
+    let target = options.pp.target;
+    let use_clang = matches!(options.llvm_driver, LlvmDriver::Clang)
+        || (matches!(options.llvm_driver, LlvmDriver::Auto)
+            && (!supported(target) || std::env::var_os("HCC_CLANG").is_some()));
+    let arch = if use_clang {
+        arch_of(target).unwrap_or(Arch::X86_64)
+    } else {
+        match arch_of(target) {
+            Some(arch) if supported(target) => arch,
+            _ => {
+                return fail(&format!(
+                    "-c on assembly supports Linux targets on Linux, macOS targets on macOS, \
+                     and Windows x64 targets on Windows or Linux, not {} on {}",
+                    target.name(),
+                    Target::host().name()
+                ));
+            }
+        }
+    };
+    let cross = is_cross(target);
+    let darwin = target.is_apple();
+    let windows = target.is_windows();
+    let _scratch;
+    let source_path: PathBuf = if preprocess || input == "-" {
+        let source = match read_source(input) {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let text = if preprocess {
+            let mut pp = options.pp.clone();
+            pp.gnu = true;
+            pp.definitions.insert(
+                0,
+                CliMacro::Define {
+                    name: "__ASSEMBLER__".to_string(),
+                    replacement: Some("1".to_string()),
+                },
+            );
+            let display = if input == "-" { "<stdin>" } else { input };
+            match preprocess_assembly(&source, display, &pp) {
+                Ok(text) => text,
+                Err(diag) => {
+                    let _ = writeln!(io::stderr(), "{diag}");
+                    return 1;
+                }
+            }
+        } else {
+            source
+        };
+        let s = match Scratch::new() {
+            Ok(s) => s,
+            Err(err) => {
+                return fail(&format!(
+                    "cannot create a temporary directory for assembly: {err}"
+                ));
+            }
+        };
+        let path = s.path_with(0, if input == "-" { "stdin" } else { input }, "s");
+        if let Err(err) = std::fs::write(&path, text) {
+            return fail_at(&path.to_string_lossy(), &err.to_string());
+        }
+        _scratch = s;
+        path
+    } else {
+        PathBuf::from(literal_path(input))
+    };
+
+    if use_clang {
+        let clang = std::env::var("HCC_CLANG").unwrap_or_else(|_| "clang".to_string());
+        let mut cmd = Command::new(&clang);
+        cmd.arg(format!("--target={}", target.triple()));
+        for a in &options.asm_args {
+            cmd.arg(format!("-Wa,{a}"));
+        }
+        // The file may have any name, and preprocessing is already done.
+        return match cmd
+            .args(["-x", "assembler"])
+            .arg("-c")
+            .arg(&source_path)
+            .arg("-o")
+            .arg(output)
+            .status()
+        {
+            Ok(status) if status.success() => 0,
+            Ok(status) => fail_at(input, &format!("{clang} failed to assemble ({status})")),
+            Err(err) => fail(&format!("cannot run '{clang}' to assemble {input}: {err}")),
+        };
+    }
+    if windows && tool("HCC_AS", "").is_empty() {
+        let llvm = match library_for(arch) {
+            Ok(llvm) => llvm,
+            Err(message) => return fail(&message),
+        };
+        let text = match std::fs::read(&source_path) {
+            Ok(text) => text,
+            Err(err) => return fail_at(input, &err.to_string()),
+        };
+        let module = crate::link_coff::assembly_module(&text);
+        let level = level_of(&options.link_line);
+        let bytes = match llvm.compile(
+            module.as_bytes(),
+            input,
+            &target.triple(),
+            level,
+            FileType::Object,
+        ) {
+            Ok(bytes) => bytes,
+            Err(message) => return fail_at(input, &message),
+        };
+        return match std::fs::write(output, &bytes) {
+            Ok(()) => 0,
+            Err(err) => fail_at(output, &err.to_string()),
+        };
+    }
+
+    let assembler = tool("HCC_AS", &default_assembler(arch, cross, darwin));
+    let mut command = Command::new(&assembler);
+    if darwin {
+        let mut dirs = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+        if let Some(path) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&path));
+        }
+        if let Ok(path) = std::env::join_paths(dirs) {
+            command.env("PATH", path);
+        }
+        command.args(["-arch", crate::link_macho::macho_arch(arch)]);
+    } else if arch == Arch::X86_64 && !windows {
+        command.arg("--64");
+    }
+    match command
+        .args(&options.asm_args)
+        .arg(&source_path)
+        .arg("-o")
+        .arg(output)
+        .status()
+    {
+        Ok(status) if status.success() => 0,
+        Ok(status) => fail_at(input, &format!("{assembler} failed to assemble ({status})")),
+        Err(err) => fail(&format!(
+            "cannot run '{assembler}' to assemble {input}: {err}; install GNU binutils or set \
+             HCC_AS to an assembler's path"
+        )),
     }
 }

@@ -1369,6 +1369,7 @@ mod tests {
             symbol: None,
             line: 1,
             column: 1,
+            in_system_header: false,
         };
         assert_eq!(nan_tag_from_expr(&literal(b"1")), Some(1));
         assert_eq!(nan_tag_from_expr(&literal(b"1xyz")), None);
@@ -1378,6 +1379,7 @@ mod tests {
             line: 1,
             column: 1,
             ty: None,
+            in_system_header: false,
         };
         assert_eq!(nan_tag_from_expr(&decayed), Some(0x10));
         assert_eq!(

@@ -159,6 +159,64 @@ pub(crate) fn preprocess_assembly(
     preprocess(source, filename, options)
 }
 
+/// Preprocess `source` and return `#define` lines for all macros defined at
+/// the end of preprocessing (sorted by name), as `-E -dM` outputs.
+pub fn preprocess_dump_macros(
+    source: &str,
+    filename: &str,
+    options: &PpOptions,
+) -> Result<String, Diagnostic> {
+    let _spellings = Spellings::scope();
+    crate::target::set(options.target);
+    crate::target::forget_system_headers();
+    let mut processor = Processor::new(options)?;
+    processor.push_main(filename);
+    let source = processor.phase_one(source);
+    processor.tokens = crate::timing::lexing(|| lex_source(&source, filename, 0))?;
+    let _ = processor.expand_all(false)?;
+    let mut entries: Vec<(&str, &Macro)> = processor
+        .macros
+        .iter()
+        .filter_map(|(name, entry)| match entry {
+            MacroEntry::Defined(mac) => Some((name.as_str(), mac.as_ref())),
+            MacroEntry::Undefined => None,
+        })
+        .collect();
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    let mut out = String::new();
+    for (name, mac) in entries {
+        out.push_str("#define ");
+        out.push_str(name);
+        if let Some(params) = &mac.params {
+            out.push('(');
+            for (i, param) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(param);
+            }
+            if mac.variadic {
+                if !params.is_empty() {
+                    out.push(',');
+                }
+                out.push_str("...");
+            }
+            out.push(')');
+        }
+        if !mac.body.is_empty() {
+            out.push(' ');
+            for (i, tok) in mac.body.iter().enumerate() {
+                if i > 0 && tok.leading_space {
+                    out.push(' ');
+                }
+                out.push_str(&tok.spelling);
+            }
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// Preprocess `source` into the tokens the parser already accepts.
 pub fn preprocess_tokens(
     source: &str,
@@ -206,6 +264,7 @@ pub fn preprocess_tokens_with_packs(
         line: eof_line,
         column: eof_col,
         filename: eof_file,
+        from_system_header: false,
         value: None,
         float_hi: 0,
         int_ty: None,
@@ -218,9 +277,7 @@ pub fn preprocess_tokens_with_packs(
 fn run(source: &str, filename: &str, options: &PpOptions) -> Result<Vec<PpToken>, Diagnostic> {
     let _spellings = Spellings::scope();
     crate::target::set(options.target);
-    if options.target.is_windows() {
-        crate::target::forget_windows_system_headers();
-    }
+    crate::target::forget_system_headers();
     let mut processor = Processor::new(options)?;
     processor.push_main(filename);
     let source = processor.phase_one(source);
@@ -314,6 +371,7 @@ fn convert_token(tok: &PpToken) -> Result<Token, Diagnostic> {
                 line: tok.line,
                 column: tok.column,
                 filename: Rc::clone(&tok.display),
+                from_system_header: tok.from_system_header,
                 value: None,
                 float_hi: 0,
                 int_ty: None,
@@ -335,6 +393,7 @@ fn convert_token(tok: &PpToken) -> Result<Token, Diagnostic> {
             converted.line = tok.line;
             converted.column = tok.column;
             converted.filename = Rc::clone(&tok.display);
+            converted.from_system_header = tok.from_system_header;
             if digraph.is_none() {
                 // Keep the lexer's value and type, and share the spelling.
                 converted.spelling = Rc::clone(&tok.spelling);
@@ -439,6 +498,7 @@ struct PpToken {
     line: usize,
     column: usize,
     leading_space: bool,
+    from_system_header: bool,
     hide: Hide,
 }
 

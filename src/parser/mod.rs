@@ -588,6 +588,45 @@ impl Parser<'_> {
     /// The token that introduced this location. Included files share line
     /// numbers with the main file, so the nearest token at or before the
     /// cursor wins.
+    /// GNU extensions are allowed either in GNU mode or inside a system header
+    /// (so strict modes like `-std=c99` still accept GNU extensions in system
+    /// headers, as GCC does).
+    /// Whether `token` was written in a system header.
+    pub(super) fn token_is_system(&self, token: &Token) -> bool {
+        token.from_system_header || crate::target::in_system_header(&token.filename)
+    }
+
+    /// Record on a new expression whether it comes from a system header.
+    pub(super) fn mark_expr(&self, mut expr: crate::ast::Expr, system: bool) -> crate::ast::Expr {
+        expr.set_in_system_header(system);
+        expr
+    }
+
+    pub(super) fn gnu_at_token(&self, token: &Token) -> bool {
+        self.dialect.gnu()
+            || token.from_system_header
+            || crate::target::in_system_header(&token.filename)
+    }
+
+    pub(super) fn gnu_here(&self) -> bool {
+        self.gnu_at_token(self.current())
+    }
+
+    pub(super) fn gnu_at_loc(&self, line: usize, column: usize) -> bool {
+        self.dialect.gnu() || self.in_system_at(line, column)
+    }
+
+    pub(super) fn in_system_at(&self, line: usize, column: usize) -> bool {
+        let end = (self.index + 1).min(self.tokens.len());
+        for token in self.tokens[..end].iter().rev() {
+            if token.line == line && token.column == column {
+                return token.from_system_header
+                    || crate::target::in_system_header(&token.filename);
+            }
+        }
+        crate::target::in_system_header(self.filename)
+    }
+
     fn file_at(&self, line: usize, column: usize) -> &str {
         let end = (self.index + 1).min(self.tokens.len());
         for token in self.tokens[..end].iter().rev() {

@@ -6,7 +6,11 @@ use super::*;
 impl Sema<'_> {
     pub(super) fn check_expr(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
         let implicit_func_name = if let Expr::Var {
-            name, line, column, ..
+            name,
+            line,
+            column,
+            in_system_header,
+            ..
         } = expr
         {
             if matches!(
@@ -24,7 +28,9 @@ impl Sema<'_> {
                 let bytes = self.fn_name.as_bytes().to_vec();
                 let line = *line;
                 let column = *column;
+                let system = *in_system_header;
                 *expr = Expr::str_lit(bytes, StrEnc::Byte, line, column);
+                expr.set_in_system_header(system);
                 true
             } else {
                 false
@@ -226,12 +232,16 @@ impl Sema<'_> {
     /// constant, and the node becomes a reference to a private global.
     pub(super) fn check_compound_lit(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
         let Expr::CompoundLit {
-            decl, line, column, ..
+            decl,
+            line,
+            column,
+            in_system_header,
+            ..
         } = expr
         else {
             unreachable!("compound literal");
         };
-        let (line, column) = (*line, *column);
+        let (line, column, system) = (*line, *column, *in_system_header);
         if decl.ty.is_func() {
             return self.err(line, column, "compound literal has function type");
         }
@@ -285,6 +295,7 @@ impl Sema<'_> {
                 slot: format!("@{symbol}"),
             }),
             ty: Some(ty),
+            in_system_header: system,
         };
         Ok(())
     }
@@ -357,12 +368,14 @@ impl Sema<'_> {
         if let CType::Array(elem, _) = ty.clone() {
             let line = expr.line();
             let column = expr.column();
+            let system = expr.in_system_header();
             let inner = std::mem::replace(expr, Expr::int(0, TypeName::Int, line, column));
             *expr = Expr::Decay {
                 expr: Box::new(inner),
                 line,
                 column,
                 ty: Some(CType::pointer(*elem)),
+                in_system_header: system,
             };
             return Ok(());
         }
@@ -370,12 +383,14 @@ impl Sema<'_> {
             let line = expr.line();
             let column = expr.column();
             let ptr = CType::pointer(ty);
+            let system = expr.in_system_header();
             let inner = std::mem::replace(expr, Expr::int(0, TypeName::Int, line, column));
             *expr = Expr::Decay {
                 expr: Box::new(inner),
                 line,
                 column,
                 ty: Some(ptr),
+                in_system_header: system,
             };
             return Ok(());
         }
@@ -433,6 +448,7 @@ impl Sema<'_> {
             } => (*op, *line, *column),
             _ => unreachable!("binary expression"),
         };
+        let gnu = self.gnu_expr(expr);
         let ty = if let Expr::Bin { left, right, .. } = expr {
             self.check_expr(left)?;
             self.check_expr(right)?;
@@ -443,7 +459,7 @@ impl Sema<'_> {
                 self.require_scalar(right)?;
                 CType::int_type()
             } else if op.is_cmp() {
-                self.check_compare(op, left, right, line, column)?
+                self.check_compare(op, left, right, gnu, line, column)?
             } else if matches!(op, BinOp::Add | BinOp::Sub) {
                 self.check_additive(op, left, right, line, column)?
             } else if matches!(
@@ -521,6 +537,7 @@ impl Sema<'_> {
         op: BinOp,
         left: &Expr,
         right: &Expr,
+        gnu: bool,
         line: usize,
         column: usize,
     ) -> Result<CType, Diagnostic> {
@@ -560,7 +577,7 @@ impl Sema<'_> {
         if pointers_ok {
             return Ok(CType::int_type());
         }
-        if equality && self.dialect.gnu() && void_function_ptr_mix(&left_ty, &right_ty) {
+        if equality && gnu && void_function_ptr_mix(&left_ty, &right_ty) {
             self.warn(
                 line,
                 column,
@@ -574,7 +591,7 @@ impl Sema<'_> {
             );
             return Ok(CType::int_type());
         }
-        if self.dialect.gnu() && gnu_distinct_pointers(&left_ty, &right_ty) {
+        if gnu && gnu_distinct_pointers(&left_ty, &right_ty) {
             self.warn(
                 line,
                 column,
@@ -885,6 +902,7 @@ impl Sema<'_> {
     /// Arithmetic arms use the usual arithmetic conversions. Both arms may be
     /// `void`. Only the chosen arm is evaluated, which constant folding honors.
     pub(super) fn check_cond(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
+        let gnu = self.gnu_expr(expr);
         let ty = if let Expr::Cond {
             cond,
             then_expr,
@@ -903,7 +921,7 @@ impl Sema<'_> {
             self.check_expr(else_expr)?;
             self.decay(then_expr)?;
             self.decay(else_expr)?;
-            self.cond_type(then_expr, else_expr, line, column)?
+            self.cond_type(then_expr, else_expr, gnu, line, column)?
         } else {
             unreachable!("conditional expression");
         };
@@ -914,6 +932,7 @@ impl Sema<'_> {
     /// `x ?: y` (GCC manual, "Conditionals with Omitted Operands"): the
     /// type is that of `x ? x : y`, and `x` is evaluated once.
     pub(super) fn check_cond_short(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
+        let gnu = self.gnu_expr(expr);
         let Expr::CondShort {
             cond,
             else_expr,
@@ -930,7 +949,7 @@ impl Sema<'_> {
         self.require_scalar(cond)?;
         self.check_expr(else_expr)?;
         self.decay(else_expr)?;
-        let ty = self.cond_type(cond, else_expr, line, column)?;
+        let ty = self.cond_type(cond, else_expr, gnu, line, column)?;
         expr.set_ty(ty);
         Ok(())
     }
@@ -1079,7 +1098,7 @@ impl Sema<'_> {
                 // GNU C also casts a struct or union to its own type (a
                 // no-op that yields the value; GCC and Clang accept it with
                 // -std=gnu11 and diagnose it in strict ISO C).
-                let same_record = self.dialect.gnu()
+                let same_record = self.gnu_expr(expr)
                     && ty_name.is_record()
                     && src.is_record()
                     && !ty_name.is_atomic()

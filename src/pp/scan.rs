@@ -338,6 +338,7 @@ impl Scanner<'_> {
             line,
             column,
             leading_space,
+            from_system_header: false,
             hide: hide_empty(),
         });
     }
@@ -352,6 +353,7 @@ impl Scanner<'_> {
             line,
             column,
             leading_space: false,
+            from_system_header: false,
             hide: hide_empty(),
         });
     }

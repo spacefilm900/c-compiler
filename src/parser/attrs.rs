@@ -309,18 +309,10 @@ impl Parser<'_> {
 
     /// A warning, except in a system header.
     pub(super) fn warn_at(&mut self, line: usize, column: usize, message: impl Into<String>) {
-        let file = self.file_at(line, column).to_string();
-        // Windows paths often start with a drive letter, and a program may
-        // include its own headers by absolute path, so there the answer
-        // comes from where the preprocessor found the header.
-        let system = if cfg!(windows) && crate::target::current().is_windows() {
-            crate::target::in_windows_system_header(&file)
-        } else {
-            file.starts_with('/')
-        };
-        if file != self.filename && system {
+        if self.in_system_at(line, column) {
             return;
         }
+        let file = self.file_at(line, column).to_string();
         self.warnings
             .push(Warning(Diagnostic::new(file, line, column, message)));
     }

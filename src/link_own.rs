@@ -17,8 +17,8 @@ use std::process::Command;
 use crate::backend::opt::Passes;
 use crate::driver::{compile_source, own_assembly, read_source, LinkArg, Options};
 use crate::link::{
-    declares_c11_threads, is_c_source, is_foreign_source, needs_threads_runtime, runtime_ir,
-    threads_runtime, Scratch,
+    declares_c11_threads, is_foreign_source, needs_threads_runtime, runtime_ir, threads_runtime,
+    Scratch,
 };
 
 /// The system C compiler driver.
@@ -170,7 +170,49 @@ pub(crate) fn link_own(options: &Options) -> i32 {
             );
             return 1;
         }
-        if !is_c_source(input) {
+        if !options.is_c_input(options.input_index_of_link_file(index), input) {
+            if let Some(preprocess) =
+                options.assembly_input(options.input_index_of_link_file(index), input)
+            {
+                // Stage every assembly input as a .s file, so that cc treats
+                // it as assembly even when -x assembler named a file such as
+                // helper.c, or the input is standard input.
+                if true {
+                    let source = match read_source(input) {
+                        Ok(text) => text,
+                        Err(status) => return status,
+                    };
+                    let text = if preprocess {
+                        let mut pp = options.pp.clone();
+                        pp.gnu = true;
+                        pp.definitions.insert(
+                            0,
+                            crate::pp::CliMacro::Define {
+                                name: "__ASSEMBLER__".to_string(),
+                                replacement: Some("1".to_string()),
+                            },
+                        );
+                        let display = if input == "-" { "<stdin>" } else { input };
+                        match crate::pp::preprocess_assembly(&source, display, &pp) {
+                            Ok(text) => text,
+                            Err(diag) => {
+                                let _ = writeln!(io::stderr(), "{diag}");
+                                return 1;
+                            }
+                        }
+                    } else {
+                        source
+                    };
+                    let path =
+                        scratch.path_with(index, if input == "-" { "stdin" } else { input }, "s");
+                    if let Err(err) = std::fs::write(&path, text) {
+                        let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+                        return 1;
+                    }
+                    args.push(path.into_os_string());
+                    continue;
+                }
+            }
             // A name starting with '-' or '@' would be read as an option or
             // a response file.
             let literal = if input.starts_with('-') || input.starts_with('@') {
@@ -238,6 +280,85 @@ pub(crate) fn link_own(options: &Options) -> i32 {
     args.push("-o".into());
     args.push(output.into());
     run_cc(&args, &format!("link '{output}'"))
+}
+
+/// Run a linker query with no input files (such as `hcc --backend=hcc -Wl,--version`).
+pub(crate) fn run_linker_query(options: &Options) -> i32 {
+    let mut args: Vec<OsString> = Vec::new();
+    for item in &options.link_line {
+        if let LinkArg::Option(opt) = item {
+            args.extend(opt.iter().map(Into::into));
+        }
+    }
+    let cc = cc();
+    match Command::new(&cc).args(&args).status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "hcc: error: cannot run '{cc}': {err}");
+            1
+        }
+    }
+}
+
+/// `-c` on an assembly file (`.s`, `.S`, `.sx`, or `-x assembler*`).
+pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, output: &str) -> i32 {
+    let _scratch;
+    let source_path: OsString = if preprocess || input == "-" {
+        let source = match read_source(input) {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let text = if preprocess {
+            let mut pp = options.pp.clone();
+            pp.gnu = true;
+            pp.definitions.insert(
+                0,
+                crate::pp::CliMacro::Define {
+                    name: "__ASSEMBLER__".to_string(),
+                    replacement: Some("1".to_string()),
+                },
+            );
+            let display = if input == "-" { "<stdin>" } else { input };
+            match crate::pp::preprocess_assembly(&source, display, &pp) {
+                Ok(text) => text,
+                Err(diag) => {
+                    let _ = writeln!(io::stderr(), "{diag}");
+                    return 1;
+                }
+            }
+        } else {
+            source
+        };
+        let s = match scratch() {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+        let path = s.path_with(0, if input == "-" { "stdin" } else { input }, "s");
+        if let Err(err) = std::fs::write(&path, text) {
+            let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+            return 1;
+        }
+        _scratch = s;
+        path.into_os_string()
+    } else if input.starts_with('@') || input.starts_with('-') {
+        format!("./{input}").into()
+    } else {
+        input.into()
+    };
+    let mut args: Vec<OsString> = Vec::new();
+    for a in &options.asm_args {
+        args.push(format!("-Wa,{a}").into());
+    }
+    // The file may have any name, and preprocessing is already done.
+    args.extend([
+        "-x".into(),
+        "assembler".into(),
+        "-c".into(),
+        source_path,
+        "-o".into(),
+        output.into(),
+    ]);
+    run_cc(&args, &format!("assemble '{output}'"))
 }
 
 #[cfg(test)]

@@ -227,14 +227,14 @@ impl Parser<'_> {
         // MSVC lays a zero-size record out differently (Clang's IR for the
         // MSVC target gives such a struct size 4 and alignment 1); hcc
         // keeps it to the targets where the size is 0.
-        if size == 0 && self.dialect.gnu() && crate::target::current().is_msvc() {
+        if size == 0 && self.gnu_at_loc(line, column) && crate::target::current().is_msvc() {
             return Err(self.error_at(
                 line,
                 column,
                 format!("{word} '{label}' has size 0, which the MSVC target does not support"),
             ));
         }
-        if size == 0 && !self.dialect.gnu() {
+        if size == 0 && !self.gnu_at_loc(line, column) {
             return Err(self.error_at(line, column, format!("{word} '{label}' has size 0")));
         }
         if irregular {
@@ -322,8 +322,7 @@ impl Parser<'_> {
             .tokens
             .get(self.index + 1)
             .is_some_and(|token| self.at_type_specifier(token));
-        let fixed = if self.current().kind == TokenKind::Colon && self.dialect.gnu() && type_follows
-        {
+        let fixed = if self.current().kind == TokenKind::Colon && self.gnu_here() && type_follows {
             let colon = self.advance();
             let start = self.index;
             let ty = self.parse_specs(SpecPlace::TypeName)?.ty;
@@ -380,7 +379,7 @@ impl Parser<'_> {
                     column,
                     format!("'{tag}' defined as a different tag type"),
                 )),
-                None if self.dialect.gnu() => {
+                None if self.gnu_at_loc(line, column) => {
                     let handle = EnumRef::new(self.next_enum, tag.clone());
                     self.next_enum += 1;
                     self.tags
@@ -464,7 +463,6 @@ impl Parser<'_> {
         if let Some(base) = fixed {
             return self.parse_fixed_enumerators(base);
         }
-        let gnu = self.dialect.gnu();
         let out_of_int = "enumeration constant is not representable as int";
         let mut next: i128 = 0;
         let mut names: Vec<String> = Vec::new();
@@ -475,6 +473,8 @@ impl Parser<'_> {
                 return Err(self.error("expected an enumerator"));
             }
             let name = self.advance();
+            // Each enumerator is judged by where its own name was written.
+            let gnu = self.gnu_at_token(&name);
             let (value, ty) = if self.match_kind(TokenKind::Assign) {
                 let expr = self.parse_assignment()?;
                 check_uneval(&expr, self.env())
@@ -611,9 +611,7 @@ impl Parser<'_> {
                         .ty
                         .struct_ref()
                         .is_some_and(|handle| handle.is_complete())
-                    && (self.dialect.gnu()
-                        || crate::target::current().is_msvc()
-                        || crate::target::in_windows_system_header(&self.current().filename));
+                    && (self.gnu_here() || crate::target::current().is_msvc());
                 if specs.anon_record || microsoft {
                     let ty = specs.ty.clone();
                     let mut promoted = Vec::new();
@@ -1093,7 +1091,7 @@ impl Parser<'_> {
             // Zero"); QuickJS nests its allocator block header that way.
             if kind == RecordKind::Struct
                 && field.ty.flexible_carrier()
-                && !self.dialect.gnu()
+                && !self.gnu_at_loc(line, column)
                 && !(msvc_header
                     && field
                         .ty

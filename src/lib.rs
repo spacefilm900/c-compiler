@@ -10,6 +10,7 @@ pub mod ast;
 pub mod backend;
 mod bigint;
 pub mod builtins;
+pub mod cli_flags;
 pub mod diag;
 pub mod dialect;
 pub mod driver;
@@ -827,5 +828,264 @@ mod tests {
         let probe = "#ifdef __STRICT_ANSI__\n#error strict\n#endif\nint x;\n";
         gnu_ok(probe);
         assert!(strict_err(probe).contains("strict"));
+    }
+
+    #[test]
+    fn gnu_extensions_in_system_headers_under_strict_c11() {
+        let dir = std::env::temp_dir().join(format!("hcc-sysgnu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sys_gnu.h"),
+            "#define SYS_STMT(x) ({ int t = (x); t + 1; })
+             #define SYS_ZLA(name) struct name { int n; unsigned char b[0]; }
+             struct file_handle { unsigned int bytes; unsigned char f_handle[0]; };
+             static inline int sys_helper(int x) {
+                 typeof(x) y = ({ int t = x + 1; t; });
+                 struct file_handle h = {};
+                 return y + (int)h.bytes;
+             }
+",
+        )
+        .unwrap();
+        let options = PpOptions {
+            system_dirs: vec![dir.clone()],
+            ..PpOptions::default()
+        };
+        let ok = compile_dialect(
+            "#include <sys_gnu.h>
+SYS_ZLA(from_macro);
+int main(void) { return sys_helper(4) + SYS_STMT(2); }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("system header GNU extensions should be accepted in strict C11");
+        assert!(
+            ok.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            ok.warnings
+        );
+
+        // User code right after #include still rejects GNU extensions under strict C11.
+        let err = compile_dialect(
+            "#include <sys_gnu.h>
+struct bad { unsigned char f_handle[0]; };
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("expected strict C11 error");
+        assert!(
+            err.message.contains("zero")
+                || err.message.contains("positive")
+                || err.message.contains("gnu11"),
+            "{}",
+            err
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Included files keep their own line numbers, so a user token can sit at
+    /// the same line and column as a token in a system header. Strict mode
+    /// must still judge each expression by where it was written: a GNU
+    /// comparison in the header stays accepted, and one in user code stays
+    /// rejected.
+    #[test]
+    fn system_header_provenance_ignores_shared_positions() {
+        let dir = std::env::temp_dir().join(format!("hcc-syspos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = PpOptions {
+            system_dirs: vec![dir.clone()],
+            ..PpOptions::default()
+        };
+        // Header line 5, column 15 is the `<`.
+        std::fs::write(
+            dir.join("cmp.h"),
+            "#ifndef CMP_H
+#define CMP_H
+static int hdr_cmp(void) {
+    int a; double b;
+    return &a < &b;
+}
+#endif
+",
+        )
+        .unwrap();
+        // User line 5, column 15 is the `a`.
+        compile_dialect(
+            "#include <cmp.h>
+int x;
+int y;
+int z;
+int           a;
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("header comparison stays accepted when a user token shares its position");
+
+        // Header line 5, column 15 is the `q`; user line 5, column 15 is the `<`.
+        std::fs::write(
+            dir.join("pos.h"),
+            "#ifndef POS_H
+#define POS_H
+int x1;
+int x2;
+int           q;
+#endif
+",
+        )
+        .unwrap();
+        let err = compile_dialect(
+            "#include <pos.h>
+int a;
+double b;
+int f(void) {
+    return &a < &b;
+}
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("user comparison stays rejected when a header token shares its position");
+        assert!(err.message.contains("invalid operands"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_header_rewrites_keep_provenance() {
+        let dir = std::env::temp_dir().join(format!("hcc-sysrw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = PpOptions {
+            system_dirs: vec![dir.clone()],
+            ..PpOptions::default()
+        };
+        std::fs::write(
+            dir.join("m.h"),
+            "#define SYS_ONE 1
+#define SYS_P p
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cond.h"),
+            "static void hc(void) { void (*q)(void) = 1 ? (void *)1 : (void (*)(void))1; (void)q; }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cl.h"),
+            "static int *hdr_p = (const int[]){0};
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("chk.h"),
+            "static void take(void (*f)(void)) { (void)f; }
+static void hf(void) { take(__builtin___memcpy_chk((void *)0, (void *)0, 0, 8)); }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("as.h"),
+            "extern void *p;
+extern void *one;
+static void hf(void) { void (*hq)(void) = (p = one); (void)hq; }
+",
+        )
+        .unwrap();
+
+        compile_dialect(
+            "#include <m.h>
+int f(void) { void *p = SYS_ONE ? (void *)1 : (void (*)(void))1; return p != 0; }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("user ?: stays rejected when the condition comes from a system header");
+        compile_dialect(
+            "#include <cond.h>
+int x;
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("conditional written in a system header stays accepted");
+
+        compile_dialect(
+            "#include <m.h>
+void *p;
+void *one = (void *)1;
+void f(void) { void (*q)(void) = (SYS_P = one); (void)q; }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("user assignment stays rejected when the left operand comes from a system header");
+        compile_dialect(
+            "#include <as.h>
+void *p;
+void *one;
+int main(void) { return 0; }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("assignment written in a system header stays accepted");
+
+        compile_dialect(
+            "#include <cl.h>
+int x;
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("file-scope compound literal in a system header keeps its provenance");
+        compile_dialect(
+            "static int *hdr_p = (const int[]){0};
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("file-scope compound literal in user code stays rejected");
+
+        compile_dialect(
+            "#include <chk.h>
+int main(void) { hf(); return 0; }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .expect("checked builtin rewritten in a system header keeps its provenance");
+        compile_dialect(
+            "static void take(void (*f)(void)) { (void)f; }
+void hf(void) { take(__builtin___memcpy_chk((void *)0, (void *)0, 0, 8)); }
+",
+            "user.c",
+            &options,
+            Dialect::C11,
+        )
+        .err()
+        .expect("checked builtin in user code stays rejected");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,7 +12,10 @@ impl Parser<'_> {
         while self.current().kind == TokenKind::Comma {
             let op = self.advance();
             let right = self.parse_assignment()?;
-            left = Expr::comma(left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::comma(left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -22,13 +25,18 @@ impl Parser<'_> {
         let Some(kind) = assign_kind(self.current().kind) else {
             return Ok(left);
         };
-        self.bump();
+        // The assignment is judged by where its operator was written, not by
+        // the left operand, which may come from a header macro.
+        let op = self.advance();
         let line = left.line();
         let column = left.column();
         let value = self.parse_assignment()?;
+        let system = self.token_is_system(&op);
         Ok(match kind {
-            AssignKind::Plain => Expr::assign(left, value, line, column),
-            AssignKind::Compound(binop) => Expr::compound(binop, left, value, line, column),
+            AssignKind::Plain => self.mark_expr(Expr::assign(left, value, line, column), system),
+            AssignKind::Compound(binop) => {
+                self.mark_expr(Expr::compound(binop, left, value, line, column), system)
+            }
         })
     }
 
@@ -36,16 +44,18 @@ impl Parser<'_> {
     /// so it may contain a comma; the third operand may not.
     pub(super) fn parse_conditional(&mut self) -> Result<Expr, Diagnostic> {
         let cond = self.parse_logical_or()?;
-        if !self.match_kind(TokenKind::Question) {
+        if self.current().kind != TokenKind::Question {
             return Ok(cond);
         }
+        // The conditional is judged by where its `?` was written.
+        let question = self.advance();
         let line = cond.line();
         let column = cond.column();
         if self.current().kind == TokenKind::Colon {
             // `x ?: y` (GCC manual, "Conditionals with Omitted Operands"):
             // `x` is evaluated once and is the value when it is nonzero.
             let colon = self.advance();
-            if !self.dialect.gnu() {
+            if !self.gnu_at_token(&colon) {
                 return Err(self.error_at(
                     colon.line,
                     colon.column,
@@ -53,18 +63,23 @@ impl Parser<'_> {
                 ));
             }
             let else_expr = self.parse_conditional()?;
+            let system = self.token_is_system(&colon);
             return Ok(Expr::CondShort {
                 cond: Box::new(cond),
                 else_expr: Box::new(else_expr),
                 line,
                 column,
                 ty: None,
+                in_system_header: system,
             });
         }
         let then_expr = self.parse_expression()?;
         self.expect_skip(TokenKind::Colon, "':'")?;
         let else_expr = self.parse_conditional()?;
-        Ok(Expr::cond(cond, then_expr, else_expr, line, column))
+        {
+            let system = self.token_is_system(&question);
+            Ok(self.mark_expr(Expr::cond(cond, then_expr, else_expr, line, column), system))
+        }
     }
 
     pub(super) fn parse_logical_or(&mut self) -> Result<Expr, Diagnostic> {
@@ -72,7 +87,10 @@ impl Parser<'_> {
         while self.current().kind == TokenKind::OrOr {
             let op = self.advance();
             let right = self.parse_logical_and()?;
-            left = Expr::bin(BinOp::Or, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(BinOp::Or, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -82,7 +100,10 @@ impl Parser<'_> {
         while self.current().kind == TokenKind::AndAnd {
             let op = self.advance();
             let right = self.parse_bit_or()?;
-            left = Expr::bin(BinOp::And, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(BinOp::And, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -92,7 +113,10 @@ impl Parser<'_> {
         while self.current().kind == TokenKind::Pipe {
             let op = self.advance();
             let right = self.parse_bit_xor()?;
-            left = Expr::bin(BinOp::BitOr, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(BinOp::BitOr, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -102,7 +126,10 @@ impl Parser<'_> {
         while self.current().kind == TokenKind::Caret {
             let op = self.advance();
             let right = self.parse_bit_and()?;
-            left = Expr::bin(BinOp::BitXor, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(BinOp::BitXor, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -112,7 +139,10 @@ impl Parser<'_> {
         while self.current().kind == TokenKind::Amp {
             let op = self.advance();
             let right = self.parse_equality()?;
-            left = Expr::bin(BinOp::BitAnd, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(BinOp::BitAnd, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -127,7 +157,10 @@ impl Parser<'_> {
                 BinOp::Ne
             };
             let right = self.parse_relational()?;
-            left = Expr::bin(kind, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(kind, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -146,7 +179,10 @@ impl Parser<'_> {
                 _ => BinOp::Ge,
             };
             let right = self.parse_shift()?;
-            left = Expr::bin(kind, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(kind, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -161,7 +197,10 @@ impl Parser<'_> {
                 BinOp::Shr
             };
             let right = self.parse_additive()?;
-            left = Expr::bin(kind, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(kind, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -176,7 +215,10 @@ impl Parser<'_> {
                 BinOp::Sub
             };
             let right = self.parse_multiplicative()?;
-            left = Expr::bin(kind, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(kind, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -194,7 +236,10 @@ impl Parser<'_> {
                 _ => BinOp::Mod,
             };
             let right = self.parse_unary()?;
-            left = Expr::bin(kind, left, right, op.line, op.column);
+            left = self.mark_expr(
+                Expr::bin(kind, left, right, op.line, op.column),
+                self.token_is_system(&op),
+            );
         }
         Ok(left)
     }
@@ -216,7 +261,10 @@ impl Parser<'_> {
                     _ => UnaryOp::BitNot,
                 };
                 let expr = self.parse_unary()?;
-                Ok(Expr::unary(op, expr, token.line, token.column))
+                Ok(self.mark_expr(
+                    Expr::unary(op, expr, token.line, token.column),
+                    self.token_is_system(&token),
+                ))
             }
             TokenKind::PlusPlus | TokenKind::MinusMinus => {
                 self.bump();
@@ -226,7 +274,10 @@ impl Parser<'_> {
                     IncOp::PreDec
                 };
                 let expr = self.parse_unary()?;
-                Ok(Expr::incdec(op, expr, token.line, token.column))
+                Ok(self.mark_expr(
+                    Expr::incdec(op, expr, token.line, token.column),
+                    self.token_is_system(&token),
+                ))
             }
             TokenKind::KwSizeof => self.parse_sizeof(token.line, token.column),
             TokenKind::KwAlignof => self.parse_alignof(token.line, token.column),
@@ -241,17 +292,23 @@ impl Parser<'_> {
                     ));
                 }
                 self.mark_generic_register(&mut expr, token.line, token.column);
-                Ok(Expr::unary(UnaryOp::Addr, expr, token.line, token.column))
+                Ok(self.mark_expr(
+                    Expr::unary(UnaryOp::Addr, expr, token.line, token.column),
+                    self.token_is_system(&token),
+                ))
             }
             TokenKind::Star => {
                 self.bump();
                 let expr = self.parse_unary()?;
-                Ok(Expr::unary(UnaryOp::Deref, expr, token.line, token.column))
+                Ok(self.mark_expr(
+                    Expr::unary(UnaryOp::Deref, expr, token.line, token.column),
+                    self.token_is_system(&token),
+                ))
             }
             // `&&label` (GCC manual, "Labels as Values"). As a unary
             // operator `&&` is not C11, so strict mode rejects it.
             TokenKind::AndAnd if self.lookahead() == TokenKind::Ident => {
-                if !self.dialect.gnu() {
+                if !self.gnu_at_token(&token) {
                     return Err(self.error_at(
                         token.line,
                         token.column,
@@ -266,6 +323,7 @@ impl Parser<'_> {
                     line: token.line,
                     column: token.column,
                     ty: None,
+                    in_system_header: self.token_is_system(&token),
                 })
             }
             _ => self.parse_postfix(),
@@ -281,16 +339,14 @@ impl Parser<'_> {
         }
         let brace = self.advance();
         if self.current().kind == TokenKind::RBrace {
-            if self.dialect.gnu() {
+            if self.gnu_at_token(&brace) {
                 // GNU C: `{}` zero-initializes the object, which `{ 0 }`
                 // does for every type that has an initializer.
                 let close = self.advance();
                 return Ok(Init::List {
-                    items: vec![Init::Expr(Expr::int(
-                        0,
-                        TypeName::Int,
-                        close.line,
-                        close.column,
+                    items: vec![Init::Expr(self.mark_expr(
+                        Expr::int(0, TypeName::Int, close.line, close.column),
+                        self.token_is_system(&close),
                     ))],
                     line: brace.line,
                     column: brace.column,
@@ -410,7 +466,7 @@ impl Parser<'_> {
         }
         let bracket = self.advance();
         let expr = self.parse_conditional()?;
-        if self.current().kind == TokenKind::Ellipsis && self.dialect.gnu() {
+        if self.current().kind == TokenKind::Ellipsis && self.gnu_here() {
             self.bump();
             let last = self.parse_conditional()?;
             self.expect_skip(TokenKind::RBrack, "']'")?;
@@ -473,14 +529,23 @@ impl Parser<'_> {
             self.expect_skip(TokenKind::RParen, "')'")?;
             if self.current().kind == TokenKind::LBrace {
                 // `sizeof (T){...}` is `sizeof` of a compound literal.
-                let literal = self.parse_compound_literal(ty, lparen.line, lparen.column)?;
+                let literal = self.parse_compound_literal(ty, &lparen)?;
                 let expr = self.parse_postfix_tail(literal)?;
-                return Ok(Expr::sizeof_expr(expr, line, column));
+                return Ok(self.mark_expr(
+                    Expr::sizeof_expr(expr, line, column),
+                    self.in_system_at(line, column),
+                ));
             }
-            return Ok(Expr::sizeof_type(ty, line, column));
+            return Ok(self.mark_expr(
+                Expr::sizeof_type(ty, line, column),
+                self.in_system_at(line, column),
+            ));
         }
         let expr = self.parse_unary()?;
-        Ok(Expr::sizeof_expr(expr, line, column))
+        Ok(self.mark_expr(
+            Expr::sizeof_expr(expr, line, column),
+            self.in_system_at(line, column),
+        ))
     }
 
     /// `_Alignof ( type-name )` (C11 6.5.3.4) is an integer constant of type
@@ -510,11 +575,14 @@ impl Parser<'_> {
                         "invalid application of '__alignof__' to an incomplete type",
                     ));
                 }
-                return Ok(Expr::int(
-                    u64::from(ty.member_align()),
-                    TypeName::size_t(),
-                    line,
-                    column,
+                return Ok(self.mark_expr(
+                    Expr::int(
+                        u64::from(ty.member_align()),
+                        TypeName::size_t(),
+                        line,
+                        column,
+                    ),
+                    self.in_system_at(line, column),
                 ));
             }
             return Err(self.error("_Alignof requires a parenthesized type name"));
@@ -537,11 +605,14 @@ impl Parser<'_> {
             ));
         }
         self.check_vla_bound_types(&ty)?;
-        Ok(Expr::int(
-            u64::from(ty.member_align()),
-            TypeName::size_t(),
-            line,
-            column,
+        Ok(self.mark_expr(
+            Expr::int(
+                u64::from(ty.member_align()),
+                TypeName::size_t(),
+                line,
+                column,
+            ),
+            self.in_system_at(line, column),
         ))
     }
 
@@ -550,11 +621,14 @@ impl Parser<'_> {
         let ty = self.parse_type_name()?;
         self.expect_skip(TokenKind::RParen, "')'")?;
         if self.current().kind == TokenKind::LBrace {
-            let literal = self.parse_compound_literal(ty, lparen.line, lparen.column)?;
+            let literal = self.parse_compound_literal(ty, &lparen)?;
             return self.parse_postfix_tail(literal);
         }
         let expr = self.parse_unary()?;
-        Ok(Expr::cast(ty, expr, lparen.line, lparen.column))
+        Ok(self.mark_expr(
+            Expr::cast(ty, expr, lparen.line, lparen.column),
+            self.token_is_system(&lparen),
+        ))
     }
 
     /// `( type-name ) { initializer-list }` after the `)` (C11 6.5.2.5).
@@ -563,9 +637,10 @@ impl Parser<'_> {
     pub(super) fn parse_compound_literal(
         &mut self,
         ty: CType,
-        line: usize,
-        column: usize,
+        lparen: &Token,
     ) -> Result<Expr, Diagnostic> {
+        let (line, column) = (lparen.line, lparen.column);
+        let system = self.token_is_system(lparen);
         if ty.is_vla() {
             return Err(self.error_at(
                 line,
@@ -592,6 +667,7 @@ impl Parser<'_> {
             line,
             column,
             ty: None,
+            in_system_header: system,
         })
     }
 
@@ -631,6 +707,7 @@ impl Parser<'_> {
             line: keyword.line,
             column: keyword.column,
             ty: None,
+            in_system_header: self.token_is_system(&keyword),
         })
     }
 
@@ -676,7 +753,10 @@ impl Parser<'_> {
         self.expect_skip(TokenKind::Comma, "','")?;
         let type_arg = self.parse_type_name()?;
         self.expect_skip(TokenKind::RParen, "')'")?;
-        Ok(Expr::va_arg(ap, type_arg, line, column))
+        Ok(self.mark_expr(
+            Expr::va_arg(ap, type_arg, line, column),
+            self.in_system_at(line, column),
+        ))
     }
 
     /// `__builtin_offsetof ( type-name , member-designator )`, which is what
@@ -723,8 +803,16 @@ impl Parser<'_> {
         // offset + i1 * size1 + i2 * size2 + ... in size_t: plain integer
         // arithmetic, with no address formed from a null pointer.
         Ok(runtime.into_iter().fold(
-            Expr::int(offset, TypeName::size_t(), line, column),
-            |sum, term| Expr::bin(BinOp::Add, sum, term, line, column),
+            self.mark_expr(
+                Expr::int(offset, TypeName::size_t(), line, column),
+                self.in_system_at(line, column),
+            ),
+            |sum, term| {
+                self.mark_expr(
+                    Expr::bin(BinOp::Add, sum, term, line, column),
+                    self.in_system_at(line, column),
+                )
+            },
         ))
     }
 
@@ -853,28 +941,38 @@ impl Parser<'_> {
                 // cannot type the index, `| (size_t)0` performs
                 // the same conversion and leaves semantic
                 // analysis to require an integer operand.
+                let index_system = index.in_system_header();
                 let as_size = if index_ty.is_some() {
-                    Expr::cast(
-                        CType::from_name(TypeName::size_t()),
-                        index,
-                        at_line,
-                        at_column,
+                    self.mark_expr(
+                        Expr::cast(
+                            CType::from_name(TypeName::size_t()),
+                            index,
+                            at_line,
+                            at_column,
+                        ),
+                        index_system,
                     )
                 } else {
-                    Expr::bin(
-                        BinOp::BitOr,
-                        index,
-                        Expr::int(0, TypeName::size_t(), at_line, at_column),
-                        at_line,
-                        at_column,
+                    self.mark_expr(
+                        Expr::bin(
+                            BinOp::BitOr,
+                            index,
+                            Expr::int(0, TypeName::size_t(), at_line, at_column),
+                            at_line,
+                            at_column,
+                        ),
+                        self.in_system_at(at_line, at_column),
                     )
                 };
-                runtime.push(Expr::bin(
-                    BinOp::Mul,
-                    as_size,
-                    Expr::int(size, TypeName::size_t(), at_line, at_column),
-                    at_line,
-                    at_column,
+                runtime.push(self.mark_expr(
+                    Expr::bin(
+                        BinOp::Mul,
+                        as_size,
+                        Expr::int(size, TypeName::size_t(), at_line, at_column),
+                        at_line,
+                        at_column,
+                    ),
+                    self.in_system_at(at_line, at_column),
                 ));
             }
         }
@@ -901,11 +999,9 @@ impl Parser<'_> {
                 self.expect_skip(TokenKind::RParen, "')'")?;
                 // Top-level qualifiers are ignored.
                 let same = compatible(&first.unqualified(), &second.unqualified());
-                Ok(Some(Expr::int(
-                    u64::from(same),
-                    TypeName::Int,
-                    line,
-                    column,
+                Ok(Some(self.mark_expr(
+                    Expr::int(u64::from(same), TypeName::Int, line, column),
+                    self.in_system_at(line, column),
                 )))
             }
             "__builtin_choose_expr" => {
@@ -939,11 +1035,9 @@ impl Parser<'_> {
                 // always a correct answer.
                 let constant = matches!(arg, Expr::Float { .. } | Expr::Str { .. })
                     || eval_ice(&arg, self.env()).is_ok();
-                Ok(Some(Expr::int(
-                    u64::from(constant),
-                    TypeName::Int,
-                    line,
-                    column,
+                Ok(Some(self.mark_expr(
+                    Expr::int(u64::from(constant), TypeName::Int, line, column),
+                    self.in_system_at(line, column),
                 )))
             }
             _ => Ok(None),
@@ -974,7 +1068,10 @@ impl Parser<'_> {
         if builtin == crate::builtins::Inline::Expect && args.len() == 2 {
             if let (Ok(value), Ok(_)) = (eval_ice(&args[0], env), eval_ice(&args[1], env)) {
                 let bits = convert_bits(value.bits, value.ty, TypeName::Long);
-                return Expr::int(bits as u64, TypeName::Long, *line, *column);
+                return self.mark_expr(
+                    Expr::int(bits as u64, TypeName::Long, *line, *column),
+                    self.in_system_at(*line, *column),
+                );
             }
             return call;
         }
@@ -995,7 +1092,10 @@ impl Parser<'_> {
             .result_type()
             .as_integer()
             .expect("bit builtins return an integer");
-        Expr::int(result, result_ty, *line, *column)
+        self.mark_expr(
+            Expr::int(result, result_ty, *line, *column),
+            self.in_system_at(*line, *column),
+        )
     }
 
     pub(super) fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
@@ -1059,16 +1159,25 @@ impl Parser<'_> {
                     }
                     self.expect_skip(TokenKind::RParen, "')'")?;
                     expr = if let Some(op) = builtin {
-                        Expr::va_op(op, args, line, column)
+                        self.mark_expr(
+                            Expr::va_op(op, args, line, column),
+                            self.in_system_at(line, column),
+                        )
                     } else {
-                        self.fold_builtin_call(Expr::call(expr, args, line, column))
+                        self.fold_builtin_call(self.mark_expr(
+                            Expr::call(expr, args, line, column),
+                            self.in_system_at(line, column),
+                        ))
                     };
                 }
                 TokenKind::LBrack => {
                     let bracket = self.advance();
                     let index = self.parse_expression()?;
                     self.expect_skip(TokenKind::RBrack, "']'")?;
-                    expr = Expr::index(expr, index, bracket.line, bracket.column);
+                    expr = self.mark_expr(
+                        Expr::index(expr, index, bracket.line, bracket.column),
+                        self.token_is_system(&bracket),
+                    );
                 }
                 TokenKind::PlusPlus | TokenKind::MinusMinus => {
                     let op_token = self.advance();
@@ -1077,7 +1186,10 @@ impl Parser<'_> {
                     } else {
                         IncOp::PostDec
                     };
-                    expr = Expr::incdec(op, expr, op_token.line, op_token.column);
+                    expr = self.mark_expr(
+                        Expr::incdec(op, expr, op_token.line, op_token.column),
+                        self.token_is_system(&op_token),
+                    );
                 }
                 TokenKind::Arrow | TokenKind::Dot => {
                     let arrow = self.current().kind == TokenKind::Arrow;
@@ -1086,10 +1198,13 @@ impl Parser<'_> {
                         return Err(self.error("expected a member name"));
                     }
                     let name = self.advance();
-                    expr = Expr::member(expr, name.spelling.to_string(), arrow, op.line, op.column);
+                    expr = self.mark_expr(
+                        Expr::member(expr, name.spelling.to_string(), arrow, op.line, op.column),
+                        self.token_is_system(&op),
+                    );
                 }
                 // `case low ... high:` in GNU C.
-                TokenKind::Ellipsis if self.dialect.gnu() => break,
+                TokenKind::Ellipsis if self.gnu_here() => break,
                 TokenKind::Ellipsis => {
                     return Err(self.error("unexpected '...'"));
                 }
@@ -1105,12 +1220,15 @@ impl Parser<'_> {
             TokenKind::KwGeneric => self.parse_generic(),
             TokenKind::Float => {
                 self.bump();
-                Ok(Expr::float_lit(
-                    (u128::from(token.float_hi) << 64)
-                        | u128::from(token.value.expect("float bits")),
-                    token.float_kind.expect("float kind"),
-                    token.line,
-                    token.column,
+                Ok(self.mark_expr(
+                    Expr::float_lit(
+                        (u128::from(token.float_hi) << 64)
+                            | u128::from(token.value.expect("float bits")),
+                        token.float_kind.expect("float kind"),
+                        token.line,
+                        token.column,
+                    ),
+                    self.token_is_system(&token),
                 ))
             }
             TokenKind::Int => {
@@ -1132,21 +1250,27 @@ impl Parser<'_> {
                         "character constant too long for its type",
                     );
                 }
-                Ok(Expr::int(
-                    token.value.expect("int token"),
-                    token.int_ty.expect("int token type"),
-                    token.line,
-                    token.column,
+                Ok(self.mark_expr(
+                    Expr::int(
+                        token.value.expect("int token"),
+                        token.int_ty.expect("int token type"),
+                        token.line,
+                        token.column,
+                    ),
+                    self.token_is_system(&token),
                 ))
             }
             TokenKind::Ident => {
                 self.bump();
                 if let Some(NameBinding::EnumConst(value, ty)) = self.lookup_name(&token.spelling) {
-                    return Ok(Expr::int(
-                        (value as u128 & ty.mask()) as u64,
-                        ty,
-                        token.line,
-                        token.column,
+                    return Ok(self.mark_expr(
+                        Expr::int(
+                            (value as u128 & ty.mask()) as u64,
+                            ty,
+                            token.line,
+                            token.column,
+                        ),
+                        self.token_is_system(&token),
                     ));
                 }
                 if self.is_typedef(&token.spelling) {
@@ -1156,10 +1280,9 @@ impl Parser<'_> {
                         format!("typedef name '{}' used as a value", token.spelling),
                     ));
                 }
-                Ok(Expr::var(
-                    token.spelling.to_string(),
-                    token.line,
-                    token.column,
+                Ok(self.mark_expr(
+                    Expr::var(token.spelling.to_string(), token.line, token.column),
+                    self.token_is_system(&token),
                 ))
             }
             TokenKind::String => {
@@ -1169,6 +1292,7 @@ impl Parser<'_> {
                 // diagnostic. `u8` is a non-ordinary prefix; the result is
                 // still an array of `char`.
                 let mut prefix = lit_prefix(&token.spelling);
+                let system = self.token_is_system(&token);
                 let mut bytes = token.bytes.expect("string token");
                 while self.current().kind == TokenKind::String {
                     let next = self.advance();
@@ -1184,7 +1308,10 @@ impl Parser<'_> {
                     bytes = concat_encoded(prefix, &bytes, next_prefix, &next_bytes, merged);
                     prefix = merged;
                 }
-                Ok(Expr::str_lit(bytes, prefix.enc(), token.line, token.column))
+                Ok(self.mark_expr(
+                    Expr::str_lit(bytes, prefix.enc(), token.line, token.column),
+                    system,
+                ))
             }
             TokenKind::LParen if self.lookahead() == TokenKind::LBrace => self.parse_stmt_expr(),
             TokenKind::LParen => {
@@ -1207,7 +1334,7 @@ impl Parser<'_> {
     /// lvalue conversion; a block ending in anything else is `void`.
     pub(super) fn parse_stmt_expr(&mut self) -> Result<Expr, Diagnostic> {
         let open = self.advance();
-        if !self.dialect.gnu() {
+        if !self.gnu_at_token(&open) {
             return Err(self.error_at(
                 open.line,
                 open.column,
@@ -1247,6 +1374,7 @@ impl Parser<'_> {
             line: open.line,
             column: open.column,
             ty: None,
+            in_system_header: self.token_is_system(&open),
         })
     }
 }

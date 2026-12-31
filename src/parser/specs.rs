@@ -484,7 +484,7 @@ impl Parser<'_> {
     pub(super) fn is_typeof_word(&self, token: &Token) -> bool {
         token.kind == TokenKind::Ident
             && (matches!(&*token.spelling, "__typeof__" | "__typeof")
-                || (&*token.spelling == "typeof" && self.dialect.gnu()))
+                || (&*token.spelling == "typeof" && self.gnu_at_token(token)))
     }
 
     /// `typeof ( expression )` or `typeof ( type-name )` (GCC manual,

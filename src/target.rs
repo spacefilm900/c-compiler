@@ -549,18 +549,44 @@ pub fn set(target: Target) {
 }
 
 thread_local! {
-    /// The system headers the last preprocessing on this thread read, kept
-    /// only for Windows targets (see `in_windows_system_header`).
-    static WINDOWS_SYSTEM_HEADERS: std::cell::RefCell<std::collections::HashSet<String>> =
+    /// The system headers the last preprocessing on this thread read.
+    static SYSTEM_HEADERS: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
-pub(crate) fn forget_windows_system_headers() {
-    WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow_mut().clear());
+pub(crate) fn forget_system_headers() {
+    SYSTEM_HEADERS.with(|files| files.borrow_mut().clear());
+    SYSTEM_HEADERS_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
 }
 
-pub(crate) fn note_windows_system_header(file: &str) {
-    WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow_mut().insert(file.to_string()));
+pub(crate) fn note_system_header(file: &str) {
+    SYSTEM_HEADERS.with(|files| files.borrow_mut().insert(file.to_string()));
+    SYSTEM_HEADERS_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+thread_local! {
+    /// The last file name asked about, as (pointer, length, answer), and how
+    /// many times the set of system headers changed. Neighbouring tokens
+    /// usually come from the same file, so this avoids a hash lookup per
+    /// token.
+    static LAST_SYSTEM_QUERY: std::cell::Cell<(usize, usize, bool, u32)> =
+        const { std::cell::Cell::new((0, 0, false, u32::MAX)) };
+    static SYSTEM_HEADERS_GENERATION: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `file` is a system header of the translation unit being compiled.
+pub(crate) fn in_system_header(file: &str) -> bool {
+    let key = (file.as_ptr() as usize, file.len());
+    let generation = SYSTEM_HEADERS_GENERATION.with(std::cell::Cell::get);
+    if let Some(answer) = LAST_SYSTEM_QUERY.with(|last| {
+        let (ptr, len, answer, at) = last.get();
+        ((ptr, len) == key && at == generation).then_some(answer)
+    }) {
+        return answer;
+    }
+    let answer = SYSTEM_HEADERS.with(|files| files.borrow().contains(file));
+    LAST_SYSTEM_QUERY.with(|last| last.set((key.0, key.1, answer, generation)));
+    answer
 }
 
 /// Whether `$` may appear in identifiers: on the MSVC target, whose
@@ -573,7 +599,7 @@ pub(crate) fn dollar_in_identifiers(byte: u8) -> bool {
 /// Whether `file` is a system header of the Windows translation unit being
 /// compiled. Always false on other targets.
 pub(crate) fn in_windows_system_header(file: &str) -> bool {
-    current().is_windows() && WINDOWS_SYSTEM_HEADERS.with(|files| files.borrow().contains(file))
+    current().is_windows() && in_system_header(file)
 }
 
 #[cfg(test)]

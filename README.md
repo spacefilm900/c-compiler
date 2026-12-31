@@ -21,6 +21,8 @@ input at process level.
 
 ## Quick start
 
+hcc accepts the usual `cc` commands, so many projects can be built with `make CC=hcc`. It doesn't support every GCC option or GNU extension, and `-g` doesn't add debugging information yet. See the [user guide](docs/USER_GUIDE.md) for the details.
+
 ```sh
 make                                     # builds build/hcc (Rust 1.85+, no dependencies)
 build/hcc hello.c -o hello               # build a program (needs LLVM 18 or newer)
@@ -59,10 +61,10 @@ unpacking the archives, are in the [user guide](docs/USER_GUIDE.md#1-install).
   arrays, `_Atomic` and `<stdatomic.h>`, `<threads.h>`, `_Generic`,
   `_Alignas`, `_Thread_local`, `_Static_assert`, Unicode literals,
   universal character names in identifiers, old-style K&R function
-  definitions and `<tgmath.h>`. By default hcc follows the standard
-  strictly (`-std=c11`). Its other limitations are listed under
+  definitions and `<tgmath.h>`. Use `-std=c11` for strict ISO C11.
+  Its other limitations are listed under
   [known limitations](docs/USER_GUIDE.md#9-known-limitations).
-- **GNU C** with `-std=gnu11`: statement expressions, `typeof`,
+- **GNU C** (on by default, or with `-std=gnu11`): statement expressions, `typeof`,
   attributes, labels as values, `__int128`, case ranges and the builtins
   that real code and system headers use.
 - **Targets**: x86-64 and arm64 Linux, arm64 and x86-64 macOS, and x64
