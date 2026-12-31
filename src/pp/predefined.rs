@@ -218,7 +218,7 @@ pub(super) fn target_macros(target: Target) -> Vec<(&'static str, &'static str)>
         out.push(("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", version));
         out.push(("__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__", version));
     }
-    if !target.char_is_signed() {
+    if !crate::target::char_is_signed() {
         out.push(("__CHAR_UNSIGNED__", "1"));
     }
     if target.is_windows() {

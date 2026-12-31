@@ -666,9 +666,6 @@ pub enum SyncOp {
 impl SyncOp {
     pub fn from_name(name: &str) -> Option<SyncOp> {
         let rest = name.strip_prefix("__hcc_sync_")?;
-        if crate::target::current() != crate::target::WINDOWS_GNU {
-            return None;
-        }
         let rmw = |inst: &str, new: bool| {
             ["add", "sub", "and", "or", "xor"]
                 .into_iter()

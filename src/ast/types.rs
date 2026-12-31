@@ -88,7 +88,7 @@ impl TypeName {
     /// AArch64 Linux ([`crate::target::Target::char_is_signed`]).
     pub fn is_signed(self) -> bool {
         if self == TypeName::Char {
-            return crate::target::current().char_is_signed();
+            return crate::target::char_is_signed();
         }
         matches!(
             self,

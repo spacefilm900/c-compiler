@@ -162,12 +162,14 @@ impl Darwin {
             // that loads it.
             args.push("-undefined".into());
             args.push("dynamic_lookup".into());
-            args.push("-install_name".into());
-            let name = Path::new(output)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| output.to_string());
-            args.push(format!("@rpath/{name}").into());
+            if !user.has_install_name {
+                args.push("-install_name".into());
+                let name = Path::new(output)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| output.to_string());
+                args.push(format!("@rpath/{name}").into());
+            }
         }
         if user.export_dynamic {
             args.push("-export_dynamic".into());
@@ -254,5 +256,40 @@ mod tests {
         assert!(args.contains(&"-dylib".to_string()));
         assert!(args.contains(&"-export_dynamic".to_string()));
         assert!(args.contains(&"@rpath/libp.dylib".to_string()));
+
+        // User-supplied -install_name suppresses the default @rpath name.
+        let mut custom = UserLink {
+            shared: true,
+            has_install_name: true,
+            ..Default::default()
+        };
+        custom.items.extend([
+            "-install_name".into(),
+            "/usr/local/lib/libz.1.dylib".into(),
+            "-compatibility_version".into(),
+            "1".into(),
+            "-current_version".into(),
+            "1.3.1".into(),
+            "z.o".into(),
+        ]);
+        let args: Vec<String> = darwin
+            .link_args(&custom, "libz.1.3.1.dylib")
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.as_str() == "-install_name")
+                .count(),
+            1,
+            "{args:?}"
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-install_name", "/usr/local/lib/libz.1.dylib"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-compatibility_version", "1"]));
+        assert!(args.windows(2).any(|w| w == ["-current_version", "1.3.1"]));
     }
 }

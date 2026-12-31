@@ -204,6 +204,7 @@ fn compile_impl(
 ) -> Result<Output, Diagnostic> {
     use std::time::Instant;
     target::set(options.target);
+    target::set_char_signed(options.char_signed);
     let mut times = timing::PhaseTimes::default();
     timing::take_lex();
     let start = Instant::now();
@@ -1329,5 +1330,132 @@ __attribute__((stack_protect)) int force_ssp(void) { return 3; }
                 out.ir
             );
         }
+    }
+
+    #[test]
+    fn pic_level_module_flag_on_non_msvc_targets() {
+        let src = "int f(void) { return 1; }";
+        for target in [
+            Target::X86_64Linux,
+            Target::Aarch64Linux,
+            crate::target::APPLE_DEFAULT,
+            crate::target::APPLE_X86_64_DEFAULT,
+            crate::target::WINDOWS_GNU,
+        ] {
+            let pp = PpOptions {
+                target,
+                ..PpOptions::default()
+            };
+            let out =
+                compile_with_options(src, "pic.c", &pp, Dialect::Gnu11, CodegenOptions::default())
+                    .unwrap();
+            assert!(
+                out.ir.contains("!llvm.module.flags = !{!0}")
+                    && out.ir.contains("!0 = !{i32 8, !\"PIC Level\", i32 2}"),
+                "{target:?}: {}",
+                out.ir
+            );
+        }
+        let msvc_pp = PpOptions {
+            target: crate::target::WINDOWS_MSVC,
+            ..PpOptions::default()
+        };
+        let msvc_out = compile_with_options(
+            src,
+            "pic.c",
+            &msvc_pp,
+            Dialect::Gnu11,
+            CodegenOptions::default(),
+        )
+        .unwrap();
+        assert!(!msvc_out.ir.contains("PIC Level"), "{}", msvc_out.ir);
+    }
+
+    #[test]
+    fn signed_and_unsigned_char_override_target_default() {
+        let src = "#ifdef __CHAR_UNSIGNED__
+int macro_unsigned = 1;
+#else
+int macro_unsigned = 0;
+#endif
+#if '\\xff' < 0
+int pp_char_signed = 1;
+#else
+int pp_char_signed = 0;
+#endif
+int widen(char c) { return c; }
+int lit_neg(void) { return '\\xff' < 0; }
+";
+        // x86-64 Linux defaults to signed char; -funsigned-char flips it.
+        let unsigned_x64 = compile_with_options(
+            src,
+            "c.c",
+            &PpOptions {
+                target: Target::X86_64Linux,
+                char_signed: Some(false),
+                ..PpOptions::default()
+            },
+            Dialect::Gnu11,
+            CodegenOptions::default(),
+        )
+        .unwrap();
+        assert!(unsigned_x64.ir.contains("@macro_unsigned = global i32 1"));
+        assert!(unsigned_x64.ir.contains("@pp_char_signed = global i32 0"));
+        assert!(unsigned_x64.ir.contains("i8 zeroext"));
+        assert!(unsigned_x64.ir.contains("zext i8"));
+
+        // AArch64 Linux defaults to unsigned char; -fsigned-char flips it.
+        let signed_arm = compile_with_options(
+            src,
+            "c.c",
+            &PpOptions {
+                target: Target::Aarch64Linux,
+                char_signed: Some(true),
+                ..PpOptions::default()
+            },
+            Dialect::Gnu11,
+            CodegenOptions::default(),
+        )
+        .unwrap();
+        assert!(signed_arm.ir.contains("@macro_unsigned = global i32 0"));
+        assert!(signed_arm.ir.contains("@pp_char_signed = global i32 1"));
+        assert!(signed_arm.ir.contains("sext i8"));
+    }
+
+    #[test]
+    fn sync_and_atomic_builtins_work_in_strict_c11_on_all_targets() {
+        let src = "long long f(long long *p) { return __sync_fetch_and_and(p, 1); }
+int g(int *p) { return __atomic_fetch_add(p, 2, __ATOMIC_SEQ_CST); }
+int h(int *p, int o, int n) { return __sync_val_compare_and_swap(p, o, n); }
+";
+        for target in [
+            Target::X86_64Linux,
+            Target::Aarch64Linux,
+            crate::target::APPLE_DEFAULT,
+            crate::target::WINDOWS_GNU,
+        ] {
+            let pp = PpOptions {
+                target,
+                ..PpOptions::default()
+            };
+            for dialect in [Dialect::C11, Dialect::Gnu11] {
+                let out = compile_dialect(src, "sync.c", &pp, dialect)
+                    .unwrap_or_else(|e| panic!("{target:?} {dialect:?}: {e}"));
+                assert!(out.ir.contains("atomicrmw and"), "{target:?}: {}", out.ir);
+                assert!(out.ir.contains("atomicrmw add"), "{target:?}: {}", out.ir);
+                assert!(out.ir.contains("cmpxchg"), "{target:?}: {}", out.ir);
+            }
+        }
+        // Plain-keyword GNU extensions remain gated in strict C11.
+        assert!(compile_dialect(
+            "void f(void) { asm(\"nop\"); }",
+            "t.c",
+            &PpOptions::default(),
+            Dialect::C11
+        )
+        .is_err());
+        assert!(
+            compile_dialect("typeof(1) x;", "t.c", &PpOptions::default(), Dialect::C11).is_err()
+        );
     }
 }

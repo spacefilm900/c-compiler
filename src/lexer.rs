@@ -977,7 +977,7 @@ impl Lexer<'_> {
         let spelling = self.source[start..self.index].to_string();
         let bits = if count > 1 {
             u64::from(value)
-        } else if crate::target::current().char_is_signed() {
+        } else if crate::target::char_is_signed() {
             // Plain `char` is unsigned on AArch64 Linux, so there the byte
             // is zero-extended instead.
             crate::ast::sign_extend(u128::from(value), 8) as u32 as u64

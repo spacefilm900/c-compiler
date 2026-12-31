@@ -1007,16 +1007,15 @@ void *f(outer8 *o, int i) {
     }
 
     #[test]
-    fn atomic_builtins_are_for_mingw_only() {
-        let dir = Dir::new("sync-only");
+    fn atomic_builtins_work_across_targets_and_strict_c11() {
+        let dir = Dir::new("sync-all");
         dir.write("root/include/sys_under_test.h", "");
         dir.write("root/usr/include/sys_under_test.h", "");
-        let user = "#ifndef __sync_fetch_and_add\n#error absent\n#endif\n";
-        accepted(compile(&dir, GNU, "-std=gnu11", user));
-        for target in [MSVC, "x86_64-linux-gnu"] {
-            assert!(!compile(&dir, target, "-std=gnu11", user).status.success());
-            let call = "int x; int f(void) { return __hcc_sync_load(&x, 5); }\n";
-            assert!(!compile(&dir, target, "-std=gnu11", call).status.success());
+        let user = "#ifndef __sync_fetch_and_add\n#error absent\n#endif\n                    int x; int f(void) { return __sync_fetch_and_add(&x, 1) + __atomic_load_n(&x, __ATOMIC_SEQ_CST); }\n";
+        for target in [GNU, MSVC, "x86_64-linux-gnu"] {
+            for std in ["-std=c11", "-std=gnu11"] {
+                accepted(compile(&dir, target, std, user));
+            }
         }
         // A packed member used as the expected value is accessed unaligned.
         accepted(compile(

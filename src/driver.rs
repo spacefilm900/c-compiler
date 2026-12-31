@@ -69,6 +69,7 @@ Linking:
   -l NAME, -L DIR, -Wl,ARGS, -pthread, -static
                   libraries, library directories and linker options
   -shared         link a shared library instead of a program
+  TODO-WORDING: -dynamiclib, -install_name NAME, -compatibility_version VER, -current_version VER
   -rdynamic       export the program's symbols to libraries it loads
   --llvm-driver=library
                   always build the program with the LLVM library; stop
@@ -110,10 +111,12 @@ Language and debug:
   -fstack-protector, -fstack-protector-strong, -fstack-protector-all
                   add checks for writes past the end of local arrays (LLVM
                   only; -fno-stack-protector turns them off)
+  TODO-WORDING: -fsigned-char, -funsigned-char
 
 Target:
   -target TRIPLE  compile for TRIPLE (also --target=TRIPLE): {targets};
                   the default is the host ({host})
+  TODO-WORDING: -arch ARCH
   -isysroot DIR   find the C library headers under DIR/usr/include
                   (DIR/include for the Windows targets)
 
@@ -1114,7 +1117,10 @@ fn value_of(args: &[String], index: &mut usize, flag: &str) -> Result<String, St
 /// An option passed to clang with `--link`, and whether it takes the next
 /// argument as its value.
 fn link_option(arg: &str) -> Option<bool> {
-    if matches!(arg, "-l" | "-L") {
+    if matches!(
+        arg,
+        "-l" | "-L" | "-install_name" | "-compatibility_version" | "-current_version"
+    ) {
         return Some(true);
     }
     let attached = ["-l", "-L", "-Wl,"]
@@ -1122,7 +1128,10 @@ fn link_option(arg: &str) -> Option<bool> {
         .any(|prefix| arg.len() > prefix.len() && arg.starts_with(prefix));
     (attached
         || is_opt_level(arg)
-        || matches!(arg, "-pthread" | "-static" | "-shared" | "-rdynamic"))
+        || matches!(
+            arg,
+            "-pthread" | "-static" | "-shared" | "-dynamiclib" | "-rdynamic"
+        ))
     .then_some(false)
 }
 
@@ -1138,7 +1147,10 @@ fn linker_options(link_line: &[LinkArg]) -> Vec<&str> {
         let Some(first) = option.first() else {
             continue;
         };
-        if matches!(first.as_str(), "-l" | "-L") {
+        if matches!(
+            first.as_str(),
+            "-l" | "-L" | "-install_name" | "-compatibility_version" | "-current_version"
+        ) {
             continue;
         }
         for arg in option {
@@ -1216,6 +1228,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut pp = PpOptions::default();
     let mut dialect = Dialect::Gnu11;
     let mut target = crate::target::Target::build_default();
+    let mut archs: Vec<String> = Vec::new();
     let mut sysroot: Option<PathBuf> = None;
     let mut explicit_link = false;
     let mut link_line = Vec::new();
@@ -1365,6 +1378,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 target = parse_target(&value_of(args, &mut index, arg)?)?;
                 continue;
             }
+            "-arch" => {
+                archs.push(value_of(args, &mut index, "-arch")?);
+                continue;
+            }
             "-isysroot" => {
                 sysroot = Some(PathBuf::from(value_of(args, &mut index, "-isysroot")?));
                 continue;
@@ -1457,6 +1474,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                         crate::cli_flags::FFlag::Accept => {}
                         crate::cli_flags::FFlag::Visibility(vis) => codegen.visibility = Some(vis),
                         crate::cli_flags::FFlag::StackProtector(sp) => codegen.stack_protector = sp,
+                        crate::cli_flags::FFlag::CharSigned(signed) => {
+                            pp.char_signed = Some(signed)
+                        }
                     }
                 } else if let Some(wf) = crate::cli_flags::classify_warning(arg) {
                     match wf {
@@ -1521,6 +1541,43 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             }
         }
         index += 1;
+    }
+    if !archs.is_empty() {
+        let expected = match target {
+            crate::target::Target::Arm64Apple { .. } => Some("arm64"),
+            crate::target::Target::X86_64Apple { .. } => Some("x86_64"),
+            _ => None,
+        };
+        match expected {
+            None => return Err("'-arch' isn't supported".to_string()),
+            Some(expected) => {
+                for arch in &archs {
+                    if arch != expected {
+                        return Err(format!(
+                            "TODO-WORDING: -arch '{arch}' does not match target '{}' (expected '{expected}')",
+                            target.name()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !target.is_apple() {
+        for item in &link_line {
+            if let LinkArg::Option(opt) = item {
+                if let Some(flag) = opt.first().map(String::as_str) {
+                    if matches!(
+                        flag,
+                        "-dynamiclib"
+                            | "-install_name"
+                            | "-compatibility_version"
+                            | "-current_version"
+                    ) {
+                        return Err(format!("'{flag}' isn't supported"));
+                    }
+                }
+            }
+        }
     }
     let stops_early = preprocess_only || dump.is_some();
     let wants_unit = own_output != OwnOutput::None;
@@ -3478,5 +3535,135 @@ int main(void) { void *v = 0; return v == f; }
         assert_eq!(opts.inputs, vec![missing_arg]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn char_signedness_arch_and_macos_dylib_flags() {
+        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // -funsigned-char and -fsigned-char (last wins).
+        assert_eq!(
+            parse(&["hcc", "--dump-ir", "a.c"]).unwrap().pp.char_signed,
+            None
+        );
+        assert_eq!(
+            parse(&["hcc", "-funsigned-char", "--dump-ir", "a.c"])
+                .unwrap()
+                .pp
+                .char_signed,
+            Some(false)
+        );
+        assert_eq!(
+            parse(&[
+                "hcc",
+                "-funsigned-char",
+                "-fsigned-char",
+                "--dump-ir",
+                "a.c"
+            ])
+            .unwrap()
+            .pp
+            .char_signed,
+            Some(true)
+        );
+
+        // -arch on macOS (order-independent, repeated matching allowed, mismatch rejected).
+        assert!(parse(&[
+            "hcc",
+            "-target",
+            "arm64-apple-macos",
+            "-arch",
+            "arm64",
+            "-arch",
+            "arm64",
+            "--dump-ir",
+            "a.c"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "hcc",
+            "-arch",
+            "arm64",
+            "-target",
+            "arm64-apple-macos",
+            "--dump-ir",
+            "a.c"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "hcc",
+            "-target",
+            "x86_64-apple-macos",
+            "-arch",
+            "x86_64",
+            "--dump-ir",
+            "a.c"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "hcc",
+            "-target",
+            "arm64-apple-macos",
+            "-arch",
+            "x86_64",
+            "--dump-ir",
+            "a.c"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "hcc",
+            "-target",
+            "x86_64-linux-gnu",
+            "-arch",
+            "x86_64",
+            "--dump-ir",
+            "a.c"
+        ])
+        .is_err());
+
+        // macOS shared-library options accepted on Apple targets, rejected elsewhere.
+        assert!(parse(&[
+            "hcc",
+            "-target",
+            "arm64-apple-macos",
+            "-dynamiclib",
+            "-install_name",
+            "/usr/lib/libz.1.dylib",
+            "-compatibility_version",
+            "1",
+            "-current_version",
+            "1.3.1",
+            "a.c",
+        ])
+        .is_ok());
+        for bad in [
+            vec!["hcc", "-target", "x86_64-linux-gnu", "-dynamiclib", "a.c"],
+            vec![
+                "hcc",
+                "-target",
+                "x86_64-linux-gnu",
+                "-install_name",
+                "x",
+                "a.c",
+            ],
+            vec![
+                "hcc",
+                "-target",
+                "x86_64-linux-gnu",
+                "-compatibility_version",
+                "1",
+                "a.c",
+            ],
+            vec![
+                "hcc",
+                "-target",
+                "x86_64-linux-gnu",
+                "-current_version",
+                "1",
+                "a.c",
+            ],
+        ] {
+            let err = parse(&bad).err().expect("should fail on Linux");
+            assert!(err.contains("isn't supported"), "{bad:?}: {err}");
+        }
     }
 }

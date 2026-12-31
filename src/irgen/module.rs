@@ -74,6 +74,14 @@ pub(super) fn render_module(
         out.push_str(&text);
         out.push_str("\n\n");
     }
+    // hcc always builds position-independent code. Recording PIC Level 2 in
+    // module flags tells LLVM (in particular AArch64 ELF) to access external
+    // globals such as __stack_chk_guard through the GOT rather than with
+    // PC-relative relocations that cannot link into PIEs or shared libraries.
+    if !target.is_msvc() {
+        out.push_str("!llvm.module.flags = !{!0}\n");
+        out.push_str("!0 = !{i32 8, !\"PIC Level\", i32 2}\n");
+    }
     Ok(out)
 }
 
