@@ -654,6 +654,7 @@ jobs:
 
   cc-acceptance-linux:
     name: CC=hcc acceptance on x86-64 Linux (all projects -O0/-O1/-O2, LLVM and own back-end)
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -698,6 +699,7 @@ jobs:
 
   cc-acceptance-arm64:
     name: CC=hcc acceptance on ARM64 Linux (all projects -O0/-O1/-O2)
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -739,6 +741,7 @@ jobs:
 
   cc-acceptance-macos:
     name: CC=hcc acceptance on Apple Silicon macOS (all projects -O0/-O1/-O2)
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -784,6 +787,7 @@ jobs:
 
   cc-acceptance-windows:
     name: CC=hcc acceptance on Windows x64 (CMake projects -O0/-O1/-O2, MSVC and MinGW-w64)
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
