@@ -1079,4 +1079,83 @@ void *f(outer8 *o, int i) {
             stderr(&out)
         );
     }
+
+    #[test]
+    fn windows_dll_storage_and_calling_conventions() {
+        let dir = Dir::new("dll-storage");
+        let src = dir.write(
+            "dll.c",
+            "__declspec(dllexport) int __stdcall exported(void) { return 1; }
+             __attribute__((dllexport)) int exported2(void) { return 2; }
+             __declspec(dllimport) int imported(void);
+             int use_import(void) { return imported(); }
+             __declspec(dllexport) int exported_var = 3;
+             __declspec(dllimport) extern int imported_var;
+             int read_import(void) { return imported_var; }
+             int __cdecl c(void) { return 4; }
+             int __fastcall f(void) { return 5; }
+             int __thiscall t(void) { return 6; }
+",
+        );
+        for target in [GNU, MSVC] {
+            for opt in ["-O0", "-O1", "-O2"] {
+                let out_path = dir.name("dll.ll");
+                let out = Command::new(HCC)
+                    .args([
+                        "--dump-ir",
+                        "-target",
+                        target,
+                        opt,
+                        "-Werror",
+                        &src,
+                        "-o",
+                        &out_path,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{target} {opt}: {}", stderr(&out));
+                let ir = std::fs::read_to_string(&out_path).unwrap();
+                assert!(
+                    ir.contains("define dllexport i32 @exported()"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("define dllexport i32 @exported2()"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("declare dllimport i32 @imported()"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("@exported_var = dllexport global i32 3"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("@imported_var = external dllimport global i32"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    !stderr(&out).contains("unknown attribute"),
+                    "{}",
+                    stderr(&out)
+                );
+            }
+        }
+        let linux_src = dir.write(
+            "linux.c",
+            "__attribute__((dllexport)) int exported(void) { return 1; }
+",
+        );
+        let linux = Command::new(HCC)
+            .args(["--dump-ir", &linux_src, "-o", &dir.name("linux.ll")])
+            .output()
+            .unwrap();
+        assert!(linux.status.success(), "{}", stderr(&linux));
+        assert!(
+            stderr(&linux).contains("unknown attribute 'dllexport' ignored"),
+            "{}",
+            stderr(&linux)
+        );
+    }
 }

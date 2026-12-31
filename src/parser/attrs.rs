@@ -109,6 +109,15 @@ pub(super) fn attr_class(name: &str) -> AttrClass {
         // Microsoft's `__declspec(selectany)` has an effect only on Windows;
         // elsewhere it is unknown, as in GCC.
         "selectany" if crate::target::current().is_windows() => AttrClass::Known,
+        // DLL storage classes. On Windows they become LLVM dllexport and
+        // dllimport. Elsewhere they stay unknown, as in Clang.
+        "dllexport" | "dllimport" if crate::target::current().is_windows() => AttrClass::Known,
+        // On x86-64 Windows these calling conventions have no effect, and
+        // Clang accepts them without a warning. Elsewhere this compiler keeps
+        // its existing unknown-attribute warning.
+        "stdcall" | "fastcall" | "thiscall" if crate::target::current().is_windows() => {
+            AttrClass::Known
+        }
         _ => AttrClass::Unknown,
     }
 }
@@ -429,6 +438,8 @@ impl Parser<'_> {
                 }
                 "no_stack_protector" => out.no_stack_protector = true,
                 "stack_protect" => out.stack_protect = true,
+                "dllexport" if crate::target::current().is_windows() => out.dll_export = true,
+                "dllimport" if crate::target::current().is_windows() => out.dll_import = true,
                 _ => {}
             }
         }
@@ -447,6 +458,8 @@ impl Parser<'_> {
                 "used" => out.used = true,
                 "section" => out.section = Self::attr_string(attr),
                 "selectany" if crate::target::current().is_windows() => out.selectany = true,
+                "dllexport" if crate::target::current().is_windows() => out.dll_export = true,
+                "dllimport" if crate::target::current().is_windows() => out.dll_import = true,
                 "visibility" => {
                     if let Some(vis) = Self::attr_visibility(attr) {
                         out.visibility = Some(vis);

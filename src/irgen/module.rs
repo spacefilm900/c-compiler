@@ -4,6 +4,22 @@
 
 use super::*;
 
+/// LLVM DLL storage class (LLVM LangRef, "DLL Storage Classes").
+/// dllexport wins over dllimport. A definition cannot be dllimport, and a
+/// symbol with internal linkage cannot have a DLL storage class.
+fn dll_storage(export: bool, import: bool, is_definition: bool, is_internal: bool) -> &'static str {
+    if is_internal || !crate::target::current().is_windows() {
+        return "";
+    }
+    if export {
+        "dllexport "
+    } else if import && !is_definition {
+        "dllimport "
+    } else {
+        ""
+    }
+}
+
 fn visibility_prefix(
     explicit: Option<Visibility>,
     is_definition: bool,
@@ -379,6 +395,12 @@ pub(super) fn render_global(
             global.linkage == Linkage::Internal,
             codegen,
         );
+        let dll = dll_storage(
+            global.attrs.dll_export,
+            global.attrs.dll_import,
+            true,
+            global.linkage == Linkage::Internal,
+        );
         // An address inside a union or bit-field image needs a constant of
         // its own shape. The global then has that type instead of `ir`;
         // every access goes through an opaque `ptr`, so only the size and
@@ -388,22 +410,34 @@ pub(super) fn render_global(
             // Clang (black box) puts a selectany object in a COMDAT of its
             // own name.
             return Ok(format!(
-                "${} = comdat any\n{name} = {linkage}{vis}{tls}{kind} {ir} {spelled}{section}, comdat, align {align}",
+                "${} = comdat any\n{name} = {linkage}{dll}{vis}{tls}{kind} {ir} {spelled}{section}, comdat, align {align}",
                 &name[1..]
             ));
         }
         Ok(format!(
-            "{name} = {linkage}{vis}{tls}{kind} {ir} {spelled}{section}, align {align}"
+            "{name} = {linkage}{dll}{vis}{tls}{kind} {ir} {spelled}{section}, align {align}"
         ))
     } else if global.attrs.weak {
         let vis = visibility_prefix(global.attrs.visibility, false, false, codegen);
+        let dll = dll_storage(
+            global.attrs.dll_export,
+            global.attrs.dll_import,
+            false,
+            false,
+        );
         Ok(format!(
-            "{name} = extern_weak {vis}{tls}{kind} {ir}, align {align}"
+            "{name} = extern_weak {dll}{vis}{tls}{kind} {ir}, align {align}"
         ))
     } else {
         let vis = visibility_prefix(global.attrs.visibility, false, false, codegen);
+        let dll = dll_storage(
+            global.attrs.dll_export,
+            global.attrs.dll_import,
+            false,
+            global.linkage == Linkage::Internal,
+        );
         Ok(format!(
-            "{name} = external {vis}{tls}{kind} {ir}, align {align}"
+            "{name} = external {dll}{vis}{tls}{kind} {ir}, align {align}"
         ))
     }
 }
@@ -480,7 +514,13 @@ pub(super) fn render_declare(
     // still has to exist when its address is taken.
     let Ok(sig) = function_sig(&decl.ret, &decl.params) else {
         let vis = visibility_prefix(attrs.and_then(|a| a.visibility), false, false, codegen);
-        return format!("declare {vis}void {}()", llvm_global(&decl.name));
+        let dll = dll_storage(
+            attrs.is_some_and(|a| a.dll_export),
+            attrs.is_some_and(|a| a.dll_import),
+            false,
+            false,
+        );
+        return format!("declare {dll}{vis}void {}()", llvm_global(&decl.name));
     };
     let mut params = sig_params(&sig, decl.variadic, None);
     if msvc_setjmp(&decl.name) && params == "ptr" {
@@ -509,8 +549,14 @@ pub(super) fn render_declare(
         ""
     };
     let vis = visibility_prefix(attrs.and_then(|a| a.visibility), false, false, codegen);
+    let dll = dll_storage(
+        attrs.is_some_and(|a| a.dll_export),
+        attrs.is_some_and(|a| a.dll_import),
+        false,
+        false,
+    );
     format!(
-        "declare {weak}{vis}{}{} {}({params}){twice}{}",
+        "declare {weak}{dll}{vis}{}{} {}({params}){twice}{}",
         sig.ret_prefix,
         sig.ret_type,
         llvm_global(&decl.name),
@@ -595,6 +641,7 @@ fn fn_attrs(
 #[allow(clippy::too_many_arguments)]
 fn define_header(
     linkage: &str,
+    dll: &str,
     vis: &str,
     sig: &FnSig,
     global: &str,
@@ -605,7 +652,7 @@ fn define_header(
     codegen: CodegenOptions,
 ) -> String {
     format!(
-        "define {linkage}{vis}{}{} {global}({params}){}{comdat} {{",
+        "define {linkage}{dll}{vis}{}{} {global}({params}){}{comdat} {{",
         sig.ret_prefix,
         sig.ret_type,
         fn_attrs(attrs, true, cx16, codegen)
@@ -719,9 +766,15 @@ pub(super) fn render_function(
         func.linkage == Linkage::Internal,
         codegen,
     );
+    let dll = dll_storage(
+        attrs.is_some_and(|a| a.dll_export),
+        attrs.is_some_and(|a| a.dll_import),
+        true,
+        func.linkage == Linkage::Internal,
+    );
     let define_at = gen.lines.len();
     gen.emit(&define_header(
-        linkage, vis, &sig, &global, &params, attrs, comdat, false, codegen,
+        linkage, dll, vis, &sig, &global, &params, attrs, comdat, false, codegen,
     ));
     gen.emit("entry:");
     gen.cur = "entry".to_string();
@@ -803,7 +856,7 @@ pub(super) fn render_function(
     }
     if gen.needs_cx16 {
         gen.lines[define_at] = define_header(
-            linkage, vis, &sig, &global, &params, attrs, comdat, true, codegen,
+            linkage, dll, vis, &sig, &global, &params, attrs, comdat, true, codegen,
         );
     }
     gen.emit("}");
