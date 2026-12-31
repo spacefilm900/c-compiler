@@ -974,7 +974,7 @@ int f(int n) { char buf[32]; sink(buf); return buf[0] + n; }
         String::from_utf8_lossy(&out.stderr)
     );
     if let Ok(re) = Command::new("readelf")
-        .args(["-r", "ssp_arm64.o"])
+        .args(["-W", "-r", "ssp_arm64.o"])
         .current_dir(dir.path())
         .output()
     {
