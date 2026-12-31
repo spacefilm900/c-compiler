@@ -509,7 +509,7 @@ fn atomic_object_ty(sema: &Sema<'_>, arg: &Expr, name: &str) -> Result<CType, Di
 }
 
 impl Sema<'_> {
-    /// The `__hcc_sync_*` builtins behind GNU's atomic builtins on MinGW-w64.
+    /// GNU's `__sync_*` and `__atomic_*` builtin functions.
     pub(super) fn check_sync_builtin(
         &mut self,
         expr: &mut Expr,
@@ -524,13 +524,15 @@ impl Sema<'_> {
             unreachable!("atomic builtin");
         };
         let (line, column) = (*line, *column);
-        if args.len() != op.arity() {
+        let arity = crate::builtins::SyncOp::arity_of(name, op);
+        if args.len() != arity {
             return self.err(
                 line,
                 column,
                 format!(
-                    "function '{name}' expects {} arguments, found {}",
-                    op.arity(),
+                    "function '{name}' expects {} {}, found {}",
+                    arity,
+                    if arity == 1 { "argument" } else { "arguments" },
                     args.len()
                 ),
             );
@@ -539,19 +541,22 @@ impl Sema<'_> {
             self.check_expr(arg)?;
             self.decay(arg)?;
         }
-        let orders = match op {
-            SyncOp::Fence { .. } => 0,
-            SyncOp::Load => 1,
-            SyncOp::Swap { .. } => 3,
-            SyncOp::CompareExchange => {
-                // The `weak` flag is a `bool`, not a memory order.
-                self.can_assign(&CType::from_name(TypeName::Bool), &args[3])?;
-                4
+        // Legacy `__sync_*` calls have no memory-order arguments.
+        if !name.starts_with("__sync_") {
+            let orders = match op {
+                SyncOp::Fence { .. } => 0,
+                SyncOp::Load => 1,
+                SyncOp::Swap { .. } => 3,
+                SyncOp::CompareExchange => {
+                    // The `weak` flag is a `bool`, not a memory order.
+                    self.can_assign(&CType::from_name(TypeName::Bool), &args[3])?;
+                    4
+                }
+                _ => 2,
+            };
+            for order in &args[orders..] {
+                require_order_ty(self, order)?;
             }
-            _ => 2,
-        };
-        for order in &args[orders..] {
-            require_order_ty(self, order)?;
         }
         let ret = if matches!(op, SyncOp::Fence { .. }) {
             CType::Void
@@ -587,7 +592,10 @@ impl Sema<'_> {
             match op {
                 SyncOp::Fence { .. } | SyncOp::Load => dest,
                 SyncOp::Store => {
-                    self.can_assign(&dest, &args[1])?;
+                    // `__sync_lock_release(p)` stores zero.
+                    if let Some(value) = args.get(1) {
+                        self.can_assign(&dest, value)?;
+                    }
                     CType::Void
                 }
                 SyncOp::Exchange => {

@@ -1433,6 +1433,7 @@ int h(int *p, int o, int n) { return __sync_val_compare_and_swap(p, o, n); }
             Target::Aarch64Linux,
             crate::target::APPLE_DEFAULT,
             crate::target::WINDOWS_GNU,
+            crate::target::WINDOWS_MSVC,
         ] {
             let pp = PpOptions {
                 target,

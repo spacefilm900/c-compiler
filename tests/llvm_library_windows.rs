@@ -1011,11 +1011,46 @@ void *f(outer8 *o, int i) {
         let dir = Dir::new("sync-all");
         dir.write("root/include/sys_under_test.h", "");
         dir.write("root/usr/include/sys_under_test.h", "");
-        let user = "#ifndef __sync_fetch_and_add\n#error absent\n#endif\n                    int x; int f(void) { return __sync_fetch_and_add(&x, 1) + __atomic_load_n(&x, __ATOMIC_SEQ_CST); }\n";
-        for target in [GNU, MSVC, "x86_64-linux-gnu"] {
+        // GCC and Clang do not define these operations as macros.
+        let user = "#ifdef __sync_fetch_and_add\n#error sync is a macro\n#endif\n                    #ifdef __atomic_load_n\n#error atomic is a macro\n#endif\n                    int x; int f(void) { return __sync_fetch_and_add(&x, 1) + __atomic_load_n(&x, __ATOMIC_SEQ_CST); }\n";
+        for target in [
+            GNU,
+            MSVC,
+            "x86_64-linux-gnu",
+            "aarch64-linux-gnu",
+            "arm64-apple-macos",
+            "x86_64-apple-macos",
+        ] {
             for std in ["-std=c11", "-std=gnu11"] {
                 accepted(compile(&dir, target, std, user));
             }
+            let dm = Command::new(HCC)
+                .args(["-target", target, "-dM", "-E", "-x", "c", "/dev/null"])
+                .output()
+                .unwrap();
+            assert!(dm.status.success(), "{}", stderr(&dm));
+            let text = String::from_utf8_lossy(&dm.stdout);
+            let atomic: Vec<&str> = text
+                .lines()
+                .filter(|line| {
+                    line.contains("__ATOMIC_")
+                        || line.contains("__sync_")
+                        || line.contains("__atomic_")
+                        || line.contains("__hcc_sync_")
+                })
+                .collect();
+            assert_eq!(
+                atomic,
+                [
+                    "#define __ATOMIC_ACQUIRE 2",
+                    "#define __ATOMIC_ACQ_REL 4",
+                    "#define __ATOMIC_CONSUME 1",
+                    "#define __ATOMIC_RELAXED 0",
+                    "#define __ATOMIC_RELEASE 3",
+                    "#define __ATOMIC_SEQ_CST 5",
+                ],
+                "{target}: {text}"
+            );
         }
         // A packed member used as the expected value is accessed unaligned.
         accepted(compile(

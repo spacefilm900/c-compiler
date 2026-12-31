@@ -348,129 +348,17 @@ fn mingw_macros() -> [(&'static str, &'static str); 26] {
     ]
 }
 
-/// GNU's atomic builtins (GCC manual, "Legacy `__sync` Built-in Functions
-/// for Atomic Memory Access" and "Built-in Functions for Memory Model Aware
-/// Atomic Operations") for `-std=gnu11` on the MinGW-w64 target. The
-/// Interlocked functions of MinGW-w64's headers are written with them. Each
-/// names one of this compiler's [`crate::builtins::SyncOp`] operations,
-/// which are sequentially consistent: at least as strong as the builtins
-/// require.
-pub(super) const MINGW_SYNC_MACROS: [(&str, &str); 37] = [
-    ("__sync_synchronize()", "__hcc_sync_fence(5)"),
-    (
-        "__sync_fetch_and_add(p, v)",
-        "__hcc_sync_fetch_add((p), (v), 5)",
-    ),
-    (
-        "__sync_add_and_fetch(p, v)",
-        "__hcc_sync_add_fetch((p), (v), 5)",
-    ),
-    (
-        "__sync_fetch_and_sub(p, v)",
-        "__hcc_sync_fetch_sub((p), (v), 5)",
-    ),
-    (
-        "__sync_sub_and_fetch(p, v)",
-        "__hcc_sync_sub_fetch((p), (v), 5)",
-    ),
-    (
-        "__sync_fetch_and_and(p, v)",
-        "__hcc_sync_fetch_and((p), (v), 5)",
-    ),
-    (
-        "__sync_and_and_fetch(p, v)",
-        "__hcc_sync_and_fetch((p), (v), 5)",
-    ),
-    (
-        "__sync_fetch_and_or(p, v)",
-        "__hcc_sync_fetch_or((p), (v), 5)",
-    ),
-    (
-        "__sync_or_and_fetch(p, v)",
-        "__hcc_sync_or_fetch((p), (v), 5)",
-    ),
-    (
-        "__sync_fetch_and_xor(p, v)",
-        "__hcc_sync_fetch_xor((p), (v), 5)",
-    ),
-    (
-        "__sync_xor_and_fetch(p, v)",
-        "__hcc_sync_xor_fetch((p), (v), 5)",
-    ),
-    (
-        "__sync_lock_test_and_set(p, v)",
-        "__hcc_sync_exchange((p), (v), 5)",
-    ),
-    ("__sync_lock_release(p)", "__hcc_sync_store((p), 0, 5)"),
-    (
-        "__sync_val_compare_and_swap(p, o, n)",
-        "__hcc_sync_swap_val((p), (o), (n))",
-    ),
-    (
-        "__sync_bool_compare_and_swap(p, o, n)",
-        "__hcc_sync_swap_bool((p), (o), (n))",
-    ),
+/// GNU memory-order constants (GCC manual, "Built-in Functions for Memory
+/// Model Aware Atomic Operations"). They are predefined macros on every
+/// target, as in GCC and Clang. The `__sync_*` and `__atomic_*` operations
+/// themselves are builtin functions, not macros.
+pub(super) const ATOMIC_ORDER_MACROS: [(&str, &str); 6] = [
     ("__ATOMIC_RELAXED", "0"),
     ("__ATOMIC_CONSUME", "1"),
     ("__ATOMIC_ACQUIRE", "2"),
     ("__ATOMIC_RELEASE", "3"),
     ("__ATOMIC_ACQ_REL", "4"),
     ("__ATOMIC_SEQ_CST", "5"),
-    ("__atomic_thread_fence(o)", "__hcc_sync_fence((o))"),
-    ("__atomic_signal_fence(o)", "__hcc_sync_signal_fence((o))"),
-    ("__atomic_load_n(p, o)", "__hcc_sync_load((p), (o))"),
-    (
-        "__atomic_store_n(p, v, o)",
-        "__hcc_sync_store((p), (v), (o))",
-    ),
-    (
-        "__atomic_exchange_n(p, v, o)",
-        "__hcc_sync_exchange((p), (v), (o))",
-    ),
-    (
-        "__atomic_fetch_add(p, v, o)",
-        "__hcc_sync_fetch_add((p), (v), (o))",
-    ),
-    (
-        "__atomic_add_fetch(p, v, o)",
-        "__hcc_sync_add_fetch((p), (v), (o))",
-    ),
-    (
-        "__atomic_fetch_sub(p, v, o)",
-        "__hcc_sync_fetch_sub((p), (v), (o))",
-    ),
-    (
-        "__atomic_sub_fetch(p, v, o)",
-        "__hcc_sync_sub_fetch((p), (v), (o))",
-    ),
-    (
-        "__atomic_fetch_and(p, v, o)",
-        "__hcc_sync_fetch_and((p), (v), (o))",
-    ),
-    (
-        "__atomic_and_fetch(p, v, o)",
-        "__hcc_sync_and_fetch((p), (v), (o))",
-    ),
-    (
-        "__atomic_fetch_or(p, v, o)",
-        "__hcc_sync_fetch_or((p), (v), (o))",
-    ),
-    (
-        "__atomic_or_fetch(p, v, o)",
-        "__hcc_sync_or_fetch((p), (v), (o))",
-    ),
-    (
-        "__atomic_fetch_xor(p, v, o)",
-        "__hcc_sync_fetch_xor((p), (v), (o))",
-    ),
-    (
-        "__atomic_xor_fetch(p, v, o)",
-        "__hcc_sync_xor_fetch((p), (v), (o))",
-    ),
-    (
-        "__atomic_compare_exchange_n(p, e, d, w, s, f)",
-        "__hcc_sync_compare_exchange((p), (e), (d), (w), (s), (f))",
-    ),
 ];
 
 /// MSVC (`x86_64-pc-windows-msvc`): the identification macros Clang

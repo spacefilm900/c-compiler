@@ -671,10 +671,10 @@ impl Processor {
             // is defined. Clang for MSVC leaves it undefined too.
             processor.apply_cli(&CliMacro::Undef("__STDC__".to_string()))?;
         }
-        // Reserved __-prefixed atomic builtins (__sync_* and __atomic_*) and
-        // memory-order constants (__ATOMIC_*) are available in both strict ISO
-        // C and GNU dialects, on every target, as with GCC and Clang.
-        for (name, body) in MINGW_SYNC_MACROS {
+        // Memory-order constants are macros in GCC and Clang. The __sync_*
+        // and __atomic_* operations are builtin functions, so they are not
+        // predefined as macros.
+        for (name, body) in ATOMIC_ORDER_MACROS {
             processor.apply_cli(&CliMacro::Define {
                 name: name.to_string(),
                 replacement: Some(body.to_string()),
