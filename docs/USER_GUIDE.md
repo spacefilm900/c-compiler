@@ -330,6 +330,13 @@ hcc --backend=hcc -c hello.c
 | `-x LANG` | Say what kind of input follows: `c`, `cpp-output`, `assembler` or `assembler-with-cpp`. `none` goes back to judging by file name |
 | `-` | Read the source from standard input. Use it with `-E` or `-x` |
 | `@FILE` | Read more options and file names from `FILE` |
+| `-MD`, `-MMD` | While compiling, also write a dependency file. It lists the headers each source file uses, in a form `make` reads, so `make` knows what to rebuild when a header changes. `-MMD` leaves out system headers such as `stdio.h`. The file is named after the output, for example `build/x.d` for `-o build/x.o` |
+| `-M`, `-MM` | Print the dependency list instead of compiling. `-MM` leaves out system headers |
+| `-MF FILE` | Write the dependency list to `FILE` |
+| `-MT TARGET`, `-MQ TARGET` | Change the name at the start of the list, which is normally the object file. `-MQ` also protects characters that mean something special to `make`, such as spaces and `$` |
+| `-MP` | Also list each header on a line of its own, so `make` doesn't stop with an error when a header is deleted or renamed |
+
+For example, if `d.c` includes `inc/a.h`, which includes `inc/b.h`, then `hcc -MM -Iinc d.c` prints `d.o: d.c inc/a.h inc/b.h`.
 
 **Language, warnings and debug**
 

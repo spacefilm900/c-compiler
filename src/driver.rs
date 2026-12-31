@@ -81,6 +81,14 @@ Preprocessor and input:
   -D NAME[=text]  define NAME as text, or as 1 if text is omitted
   -U NAME         undefine NAME
   -Wp,ARGS        pass options to the preprocessor
+  -MD, -MMD       also write a dependency file for make (-MMD leaves out
+                  system headers)
+  -M, -MM         print the dependency list instead of compiling
+  -MF FILE        write the dependency list to FILE
+  -MT, -MQ TARGET set the name at the start of the list (-MQ protects
+                  characters special to make)
+  -MP             list each header on its own line, so make copes when
+                  one is deleted
   -x LANG         set the kind of input: c, cpp-output, assembler, assembler-with-cpp or none
   -               read the source from standard input (with -E or -x)
   @FILE           read more options and file names from FILE
@@ -222,6 +230,8 @@ pub(crate) struct Options {
     /// Extra arguments passed via `-Wa,...` for assembly inputs.
     pub(crate) asm_args: Vec<String>,
     pub(crate) codegen: CodegenOptions,
+    /// `-M`, `-MM`, `-MD`, `-MMD` and the options that adjust their output.
+    pub(crate) deps: crate::deps::DepOptions,
 }
 
 /// Source language selected by `-x LANG`.
@@ -418,13 +428,21 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(probe) = &options.probe {
         return run_probe(&options, probe);
     }
+    if options.deps.only {
+        return emit_dependencies(&options);
+    }
     if options.link {
         return crate::link::link(&options);
     }
     if options.own_output != OwnOutput::None {
         for (index, (input, output)) in options.inputs.iter().zip(&options.unit_outputs).enumerate()
         {
+            dep_begin(&options);
             let status = compile_unit(&options, index, input, output);
+            if status != 0 {
+                return status;
+            }
+            let status = dep_end(&options, index, input);
             if status != 0 {
                 return status;
             }
@@ -436,13 +454,19 @@ pub fn run(args: &[String]) -> i32 {
         Err(status) => return status,
     };
     if options.preprocess_only {
-        return emit_preprocessed(&options, &source);
+        dep_begin(&options);
+        let status = emit_preprocessed(&options, &source);
+        if status != 0 {
+            return status;
+        }
+        return dep_end(&options, 0, options.input());
     }
     if let Some(stage) = options.dump {
         if stage != crate::Stage::Ir {
             return emit_dump(&options, &source, stage);
         }
     }
+    dep_begin(&options);
     match compile_source(&options, options.input(), &source) {
         Ok(mut compiled) => {
             let start = std::time::Instant::now();
@@ -451,7 +475,10 @@ pub fn run(args: &[String]) -> i32 {
             if options.time_phases {
                 let _ = writeln!(io::stderr(), "time-phases: {}", compiled.times.to_json());
             }
-            status
+            if status != 0 {
+                return status;
+            }
+            dep_end(&options, 0, options.input())
         }
         Err(status) => status,
     }
@@ -1202,6 +1229,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut own_passes = None;
     let mut asm_args: Vec<String> = Vec::new();
     let mut codegen = CodegenOptions::default();
+    let mut deps = crate::deps::DepOptions::default();
     let mut llvm_driver = crate::link_llvm::LlvmDriver::Auto;
     let mut index = 1;
     while index < args.len() {
@@ -1285,6 +1313,38 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "-fgnu89-inline" | "-fno-gnu89-inline" => pp.gnu89_inline = arg == "-fgnu89-inline",
             "-trigraphs" => pp.trigraphs = true,
             "-P" | "-cpp" => {}
+            "-M" | "-MM" | "-MD" | "-MMD" => {
+                deps.mode = Some(if arg == "-M" || arg == "-MD" {
+                    crate::deps::DepMode::All
+                } else {
+                    crate::deps::DepMode::User
+                });
+                deps.only = arg == "-M" || arg == "-MM";
+            }
+            "-MP" => {
+                deps.phony = true;
+                deps.side_option = true;
+            }
+            "-MF" | "-MT" | "-MQ" => {
+                let value = value_of(args, &mut index, arg)?;
+                deps.side_option = true;
+                match arg.as_str() {
+                    "-MF" => deps.output = Some(value),
+                    "-MT" => deps.targets.push((value, false)),
+                    _ => deps.targets.push((value, true)),
+                }
+                continue;
+            }
+            _ if arg.starts_with("-MF") || arg.starts_with("-MT") || arg.starts_with("-MQ") => {
+                // Joined forms such as `-MF.deps/x.Tpo`.
+                let value = arg[3..].to_string();
+                deps.side_option = true;
+                match &arg[..3] {
+                    "-MF" => deps.output = Some(value),
+                    "-MT" => deps.targets.push((value, false)),
+                    _ => deps.targets.push((value, true)),
+                }
+            }
             "-dM" => dump_macros = true,
             "-v" => verbose = true,
             "-dumpmachine" => probe = Some(Probe::DumpMachine),
@@ -1476,7 +1536,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     if explicit_link && stops_early {
         return Err("--link cannot be combined with -E or --dump-STAGE".to_string());
     }
-    let link = !stops_early && !wants_unit;
+    let link = !stops_early && !wants_unit && !deps.only;
 
     if llvm_driver != crate::link_llvm::LlvmDriver::Auto {
         if own_backend {
@@ -1567,6 +1627,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 .unwrap_or_else(|| crate::backend::opt::Passes::for_level(opt_level)),
             asm_args,
             codegen,
+            deps: deps.clone(),
         });
     }
     for (input, lang) in inputs.iter().zip(&input_langs) {
@@ -1579,6 +1640,15 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     }
 
     let mut unit_outputs = Vec::new();
+    deps.explicit_output = output.clone();
+    if deps.side_option && !deps.active() {
+        return Err("-MF, -MT, -MQ and -MP only work with -M, -MM, -MD or -MMD".to_string());
+    }
+    // `-M` and `-MM` write dependencies instead of compiling or linking.
+    let deps_only = deps.only;
+    if deps_only && explicit_link {
+        return Err("--link cannot be used with -M or -MM".to_string());
+    }
     if link {
         if time_phases {
             return Err(
@@ -1628,7 +1698,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         } else {
             for input in &inputs {
                 if input == "-" {
-                    if own_output == OwnOutput::Assembly {
+                    // `-M`/`-MM` write no object, so standard input needs no `-o`.
+                    if own_output == OwnOutput::Assembly || deps_only {
                         unit_outputs.push("-".to_string());
                         continue;
                     }
@@ -1650,7 +1721,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 check_no_overwrite(&inputs, out)?;
             }
         }
-        if inputs.len() > 1 {
+        if inputs.len() > 1 && !deps_only {
             return Err(format!(
                 "more than one input file ('{}' and '{}'); -E and --dump-STAGE take one file at a time",
                 inputs[0], inputs[1]
@@ -1706,6 +1777,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         },
         asm_args,
         codegen,
+        deps,
     })
 }
 
@@ -1897,6 +1969,187 @@ fn is_macro_name(name: &str) -> bool {
         _ => return false,
     }
     bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') && name != "defined"
+}
+
+/// What the command does, for dependency file and target names.
+fn dep_action(options: &Options) -> crate::deps::Action {
+    if options.preprocess_only {
+        crate::deps::Action::Preprocess
+    } else if options.own_output == OwnOutput::Object {
+        crate::deps::Action::Object
+    } else if options.own_output == OwnOutput::Assembly {
+        crate::deps::Action::Assembly
+    } else {
+        crate::deps::Action::Link
+    }
+}
+
+/// The rule for input `index`, from the headers recorded for it.
+fn dep_rule(options: &Options, index: usize, input: &str) -> String {
+    let includes = crate::deps::take_recording();
+    let action = dep_action(options);
+    let target = crate::deps::default_target(
+        action,
+        input,
+        options.deps.explicit_output.as_deref(),
+        options.inputs.len(),
+    );
+    let _ = index;
+    crate::deps::format_rule(&options.deps, &target, input, &includes)
+}
+
+/// Where `-MD`/`-MMD` writes the rule for `input`.
+fn dep_file(options: &Options, input: &str) -> Option<String> {
+    if let Some(path) = &options.deps.output {
+        return Some(path.clone());
+    }
+    Some(crate::deps::default_dep_file(
+        dep_action(options),
+        input,
+        options.deps.explicit_output.as_deref(),
+        options.inputs.len(),
+    ))
+}
+
+fn dep_error(message: String) -> i32 {
+    let _ = writeln!(io::stderr(), "hcc: error: {message}");
+    1
+}
+
+/// The file this command writes for input `index`, if it writes one.
+fn compiled_output(options: &Options, index: usize) -> Option<String> {
+    if options.own_output != OwnOutput::None {
+        return options.unit_outputs.get(index).cloned();
+    }
+    if options.link {
+        return options.output.clone();
+    }
+    options.output.clone()
+}
+
+/// Whether `path` is an object file, archive or shared library rather
+/// than source.
+fn is_linker_input(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("o")
+        || ext.eq_ignore_ascii_case("obj")
+        || ext == "a"
+        || ext == "so"
+        || ext == "dylib"
+        || ext == "lib"
+    {
+        return true;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    looks_like_object_file(path, &bytes) || bytes.starts_with(b"!<arch>\n")
+}
+
+/// Start recording headers for the next input when `-MD`/`-MMD` is on.
+pub(crate) fn dep_begin(options: &Options) {
+    if options.deps.active() && !options.deps.only {
+        crate::deps::start_recording();
+    }
+}
+
+/// After input `index` succeeded with `-MD`/`-MMD`, write its rule.
+/// Plain assembler input (`.s`) is not preprocessed and gets no rule.
+pub(crate) fn dep_end(options: &Options, index: usize, input: &str) -> i32 {
+    if !options.deps.active() || options.deps.only {
+        return 0;
+    }
+    if options.assembly_input(index, input) == Some(false) {
+        crate::deps::take_recording();
+        return 0;
+    }
+    let rule = dep_rule(options, index, input);
+    let file = dep_file(options, input);
+    // A dependency file that is the compiled output itself would replace
+    // it. GCC and Clang write the dependency file first in this case, so
+    // the output stays and the dependency file is lost; do the same.
+    if let Some(path) = file.as_deref() {
+        if path != "-" {
+            if let Some(out) = compiled_output(options, index) {
+                if out != "-" && same_path(&out, path) {
+                    return 0;
+                }
+            }
+        }
+    }
+    match crate::deps::write_deps(file.as_deref(), &rule, false) {
+        Ok(()) => 0,
+        Err(message) => dep_error(message),
+    }
+}
+
+/// `-M`/`-MM`: preprocess each input only to find its headers, and write
+/// the rules to `-MF`, or to `-o`, or to standard output.
+fn emit_dependencies(options: &Options) -> i32 {
+    let destination = options
+        .deps
+        .output
+        .clone()
+        .or_else(|| options.deps.explicit_output.clone());
+    let mut text = String::new();
+    for (index, input) in options.inputs.iter().enumerate() {
+        if options.assembly_input(index, input) == Some(false) {
+            continue;
+        }
+        // Objects, archives and other linker inputs are not preprocessed,
+        // so they get no rule, as with GCC and Clang.
+        if input != "-" && is_linker_input(input) {
+            continue;
+        }
+        let source = match read_source(input) {
+            Ok(text) => text,
+            Err(status) => return status,
+        };
+        let display = if input == "-" { "<stdin>" } else { input };
+        crate::deps::start_recording();
+        let result = if options.assembly_input(index, input) == Some(true) {
+            let mut pp = options.pp.clone();
+            pp.gnu = true;
+            pp.definitions.insert(
+                0,
+                CliMacro::Define {
+                    name: "__ASSEMBLER__".to_string(),
+                    replacement: Some("1".to_string()),
+                },
+            );
+            crate::pp::preprocess_assembly(&source, display, &pp)
+        } else {
+            preprocess(&source, display, &options.pp)
+        };
+        if let Err(diag) = result {
+            crate::deps::take_recording();
+            let mut snippets = Snippets::new(display, &source);
+            report(options, &mut snippets, &diag.to_string(), &diag);
+            return 1;
+        }
+        let includes = crate::deps::take_recording();
+        let target = crate::deps::default_target(crate::deps::Action::Object, input, None, 1);
+        text.push_str(&crate::deps::format_rule(
+            &options.deps,
+            &target,
+            input,
+            &includes,
+        ));
+    }
+    if let Some(path) = destination.as_deref() {
+        if path != "-" {
+            if let Err(message) = check_no_overwrite(&options.inputs, path) {
+                return dep_error(message);
+            }
+        }
+    }
+    match crate::deps::write_deps(destination.as_deref(), &text, false) {
+        Ok(()) => 0,
+        Err(message) => dep_error(message),
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ pub mod backend;
 mod bigint;
 pub mod builtins;
 pub mod cli_flags;
+pub mod deps;
 pub mod diag;
 pub mod dialect;
 pub mod driver;

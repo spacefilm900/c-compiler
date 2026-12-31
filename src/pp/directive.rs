@@ -373,6 +373,15 @@ impl Processor {
             }
         };
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let parent = &self.files[at.file_id as usize];
+        let system_here = compat
+            || self.system_dirs.contains(&found_dir)
+            || (quote && parent.system && parent.real_path.parent() == Some(found_dir.as_path()));
+        // Dependency output lists a header each time it is opened, even
+        // when `#pragma once` then skips its contents.
+        if !compat {
+            crate::deps::note_include(&path, system_here);
+        }
         if self.once.contains(&canonical) {
             return Ok(());
         }
@@ -387,10 +396,7 @@ impl Processor {
         };
         let file_id = self.files.len() as u32;
         let display: Rc<str> = Rc::from(path.display().to_string());
-        let parent = &self.files[at.file_id as usize];
-        let system = compat
-            || self.system_dirs.contains(&found_dir)
-            || (quote && parent.system && parent.real_path.parent() == Some(found_dir.as_path()));
+        let system = system_here;
         if system {
             crate::target::note_system_header(&display);
         }

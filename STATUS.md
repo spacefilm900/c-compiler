@@ -51,6 +51,8 @@ The fourth pull request makes `-std=gnu11` the default. hcc now accepts common G
 
 The fifth pull request adds common `-f` options. `-fPIC` and similar options are accepted, and `-fno-PIC` and `-no-pie` are refused. `-fvisibility=` and the `visibility` attribute set which functions and variables can be seen outside a shared library, with either back-end. `-fstack-protector` options add stack checks with LLVM and are refused with `--backend=hcc`. The QuickJS tests now build their native modules with hcc's own native back-end too.
 
+The sixth pull request adds dependency files. With `-MD` or `-MMD`, hcc writes a list of the headers each source file uses, which `make` reads to rebuild only what changed. `-M`, `-MM`, `-MF`, `-MT`, `-MQ` and `-MP` work as they do in GCC and Clang, with either back-end.
+
 ## hcc's own native back-end (step 18)
 
 Step 18 has started. Its design, [docs/BACKEND_DESIGN.md](docs/BACKEND_DESIGN.md), was approved by the owner on 2026-11-29 with all seven of its decisions (section 15 of the note). The back end reads the LLVM IR text that hcc already writes, converts it into a form of its own (BIR), and writes x86-64 assembly for Linux (System V ABI), which the system `cc` assembles and links. LLVM stays the default and its path is not changed. The work is on the long-lived `own-backend` branch, one pull request per milestone (M0 to M26, and any further milestones chosen from the M24 and M25 profiles); `.coderabbit.yaml` adds that branch to CodeRabbit's automatic reviews. Nothing of the back end is on `main`. Each milestone's gate results will be recorded here.
