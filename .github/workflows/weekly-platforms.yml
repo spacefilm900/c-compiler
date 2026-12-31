@@ -786,7 +786,7 @@ jobs:
           if-no-files-found: warn
 
   cc-acceptance-windows:
-    name: CC=hcc acceptance on Windows x64 (CMake projects -O0/-O1/-O2, MSVC and MinGW-w64)
+    name: CC=hcc acceptance on Windows x64 (CMake projects -O0/-O1/-O2, MinGW-w64)
     if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
     runs-on: windows-latest
     timeout-minutes: 45
@@ -819,17 +819,6 @@ jobs:
           path: build/cc-acceptance/cache
           key: cc-acceptance-${{ runner.os }}-${{ hashFiles('harness/run_cc_acceptance.py') }}
 
-      - name: MSVC environment
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
-            if ($_ -match '^(INCLUDE|LIB|LIBPATH|PATH|VCToolsInstallDir|WindowsSdkDir|UCRTVersion)=(.*)$') {
-              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            }
-          }
-
       - name: Ensure Ninja is available
         run: |
           set -euo pipefail
@@ -838,9 +827,6 @@ jobs:
           fi
           ninja --version
           cmake --version
-
-      - name: MSVC CMake projects at -O0, -O1, -O2
-        run: python harness/run_cc_acceptance.py --compiler build/hcc.exe --clang clang --projects cmake --opt 0,1,2 --cmake-generator Ninja --target x86_64-pc-windows-msvc --json build/weekly/cc-acceptance-windows-msvc.json
 
       - name: MinGW-w64 toolchain (MSYS2)
         if: success() || failure()

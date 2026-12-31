@@ -349,6 +349,9 @@ For example, if `d.c` includes `inc/a.h`, which includes `inc/b.h`, then `hcc -M
 | `-fPIC`, `-fpic`, `-fPIE`, `-fpie`, `-pie` | Accepted. hcc always builds code that can be loaded at any memory address, which is what these options ask for. `-fno-PIC`, `-fno-pic`, `-fno-PIE`, `-fno-pie` and `-no-pie` are refused. |
 | `-fvisibility=MODE` | Set whether functions and variables can be seen from outside the shared library they are built into. MODE is `default`, `hidden`, `internal` or `protected`. A `visibility` attribute on a function or variable overrides it. No effect on Windows. |
 | `-fstack-protector`, `-fstack-protector-strong`, `-fstack-protector-all` | Add checks that stop the program if a function writes past the end of its local arrays. Only works with LLVM, so these are refused with `--backend=hcc`. `-fno-stack-protector` turns the checks off. |
+| `-fsigned-char`, `-funsigned-char` | make plain char signed (it can hold negative numbers) or unsigned (it can't). By default it is unsigned on Arm Linux and signed everywhere else. |
+| `-dynamiclib` | on macOS, the same as `-shared` |
+| `-install_name NAME`, `-compatibility_version VER`, `-current_version VER` | on macOS, set the name and version numbers stored in a shared library |
 | `-fwrapv`, `-fno-wrapv`, `-fno-strict-aliasing`, `-fstrict-aliasing`, `-fno-strict-overflow`, `-fdiagnostics-color`, `-fno-rtti`, `-fno-exceptions` | Accepted so that existing build scripts work. Each one either asks for what hcc already does or makes no difference. |
 | `-w` | Hide hcc's warnings |
 | `-Werror` | Treat hcc's warnings as errors. `-Wno-error` undoes this |
@@ -361,6 +364,7 @@ For example, if `d.c` includes `inc/a.h`, which includes `inc/b.h`, then `hcc -M
 | Option | Meaning |
 | --- | --- |
 | `-target TRIPLE`, `--target=TRIPLE` | Compile for another target (section 6) |
+| `-arch ARCH` | on macOS, the processor to build for, which must be arm64 (Apple Silicon) or x86_64 (Intel). It must name the processor hcc is already building for, which is your Mac's own unless you choose another with `-target`. |
 | `-isysroot DIR`, `-isysroot=DIR` | Take the C library headers from `DIR/usr/include` (`DIR/include` for Windows). On macOS this is the SDK, which hcc also uses for linking |
 | `-Wa,ARGS` | Pass options, separated by commas, to the assembler. Only works with `-c` on `.s` and `.S` files. On Windows, you also need to set `HCC_AS` to an assembler |
 | `-v` | Show hcc's version and settings |

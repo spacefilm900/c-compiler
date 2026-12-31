@@ -69,7 +69,10 @@ Linking:
   -l NAME, -L DIR, -Wl,ARGS, -pthread, -static
                   libraries, library directories and linker options
   -shared         link a shared library instead of a program
-  TODO-WORDING: -dynamiclib, -install_name NAME, -compatibility_version VER, -current_version VER
+  -dynamiclib     on macOS, the same as -shared
+  -install_name NAME, -compatibility_version VER, -current_version VER
+                  on macOS, set the name and version numbers stored in a
+                  shared library
   -rdynamic       export the program's symbols to libraries it loads
   --llvm-driver=library
                   always build the program with the LLVM library; stop
@@ -111,12 +114,18 @@ Language and debug:
   -fstack-protector, -fstack-protector-strong, -fstack-protector-all
                   add checks for writes past the end of local arrays (LLVM
                   only; -fno-stack-protector turns them off)
-  TODO-WORDING: -fsigned-char, -funsigned-char
+  -fsigned-char, -funsigned-char
+                  make plain char signed (it can hold negative numbers) or
+                  unsigned (it can't). By default it is unsigned on Arm
+                  Linux and signed everywhere else.
 
 Target:
   -target TRIPLE  compile for TRIPLE (also --target=TRIPLE): {targets};
                   the default is the host ({host})
-  TODO-WORDING: -arch ARCH
+  -arch ARCH      on macOS, the processor to build for, which must be arm64
+                  (Apple Silicon) or x86_64 (Intel). It must name the
+                  processor hcc is already building for, which is your Mac's
+                  own unless you choose another with -target.
   -isysroot DIR   find the C library headers under DIR/usr/include
                   (DIR/include for the Windows targets)
 
@@ -1554,7 +1563,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                 for arch in &archs {
                     if arch != expected {
                         return Err(format!(
-                            "TODO-WORDING: -arch '{arch}' does not match target '{}' (expected '{expected}')",
+                            "-arch must be {expected} here, because hcc is building for {}",
                             target.name()
                         ));
                     }

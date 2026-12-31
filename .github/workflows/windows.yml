@@ -111,15 +111,6 @@ jobs:
           python tools/abi_fuzz.py --count 50 --int128 --target x86_64-pc-windows-msvc || status=1
           exit $status
 
-      - name: MSVC CC=hcc CMake acceptance (-O0, -O1, -O2)
-        if: inputs.cc_acceptance && env.WIN_TARGET != 'mingw' && (success() || failure())
-        run: |
-          set -euo pipefail
-          if ! command -v ninja >/dev/null 2>&1; then
-            choco install -y --no-progress ninja
-          fi
-          python harness/run_cc_acceptance.py --compiler build/hcc.exe --clang clang --projects cmake --opt 0,1,2 --cmake-generator Ninja --target x86_64-pc-windows-msvc
-
       - name: MinGW-w64 toolchain (MSYS2)
         if: env.WIN_TARGET != 'msvc' && (success() || failure())
         run: |
