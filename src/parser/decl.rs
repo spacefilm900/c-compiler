@@ -259,7 +259,13 @@ impl Parser<'_> {
         Ok(TopDecl::Global(GlobalDecl {
             name: declarator.name,
             ty,
-            storage: specs.storage,
+            storage: if var_attrs.dll_import && init.is_none() && specs.storage == Storage::None {
+                // dllimport implies extern, so this is a declaration, not a
+                // tentative definition (observed with Clang as a black box).
+                Storage::Extern
+            } else {
+                specs.storage
+            },
             init,
             line: declarator.line,
             column: declarator.column,
@@ -717,11 +723,24 @@ impl Parser<'_> {
             };
             // Only the symbol this C name's own definition is emitted under:
             // another C name may share a linker name through an asm label.
-            if let (true, Some(symbol)) = (inline_only, seen.def_symbol) {
+            if let (true, Some(symbol)) = (inline_only, seen.def_symbol.as_ref()) {
                 self.fn_attrs
-                    .entry(symbol)
+                    .entry(symbol.clone())
                     .or_default()
                     .available_externally = true;
+            }
+            // MinGW exports an inline definition, so the body must be emitted.
+            // Clang emits it weak_odr in a COMDAT (black box).
+            if crate::target::current().is_windows() && !msvc && seen.def_inline {
+                if let Some(symbol) = seen.def_symbol.clone() {
+                    if self
+                        .fn_attrs
+                        .get(&symbol)
+                        .is_some_and(|attrs| attrs.dll_export)
+                    {
+                        self.fn_attrs.entry(symbol).or_default().msvc_comdat = Some("weak_odr");
+                    }
+                }
             }
         }
     }
@@ -1036,10 +1055,29 @@ impl Parser<'_> {
         self.reject_bad_restrict(&ty, declarator.line, declarator.column)?;
         self.reject_bad_atomic(&ty, declarator.line, declarator.column)?;
         self.bind_completed(&declarator.name, &ty, init.as_ref());
+        let mut storage = specs.storage;
+        if crate::target::current().is_windows() {
+            let dll = self.var_attrs_of(&attrs)?;
+            if dll.dll_import && init.is_none() && storage == Storage::None {
+                // A block-scope dllimport object is an external declaration.
+                storage = Storage::Extern;
+            }
+            if storage == Storage::Extern && (dll.dll_import || dll.dll_export) {
+                let kept = crate::ast::VarAttrs {
+                    dll_import: dll.dll_import,
+                    dll_export: dll.dll_export,
+                    ..Default::default()
+                };
+                self.var_attrs
+                    .entry(declarator.name.clone())
+                    .or_default()
+                    .merge(&kept);
+            }
+        }
         Ok(VarDecl {
             name: declarator.name,
             ty,
-            storage: specs.storage,
+            storage,
             init,
             checked: None,
             line: declarator.line,

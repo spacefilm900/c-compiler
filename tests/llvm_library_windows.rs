@@ -1148,7 +1148,14 @@ void *f(outer8 *o, int i) {
 ",
         );
         let linux = Command::new(HCC)
-            .args(["--dump-ir", &linux_src, "-o", &dir.name("linux.ll")])
+            .args([
+                "--dump-ir",
+                "-target",
+                "x86_64-linux-gnu",
+                &linux_src,
+                "-o",
+                &dir.name("linux.ll"),
+            ])
             .output()
             .unwrap();
         assert!(linux.status.success(), "{}", stderr(&linux));
@@ -1157,5 +1164,57 @@ void *f(outer8 *o, int i) {
             "{}",
             stderr(&linux)
         );
+    }
+
+    #[test]
+    fn windows_dll_storage_edge_cases() {
+        let dir = Dir::new("dll-storage-edges");
+        let cases = [
+            (
+                "inline.c",
+                "__attribute__((dllexport)) inline int exported(void) { return 1; }\n",
+                "dllexport i32 @exported()",
+            ),
+            (
+                "block.c",
+                "int read_value(void) { extern __attribute__((dllimport)) int value; return value; }\n",
+                "@value = external dllimport global i32",
+            ),
+            (
+                "tent.c",
+                "__attribute__((dllimport)) int value; int read_value(void) { return value; }\n",
+                "@value = external dllimport global i32",
+            ),
+            (
+                "block_export.c",
+                "int read_value(void) { extern __attribute__((dllexport)) int value; return value; } int value = 4;\n",
+                "@value = dllexport global i32 4",
+            ),
+        ];
+        for target in [GNU, MSVC] {
+            for (name, source, needle) in cases {
+                let src = dir.write(name, source);
+                let out_path = dir.name("edge.ll");
+                let out = Command::new(HCC)
+                    .args([
+                        "--dump-ir",
+                        "-target",
+                        target,
+                        "-std=c11",
+                        &src,
+                        "-o",
+                        &out_path,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{target} {name}: {}", stderr(&out));
+                let ir = std::fs::read_to_string(&out_path).unwrap();
+                assert!(ir.contains(needle), "{target} {name}:\n{ir}");
+                assert!(
+                    !ir.contains("available_externally"),
+                    "{target} {name}:\n{ir}"
+                );
+            }
+        }
     }
 }

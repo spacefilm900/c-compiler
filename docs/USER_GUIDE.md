@@ -382,8 +382,8 @@ These options are for linking:
 - `-pthread` links the threads library. It also defines `_REENTRANT` when compiling.
 - `-static` puts the libraries inside the program (not available on macOS).
 - `-shared` builds a shared library instead of a program.
-- `-dynamiclib`: On macOS, the same as `-shared`
-- `-install_name NAME`, `-compatibility_version VER`, `-current_version VER`: On macOS, set the name and version numbers stored in a shared library
+- `-dynamiclib` On macOS, the same as `-shared`
+- `-install_name NAME`, `-compatibility_version VER`, `-current_version VER` On macOS, set the name and version numbers stored in a shared library
 - `-rdynamic` lets libraries the program loads see its symbols.
 
 `-c` and `-S` ignore linking options such as `-l`, `-L` and `-Wl,`. Files and options reach the linker in the order you give them.
