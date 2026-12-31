@@ -61,13 +61,45 @@ use expr::*;
 use module::*;
 use vla::*;
 
+/// Stack-protector level (`-fstack-protector*` / `-fno-stack-protector`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StackProtector {
+    #[default]
+    None,
+    /// `-fstack-protector` (`ssp`).
+    Standard,
+    /// `-fstack-protector-strong` (`sspstrong`).
+    Strong,
+    /// `-fstack-protector-all` (`sspreq`).
+    All,
+}
+
+/// Code-generation options that affect LLVM IR emission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodegenOptions {
+    /// Default symbol visibility from `-fvisibility=...`.
+    pub visibility: Option<Visibility>,
+    /// Stack-protector level from `-fstack-protector*`.
+    pub stack_protector: StackProtector,
+}
+
 /// Render the checked unit as a textual LLVM IR module.
 ///
 /// Semantic analysis has rejected every invalid program, so an error here
 /// is an internal compiler error: a case that analysis should have caught.
 /// It is reported at the source position being lowered, with phase `irgen`.
 pub fn render(unit: &TranslationUnit, filename: &str) -> Result<String, Diagnostic> {
-    render_module(unit, filename)
+    render_with_options(unit, filename, CodegenOptions::default())
+}
+
+/// Render the checked unit with explicit code-generation options.
+#[inline(never)]
+pub fn render_with_options(
+    unit: &TranslationUnit,
+    filename: &str,
+    codegen: CodegenOptions,
+) -> Result<String, Diagnostic> {
+    render_module(unit, filename, codegen)
         .map_err(|ice| Diagnostic::internal(filename, ice.line, ice.column, "irgen", ice.message))
 }
 

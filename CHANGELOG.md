@@ -11,6 +11,7 @@ for each target.
 
 ### Changed
 
+- Step 25, fifth pull request: hcc now accepts common `-f` options (`-fPIC`, `-fPIE`, `-pie`, `-fwrapv`, `-fno-strict-aliasing`, `-fno-strict-overflow`, `-fdiagnostics-color`, `-fno-rtti`, `-fno-exceptions`), rejects non-PIC options (`-fno-PIC`, `-no-pie`), supports `-fvisibility=` and `__attribute__((visibility(...)))` on both LLVM and hcc's own native back-end, and supports `-fstack-protector` options with LLVM (rejected with `--backend=hcc`). The QuickJS gate now builds its native test modules with hcc's own native back-end.
 - Step 25, fourth pull request: `-std=gnu11` is now the default. hcc now accepts common GCC warning options, `-g` (with no effect yet) and other `-std=` settings. It can read source from standard input and options from a file, and it answers the questions build tools ask about the compiler. `-c` also works on assembly files.
 - Step 25, third pull request: hcc now works like `cc` by default. `hcc a.c` builds `a.out` (`a.exe` on Windows), and `--dump-ir` writes LLVM IR. `-c` and `-S` choose their own output names and accept several files. `--link` still works. `--help`, `--version` and the documentation describe the new commands.
 - Step 25, second pull request: `--backend=own` is renamed `--backend=hcc`.

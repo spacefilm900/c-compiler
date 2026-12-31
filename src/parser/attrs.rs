@@ -258,6 +258,21 @@ impl Parser<'_> {
                     ));
                 }
             }
+            if name == "visibility" {
+                let valid = args.len() == 1
+                    && matches!(
+                        args.first(),
+                        Some(AttrArg::Str(text))
+                            if matches!(text.as_str(), "default" | "hidden" | "internal" | "protected")
+                    );
+                if !valid {
+                    self.warn_at(
+                        tok.line,
+                        tok.column,
+                        "visibility attribute ignored; expected \"default\", \"hidden\", \"internal\", or \"protected\"",
+                    );
+                }
+            }
             self.attr_sink.push(Attr {
                 name,
                 args,
@@ -374,6 +389,18 @@ impl Parser<'_> {
         })
     }
 
+    pub(super) fn attr_visibility(attr: &Attr) -> Option<Visibility> {
+        if attr.args.len() != 1 {
+            return None;
+        }
+        match Self::attr_string(attr)?.as_str() {
+            "default" => Some(Visibility::Default),
+            "hidden" | "internal" => Some(Visibility::Hidden),
+            "protected" => Some(Visibility::Protected),
+            _ => None,
+        }
+    }
+
     /// The function attributes in `attrs` that change the IR.
     pub(super) fn fn_attrs_of(&self, attrs: &[Attr]) -> FnAttrs {
         let mut out = FnAttrs::default();
@@ -395,6 +422,13 @@ impl Parser<'_> {
                 "deprecated" => {
                     out.deprecated = Some(Self::attr_string(attr).unwrap_or_default());
                 }
+                "visibility" => {
+                    if let Some(vis) = Self::attr_visibility(attr) {
+                        out.visibility = Some(vis);
+                    }
+                }
+                "no_stack_protector" => out.no_stack_protector = true,
+                "stack_protect" => out.stack_protect = true,
                 _ => {}
             }
         }
@@ -413,6 +447,11 @@ impl Parser<'_> {
                 "used" => out.used = true,
                 "section" => out.section = Self::attr_string(attr),
                 "selectany" if crate::target::current().is_windows() => out.selectany = true,
+                "visibility" => {
+                    if let Some(vis) = Self::attr_visibility(attr) {
+                        out.visibility = Some(vis);
+                    }
+                }
                 _ => {}
             }
         }

@@ -1992,6 +1992,7 @@ pub(super) fn ensure_intrinsic_decls(module: &mut Module) {
         module.funcs.push(Function {
             name,
             linkage: Linkage::External,
+            visibility: Visibility::Default,
             ret: Ty::Void,
             ret_attrs: ArgAttrs::default(),
             params,

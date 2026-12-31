@@ -718,3 +718,129 @@ fn c_include_path_headers_are_system_headers() {
         "CPATH header should not be a system header"
     );
 }
+
+#[test]
+fn preprocess_plain_asm_is_empty_and_dm_asm_handles_apostrophe() {
+    let dir = TempDir::new("asm-e-deferred");
+    let body =
+        "# it's an assembler comment\n#ifdef __ASSEMBLER__\n#define SAW_ASM 1\n#endif\nnop\n";
+    fs::write(dir.path().join("plain.s"), body).unwrap();
+    fs::write(dir.path().join("prep.S"), body).unwrap();
+
+    // Plain .s and -x assembler write empty output under -E and -E -dM, matching GCC and Clang.
+    for args in [
+        ["-E", "plain.s"].as_slice(),
+        ["-E", "-dM", "plain.s"].as_slice(),
+        ["-E", "-x", "assembler", "prep.S"].as_slice(),
+        ["-E", "-dM", "-x", "assembler", "prep.S"].as_slice(),
+    ] {
+        let out = run_in(dir.path(), args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} expected empty stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // -E -dM on .S and -x assembler-with-cpp runs in assembly mode, so unmatched apostrophe succeeds.
+    for args in [
+        ["-E", "-dM", "prep.S"].as_slice(),
+        ["-E", "-dM", "-x", "assembler-with-cpp", "plain.s"].as_slice(),
+    ] {
+        let out = run_in(dir.path(), args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("#define __ASSEMBLER__ 1"), "{args:?}: {text}");
+        assert!(text.contains("#define SAW_ASM 1"), "{args:?}: {text}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn fvisibility_hidden_and_stack_protector_end_to_end() {
+    let dir = TempDir::new("fopts-e2e");
+    fs::write(
+        dir.path().join("lib.c"),
+        r#"
+int hidden_var = 10;
+__attribute__((visibility("default"))) int visible_var = 20;
+int hidden_fn(void) { return hidden_var; }
+__attribute__((visibility("default"))) int visible_fn(void);
+int visible_fn(void) { return hidden_fn() + visible_var; }
+"#,
+    )
+    .unwrap();
+
+    // Test both LLVM and hcc's own native back-end for -shared -fPIC -fvisibility=hidden.
+    for (name, extra) in [("llvm", &[][..]), ("own", &["--backend=hcc"][..])] {
+        let so = format!("lib_{name}.so");
+        let mut args = vec![
+            "-shared",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "lib.c",
+            "-o",
+            &so,
+        ];
+        args.extend_from_slice(extra);
+        let out = run_in(dir.path(), &args);
+        assert!(
+            out.status.success(),
+            "{name} shared build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let nm = Command::new("nm")
+            .current_dir(dir.path())
+            .args(["-D", "--defined-only", &so])
+            .output()
+            .expect("run nm");
+        assert!(nm.status.success());
+        let syms = String::from_utf8_lossy(&nm.stdout);
+        assert!(syms.contains("visible_fn"), "{name}: {syms}");
+        assert!(syms.contains("visible_var"), "{name}: {syms}");
+        assert!(!syms.contains("hidden_fn"), "{name}: {syms}");
+        assert!(!syms.contains("hidden_var"), "{name}: {syms}");
+    }
+
+    // Stack protector on LLVM emits __stack_chk_fail reference; own back-end rejects it.
+    fs::write(
+        dir.path().join("ssp.c"),
+        "void touch(char *p);\nint f(void) { char buf[32]; touch(buf); return buf[0]; }\n",
+    )
+    .unwrap();
+    let out = run_in(
+        dir.path(),
+        &["-fstack-protector-strong", "-c", "ssp.c", "-o", "ssp.o"],
+    );
+    assert!(
+        out.status.success(),
+        "ssp build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let nm = Command::new("nm")
+        .current_dir(dir.path())
+        .args(["-u", "ssp.o"])
+        .output()
+        .expect("run nm");
+    let syms = String::from_utf8_lossy(&nm.stdout);
+    assert!(
+        syms.contains("__stack_chk_fail"),
+        "expected __stack_chk_fail in ssp.o: {syms}"
+    );
+
+    let own_ssp = run_in(
+        dir.path(),
+        &["--backend=hcc", "-fstack-protector-strong", "-c", "ssp.c"],
+    );
+    assert!(!own_ssp.status.success());
+    assert!(String::from_utf8_lossy(&own_ssp.stderr).contains("stack protection"));
+}

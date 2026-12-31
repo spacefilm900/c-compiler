@@ -20,6 +20,77 @@ pub(crate) enum WarningFlag {
     Accept,
 }
 
+/// What a `-f...` (or `-pie` / `-no-pie`) flag means to the driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FFlag {
+    /// Accepted with no change to code generation (already guaranteed or harmless).
+    Accept,
+    /// `-fvisibility=...`: default symbol visibility for exported definitions.
+    Visibility(crate::ast::Visibility),
+    /// `-fstack-protector*` / `-fno-stack-protector`.
+    StackProtector(crate::irgen::StackProtector),
+}
+
+/// Classify a `-f...` (or `-pie` / `-no-pie`) flag.
+/// Returns `None` if `arg` is not a recognised flag here (so the driver falls
+/// through to unknown-option handling), `Some(Ok(...))` if accepted, or
+/// `Some(Err(msg))` if rejected with a specific message.
+pub(crate) fn classify_f_flag(arg: &str) -> Option<Result<FFlag, String>> {
+    match arg {
+        "-fPIC"
+        | "-fpic"
+        | "-fPIE"
+        | "-fpie"
+        | "-pie"
+        | "-fwrapv"
+        | "-fno-wrapv"
+        | "-fno-strict-aliasing"
+        | "-fstrict-aliasing"
+        | "-fno-strict-overflow"
+        | "-fdiagnostics-color"
+        | "-fdiagnostics-color=auto"
+        | "-fdiagnostics-color=always"
+        | "-fdiagnostics-color=never"
+        | "-fno-rtti"
+        | "-fno-exceptions" => Some(Ok(FFlag::Accept)),
+        "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" | "-no-pie" => Some(Err(format!(
+            "'{arg}' is not supported; hcc always produces position-independent code"
+        ))),
+        "-fstack-protector" => Some(Ok(FFlag::StackProtector(
+            crate::irgen::StackProtector::Standard,
+        ))),
+        "-fstack-protector-strong" => Some(Ok(FFlag::StackProtector(
+            crate::irgen::StackProtector::Strong,
+        ))),
+        "-fstack-protector-all" => {
+            Some(Ok(FFlag::StackProtector(crate::irgen::StackProtector::All)))
+        }
+        "-fno-stack-protector" => Some(Ok(FFlag::StackProtector(
+            crate::irgen::StackProtector::None,
+        ))),
+        _ => {
+            if let Some(val) = arg.strip_prefix("-fvisibility=") {
+                match val {
+                    "default" => Some(Ok(FFlag::Visibility(crate::ast::Visibility::Default))),
+                    "hidden" | "internal" => {
+                        Some(Ok(FFlag::Visibility(crate::ast::Visibility::Hidden)))
+                    }
+                    "protected" => Some(Ok(FFlag::Visibility(crate::ast::Visibility::Protected))),
+                    _ => Some(Err(format!(
+                        "unsupported -fvisibility value '{val}'; expected 'default', 'hidden', 'internal', or 'protected'"
+                    ))),
+                }
+            } else {
+                arg.strip_prefix("-fdiagnostics-color=").map(|val| {
+                    Err(format!(
+                        "unsupported -fdiagnostics-color value '{val}'; expected 'auto', 'always', or 'never'"
+                    ))
+                })
+            }
+        }
+    }
+}
+
 /// Classify a warning flag (`-w`, `-pedantic`, `-W...`).
 /// Returns `None` if `arg` is not a warning flag; `Some(Err(()))` if it is an
 /// unknown `-W...` option that should be rejected.
@@ -487,6 +558,77 @@ mod tests {
         }
         assert_eq!(classify_warning("-Wl,--as-needed"), None);
         assert_eq!(classify_warning("-O2"), None);
+    }
+
+    #[test]
+    fn f_flags_classified_as_designed() {
+        for ok in [
+            "-fPIC",
+            "-fpic",
+            "-fPIE",
+            "-fpie",
+            "-pie",
+            "-fwrapv",
+            "-fno-wrapv",
+            "-fno-strict-aliasing",
+            "-fstrict-aliasing",
+            "-fno-strict-overflow",
+            "-fdiagnostics-color",
+            "-fdiagnostics-color=auto",
+            "-fdiagnostics-color=always",
+            "-fdiagnostics-color=never",
+            "-fno-rtti",
+            "-fno-exceptions",
+        ] {
+            assert_eq!(classify_f_flag(ok), Some(Ok(FFlag::Accept)), "{ok}");
+        }
+        for bad_pic in ["-fno-PIC", "-fno-pic", "-fno-PIE", "-fno-pie", "-no-pie"] {
+            let err = classify_f_flag(bad_pic).expect(bad_pic).expect_err(bad_pic);
+            assert!(err.contains("position-independent"), "{bad_pic}: {err}");
+        }
+        assert_eq!(
+            classify_f_flag("-fvisibility=default"),
+            Some(Ok(FFlag::Visibility(crate::ast::Visibility::Default)))
+        );
+        assert_eq!(
+            classify_f_flag("-fvisibility=hidden"),
+            Some(Ok(FFlag::Visibility(crate::ast::Visibility::Hidden)))
+        );
+        assert_eq!(
+            classify_f_flag("-fvisibility=internal"),
+            Some(Ok(FFlag::Visibility(crate::ast::Visibility::Hidden)))
+        );
+        assert_eq!(
+            classify_f_flag("-fvisibility=protected"),
+            Some(Ok(FFlag::Visibility(crate::ast::Visibility::Protected)))
+        );
+        assert!(classify_f_flag("-fvisibility=bogus").unwrap().is_err());
+        assert!(classify_f_flag("-fdiagnostics-color=bogus")
+            .unwrap()
+            .is_err());
+        assert_eq!(
+            classify_f_flag("-fstack-protector"),
+            Some(Ok(FFlag::StackProtector(
+                crate::irgen::StackProtector::Standard
+            )))
+        );
+        assert_eq!(
+            classify_f_flag("-fstack-protector-strong"),
+            Some(Ok(FFlag::StackProtector(
+                crate::irgen::StackProtector::Strong
+            )))
+        );
+        assert_eq!(
+            classify_f_flag("-fstack-protector-all"),
+            Some(Ok(FFlag::StackProtector(crate::irgen::StackProtector::All)))
+        );
+        assert_eq!(
+            classify_f_flag("-fno-stack-protector"),
+            Some(Ok(FFlag::StackProtector(
+                crate::irgen::StackProtector::None
+            )))
+        );
+        assert_eq!(classify_f_flag("-frobnicate"), None);
     }
     #[test]
     fn response_files_expand_quotes_and_leave_missing_literal() {

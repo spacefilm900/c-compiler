@@ -39,9 +39,10 @@ pub fn print_module(module: &Module) -> Result<String, String> {
         };
         let _ = writeln!(
             out,
-            "{} = {}alias i8, ptr {target}",
+            "{} = {}{}alias i8, ptr {target}",
             global_name(&alias.name),
-            linkage(alias.linkage, false)
+            linkage(alias.linkage, false),
+            visibility(alias.visibility)
         );
     }
     structors(&mut out, "llvm.global_ctors", &module.ctors);
@@ -86,6 +87,14 @@ fn structors(out: &mut String, name: &str, list: &[Structor]) {
         items.len(),
         items.join(", ")
     );
+}
+
+fn visibility(vis: Visibility) -> &'static str {
+    match vis {
+        Visibility::Default => "",
+        Visibility::Hidden => "hidden ",
+        Visibility::Protected => "protected ",
+    }
 }
 
 fn linkage(linkage: Linkage, declaration: bool) -> &'static str {
@@ -305,9 +314,10 @@ impl Printer<'_> {
 
     fn global(&self, out: &mut String, global: &Global) -> Result<(), String> {
         let mut line = format!(
-            "{} = {}",
+            "{} = {}{}",
             global_name(&global.name),
-            linkage(global.linkage, global.init.is_none())
+            linkage(global.linkage, global.init.is_none()),
+            visibility(global.visibility)
         );
         if global.thread_local {
             line.push_str("thread_local ");
@@ -420,6 +430,7 @@ impl Printer<'_> {
         if !(declaration && func.linkage == Linkage::External) {
             line.push_str(linkage(func.linkage, false));
         }
+        line.push_str(visibility(func.visibility));
         let ret_attrs = attrs(&func.ret_attrs);
         if !ret_attrs.is_empty() {
             line.push_str(&ret_attrs[1..]);

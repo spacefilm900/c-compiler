@@ -193,6 +193,15 @@ pub enum Linkage {
     AvailableExternally,
 }
 
+/// ELF symbol visibility of a global, function or alias.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Default,
+    Hidden,
+    Protected,
+}
+
 /// A call target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Callee {
@@ -409,6 +418,7 @@ pub struct Param {
 pub struct Function {
     pub name: String,
     pub linkage: Linkage,
+    pub visibility: Visibility,
     pub ret: Ty,
     pub ret_attrs: ArgAttrs,
     pub params: Vec<Param>,
@@ -469,6 +479,7 @@ impl Data {
 pub struct Global {
     pub name: String,
     pub linkage: Linkage,
+    pub visibility: Visibility,
     pub thread_local: bool,
     pub constant: bool,
     pub unnamed_addr: bool,
@@ -484,6 +495,7 @@ pub struct Global {
 pub struct Alias {
     pub name: String,
     pub linkage: Linkage,
+    pub visibility: Visibility,
     pub target: String,
     pub offset: i64,
 }

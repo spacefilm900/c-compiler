@@ -71,7 +71,7 @@ PHASE_FUNCTIONS = {
     "preprocess": "hcc::pp::preprocess_tokens_with_packs",
     "parse": "hcc::parser::parse_with_packs",
     "sema": "hcc::sema::analyze_dialect",
-    "irgen": "hcc::irgen::render",
+    "irgen": "hcc::irgen::render_with_options",
 }
 FRONT_PHASES = ("preprocess", "parse")
 

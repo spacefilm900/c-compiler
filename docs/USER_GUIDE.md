@@ -300,6 +300,7 @@ hcc --backend=hcc -c hello.c
 - It accepts C source, assembly, object files and libraries, but not `.ll` files.
 - The system's `cc` command assembles and links its output. Set `HCC_CC` to use a different one.
 - It can't be combined with `--llvm-driver`.
+- It doesn't support stack protection (`-fstack-protector`).
 
 ## 4. Options
 
@@ -338,6 +339,10 @@ hcc --backend=hcc -c hello.c
 | `-std=c11` | Strict ISO C11. Other settings, such as `c89`, `c99` and `c17`, are treated as `c11` |
 | `-trigraphs` | Replace trigraphs under `-std=gnu11` too (`-std=c11` always does) |
 | `-fgnu89-inline` | GNU89 `inline` semantics |
+| `-fPIC`, `-fpic`, `-fPIE`, `-fpie`, `-pie` | Accepted; hcc always builds position-independent code. `-fno-PIC`, `-fno-pic`, `-fno-PIE`, `-fno-pie` and `-no-pie` are rejected |
+| `-fvisibility=MODE` | Set default symbol visibility: `default`, `hidden`, `internal` or `protected` (no effect on Windows). `__attribute__((visibility(...)))` overrides it |
+| `-fstack-protector`, `-fstack-protector-strong`, `-fstack-protector-all` | Add stack protection (LLVM only; rejected with `--backend=hcc`). `-fno-stack-protector` turns it off |
+| `-fwrapv`, `-fno-wrapv`, `-fno-strict-aliasing`, `-fstrict-aliasing`, `-fno-strict-overflow`, `-fdiagnostics-color`, `-fno-rtti`, `-fno-exceptions` | Accepted; either already what hcc does or has no effect |
 | `-w` | Hide hcc's warnings |
 | `-Werror` | Treat hcc's warnings as errors. `-Wno-error` undoes this |
 | `-Wall`, `-W...` | Common GCC warning options and any `-Wno-...` option are accepted, but don't change which warnings hcc gives |

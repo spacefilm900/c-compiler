@@ -111,7 +111,7 @@ Ir                      file:function
 6,306,480,450 (98.82%)  ???:hcc::compile_impl [/w/build/hcc]
 2,132,884,927 (33.41%)  ???:hcc::pp::preprocess_tokens_with_packs [/w/build/hcc]
 1,506,992,453 (23.61%)  ???:hcc::sema::analyze_dialect [/w/build/hcc]
-1,378,394,684 (21.60%)  ???:hcc::irgen::render [/w/build/hcc]
+1,378,394,684 (21.60%)  ???:hcc::irgen::render_with_options [/w/build/hcc]
 1,287,387,449 (20.17%)  src/parser/mod.rs:hcc::parser::parse_with_packs [/w/build/hcc]
   900,000,000 (14.10%)  ???:hcc::sema::analyze_dialect'2 [/w/build/hcc]
    12,000,000  ???:hcc::sema::analyze_dialect_helper [/w/build/hcc]
@@ -167,8 +167,8 @@ class PerfGuardPhaseTest(unittest.TestCase):
         self.assertEqual(sorted(perf_guard.phases_from_annotate(text).values()), [1, 2, 3, 4])
 
     def test_a_missing_phase_function_is_an_error(self) -> None:
-        text = ANNOTATE.replace("hcc::irgen::render", "hcc::irgen::render_module")
-        with self.assertRaisesRegex(ValueError, "hcc::irgen::render"):
+        text = ANNOTATE.replace("hcc::irgen::render_with_options", "hcc::irgen::render_module")
+        with self.assertRaisesRegex(ValueError, "hcc::irgen::render_with_options"):
             perf_guard.phases_from_annotate(text)
 
     def test_phase_functions_exist_in_the_source(self) -> None:

@@ -42,10 +42,8 @@ every comparison matched.
 `--backend own` builds every object of ours with hcc's own back end
 (`--backend=hcc -c`, PLAN.md step 18) instead of Clang compiling hcc's IR,
 at -O0 (the default) or -O1, which runs its optimisations. The two native
-test modules are shared libraries. hcc's own native back-end writes
-position-independent code, but this gate still builds them with Clang, so
-with `--backend own` both builds use Clang's module objects; the summary lists them as Clang-built. qjsc, qjs and
-run-test262 are this compiler's alone.
+test modules are shared libraries and are built with hcc's own native
+back-end using `-fPIC`, along with qjsc, qjs and run-test262.
 
 `--backend llvm-library` builds every object of ours with hcc through the
 LLVM library (`hcc -c`, PLAN.md step 21) and links ours with
@@ -148,11 +146,12 @@ def clang_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
 
 def ours_obj(src: Path, obj: Path, opt: str, pic: bool) -> dict:
     ll = obj.with_suffix(".ll")
+    pic_flags = ["-fPIC"] if pic else []
     if OWN_BACKEND:
-        cmd = [str(COMPILER), f"-std={STD}", "--backend=hcc", f"-{opt}", "-c", *unit_flags(pic), str(src),
+        cmd = [str(COMPILER), f"-std={STD}", "--backend=hcc", f"-{opt}", *pic_flags, "-c", *unit_flags(pic), str(src),
                "-o", str(obj)]
     elif LLVM_LIBRARY:
-        cmd = [str(COMPILER), f"-std={STD}", *llvm_library.object_flags(opt), *unit_flags(pic), str(src),
+        cmd = [str(COMPILER), f"-std={STD}", *llvm_library.object_flags(opt), *pic_flags, *unit_flags(pic), str(src),
                "-o", str(obj)]
     else:
         cmd = [str(COMPILER), "--dump-ir", f"-std={STD}", *unit_flags(pic), str(src), "-o", str(ll)]
@@ -198,11 +197,8 @@ def build(opt: str, out: Path, jobs: int) -> dict:
     units = sorted({u for stems in PROGRAMS.values() for u in stems if u != "repl"})
     sources = [(SRC / f"{u}.c", u, False) for u in units]
     modules = [(SRC / path, name, True) for name, path in MODULES.items()]
-    # The own back end writes no position-independent code: both builds
-    # then load Clang's native modules (see the module docstring).
-    clang_modules = modules if OWN_BACKEND else []
-    if not OWN_BACKEND:
-        sources += modules
+    clang_modules: list[tuple[Path, str, bool]] = []
+    sources += modules
 
     def compile_all(kind: str, items: list[tuple[Path, str, bool]]) -> list[dict]:
         fn = clang_obj if kind == "ref" else ours_obj

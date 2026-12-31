@@ -1407,6 +1407,15 @@ pub struct IrGlobal {
     pub attrs: VarAttrs,
 }
 
+/// ELF / Mach-O symbol visibility (`-fvisibility=...` and
+/// `__attribute__((visibility("...")))`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Default,
+    Hidden,
+    Protected,
+}
+
 /// GNU function attributes that change the IR (GCC manual, "Common
 /// Function Attributes"). Every declaration of the function contributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1443,6 +1452,9 @@ pub struct FnAttrs {
     /// COMDAT with this linkage (`linkonce_odr` or `weak_odr`). Set by the
     /// parser for the MSVC target only.
     pub msvc_comdat: Option<&'static str>,
+    pub visibility: Option<Visibility>,
+    pub no_stack_protector: bool,
+    pub stack_protect: bool,
 }
 
 impl FnAttrs {
@@ -1469,6 +1481,11 @@ impl FnAttrs {
         if other.msvc_comdat.is_some() {
             self.msvc_comdat = other.msvc_comdat;
         }
+        if other.visibility.is_some() {
+            self.visibility = other.visibility;
+        }
+        self.no_stack_protector |= other.no_stack_protector;
+        self.stack_protect |= other.stack_protect;
     }
 }
 
@@ -1486,6 +1503,7 @@ pub struct VarAttrs {
     pub selectany: bool,
     /// LLVM `thread_local` (C11 `_Thread_local`).
     pub thread_local: bool,
+    pub visibility: Option<Visibility>,
 }
 
 impl VarAttrs {
@@ -1500,6 +1518,9 @@ impl VarAttrs {
         self.used |= other.used;
         self.selectany |= other.selectany;
         self.thread_local |= other.thread_local;
+        if other.visibility.is_some() {
+            self.visibility = other.visibility;
+        }
     }
 }
 
