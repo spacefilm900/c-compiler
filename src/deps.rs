@@ -265,7 +265,10 @@ pub(crate) fn write_deps(path: Option<&str>, text: &str, append: bool) -> Result
             lock.write_all(text.as_bytes())
                 .and_then(|()| lock.flush())
                 .map_err(|err| {
-                    format!("TODO-WORDING: cannot write dependencies to standard output: {err}")
+                    format!(
+                        "cannot write the dependency list to standard output: {}",
+                        plain_error(&err)
+                    )
                 })
         }
         Some(path) => {
@@ -279,8 +282,25 @@ pub(crate) fn write_deps(path: Option<&str>, text: &str, append: bool) -> Result
                 std::fs::write(path, text)
             };
             result.map_err(|err| {
-                format!("TODO-WORDING: cannot write dependency file '{path}': {err}")
+                format!(
+                    "cannot write the dependency file '{path}': {}",
+                    plain_error(&err)
+                )
             })
         }
     }
+}
+
+/// The system's reason for an I/O error, without Rust's " (os error N)"
+/// suffix. Errors that are not from the operating system are unchanged.
+fn plain_error(err: &std::io::Error) -> String {
+    let text = err.to_string();
+    if err.raw_os_error().is_some() {
+        if let Some(start) = text.rfind(" (os error ") {
+            if text.ends_with(')') {
+                return text[..start].to_string();
+            }
+        }
+    }
+    text
 }

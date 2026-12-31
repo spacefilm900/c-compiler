@@ -329,7 +329,11 @@ fn side_options_without_a_dependency_option_are_refused() {
     let dir = TempDir::new("side");
     let out = run_in(dir.path(), &["-MF", "x.d", "-c", "e.c"]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("TODO-WORDING"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("-MF, -MT, -MQ and -MP only work with -M, -MM, -MD or -MMD"),
+        "{}",
+        stderr(&out)
+    );
     let out = run_in(dir.path(), &["-MMD", "-c", "e.c", "-MF"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("-MF"), "{}", stderr(&out));

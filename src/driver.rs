@@ -81,6 +81,14 @@ Preprocessor and input:
   -D NAME[=text]  define NAME as text, or as 1 if text is omitted
   -U NAME         undefine NAME
   -Wp,ARGS        pass options to the preprocessor
+  -MD, -MMD       also write a dependency file for make (-MMD leaves out
+                  system headers)
+  -M, -MM         print the dependency list instead of compiling
+  -MF FILE        write the dependency list to FILE
+  -MT, -MQ TARGET set the name at the start of the list (-MQ protects
+                  characters special to make)
+  -MP             list each header on its own line, so make copes when
+                  one is deleted
   -x LANG         set the kind of input: c, cpp-output, assembler, assembler-with-cpp or none
   -               read the source from standard input (with -E or -x)
   @FILE           read more options and file names from FILE
@@ -1634,12 +1642,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut unit_outputs = Vec::new();
     deps.explicit_output = output.clone();
     if deps.side_option && !deps.active() {
-        return Err("TODO-WORDING: -MF, -MT, -MQ and -MP need -M, -MM, -MD or -MMD".to_string());
+        return Err("-MF, -MT, -MQ and -MP only work with -M, -MM, -MD or -MMD".to_string());
     }
     // `-M` and `-MM` write dependencies instead of compiling or linking.
     let deps_only = deps.only;
     if deps_only && explicit_link {
-        return Err("TODO-WORDING: --link cannot be combined with -M or -MM".to_string());
+        return Err("--link cannot be used with -M or -MM".to_string());
     }
     if link {
         if time_phases {
