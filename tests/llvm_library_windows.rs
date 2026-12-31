@@ -1025,7 +1025,8 @@ void *f(outer8 *o, int i) {
                 accepted(compile(&dir, target, std, user));
             }
             let dm = Command::new(HCC)
-                .args(["-target", target, "-dM", "-E", "-x", "c", "/dev/null"])
+                .args(["-target", target, "-dM", "-E", "-x", "c", "-"])
+                .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
             assert!(dm.status.success(), "{}", stderr(&dm));
