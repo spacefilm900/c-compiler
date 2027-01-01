@@ -123,8 +123,8 @@ Language and debug:
                   Linux and signed everywhere else.
 
 Target:
-  -target TRIPLE  compile for TRIPLE (also --target=TRIPLE): {targets};
-                  the default is the host ({host})
+  -target TRIPLE  build for TRIPLE (also --target=TRIPLE); hcc --version lists the targets.
+                  The default is this computer's own target ({host}).
   -arch ARCH      on macOS, the processor to build for, which must be arm64
                   (Apple Silicon) or x86_64 (Intel). It must name the
                   processor hcc is already building for, which is your Mac's
@@ -169,14 +169,9 @@ Other:
 Exit status: 0 success, 1 error in the program, 2 command-line error,
 3 internal compiler error. The user guide is docs/USER_GUIDE.md.
 hcc is an experiment in agentic software engineering, built in Rust.",
-        targets = TARGET_LIST,
         host = crate::target::Target::host().name(),
     )
 }
-
-/// Every target `-target` accepts, by its canonical name.
-const TARGET_LIST: &str = "x86_64-linux-gnu, aarch64-linux-gnu, arm64-apple-macos[VERSION], \
-x86_64-apple-macos[VERSION], x86_64-w64-windows-gnu (MinGW-w64), x86_64-pc-windows-msvc";
 
 fn version_text() -> String {
     let commit = option_env!("HCC_COMMIT")
@@ -187,10 +182,10 @@ fn version_text() -> String {
         "hcc {VERSION}{commit}\n\
          Haviland C Compiler: C11 (with GNU extensions) to programs, object files and LLVM IR\n\
          default target: {}\n\
-         targets: {TARGET_LIST}\n\
-         backend: LLVM 18 or newer (opaque pointers); programs are built with libLLVM or clang\n\
-         native backend: x86-64 Linux, with --backend=hcc\n\
-         license: MIT",
+         targets: x86_64-linux-gnu, aarch64-linux-gnu, arm64-apple-macos, x86_64-apple-macos, x86_64-w64-windows-gnu (Windows with MinGW-w64), x86_64-pc-windows-msvc (Windows with Visual Studio); a Mac target can end in a macOS version, such as arm64-apple-macos14\n\
+         back-end: LLVM 18 or newer, through the LLVM library, or Clang if the library isn't available\n\
+         hcc's own native back-end: x86-64 Linux, with --backend=hcc\n\
+         licence: MIT",
         crate::target::Target::host().name()
     )
 }
@@ -2626,6 +2621,10 @@ mod tests {
         assert!(version_text().starts_with(&format!("hcc {VERSION}")));
         assert!(version_text().contains(crate::target::Target::host().name()));
         let help = help_text();
+        assert!(help.contains(&format!(
+            "  -target TRIPLE  build for TRIPLE (also --target=TRIPLE); hcc --version lists the targets.\n                  The default is this computer's own target ({}).\n",
+            crate::target::Target::host().name()
+        )));
         for flag in [
             "--link",
             "-fno-caret-diagnostics",
@@ -2748,8 +2747,26 @@ mod tests {
 
         let ver = version_text();
         assert!(ver.contains("C11 (with GNU extensions) to programs, object files and LLVM IR"));
-        assert!(ver.contains("programs are built with libLLVM or clang"));
-        assert!(ver.contains("native backend: x86-64 Linux, with --backend=hcc"));
+        let version_lines: Vec<&str> = ver.lines().collect();
+        assert_eq!(version_lines.len(), 7);
+        assert!(version_lines[0].starts_with(&format!("hcc {VERSION}")));
+        assert_eq!(
+            version_lines[1],
+            "Haviland C Compiler: C11 (with GNU extensions) to programs, object files and LLVM IR"
+        );
+        assert_eq!(
+            version_lines[2],
+            format!("default target: {}", crate::target::Target::host().name())
+        );
+        assert_eq!(
+            &version_lines[3..],
+            &[
+                "targets: x86_64-linux-gnu, aarch64-linux-gnu, arm64-apple-macos, x86_64-apple-macos, x86_64-w64-windows-gnu (Windows with MinGW-w64), x86_64-pc-windows-msvc (Windows with Visual Studio); a Mac target can end in a macOS version, such as arm64-apple-macos14",
+                "back-end: LLVM 18 or newer, through the LLVM library, or Clang if the library isn't available",
+                "hcc's own native back-end: x86-64 Linux, with --backend=hcc",
+                "licence: MIT",
+            ]
+        );
 
         let help = help_text();
         assert!(
