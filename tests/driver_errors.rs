@@ -66,7 +66,7 @@ fn invalid_language_standard_lists_the_standards() {
     for option in ["-std=c23", "-Wp,-std=c23"] {
         dir.option_error(
             &[option, "a.c"],
-            "-std=c23: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17",
+            "-std=c23: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17 (other common names for these, such as c18 and c90, also work)",
         );
     }
     // Older spellings that the message does not list remain accepted.

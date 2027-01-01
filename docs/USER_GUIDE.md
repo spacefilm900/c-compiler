@@ -435,7 +435,7 @@ prog.c:4:12: error: use of undeclared identifier 'cuont'
            ^
 ```
 
-If the problem is in a header file, the message names that file. Warnings don't stop compiling. Most come from GNU extensions. Under `-std=c11`, hcc warns only about multi-character constants, and about an array declared outside any function as `int a[];` that is never given a size (hcc then gives it one element). When there is an error, hcc doesn't create the output file.
+If the problem is in a header file, the message names that file. Warnings don't stop compiling. Most come from GNU extensions. Under `-std=c11`, hcc warns about a few things that are valid C but may be mistakes. Examples are multi-character constants such as `'ab'`, calls to functions marked as deprecated, and an array declared outside any function as `int a[];` that is never given a size (hcc then gives it one element). With `-Werror`, these warnings become errors and stop the build. When there is an error, hcc doesn't create the output file.
 
 hcc's exit status, the number it returns when it finishes, tells scripts what happened:
 

@@ -91,7 +91,7 @@ clang hello.ll -o hello               # IR to a Mac program
 
 Either way, `./hello` prints `Hello from the clean-room compiler on macOS`.
 
-In the two-step version, Apple's Clang may print a warning starting "overriding the module target triple". It's harmless. It means the `.ll` file is set to run on macOS 11 or later, while Clang builds for the version of macOS you're running. Adding `-target arm64-apple-macos26` to the first command makes them match.
+In the two-step version, Apple's Clang may print a warning starting "overriding the module target triple". It's harmless. It means the `.ll` file is set for an older version of macOS than the one Clang is building for. To make them match, add a `-target` option to the first command that names your kind of Mac and your macOS version: `-target arm64-apple-macos26` on an Apple Silicon Mac, or `-target x86_64-apple-macos26` on an Intel Mac, changing 26 to your version of macOS.
 
 hcc finds the macOS SDK itself, using `xcrun`. To choose it yourself, add `-isysroot "$(xcrun --sdk macosx --show-sdk-path)"`, or set `SDKROOT`. To build a program that needs a newer macOS than version 11, use `-target`, for example `-target arm64-apple-macos14`.
 
@@ -108,7 +108,7 @@ hcc can use the header files in Apple's macOS SDK. The automatic checks on a rea
 - **`_Float16`**, a half-size floating-point type, appears in the SDK's `<math.h>`. hcc accepts it in declarations, but using a `_Float16` value is an error.
 - **`long double`** is the same as `double` on Apple Silicon, so the `long double` maths functions are the `double` ones under other names. This is how macOS works, not a bug.
 - **Section names.** Linux-style section names, such as `__attribute__((section(".mydata")))`, are errors. On a Mac, a section name needs a segment too, for example `"__DATA,__mydata"`.
-- **A linker error about a name starting with `_`.** On a Mac, C names get an extra `_` at the start in compiled code. If you see such an error, please report it as a bug, with the name.
+- **A linker error saying a name starting with `_` can't be found.** On a Mac, C names get an extra `_` at the start in compiled code, so a function called `area` shows up as `_area`. This error usually means the function isn't defined in any of your files, or a library it comes from wasn't named on the command line. Check both first. If neither explains it, please report it as a bug, with the name.
 
 ## 5. Running the tests
 

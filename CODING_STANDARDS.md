@@ -50,7 +50,7 @@ test ([docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md)).
 
 **Diagnostic style.** Diagnostics are lower case, name the construct,
 and quote source spellings with `'...'` (`use of undeclared identifier
-'x'`). When a value is wrong, say what it must be, as in `-std=c23: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17`.
+'x'`). When a value is wrong, say what it must be, as in `-std=c23: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17 (other common names for these, such as c18 and c90, also work)`.
 
 **Documentation claims.** [`tools/check_docs.py`](tools/check_docs.py)
 compiles the language claims in the user-facing docs and checks that the

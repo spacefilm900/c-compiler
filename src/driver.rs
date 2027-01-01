@@ -1423,7 +1423,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                     probe = Some(Probe::PrintFileName(name.to_string()));
                 } else if let Some(name) = arg.strip_prefix("-std=") {
                     dialect = Dialect::from_std(name)
-                        .ok_or_else(|| format!("-std={name}: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17"))?;
+                        .ok_or_else(|| format!("-std={name}: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17 (other common names for these, such as c18 and c90, also work)"))?;
                 } else if let Some(dir) = arg.strip_prefix("-isysroot=") {
                     if dir.is_empty() {
                         return Err("missing argument to '-isysroot'".to_string());
@@ -1480,7 +1480,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                             pp.include_dirs.push(PathBuf::from(dir));
                         } else if let Some(name) = part.strip_prefix("-std=") {
                             dialect = Dialect::from_std(name)
-                                .ok_or_else(|| format!("-std={name}: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17"))?;
+                                .ok_or_else(|| format!("-std={name}: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17 (other common names for these, such as c18 and c90, also work)"))?;
                         } else {
                             return Err(format!(
                                 "-Wp,{part}: after -Wp, the options must be -D, -U, -I, -std=, -P, -dM or -trigraphs"
