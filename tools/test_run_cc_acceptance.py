@@ -192,6 +192,39 @@ Test project /tmp/build
                     m.compare_cjson(p, p, "2", p, p, 1, generator, target)
                 self.assertIn("-DENABLE_CUSTOM_COMPILER_FLAGS=OFF", compare.call_args.args[1])
 
+    def test_cjson_enables_unity_weak_functions_for_both_compilers_on_windows(self) -> None:
+        cases = [
+            ("Ninja", "x86_64-w64-windows-gnu", True),
+            (None, "x86_64-linux-gnu", False),
+            (None, "arm64-apple-macos", False),
+            (None, None, os.name == "nt"),
+        ]
+        for generator, target, windows in cases:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                configure: list[list[str]] = []
+
+                def fake_run(cmd, cwd, timeout):
+                    if cmd[:2] == ["cmake", "-S"]:
+                        configure.append(list(cmd))
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(m, "ensure_archive", return_value=p / "archive"))
+                    stack.enter_context(patch.object(m, "extract_archive", side_effect=lambda archive, dest: dest))
+                    stack.enter_context(patch.object(m, "run_cmd", side_effect=fake_run))
+                    stack.enter_context(patch.object(m, "verify_cmake_compiler", return_value=(True, "")))
+                    ok, detail = m.compare_cjson(
+                        p / "hcc", p / "clang", "2", p, p, 1, generator, target
+                    )
+                self.assertTrue(ok, detail)
+                self.assertEqual(len(configure), 2)
+                base = f"-target {target} -O2" if target else "-O2"
+                expected = base + (' "-DUNITY_WEAK_ATTRIBUTE=__attribute__((weak))"') if windows else base
+                for cmd in configure:
+                    flags = [arg for arg in cmd if arg.startswith("-DCMAKE_C_FLAGS=")]
+                    self.assertEqual(flags, [f"-DCMAKE_C_FLAGS={expected}"])
+
     @unittest.skipIf(os.name == "nt", "symbolic links need extra privileges on Windows")
     def test_meson_target_path_with_symlinked_build_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:

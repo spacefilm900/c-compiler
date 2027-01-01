@@ -653,10 +653,13 @@ def build_and_test_cmake(
     extra_args: list[str],
     cmake_generator: str | None = None,
     target: str | None = None,
+    extra_cflags: str = "",
 ) -> tuple[bool, dict[str, str], str]:
     src = extract_archive(archive, work / "src")
     bld = work / "build"
     cflags = f"-target {target} -O{opt}" if target else f"-O{opt}"
+    if extra_cflags:
+        cflags += f" {extra_cflags}"
     cmd = [
         "cmake",
         "-S",
@@ -696,15 +699,16 @@ def compare_cmake_project(
     jobs: int,
     cmake_generator: str | None = None,
     target: str | None = None,
+    extra_cflags: str = "",
 ) -> tuple[bool, str]:
     archive = ensure_archive(archive_key, cache)
     h_ok, h_tests, h_msg = build_and_test_cmake(
-        hcc, opt, archive, work / "hcc", jobs, extra_args, cmake_generator, target
+        hcc, opt, archive, work / "hcc", jobs, extra_args, cmake_generator, target, extra_cflags
     )
     if not h_ok:
         return False, f"hcc: {h_msg}"
     c_ok, c_tests, c_msg = build_and_test_cmake(
-        clang, opt, archive, work / "clang", jobs, extra_args, cmake_generator, target
+        clang, opt, archive, work / "clang", jobs, extra_args, cmake_generator, target, extra_cflags
     )
     if not c_ok:
         return False, f"clang: {c_msg}"
@@ -716,6 +720,12 @@ def compare_cmake_project(
 def compare_cjson(
     hcc: Path, clang: Path, opt: str, work: Path, cache: Path, jobs: int, cmake_generator: str | None = None, target: str | None = None
 ) -> tuple[bool, str]:
+    windows = ("windows" in target or "mingw" in target) if target else os.name == "nt"
+    # Unity disables weak set-up functions for Clang on Windows, and cJSON
+    # supplies fallback functions only for MSVC. Give both compilers the same
+    # Unity setting so the tests link with weak default functions.
+    # Quotes keep the shell from interpreting the parentheses.
+    extra_cflags = '"-DUNITY_WEAK_ATTRIBUTE=__attribute__((weak))"' if windows else ""
     return compare_cmake_project(
         "cjson",
         [
@@ -728,6 +738,7 @@ def compare_cjson(
             "-DENABLE_CJSON_TEST=ON", "-DENABLE_CJSON_UTILS=ON", "-DBUILD_SHARED_LIBS=OFF",
         ],
         hcc, clang, opt, work, cache, jobs, cmake_generator, target,
+        extra_cflags=extra_cflags,
     )
 
 
