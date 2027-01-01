@@ -86,7 +86,7 @@ This records how the work was done. It is not a legal opinion or a certification
 
 ## Platforms
 
-hcc supports six platforms when it uses LLVM. Its own native back-end currently supports one of them, x86-64 Linux. Every proposed change is tested automatically before it is accepted. Those tests run on real x86-64 and Arm Linux computers, and on emulators there, which imitate Macs and Windows computers. Changes to hcc's code are also tested on real Macs and Windows computers: a short check before they are accepted, fuller checks afterwards, and again every week. The table shows which tests run where.
+hcc supports six platforms when it uses LLVM. Its own native back-end currently supports one of them, x86-64 Linux. Every proposed change is tested automatically before it is accepted. Those tests run on real x86-64 and Arm Linux computers, and on emulators there, which imitate Macs and Windows computers. Changes to hcc's code are also tested on real Macs and Windows computers: a short check before they are accepted, fuller checks afterwards, and again every week ([weekly platform tests](docs/WEEKLY_PLATFORMS.md)). The table shows which tests run where.
 
 | Platform | Before a change is accepted – current approach | Also |
 | --- | --- | --- |
