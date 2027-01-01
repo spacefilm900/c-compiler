@@ -943,7 +943,7 @@ jobs:
         run: make
 
       - name: Run CC=hcc projects at -O0, -O1, -O2
-        run: python3 harness/run_cc_acceptance.py --compiler build/hcc --clang /usr/bin/clang --projects all --opt 0,1,2 --backend llvm --jobs "$(sysctl -n hw.ncpu)" --json build/weekly/cc-acceptance-macos-x86_64.json
+        run: python3 harness/run_cc_acceptance.py --compiler build/hcc --clang /usr/bin/clang --command-timeout 900 --projects all --opt 0,1,2 --backend llvm --jobs "$(sysctl -n hw.ncpu)" --json build/weekly/cc-acceptance-macos-x86_64.json
 
       - name: Upload results
         if: always()

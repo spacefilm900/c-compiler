@@ -27,6 +27,12 @@ Preset groups for --projects:
   ci           plain-make,libjpeg,cjson,lz4 (one per build system)
   own-backend  plain-make,onetrueawk,lua,quickjs (plain-make set for --backend=hcc)
   cmake        cjson,zlib-cmake,expat (Windows CMake set)
+
+Timeouts:
+  --command-timeout SECONDS sets the base time limit for project build and test
+  commands (default: 300). By default, each command keeps its existing limit.
+  Other values scale those limits in proportion: for example, 900 triples them.
+  Download timeouts are unchanged.
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -52,6 +59,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE = ROOT / "build" / "cc-acceptance" / "cache"
 DEFAULT_HCC = ROOT / "target" / "release" / ("hcc.exe" if os.name == "nt" else "hcc")
+DEFAULT_COMMAND_TIMEOUT = 300
+_command_timeout = DEFAULT_COMMAND_TIMEOUT
 
 
 @dataclass(frozen=True)
@@ -241,6 +250,20 @@ def extract_archive(archive: Path, dest: Path) -> Path:
     return dest
 
 
+def positive_seconds(value: str) -> int:
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive whole number of seconds") from None
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("must be a positive whole number of seconds")
+    return seconds
+
+
+def effective_timeout(timeout: int) -> int:
+    return math.ceil(timeout * _command_timeout / DEFAULT_COMMAND_TIMEOUT)
+
+
 def run_cmd(
     cmd: list[str],
     *,
@@ -258,7 +281,7 @@ def run_cmd(
         text=True,
         capture_output=True,
         stdin=subprocess.DEVNULL,
-        timeout=timeout,
+        timeout=effective_timeout(timeout),
         check=False,
     )
 
@@ -398,7 +421,7 @@ def run_awk_bugs_fixed(binary: Path, bugs_dir: Path) -> dict[str, tuple[int, byt
             cwd=bugs_dir,
             capture_output=True,
             stdin=subprocess.DEVNULL,
-            timeout=30,
+            timeout=effective_timeout(30),
             check=False,
         )
         stderr = b"".join(
@@ -950,6 +973,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cmake-generator", default=None, help="Optional CMake -G generator (e.g. Ninja).")
     ap.add_argument("--target", default=None, help="Optional target triple passed via -target (e.g. Windows MSVC/MinGW).")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 2))
+    ap.add_argument(
+        "--command-timeout",
+        type=positive_seconds,
+        default=DEFAULT_COMMAND_TIMEOUT,
+        metavar="SECONDS",
+        help="Base time limit for project commands in seconds; shorter limits scale proportionally (default: 300).",
+    )
     ap.add_argument("--json", type=Path, default=None, help="Write JSON results to this path.")
     ap.add_argument("--list", action="store_true", help="List available projects and groups, then exit.")
     args = ap.parse_args(argv)
@@ -990,6 +1020,9 @@ def main(argv: list[str] | None = None) -> int:
         temp_ctx = tempfile.TemporaryDirectory(prefix="hcc-cc-acceptance-")
         work_root = Path(temp_ctx.name)
 
+    global _command_timeout
+    previous_timeout = _command_timeout
+    _command_timeout = args.command_timeout
     results: list[RunResult] = []
     try:
         for proj in projects:
@@ -1011,6 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
                 status = "PASS" if res.ok else "FAIL"
                 print(f"    {status} ({res.duration_s:.1f}s): {res.detail}", flush=True)
     finally:
+        _command_timeout = previous_timeout
         if temp_ctx is not None:
             temp_ctx.cleanup()
 
