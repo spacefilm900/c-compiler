@@ -1007,16 +1007,51 @@ void *f(outer8 *o, int i) {
     }
 
     #[test]
-    fn atomic_builtins_are_for_mingw_only() {
-        let dir = Dir::new("sync-only");
+    fn atomic_builtins_work_across_targets_and_strict_c11() {
+        let dir = Dir::new("sync-all");
         dir.write("root/include/sys_under_test.h", "");
         dir.write("root/usr/include/sys_under_test.h", "");
-        let user = "#ifndef __sync_fetch_and_add\n#error absent\n#endif\n";
-        accepted(compile(&dir, GNU, "-std=gnu11", user));
-        for target in [MSVC, "x86_64-linux-gnu"] {
-            assert!(!compile(&dir, target, "-std=gnu11", user).status.success());
-            let call = "int x; int f(void) { return __hcc_sync_load(&x, 5); }\n";
-            assert!(!compile(&dir, target, "-std=gnu11", call).status.success());
+        // GCC and Clang do not define these operations as macros.
+        let user = "#ifdef __sync_fetch_and_add\n#error sync is a macro\n#endif\n                    #ifdef __atomic_load_n\n#error atomic is a macro\n#endif\n                    int x; int f(void) { return __sync_fetch_and_add(&x, 1) + __atomic_load_n(&x, __ATOMIC_SEQ_CST); }\n";
+        for target in [
+            GNU,
+            MSVC,
+            "x86_64-linux-gnu",
+            "aarch64-linux-gnu",
+            "arm64-apple-macos",
+            "x86_64-apple-macos",
+        ] {
+            for std in ["-std=c11", "-std=gnu11"] {
+                accepted(compile(&dir, target, std, user));
+            }
+            let dm = Command::new(HCC)
+                .args(["-target", target, "-dM", "-E", "-x", "c", "-"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(dm.status.success(), "{}", stderr(&dm));
+            let text = String::from_utf8_lossy(&dm.stdout);
+            let atomic: Vec<&str> = text
+                .lines()
+                .filter(|line| {
+                    line.contains("__ATOMIC_")
+                        || line.contains("__sync_")
+                        || line.contains("__atomic_")
+                        || line.contains("__hcc_sync_")
+                })
+                .collect();
+            assert_eq!(
+                atomic,
+                [
+                    "#define __ATOMIC_ACQUIRE 2",
+                    "#define __ATOMIC_ACQ_REL 4",
+                    "#define __ATOMIC_CONSUME 1",
+                    "#define __ATOMIC_RELAXED 0",
+                    "#define __ATOMIC_RELEASE 3",
+                    "#define __ATOMIC_SEQ_CST 5",
+                ],
+                "{target}: {text}"
+            );
         }
         // A packed member used as the expected value is accessed unaligned.
         accepted(compile(
@@ -1043,5 +1078,193 @@ void *f(outer8 *o, int i) {
             "{}",
             stderr(&out)
         );
+    }
+
+    #[test]
+    fn windows_dll_storage_and_calling_conventions() {
+        let dir = Dir::new("dll-storage");
+        let src = dir.write(
+            "dll.c",
+            "__declspec(dllexport) int __stdcall exported(void) { return 1; }
+             __attribute__((dllexport)) int exported2(void) { return 2; }
+             __declspec(dllimport) int imported(void);
+             int use_import(void) { return imported(); }
+             __declspec(dllexport) int exported_var = 3;
+             __declspec(dllimport) extern int imported_var;
+             int read_import(void) { return imported_var; }
+             int __cdecl c(void) { return 4; }
+             int __fastcall f(void) { return 5; }
+             int __thiscall t(void) { return 6; }
+",
+        );
+        for target in [GNU, MSVC] {
+            for opt in ["-O0", "-O1", "-O2"] {
+                let out_path = dir.name("dll.ll");
+                let out = Command::new(HCC)
+                    .args([
+                        "--dump-ir",
+                        "-target",
+                        target,
+                        opt,
+                        "-Werror",
+                        &src,
+                        "-o",
+                        &out_path,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{target} {opt}: {}", stderr(&out));
+                let ir = std::fs::read_to_string(&out_path).unwrap();
+                assert!(
+                    ir.contains("define dllexport i32 @exported()"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("define dllexport i32 @exported2()"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("declare dllimport i32 @imported()"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("@exported_var = dllexport global i32 3"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("@imported_var = external dllimport global i32"),
+                    "{target} {opt}:\n{ir}"
+                );
+                assert!(
+                    !stderr(&out).contains("unknown attribute"),
+                    "{}",
+                    stderr(&out)
+                );
+            }
+        }
+        let linux_src = dir.write(
+            "linux.c",
+            "__attribute__((dllexport)) int exported(void) { return 1; }
+",
+        );
+        let linux = Command::new(HCC)
+            .args([
+                "--dump-ir",
+                "-target",
+                "x86_64-linux-gnu",
+                &linux_src,
+                "-o",
+                &dir.name("linux.ll"),
+            ])
+            .output()
+            .unwrap();
+        assert!(linux.status.success(), "{}", stderr(&linux));
+        assert!(
+            stderr(&linux).contains("unknown attribute 'dllexport' ignored"),
+            "{}",
+            stderr(&linux)
+        );
+    }
+
+    #[test]
+    fn windows_dllimport_rejects_invalid_implicit_extern() {
+        let dir = Dir::new("dll-implicit-extern");
+        for target in [GNU, MSVC] {
+            for (source, message) in [
+                (
+                    "void f(void) { for (__attribute__((dllimport)) int x; 0; ) {} }\n",
+                    "a for-loop declaration cannot have a storage class",
+                ),
+                (
+                    "void f(int n) { __attribute__((dllimport)) int (*p)[n]; (void)p; }\n",
+                    "variably modified type cannot have linkage",
+                ),
+            ] {
+                let src = dir.write("bad.c", source);
+                let out = Command::new(HCC)
+                    .args([
+                        "--dump-ir",
+                        "-target",
+                        target,
+                        "-std=c11",
+                        &src,
+                        "-o",
+                        &dir.name("bad.ll"),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(!out.status.success(), "{target}: {source}");
+                assert!(stderr(&out).contains(message), "{target}: {}", stderr(&out));
+            }
+            let src = dir.write(
+                "good.c",
+                "void f(void) { for (int i = 0; i < 1; i++) {} __attribute__((dllimport)) int *p; (void)p; }\n",
+            );
+            let out = Command::new(HCC)
+                .args([
+                    "--dump-ir",
+                    "-target",
+                    target,
+                    "-std=c11",
+                    &src,
+                    "-o",
+                    &dir.name("good.ll"),
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{target}: {}", stderr(&out));
+        }
+    }
+
+    #[test]
+    fn windows_dll_storage_edge_cases() {
+        let dir = Dir::new("dll-storage-edges");
+        let cases = [
+            (
+                "inline.c",
+                "__attribute__((dllexport)) inline int exported(void) { return 1; }\n",
+                "dllexport i32 @exported()",
+            ),
+            (
+                "block.c",
+                "int read_value(void) { extern __attribute__((dllimport)) int value; return value; }\n",
+                "@value = external dllimport global i32",
+            ),
+            (
+                "tent.c",
+                "__attribute__((dllimport)) int value; int read_value(void) { return value; }\n",
+                "@value = external dllimport global i32",
+            ),
+            (
+                "block_export.c",
+                "int read_value(void) { extern __attribute__((dllexport)) int value; return value; } int value = 4;\n",
+                "@value = dllexport global i32 4",
+            ),
+        ];
+        for target in [GNU, MSVC] {
+            for (name, source, needle) in cases {
+                let src = dir.write(name, source);
+                let out_path = dir.name("edge.ll");
+                let out = Command::new(HCC)
+                    .args([
+                        "--dump-ir",
+                        "-target",
+                        target,
+                        "-std=c11",
+                        &src,
+                        "-o",
+                        &out_path,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{target} {name}: {}", stderr(&out));
+                let ir = std::fs::read_to_string(&out_path).unwrap();
+                assert!(ir.contains(needle), "{target} {name}:\n{ir}");
+                assert!(
+                    !ir.contains("available_externally"),
+                    "{target} {name}:\n{ir}"
+                );
+            }
+        }
     }
 }

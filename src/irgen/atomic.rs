@@ -666,7 +666,9 @@ impl Gen {
     ) -> Option<String> {
         use crate::builtins::SyncOp;
         if let SyncOp::Fence { signal } = op {
-            let _ = self.gen_val(&args[0]);
+            if let Some(order) = args.first() {
+                let _ = self.gen_val(order);
+            }
             self.emit(if signal {
                 "  fence syncscope(\"singlethread\") seq_cst"
             } else {
@@ -680,12 +682,25 @@ impl Gen {
         let vol = if volatile { " volatile" } else { "" };
         match op {
             SyncOp::Load => {
-                let _ = self.gen_val(&args[1]);
+                if let Some(order) = args.get(1) {
+                    let _ = self.gen_val(order);
+                }
                 return Some(self.atomic_load_ordered(&obj, &addr, "seq_cst"));
             }
             SyncOp::Store | SyncOp::Exchange => {
-                let bits = self.expr_to_atomic_bits(&args[1], &obj, &mem);
-                let _ = self.gen_val(&args[2]);
+                // `__sync_lock_release(p)` stores zero and has no value argument.
+                let bits = if args.len() == 1 {
+                    if obj.unqualified().is_pointer() {
+                        "null".to_string()
+                    } else {
+                        "0".to_string()
+                    }
+                } else {
+                    self.expr_to_atomic_bits(&args[1], &obj, &mem)
+                };
+                if let Some(order) = args.get(2) {
+                    let _ = self.gen_val(order);
+                }
                 if op == SyncOp::Store {
                     self.atomic_store_mem(&mem, &bits, &addr, obj.align(), volatile, "seq_cst");
                     return None;
@@ -701,7 +716,9 @@ impl Gen {
                 let dest = obj.unqualified();
                 let value = self.gen_val(&args[1]);
                 let from = args[1].ty().expect("typed");
-                let _ = self.gen_val(&args[2]);
+                if let Some(order) = args.get(2) {
+                    let _ = self.gen_val(order);
+                }
                 // GNU's builtins move a pointer by bytes, with no scaling.
                 let (wide, rhs) = if dest.is_pointer() {
                     ("i64".to_string(), self.extend_i64(&value, &from))

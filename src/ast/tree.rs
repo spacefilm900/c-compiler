@@ -1455,6 +1455,10 @@ pub struct FnAttrs {
     pub visibility: Option<Visibility>,
     pub no_stack_protector: bool,
     pub stack_protect: bool,
+    /// Windows dllexport: the definition is exported from a DLL.
+    pub dll_export: bool,
+    /// Windows dllimport: the declaration refers to a symbol in another DLL.
+    pub dll_import: bool,
 }
 
 impl FnAttrs {
@@ -1486,6 +1490,8 @@ impl FnAttrs {
         }
         self.no_stack_protector |= other.no_stack_protector;
         self.stack_protect |= other.stack_protect;
+        self.dll_export |= other.dll_export;
+        self.dll_import |= other.dll_import;
     }
 }
 
@@ -1504,6 +1510,10 @@ pub struct VarAttrs {
     /// LLVM `thread_local` (C11 `_Thread_local`).
     pub thread_local: bool,
     pub visibility: Option<Visibility>,
+    /// Windows dllexport.
+    pub dll_export: bool,
+    /// Windows dllimport.
+    pub dll_import: bool,
 }
 
 impl VarAttrs {
@@ -1521,6 +1531,8 @@ impl VarAttrs {
         if other.visibility.is_some() {
             self.visibility = other.visibility;
         }
+        self.dll_export |= other.dll_export;
+        self.dll_import |= other.dll_import;
     }
 }
 

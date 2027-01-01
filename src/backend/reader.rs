@@ -205,6 +205,29 @@ impl Reader {
                     let func = self.function(word == "define")?;
                     self.module.funcs.push(func);
                 }
+                Tok::Punct('!') => {
+                    // Module-level metadata (such as `!llvm.module.flags = !{!0}`
+                    // and `!0 = !{i32 8, !"PIC Level", i32 2}`).
+                    self.next();
+                    match self.next() {
+                        Tok::Word(_) | Tok::Int(_) => {}
+                        other => {
+                            return self.err(format!("unexpected {} after '!'", describe(&other)))
+                        }
+                    }
+                    self.expect_punct('=')?;
+                    self.expect_punct('!')?;
+                    self.expect_punct('{')?;
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match self.next() {
+                            Tok::Punct('{') => depth += 1,
+                            Tok::Punct('}') => depth -= 1,
+                            Tok::Eof => return self.err("unterminated metadata tuple"),
+                            _ => {}
+                        }
+                    }
+                }
                 other => {
                     return self.err(format!("unexpected {} at module level", describe(&other)))
                 }

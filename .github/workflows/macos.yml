@@ -41,6 +41,10 @@ on:
         type: choice
         options: ["off", "all", "torture"]
         default: "off"
+      cc_acceptance:
+        description: "Also run CC=hcc real-project acceptance at -O0, -O1, -O2 on Apple Silicon"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,7 +54,7 @@ permissions:
 # Intel-only run and an arm64-only run), so none cancels another; only a
 # repeat of the same selection replaces the older run.
 concurrency:
-  group: macos-${{ github.event_name }}-${{ github.ref }}-${{ inputs.arm64 }}-${{ inputs.intel }}-${{ inputs.doom }}
+  group: macos-${{ github.event_name }}-${{ github.ref }}-${{ inputs.arm64 }}-${{ inputs.intel }}-${{ inputs.doom }}-${{ inputs.cc_acceptance }}
   cancel-in-progress: true
 
 jobs:
@@ -313,3 +317,43 @@ jobs:
             build/*-mac-x86_64.md
             build/torture-mac-x86_64.log
           if-no-files-found: warn
+
+  cc-acceptance:
+    name: macOS arm64 CC=hcc acceptance (-O0, -O1, -O2)
+    if: github.event_name == 'workflow_dispatch' && inputs.cc_acceptance
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Tools (Apple Clang, CMake, Meson, Ninja)
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDKROOT=${sdk}" >> "$GITHUB_ENV"
+          brew install --quiet cmake meson ninja coreutils
+          # lz4's Meson build runs `ln --symbolic`, which macOS /bin/ln rejects.
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          /usr/bin/clang --version
+          cmake --version
+          meson --version
+
+      - name: Cache the pinned upstream tarballs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/cc-acceptance/cache
+          key: cc-acceptance-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/run_cc_acceptance.py') }}
+
+      - name: Build
+        run: make
+
+      - name: Run CC=hcc real-project acceptance at -O0, -O1, -O2
+        run: python3 harness/run_cc_acceptance.py --compiler build/hcc --clang /usr/bin/clang --projects all --opt 0,1,2 --jobs "$(sysctl -n hw.ncpu)"

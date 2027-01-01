@@ -343,6 +343,8 @@ pub(crate) struct UserLink {
     pub(crate) shared: bool,
     /// `-rdynamic`: every symbol goes into the dynamic symbol table.
     pub(crate) export_dynamic: bool,
+    /// True when the user supplied `-install_name` (directly or via `-Wl,`).
+    pub(crate) has_install_name: bool,
 }
 
 impl UserLink {
@@ -358,13 +360,25 @@ impl UserLink {
         } else if first.starts_with("-l") {
             self.items.push(first.into());
         } else if let Some(rest) = first.strip_prefix("-Wl,") {
-            self.items.extend(rest.split(',').map(OsString::from));
+            for part in rest.split(',') {
+                if part == "-install_name" {
+                    self.has_install_name = true;
+                }
+                self.items.push(OsString::from(part));
+            }
         } else if first == "-pthread" {
             self.pthread = true;
         } else if first == "-static" {
             self.static_link = true;
-        } else if first == "-shared" {
+        } else if first == "-shared" || first == "-dynamiclib" {
             self.shared = true;
+        } else if first == "-install_name" {
+            self.has_install_name = true;
+            self.items.push("-install_name".into());
+            self.items.push(value().into());
+        } else if matches!(first, "-compatibility_version" | "-current_version") {
+            self.items.push(first.into());
+            self.items.push(value().into());
         } else if first == "-rdynamic" {
             self.export_dynamic = true;
         }
@@ -492,7 +506,7 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
             .iter()
             .any(|item| matches!(item, LinkArg::Option(option) if option[0] == flag))
     };
-    if given("-shared") && given("-static") {
+    if (given("-shared") || given("-dynamiclib")) && given("-static") {
         return Err(fail(
             "-shared and -static cannot be combined through the LLVM library",
         ));

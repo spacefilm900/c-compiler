@@ -535,6 +535,7 @@ fn parse_apple_os(os: &str, min_major: u32) -> Option<(u32, u32)> {
 
 thread_local! {
     static CURRENT: Cell<Target> = Cell::new(Target::build_default());
+    static CHAR_SIGNED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// The target of the translation unit being compiled on this thread.
@@ -542,10 +543,28 @@ pub fn current() -> Target {
     CURRENT.with(Cell::get)
 }
 
-/// Select the target for this thread. [`crate::compile_dialect`] and the
+/// Whether plain `char` is signed for the translation unit being compiled on
+/// this thread: the `-fsigned-char` / `-funsigned-char` override if set,
+/// otherwise the current target's ABI default.
+pub fn char_is_signed() -> bool {
+    CHAR_SIGNED
+        .with(Cell::get)
+        .unwrap_or_else(|| current().char_is_signed())
+}
+
+/// Select the target for this thread and reset any plain-`char` signedness
+/// override to the target's default. [`crate::compile_dialect`] and the
 /// preprocessor call this from their options.
 pub fn set(target: Target) {
     CURRENT.with(|cell| cell.set(target));
+    CHAR_SIGNED.with(|cell| cell.set(None));
+}
+
+/// Override plain `char` signedness for this thread (`Some(true)` for
+/// `-fsigned-char`, `Some(false)` for `-funsigned-char`, `None` for the
+/// target default).
+pub fn set_char_signed(signed: Option<bool>) {
+    CHAR_SIGNED.with(|cell| cell.set(signed));
 }
 
 thread_local! {

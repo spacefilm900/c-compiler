@@ -102,3 +102,5 @@ entry:
   ret i32 %t31
 }
 
+!llvm.module.flags = !{!0}
+!0 = !{i32 8, !"PIC Level", i32 2}

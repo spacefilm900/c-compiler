@@ -25,19 +25,23 @@ on:
         type: choice
         options: ["both", "msvc", "mingw"]
         default: "both"
+      cc_acceptance:
+        description: "Also run CC=hcc CMake acceptance (cJSON, zlib, Expat) at -O0, -O1, -O2"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.ref }}-${{ inputs.target || 'both' }}
+  group: windows-${{ github.ref }}-${{ inputs.target || 'both' }}-${{ inputs.cc_acceptance }}
   cancel-in-progress: true
 
 jobs:
   native:
     name: Windows x64 native (${{ inputs.target || 'both' }})
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -77,7 +81,8 @@ jobs:
       # The Visual Studio developer environment (INCLUDE, LIB, PATH), as
       # vcvars64.bat sets it, for every later step.
       - name: MSVC environment
-        if: env.WIN_TARGET != 'mingw'
+        id: msvc-env
+        if: env.WIN_TARGET != 'mingw' && !cancelled()
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -89,7 +94,7 @@ jobs:
           }
 
       - name: MSVC hello, world
-        if: env.WIN_TARGET != 'mingw'
+        if: env.WIN_TARGET != 'mingw' && !cancelled() && steps.msvc-env.outcome == 'success'
         run: |
           set -euo pipefail
           printf '#include <stdio.h>\nint main(void) { printf("hello from %%s\\n", "msvc"); return 0; }\n' > hello.c
@@ -123,3 +128,12 @@ jobs:
           python harness/run_cross.py --target x86_64-w64-windows-gnu || status=1
           python tools/abi_fuzz.py --count 50 --int128 --target x86_64-w64-windows-gnu || status=1
           exit $status
+
+      - name: MinGW-w64 CC=hcc CMake acceptance (-O0, -O1, -O2)
+        if: inputs.cc_acceptance && env.WIN_TARGET != 'msvc' && (success() || failure())
+        run: |
+          set -euo pipefail
+          if ! command -v ninja >/dev/null 2>&1; then
+            choco install -y --no-progress ninja
+          fi
+          python harness/run_cc_acceptance.py --compiler build/hcc.exe --clang clang --projects cmake --opt 0,1,2 --cmake-generator Ninja --target x86_64-w64-windows-gnu

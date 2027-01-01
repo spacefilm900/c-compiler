@@ -88,6 +88,9 @@ pub struct PpOptions {
     /// replaces them (C11 5.2.1.1); GNU mode ignores them by default, as
     /// GCC does (GCC manual, "Initial processing").
     pub trigraphs: bool,
+    /// `-fsigned-char` (`Some(true)`), `-funsigned-char` (`Some(false)`),
+    /// or the target's ABI default (`None`).
+    pub char_signed: Option<bool>,
 }
 
 impl PpOptions {
@@ -108,6 +111,7 @@ impl Default for PpOptions {
             gnu89_inline: false,
             gnu: false,
             trigraphs: false,
+            char_signed: None,
         }
     }
 }
@@ -187,6 +191,7 @@ pub fn preprocess_dump_macros(
 ) -> Result<String, Diagnostic> {
     let _spellings = Spellings::scope();
     crate::target::set(options.target);
+    crate::target::set_char_signed(options.char_signed);
     crate::target::forget_system_headers();
     let mut processor = Processor::new(options)?;
     processor.push_main(filename);
@@ -296,6 +301,7 @@ pub fn preprocess_tokens_with_packs(
 fn run(source: &str, filename: &str, options: &PpOptions) -> Result<Vec<PpToken>, Diagnostic> {
     let _spellings = Spellings::scope();
     crate::target::set(options.target);
+    crate::target::set_char_signed(options.char_signed);
     crate::target::forget_system_headers();
     let mut processor = Processor::new(options)?;
     processor.push_main(filename);
@@ -665,16 +671,17 @@ impl Processor {
             // is defined. Clang for MSVC leaves it undefined too.
             processor.apply_cli(&CliMacro::Undef("__STDC__".to_string()))?;
         }
+        // Memory-order constants are macros in GCC and Clang. The __sync_*
+        // and __atomic_* operations are builtin functions, so they are not
+        // predefined as macros.
+        for (name, body) in ATOMIC_ORDER_MACROS {
+            processor.apply_cli(&CliMacro::Define {
+                name: name.to_string(),
+                replacement: Some(body.to_string()),
+            })?;
+        }
         if options.gnu {
             processor.apply_cli(&CliMacro::Undef("__STRICT_ANSI__".to_string()))?;
-            if options.target == crate::target::WINDOWS_GNU {
-                for (name, body) in MINGW_SYNC_MACROS {
-                    processor.apply_cli(&CliMacro::Define {
-                        name: name.to_string(),
-                        replacement: Some(body.to_string()),
-                    })?;
-                }
-            }
         }
         if options.gnu89_inline {
             processor.apply_cli(&CliMacro::Undef("__GNUC_STDC_INLINE__".to_string()))?;

@@ -637,8 +637,7 @@ impl AtomicOp {
     }
 }
 
-/// One of GNU's `__sync_*` and `__atomic_*` operations, which the macros in
-/// `pp::predefined` spell `__hcc_sync_*` on the MinGW-w64 target. Unlike
+/// One of GNU's `__sync_*` and `__atomic_*` builtin functions. Unlike
 /// [`AtomicOp`], they act on an ordinary object, count pointer offsets in
 /// bytes, and are always sequentially consistent: the order arguments are
 /// evaluated and otherwise ignored.
@@ -665,10 +664,10 @@ pub enum SyncOp {
 
 impl SyncOp {
     pub fn from_name(name: &str) -> Option<SyncOp> {
-        let rest = name.strip_prefix("__hcc_sync_")?;
-        if crate::target::current() != crate::target::WINDOWS_GNU {
-            return None;
+        if let Some(op) = Self::from_public_name(name) {
+            return Some(op);
         }
+        let rest = name.strip_prefix("__hcc_sync_")?;
         let rmw = |inst: &str, new: bool| {
             ["add", "sub", "and", "or", "xor"]
                 .into_iter()
@@ -691,6 +690,55 @@ impl SyncOp {
                 };
             }
         })
+    }
+
+    fn from_public_name(name: &str) -> Option<SyncOp> {
+        let rmw = |inst: &'static str, new: bool| SyncOp::Rmw { inst, new };
+        Some(match name {
+            "__sync_synchronize" | "__atomic_thread_fence" => SyncOp::Fence { signal: false },
+            "__atomic_signal_fence" => SyncOp::Fence { signal: true },
+            "__atomic_load_n" => SyncOp::Load,
+            "__atomic_store_n" | "__sync_lock_release" => SyncOp::Store,
+            "__atomic_exchange_n" | "__sync_lock_test_and_set" => SyncOp::Exchange,
+            "__sync_val_compare_and_swap" => SyncOp::Swap { old_value: true },
+            "__sync_bool_compare_and_swap" => SyncOp::Swap { old_value: false },
+            "__atomic_compare_exchange_n" => SyncOp::CompareExchange,
+            "__sync_fetch_and_add" | "__atomic_fetch_add" => rmw("add", false),
+            "__sync_add_and_fetch" | "__atomic_add_fetch" => rmw("add", true),
+            "__sync_fetch_and_sub" | "__atomic_fetch_sub" => rmw("sub", false),
+            "__sync_sub_and_fetch" | "__atomic_sub_fetch" => rmw("sub", true),
+            "__sync_fetch_and_and" | "__atomic_fetch_and" => rmw("and", false),
+            "__sync_and_and_fetch" | "__atomic_and_fetch" => rmw("and", true),
+            "__sync_fetch_and_or" | "__atomic_fetch_or" => rmw("or", false),
+            "__sync_or_and_fetch" | "__atomic_or_fetch" => rmw("or", true),
+            "__sync_fetch_and_xor" | "__atomic_fetch_xor" => rmw("xor", false),
+            "__sync_xor_and_fetch" | "__atomic_xor_fetch" => rmw("xor", true),
+            _ => return None,
+        })
+    }
+
+    /// Number of arguments the call named `name` must have.
+    ///
+    /// The legacy `__sync_*` builtins have no memory-order argument, and
+    /// `__sync_synchronize` and `__sync_lock_release` take no value.
+    pub fn arity_of(name: &str, op: SyncOp) -> usize {
+        match name {
+            "__sync_synchronize" => 0,
+            "__sync_lock_release" => 1,
+            "__sync_fetch_and_add"
+            | "__sync_add_and_fetch"
+            | "__sync_fetch_and_sub"
+            | "__sync_sub_and_fetch"
+            | "__sync_fetch_and_and"
+            | "__sync_and_and_fetch"
+            | "__sync_fetch_and_or"
+            | "__sync_or_and_fetch"
+            | "__sync_fetch_and_xor"
+            | "__sync_xor_and_fetch"
+            | "__sync_lock_test_and_set" => 2,
+            "__sync_val_compare_and_swap" | "__sync_bool_compare_and_swap" => 3,
+            _ => op.arity(),
+        }
     }
 
     /// Number of arguments, order arguments included.

@@ -29,6 +29,8 @@ pub(crate) enum FFlag {
     Visibility(crate::ast::Visibility),
     /// `-fstack-protector*` / `-fno-stack-protector`.
     StackProtector(crate::irgen::StackProtector),
+    /// `-fsigned-char` (`true`) / `-funsigned-char` (`false`).
+    CharSigned(bool),
 }
 
 /// Classify a `-f...` (or `-pie` / `-no-pie`) flag.
@@ -68,6 +70,8 @@ pub(crate) fn classify_f_flag(arg: &str) -> Option<Result<FFlag, String>> {
         "-fno-stack-protector" => Some(Ok(FFlag::StackProtector(
             crate::irgen::StackProtector::None,
         ))),
+        "-fsigned-char" => Some(Ok(FFlag::CharSigned(true))),
+        "-funsigned-char" => Some(Ok(FFlag::CharSigned(false))),
         _ => {
             if let Some(val) = arg.strip_prefix("-fvisibility=") {
                 match val {

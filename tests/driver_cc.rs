@@ -850,3 +850,146 @@ int visible_fn(void) { return hidden_fn() + visible_var; }
     assert!(!own_ssp.status.success());
     assert!(String::from_utf8_lossy(&own_ssp.stderr).contains("stack protection"));
 }
+
+#[test]
+fn unsigned_and_signed_char_runtime_across_opt_levels_and_backends() {
+    let dir = TempDir::new("char-sign");
+    let src = r#"
+#ifdef __CHAR_UNSIGNED__
+#define MACRO_U 1
+#else
+#define MACRO_U 0
+#endif
+#if '\xff' < 0
+#define PP_SIGNED 1
+#else
+#define PP_SIGNED 0
+#endif
+__attribute__((noinline)) int widen(char c) { return c; }
+__attribute__((noinline)) int cmp(char c) { return c < 0; }
+__attribute__((noinline)) int shr(char c) { return c >> 1; }
+int main(void) {
+    volatile char c = (char)0xff;
+    int expected_u = EXPECT_UNSIGNED;
+    if (MACRO_U != expected_u) return 1;
+    if (PP_SIGNED == expected_u) return 2;
+    if (('\xff' < 0) == expected_u) return 3;
+    if (cmp(c) == expected_u) return 4;
+    if (widen(c) != (expected_u ? 255 : -1)) return 5;
+    if (shr(c) != (expected_u ? 127 : -1)) return 6;
+    return 0;
+}
+"#;
+    fs::write(dir.path().join("char_sign.c"), src).unwrap();
+
+    let mut backends: Vec<&[&str]> = vec![&[]];
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    backends.push(&["--backend=hcc"]);
+
+    for backend in backends {
+        for opt in ["-O0", "-O1", "-O2"] {
+            for (flags, expect_u, tag) in [
+                (&["-funsigned-char"][..], "1", "u"),
+                (&["-fsigned-char"][..], "0", "s"),
+                (&["-funsigned-char", "-fsigned-char"][..], "0", "us"),
+                (&["-fsigned-char", "-funsigned-char"][..], "1", "su"),
+            ] {
+                let exe = if cfg!(windows) {
+                    format!("prog_{tag}_{}.exe", opt.trim_start_matches('-'))
+                } else {
+                    format!("prog_{tag}_{}", opt.trim_start_matches('-'))
+                };
+                let mut args: Vec<String> = backend.iter().map(|s| s.to_string()).collect();
+                args.push(opt.to_string());
+                args.extend(flags.iter().map(|s| s.to_string()));
+                args.push(format!("-DEXPECT_UNSIGNED={expect_u}"));
+                args.push("char_sign.c".to_string());
+                args.push("-o".to_string());
+                args.push(exe.clone());
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = run_in(dir.path(), &arg_refs);
+                assert!(
+                    out.status.success(),
+                    "build failed ({backend:?} {opt} {flags:?}): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let run = Command::new(dir.path().join(&exe))
+                    .output()
+                    .expect("run char_sign");
+                assert!(
+                    run.status.success(),
+                    "runtime failed ({backend:?} {opt} {flags:?}): code={:?}",
+                    run.status.code()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn aarch64_stack_protector_uses_got_relocations_and_native_shared_links() {
+    let dir = TempDir::new("ssp-pic");
+    let src = "void sink(char *p);
+int f(int n) { char buf[32]; sink(buf); return buf[0] + n; }
+";
+    fs::write(dir.path().join("ssp.c"), src).unwrap();
+
+    // Native Linux shared library with -fstack-protector-strong must link cleanly.
+    let out = run_in(
+        dir.path(),
+        &[
+            "-fstack-protector-strong",
+            "-O2",
+            "-shared",
+            "ssp.c",
+            "-o",
+            "libssp.so",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "native -shared -fstack-protector-strong failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Cross-compile to AArch64 Linux object and verify __stack_chk_guard uses
+    // GOT-relative relocations (not R_AARCH64_ADR_PREL_PG_HI21).
+    let out = run_in(
+        dir.path(),
+        &[
+            "-target",
+            "aarch64-linux-gnu",
+            "-fstack-protector-strong",
+            "-O2",
+            "-c",
+            "ssp.c",
+            "-o",
+            "ssp_arm64.o",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "aarch64 -c -fstack-protector-strong failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if let Ok(re) = Command::new("readelf")
+        .args(["-W", "-r", "ssp_arm64.o"])
+        .current_dir(dir.path())
+        .output()
+    {
+        if re.status.success() {
+            let text = String::from_utf8_lossy(&re.stdout);
+            assert!(
+                !text.contains("R_AARCH64_ADR_PREL_PG_HI21"),
+                "non-PIC relocation on __stack_chk_guard:
+{text}"
+            );
+            assert!(
+                text.contains("R_AARCH64_ADR_GOT"),
+                "expected GOT relocation on __stack_chk_guard:
+{text}"
+            );
+        }
+    }
+}
