@@ -104,7 +104,11 @@ That is expected.)
 
 ## Step 3. Get this project
 
+The project's code is on GitHub and is public, so you don't need a GitHub account:
 
+1. In Safari, go to <https://github.com/spacefilm900/c-compiler>.
+2. Click the green **Code** button, then **Download ZIP**.
+3. Safari unpacks it into your **Downloads** folder as a folder called `c-compiler-main`.
 
 In Terminal, go into that folder:
 
@@ -207,11 +211,6 @@ episode 1, level 1 on the middle difficulty: `./tools/mac/play_doom.sh -warp 1 1
 
 ## What was built with what
 
-The project's code is on GitHub and is public, so you don't need a GitHub account:
-
-1. In Safari, go to <https://github.com/spacefilm900/c-compiler>.
-2. Click the green **Code** button, then **Download ZIP**.
-3. Safari unpacks it into your **Downloads** folder as a folder called `c-compiler-main`.
 - **hcc compiles every C file:** all 80 of DOOM's files (the doomgeneric version of the engine, unchanged) and the window and keyboard code, `harness/doom/dg_sdl.c`, including SDL2's header files.
 - This script has hcc write LLVM IR, a text form of machine instructions. **Apple's Clang** then turns that into Apple Silicon machine code and **links** the game with the SDL2 library and macOS's C library. Clang never sees DOOM's C code. When you run hcc normally, it does this last step itself, using the LLVM library instead of Clang.
 - SDL2 itself is Homebrew's ready-built library, not compiled here.
