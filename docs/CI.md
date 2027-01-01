@@ -1,0 +1,28 @@
+# Automatic checks
+
+<!-- TODO wording for Keith -->
+
+Every action is pinned to a commit: `actions/checkout` v7.0.1,
+`dtolnay/rust-toolchain` v1 (Rust 1.85.1), `actions/cache` v6.1.0,
+`actions/upload-artifact` v7.0.2 and `actions/download-artifact` v8.0.2.
+Job tokens have read-only access to the repository contents.
+
+- `ci.yml`, on pull requests and pushes to `main` (not for documentation
+  only): formatting, clippy, unit tests, the differential harness, dump
+  tests and the arm64 and Intel macOS checks under qemu (25 minutes at
+  most), plus one job each for the Windows stand-in under Wine, the
+  Writing a C Compiler suite, Csmith, One True AWK, GCC torture,
+  performance, DOOM, Lua, QuickJS, SQLite and zlib. The large-program jobs
+  build through the LLVM library, and two jobs test the bundled LLVM on
+  Linux x86-64 and arm64.
+- `linux-arm64.yml`: a quick native arm64 job on pull requests, and the
+  full suites nightly after `main` changes.
+- `macos.yml` after merges to `main` and by hand; `windows.yml` by hand;
+  `weekly-platforms.yml` every week ([docs/WEEKLY_PLATFORMS.md](WEEKLY_PLATFORMS.md));
+  `fuzz.yml` by hand ([docs/FUZZING.md](FUZZING.md)).
+- `step21-macos.yml` and `step21-windows.yml` check the LLVM library path
+  on `own-backend`: a quick check on most pull requests, the full suite
+  after merges and for changes to that path.
+- On `own-backend`, `ci.yml` also tests hcc's own native back-end at `-O0`, `-O1` and `-O2`, and `own-backend-nightly.yml` runs longer tests at `-O0` and `-O1`.
+- `release.yml` builds the release archives on a version tag
+  ([docs/RELEASING.md](RELEASING.md)).

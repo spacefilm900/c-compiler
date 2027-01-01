@@ -7,6 +7,22 @@ separate from the pull-request CI: it never runs on a pull request or a
 push, and it does not change `ci.yml`, `linux-arm64.yml`, `macos.yml` or
 `windows.yml`.
 
+## Where each platform is tested
+
+| Target | Every pull request | Real platform | `<threads.h>` |
+| --- | --- | --- | --- |
+| Linux x86-64 | native (`ubuntu-24.04`): every suite | the same | glibc |
+| Linux arm64 | native (`ubuntu-24.04-arm`) quick job, and the harness under qemu | native nightly (full suites) and weekly | glibc |
+| macOS arm64 | emulated: IR and Mach-O checks with `llc`, and the harness under qemu with Apple's calling convention | native `macos-26` after merges; weekly `macos-15`; `step21-macos.yml` | fallback runtime (`lib/threads.c`) |
+| macOS x86-64 | emulated: IR and Mach-O checks, and a Linux stand-in for the harness and random ABI pairs | native `macos-26-intel`, by hand and in the full suite of `step21-macos.yml` | fallback runtime |
+| Windows x64, MinGW-w64 | emulated: the harness and random ABI pairs under Wine | native `windows-latest` (MSYS2), weekly and by hand; `step21-windows.yml` | fallback runtime |
+| Windows x64, MSVC | emulated: the MSVC type model under Wine, and IR and COFF checks | native `windows-latest` (MSVC and UCRT), weekly and by hand; `step21-windows.yml` | fallback runtime |
+
+The fallback runtime is hcc's own small `<threads.h>` implementation over
+POSIX threads or the Win32 API. The adversarial kits' thread cases on
+those platforms compare hcc's build of it with Clang's build of the same
+runtime, not with an independent C11 threads library.
+
 ## When it runs
 
 - **Every Sunday at 03:00 UTC** (`schedule`), on `main`.

@@ -1,8 +1,9 @@
 //! Language dialect, selected with `-std=`.
 //!
-//! Strict ISO C11 (`-std=c11`) is the default. `-std=gnu11` opts in to GNU
-//! extensions (PLAN.md, stage 1), with behaviour taken from the public GCC
-//! manual and observed from GCC 14 and Clang 19 as black boxes. The
+//! GNU C11 (`-std=gnu11`) is the default and enables the GNU extensions
+//! (PLAN.md, stage 1); `-std=c11` is strict ISO C11. GNU behaviour is taken
+//! from the public GCC manual and observed from GCC 14 and Clang 19 as black
+//! boxes. The
 //! predefined macros are the same in both modes.
 //!
 //! In GNU mode these C11 constraints become warnings:

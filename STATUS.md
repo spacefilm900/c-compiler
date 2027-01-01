@@ -1,5 +1,11 @@
 # STATUS
 
+**In short.** hcc, the Haviland C Compiler, turns C source code into programs your computer can run, in the same way as the standard `cc` command. It is written in Rust and accepts C11, the 2011 version of the C language, plus commonly used GNU extensions. By default, hcc uses LLVM, a widely used toolkit for generating machine code. From 2.0.0, LLVM comes bundled with the downloads. On x86-64 Linux, hcc can also generate machine code by itself, using hcc's own native back-end (`--backend=hcc`).
+
+hcc runs on Linux (x86-64 and Arm), macOS (Apple Silicon and Intel) and 64-bit Windows. Large real programs built with it, including SQLite, Lua, QuickJS, DOOM, zlib and One True AWK, give the same results as when built with Clang.
+
+The latest release is 1.0.1. The next, 2.0.0, makes hcc work like `cc` by default. Step 25, which did that work, finished on 1 January 2027. Next come this documentation update, then the 2.0.0 release, then hcc's own native back-end for Apple Silicon Macs (step 24).
+
 The program is `hcc`, the Haviland C Compiler. `make` writes `build/hcc`.
 
 ## Release 1.0.1
