@@ -36,7 +36,7 @@ On x86-64 Linux, hcc's own native back-end (`--backend=hcc`) doesn't need LLVM. 
 
 ### From a release archive
 
-Each release has one download (an archive) for each platform, and a file called `SHA256SUMS`. That file holds a checksum for each archive, a code that lets you check the download arrived complete and unchanged. Each archive holds a ready-built hcc, its header files and LLVM 22.1.8, so you don't need Rust, LLVM or Clang.
+Each release has one download (an archive) for each platform except Intel Macs, and a file called `SHA256SUMS`. That file holds a checksum for each archive, a code that lets you check the download arrived complete and unchanged. Each archive holds a ready-built hcc, its header files and LLVM 22.1.8, so you don't need Rust, LLVM or Clang.
 
 | Archive | Runs on | You also need |
 | --- | --- | --- |
@@ -338,7 +338,7 @@ These options are for linking:
 
 `-c` and `-S` ignore linking options such as `-l`, `-L` and `-Wl,`. Files and options reach the linker in the order you give them.
 
-hcc predefines the usual macros that tell code which version of C and which platform it is being built for: `__STDC__`, `__STDC_VERSION__` (`201112L`), `__STDC_HOSTED__`, and the platform's own, such as `__linux__`, `__APPLE__`, `_WIN32`, `__x86_64__` and `__aarch64__`. The macros that say which optional C11 features are missing are described in section 9.
+hcc predefines the usual macros that tell code which version of C and which platform it is being built for: `__STDC__`, `__STDC_VERSION__` (`201112L`), `__STDC_HOSTED__`, and the platform's own, such as `__linux__`, `__APPLE__`, `_WIN32`, `__x86_64__` and `__aarch64__`. The macros that say which optional C11 features are missing are described in section 5.
 
 ## 5. Dialects: -std=c11 and -std=gnu11
 
@@ -449,7 +449,7 @@ hcc's exit status, the number it returns when it finishes, tells scripts what ha
 
 | Problem | What to do |
 | --- | --- |
-| `'stdio.h' file not found` | Hcc needs the C library's header files for the platform you are building for. Linux: install `libc6-dev` (part of `build-essential`). macOS: run `xcode-select --install`, or add `-isysroot "$(xcrun --show-sdk-path)"`. Windows: install the Visual Studio C++ tools (MSVC) or MinGW-w64. Building for another platform: install that platform's header files, or name them with `-isysroot`. |
+| `'stdio.h' file not found` | hcc needs the C library's header files for the platform you are building for. Linux: install `libc6-dev` (part of `build-essential`). macOS: run `xcode-select --install`, or add `-isysroot "$(xcrun --show-sdk-path)"`. Windows: install the Visual Studio C++ tools (MSVC) or MinGW-w64. Building for another platform: install that platform's header files, or name them with `-isysroot`. |
 | `cannot find libLLVM 18 or newer` (Windows: `cannot find the LLVM library 18 or newer`) | Install the LLVM library for your platform as in [section 1](#from-source), or set `HCC_LLVM` to its path. With a release archive, keep `bin/` and `lib/` side by side. |
 | `cannot use the bundled libLLVM` | The archive's library could not be loaded. Unpack the archive again, and on Linux check that the system meets the requirements in section 1. |
 | `cannot run 'clang' to link` | Install Clang 18 or newer, or set `HCC_CLANG` to its full path. |
