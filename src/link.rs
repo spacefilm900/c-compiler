@@ -44,7 +44,8 @@ pub(crate) fn link(options: &Options) -> i32 {
         Err(err) => {
             let _ = writeln!(
                 io::stderr(),
-                "hcc: error: cannot create a temporary directory for the IR: {err}"
+                "hcc: error: cannot create a temporary directory for the IR: {err}",
+                err = crate::deps::plain_error(&err)
             );
             return 1;
         }
@@ -102,7 +103,12 @@ pub(crate) fn link(options: &Options) -> i32 {
                 let path =
                     scratch.path_with(index, if input == "-" { "stdin" } else { input }, "s");
                 if let Err(err) = std::fs::write(&path, text) {
-                    let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+                    let _ = writeln!(
+                        io::stderr(),
+                        "{}: error: {err}",
+                        path.display(),
+                        err = crate::deps::plain_error(&err)
+                    );
                     return 1;
                 }
                 let status =
@@ -136,7 +142,12 @@ pub(crate) fn link(options: &Options) -> i32 {
         uses_threads |= declares_c11_threads(&compiled.ir);
         let ll = scratch.path(index, input);
         if let Err(err) = std::fs::write(&ll, &compiled.ir) {
-            let _ = writeln!(io::stderr(), "{}: error: {err}", ll.display());
+            let _ = writeln!(
+                io::stderr(),
+                "{}: error: {err}",
+                ll.display(),
+                err = crate::deps::plain_error(&err)
+            );
             return 1;
         }
         clang_args.push(ll.into());
@@ -212,7 +223,12 @@ fn compile_runtime(
     };
     let ll = scratch.path(usize::MAX, "threads.c");
     if let Err(err) = std::fs::write(&ll, &ir) {
-        let _ = writeln!(io::stderr(), "{}: error: {err}", ll.display());
+        let _ = writeln!(
+            io::stderr(),
+            "{}: error: {err}",
+            ll.display(),
+            err = crate::deps::plain_error(&err)
+        );
         return 1;
     }
     clang_args.push(ll.into());

@@ -293,7 +293,7 @@ pub(crate) fn write_deps(path: Option<&str>, text: &str, append: bool) -> Result
 
 /// The system's reason for an I/O error, without Rust's " (os error N)"
 /// suffix. Errors that are not from the operating system are unchanged.
-fn plain_error(err: &std::io::Error) -> String {
+pub(crate) fn plain_error(err: &std::io::Error) -> String {
     let text = err.to_string();
     if err.raw_os_error().is_some() {
         if let Some(start) = text.rfind(" (os error ") {

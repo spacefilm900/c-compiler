@@ -267,7 +267,7 @@ impl InputLang {
             "assembler" => Ok(Some(Self::Assembler)),
             "assembler-with-cpp" => Ok(Some(Self::AssemblerWithCpp)),
             "none" => Ok(None),
-            _ => Err(format!("unsupported language '{name}' for '-x'")),
+            _ => Err(format!("-x {name}: the language must be c, cpp-output, assembler, assembler-with-cpp or none")),
         }
     }
 }
@@ -776,7 +776,11 @@ pub(crate) fn read_source(path: &str) -> Result<String, i32> {
                 1
             }),
             Err(err) => {
-                let _ = writeln!(io::stderr(), "<stdin>: error: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "<stdin>: error: {err}",
+                    err = crate::deps::plain_error(&err)
+                );
                 Err(1)
             }
         };
@@ -797,7 +801,11 @@ pub(crate) fn read_source(path: &str) -> Result<String, i32> {
             }
         },
         Err(err) => {
-            let _ = writeln!(io::stderr(), "{path}: error: {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "{path}: error: {err}",
+                err = crate::deps::plain_error(&err)
+            );
             Err(1)
         }
     }
@@ -1097,7 +1105,11 @@ fn write_to(output: Option<&str>, text: &str) -> i32 {
         match fs::write(output, text) {
             Ok(()) => 0,
             Err(err) => {
-                let _ = writeln!(io::stderr(), "{output}: error: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "{output}: error: {err}",
+                    err = crate::deps::plain_error(&err)
+                );
                 1
             }
         }
@@ -1109,7 +1121,11 @@ fn write_to(output: Option<&str>, text: &str) -> i32 {
         {
             Ok(()) => 0,
             Err(err) => {
-                let _ = writeln!(io::stderr(), "<stdout>: error: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "<stdout>: error: {err}",
+                    err = crate::deps::plain_error(&err)
+                );
                 1
             }
         }
@@ -1412,7 +1428,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                     probe = Some(Probe::PrintFileName(name.to_string()));
                 } else if let Some(name) = arg.strip_prefix("-std=") {
                     dialect = Dialect::from_std(name)
-                        .ok_or_else(|| format!("unsupported -std value '{name}'"))?;
+                        .ok_or_else(|| format!("-std={name}: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17"))?;
                 } else if let Some(dir) = arg.strip_prefix("-isysroot=") {
                     if dir.is_empty() {
                         return Err("missing argument to '-isysroot'".to_string());
@@ -1469,10 +1485,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                             pp.include_dirs.push(PathBuf::from(dir));
                         } else if let Some(name) = part.strip_prefix("-std=") {
                             dialect = Dialect::from_std(name)
-                                .ok_or_else(|| format!("unsupported -std value '{name}'"))?;
+                                .ok_or_else(|| format!("-std={name}: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17"))?;
                         } else {
                             return Err(format!(
-                                "unsupported preprocessor option '{part}' in '{arg}'"
+                                "-Wp,{part}: after -Wp, the options must be -D, -U, -I, -std=, -P, -dM or -trigraphs"
                             ));
                         }
                         pi += 1;
@@ -1562,7 +1578,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             _ => None,
         };
         match expected {
-            None => return Err("'-arch' isn't supported".to_string()),
+            None => return Err("-arch works only when building for a Mac".to_string()),
             Some(expected) => {
                 for arch in &archs {
                     if arch != expected {
@@ -1586,7 +1602,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                             | "-compatibility_version"
                             | "-current_version"
                     ) {
-                        return Err(format!("'{flag}' isn't supported"));
+                        return Err(format!("{flag} works only when building for a Mac"));
                     }
                 }
             }
@@ -1967,7 +1983,7 @@ fn dump_flag(arg: &str) -> Option<crate::Stage> {
 
 fn parse_target(triple: &str) -> Result<crate::target::Target, String> {
     crate::target::Target::parse(triple)
-        .ok_or_else(|| format!("unsupported target '{triple}'; use one of: {TARGET_LIST}"))
+        .ok_or_else(|| format!("--target={triple}: the target must be x86_64-linux-gnu, aarch64-linux-gnu, arm64-apple-macos, x86_64-apple-macos, x86_64-w64-windows-gnu (Windows with MinGW-w64) or x86_64-pc-windows-msvc (Windows with Visual Studio). A Mac target can end in a macOS version, such as arm64-apple-macos14."))
 }
 
 /// `-I dir` and `-Idir` are both accepted. The returned string is the payload
@@ -3682,7 +3698,10 @@ int main(void) { void *v = 0; return v == f; }
             ],
         ] {
             let err = parse(&bad).err().expect("should fail on Linux");
-            assert!(err.contains("isn't supported"), "{bad:?}: {err}");
+            assert!(
+                err.ends_with("works only when building for a Mac"),
+                "{bad:?}: {err}"
+            );
         }
     }
 }
