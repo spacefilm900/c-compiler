@@ -60,7 +60,8 @@ summary page (name, PASS, FAIL or INFO, seconds, last line of output),
 followed by the per-kit tables. The same files, with each check's full log
 and the JSON results, are uploaded as one artifact per job
 (`weekly-arm64-linux`, `weekly-macos-arm64`, `weekly-windows-x64`,
-`weekly-sanitizers`, `weekly-coverage`). INFO rows are another compiler's own results and
+`weekly-sanitizers`, `weekly-coverage`, `weekly-macos-x86_64`,
+`weekly-cc-acceptance-macos-x86_64`). INFO rows are another compiler's own results and
 never fail the job.
 
 ## How the challenge kits run off Linux
@@ -224,7 +225,7 @@ at that cap it would cost $1.55.
 
 ## Not covered
 
-- Intel macOS natively (manual Intel job in `macos.yml`), Windows on ARM,
+- Windows on ARM,
   and 32-bit targets.
 - An independent C11 threads library on macOS or Windows (see "shared
   fallback runtime" above).

@@ -1,6 +1,6 @@
 # Automatic checks
 
-<!-- TODO wording for Keith -->
+Every change proposed for hcc is checked automatically on GitHub, and more checks run after a change is accepted, every night and every week. This page lists those checks, for people working on hcc. Each check is set up by a workflow: a file in `.github/workflows/` that tells GitHub what to build and test, and when. The README's "Automatic checks" section gives a shorter summary.
 
 Every action is pinned to a commit: `actions/checkout` v7.0.1,
 `dtolnay/rust-toolchain` v1 (Rust 1.85.1), `actions/cache` v6.1.0,
