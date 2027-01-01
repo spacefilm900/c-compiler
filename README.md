@@ -86,16 +86,16 @@ This records how the work was done. It is not a legal opinion or a certification
 
 ## Platforms
 
-hcc supports six platforms when it uses LLVM. Its own native back-end currently supports one of them, x86-64 Linux. Every proposed change is tested automatically before it is accepted. Those tests run on real x86-64 and Arm Linux computers, and on emulators there, which imitate Macs and Windows computers. The changes are also tested on real Macs and Windows computers, both before they are accepted and every week ([weekly platform tests](docs/WEEKLY_PLATFORMS.md)). The table shows which tests run where.
+hcc supports six platforms when it uses LLVM. Its own native back-end currently supports one of them, x86-64 Linux. Every proposed change is tested automatically before it is accepted. Those tests run on real x86-64 and Arm Linux computers, and on emulators there, which imitate Macs and Windows computers. Changes to hcc's code are also tested on real Macs and Windows computers: a short check before they are accepted, fuller checks afterwards, and again every week. The table shows which tests run where.
 
 | Platform | Before a change is accepted – current approach | Also |
 | --- | --- | --- |
 | Linux x86-64 | real computer: all tests | |
 | Linux Arm | real computer: a short set; emulator: the main tests | real computer: all tests, every night and every week |
-| Mac, Apple Silicon | emulator and real Mac | real Mac: after each change is accepted, and every week |
-| Mac, Intel | emulator and real Mac | |
-| Windows, MinGW-w64 | emulator and real Windows computer | real Windows computer: every week |
-| Windows, MSVC | emulator and real Windows computer | real Windows computer: every week |
+| Mac, Apple Silicon | emulator, and a short check on a real Mac | real Mac: full checks after each change is accepted, and every week |
+| Mac, Intel | emulator | real Mac: full checks after each change is accepted, and every week |
+| Windows, MinGW-w64 | emulator, and a short check on a real Windows computer | real Windows computer: full checks after each change is accepted, and every week |
+| Windows, MSVC | emulator, and a short check on a real Windows computer | real Windows computer: full checks after each change is accepted, and every week |
 
 ## Build and use
 

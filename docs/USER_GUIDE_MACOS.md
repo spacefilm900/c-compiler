@@ -140,6 +140,6 @@ Freedoom demo to its end with both, and compares a hash of every frame.
 
 ## How hcc is tested on the Mac
 
-Every proposed change is tested on real Macs, both Apple Silicon and Intel, before it is accepted, and again every week. The fuller checks build Lua, SQLite, QuickJS, DOOM, zlib and One True AWK with hcc and with Apple's Clang, and check that they give the same results. The [automatic checks page](CI.md) lists each check.
+Changes to hcc's code get a short check on a real Apple Silicon Mac before they are accepted. After each change is accepted, fuller checks run on real Macs, both Apple Silicon and Intel, and again every week. The fuller checks build Lua, SQLite, QuickJS, DOOM, zlib and One True AWK with hcc and with Apple's Clang, and check that they give the same results. The [automatic checks page](CI.md) lists each check.
 
 This guide is checked by these automatic tests on GitHub's Macs, but hasn't yet been followed by hand on a person's own Mac. If a step fails, please report the exact command and message.
