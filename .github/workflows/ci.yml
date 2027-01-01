@@ -148,7 +148,7 @@ jobs:
       # macOS runner): IR signatures against Clang and llc acceptance
       # (Mach-O objects for arm64-apple-macos and x86_64-apple-macos), then the differential harness under qemu-aarch64
       # for AArch64 Linux and for the Apple calling-convention proxy. See
-      # docs/USER_GUIDE_MACOS.md for what this does not cover.
+      # docs/WEEKLY_PLATFORMS.md for the tests that run on real Macs.
       - name: Install the AArch64 cross toolchain and qemu
         run: |
           set -euo pipefail
