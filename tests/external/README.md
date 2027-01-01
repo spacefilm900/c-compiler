@@ -185,3 +185,79 @@ python3 harness/run_sqlite.py --json out.json --scorecard out.md --notes reports
 ```
 
 `scripts/fetch_sqlite.sh` downloads the zip (retrying on both host names), checks both hashes, and unpacks it into `tests/external/sqlite/`. The SQL workloads in `harness/sqlite/` are this repository's own. What is built, how outputs and database files are compared, and the scorecard are described in `harness/run_sqlite.py` and `STATUS.md`. Scorecards are in `reports/sqlite/`.
+
+## QuickJS 2026-06-04
+
+QuickJS, a JavaScript engine. hcc only builds and tests it; its code is not included in this repository.
+
+- Source: https://bellard.org/quickjs/quickjs-2026-06-04.tar.xz; test262: https://github.com/tc39/test262
+- Pin: SHA-256 `b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a`; test262 commit `5c8206929d81b2d3d727ca6aac56c18358c8d790`, SHA-256 `d2bb9b620c0697ea1052ffb67cc77ad6a3bdb9ff0c9cfba95ac7f4f64b98014a`
+- Licence: MIT licence (`LICENSE` in the fetched tree). Its tests also use test262, the official JavaScript test suite, under the BSD 3-Clause licence (`test262/LICENSE` in the fetched tree).
+
+```sh
+scripts/fetch_quickjs.sh
+python3 harness/run_quickjs.py
+python3 harness/run_cc_acceptance.py --compiler build/hcc --projects quickjs
+```
+
+## zlib 1.3.1
+
+zlib, a data compression library. hcc only builds and tests it; its code is not included in this repository.
+
+- Source: https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+- Pin: SHA-256 `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23`
+- Licence: the zlib licence (`LICENSE` in the fetched tree).
+
+```sh
+scripts/fetch_zlib.sh
+python3 harness/run_zlib.py
+python3 harness/run_cc_acceptance.py --compiler build/hcc --projects zlib-configure,zlib-cmake
+```
+
+## libjpeg 9f
+
+libjpeg from the Independent JPEG Group, for reading and writing JPEG images. hcc only builds and tests it; its code is not included in this repository.
+
+- Source: https://www.ijg.org/files/jpegsrc.v9f.tar.gz
+- Pin: SHA-256 `04705c110cb2469caa79fb71fba3d7bf834914706e9641a4589485c1f832565b`
+- Licence: the IJG licence (the "LEGAL ISSUES" section of its README) (`README` in the fetched tree).
+
+```sh
+python3 harness/run_cc_acceptance.py --compiler build/hcc --projects libjpeg
+```
+
+## cJSON 1.7.18
+
+cJSON, for reading and writing JSON. hcc only builds and tests it; its code is not included in this repository.
+
+- Source: https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.18.tar.gz
+- Pin: SHA-256 `3aa806844a03442c00769b83e99970be70fbef03735ff898f4811dd03b9f5ee5`
+- Licence: MIT licence (`LICENSE` in the fetched tree).
+
+```sh
+python3 harness/run_cc_acceptance.py --compiler build/hcc --projects cjson
+```
+
+## Expat 2.6.4
+
+Expat, for reading XML. hcc only builds and tests it; its code is not included in this repository.
+
+- Source: https://github.com/libexpat/libexpat/releases/download/R_2_6_4/expat-2.6.4.tar.gz
+- Pin: SHA-256 `fd03b7172b3bd7427a3e7a812063f74754f24542429b634e0db6511b53fb2278`
+- Licence: MIT licence (`COPYING` in the fetched tree).
+
+```sh
+python3 harness/run_cc_acceptance.py --compiler build/hcc --projects expat
+```
+
+## lz4 1.10.0
+
+lz4, a fast data compression library. hcc only builds and tests it; its code is not included in this repository.
+
+- Source: https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz
+- Pin: SHA-256 `537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b`
+- Licence: the BSD 2-Clause licence for its library, and the GPL version 2 or later for its other files (`LICENSE` and `lib/LICENSE` in the fetched tree).
+
+```sh
+python3 harness/run_cc_acceptance.py --compiler build/hcc --projects lz4
+```
