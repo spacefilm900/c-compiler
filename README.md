@@ -168,7 +168,7 @@ hcc is also tested on eight open source projects, including Lua, QuickJS and zli
 
 ## Automatic checks
 
-Every proposed change is checked automatically before it is accepted. The checks cover code formatting and style, the unit tests, the comparison test, the larger test suites and programs listed above, and the emulated Mac and Windows tests. Longer tests run on real Arm Linux computers every night, and on real Macs and Windows computers before changes are accepted and every week. The release downloads are built automatically when a new version is released. The [automatic checks page](docs/CI.md) lists each one.
+Every proposed change is checked automatically before it is accepted. The checks cover code formatting and style, the unit tests, the comparison test, the larger test suites and programs listed above, and the emulated Mac and Windows tests. Longer tests run on real Arm Linux computers every night. On real Macs and Windows computers, changes get a short check before they are accepted, fuller checks afterwards, and more checks every week. The release downloads are built automatically when a new version is released. The [automatic checks page](docs/CI.md) lists each one.
 
 CodeRabbit, an AI code review service, reviews every proposed change. Dependabot, a GitHub service, suggests updates each week to the outside tools the checks use.
 

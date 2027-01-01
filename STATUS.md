@@ -22,12 +22,11 @@ parameter, as in `void f(r, a) register int r; int a[sizeof &r]; {}`
 the release publishes no per-archive `.sha256` files. The README and the
 1.0.1 release notes include a notice that hcc is an experiment in
 agentic software engineering, is not intended to replace GCC or Clang,
-and is provided "as is" under the MIT licence. The next step in `PLAN.md`
-is step 16, an improved specification for a fresh rebuild.
+and is provided "as is" under the MIT licence. At that release, the next step in `PLAN.md` was step 16, an improved specification for a fresh rebuild.
 
 ## Finished programs through the LLVM libraries (step 21)
 
-**Step 21 is done** (2026-12-30) on the `own-backend` branch. It reaches users with the next release after 1.0.1. The next step is step 25, standard cc compatibility.
+**Step 21 is done** (2026-12-30) on the `own-backend` branch. It reaches users with the next release after 1.0.1. Step 25, standard cc compatibility, followed and is also finished.
 
 Step 21 started on the `own-backend` branch. Its first milestone (pull request 160, merged into `own-backend`) covers x86-64 Linux: `hcc --link` compiles IR to objects through the LLVM C API (`src/llvm_lib.rs`, libLLVM 18 or newer loaded at run time) and links them with the system `ld`, the C library's start-up files and libgcc or compiler-rt (`src/link_llvm.rs`). `hcc -c` and `hcc -S` write objects and assembly. Clang is not run on this path; `tests/llvm_library.rs` checks that with a `PATH` holding only `ld` and `as`. `python3 harness/run_tests.py --backend llvm-library` passes 231/231 at `-O0`, `-O1`, `-O2`, `-O3`, `-Os` and `-Oz`. `--link` still uses Clang on other targets and on x86-64 Linux without libLLVM; `-c` and `-S` on the LLVM path require libLLVM. hcc's own native back-end is unchanged.
 
@@ -47,7 +46,7 @@ On the same day the owner approved step 25, standard cc compatibility, to run ne
 
 ## Standard cc compatibility (step 25)
 
-Step 25 is in progress on the `own-backend` branch. The first pull request migrates internal callers (harness, tools, scripts, workflows, and integration tests) to pass `--dump-ir` when requesting LLVM IR and `-std=c11` where they rely on strict C11, with no change to `hcc`'s default behaviour. Unmodified adversarial kits are driven through `tools/hcc_ir_wrapper.sh`.
+Step 25 was finished on 1 January 2027 on the `own-backend` branch. The first pull request migrates internal callers (harness, tools, scripts, workflows, and integration tests) to pass `--dump-ir` when requesting LLVM IR and `-std=c11` where they rely on strict C11, with no change to `hcc`'s default behaviour. Unmodified adversarial kits are driven through `tools/hcc_ir_wrapper.sh`.
 
 The second pull request renames `--backend=own` to `--backend=hcc`. The old name still works but isn't shown to users. The test scripts pass the new name to hcc, and text for users no longer calls the back-end experimental. The README and the user guide now describe hcc's own native back-end, and outdated statements in the developer documents are corrected. Generated code and default behaviour are unchanged.
 
