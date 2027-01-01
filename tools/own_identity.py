@@ -20,7 +20,7 @@ With --expect-o0-change (a milestone the owner approved to change the -O0
 translation, such as M42) the roles swap: -O0 differences are counted and
 do not fail, and -O1 must give identical assembly for every file. Once
 such a milestone merges, its -O0 output is the new frozen baseline: the
-o0-identity gate builds its baseline from origin/own-backend.
+o0-identity gate builds its baseline from origin/main.
 
 With --expect-front-end-change (a milestone the owner approved to change
 the IR the front end writes, such as M44, so both back-end levels see new

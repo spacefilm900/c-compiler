@@ -21,8 +21,8 @@ Job tokens have read-only access to the repository contents.
   `weekly-platforms.yml` every week ([docs/WEEKLY_PLATFORMS.md](WEEKLY_PLATFORMS.md));
   `fuzz.yml` by hand ([docs/FUZZING.md](FUZZING.md)).
 - `step21-macos.yml` and `step21-windows.yml` check the LLVM library path
-  on `own-backend`: a quick check on most pull requests, the full suite
+  on `main`: a quick check on most pull requests, the full suite
   after merges and for changes to that path.
-- On `own-backend`, `ci.yml` also tests hcc's own native back-end at `-O0`, `-O1` and `-O2`, and `own-backend-nightly.yml` runs longer tests at `-O0` and `-O1`.
+- On `main`, `ci.yml` also tests hcc's own native back-end at `-O0`, `-O1` and `-O2`, and `own-backend-nightly.yml` runs longer tests at `-O0` and `-O1`.
 - `release.yml` builds the release archives on a version tag
   ([docs/RELEASING.md](RELEASING.md)).

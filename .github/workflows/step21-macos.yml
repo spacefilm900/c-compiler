@@ -4,7 +4,7 @@
 #
 # How much runs (scripts/ci-library-mode.sh):
 # - Documentation-only changes run nothing.
-# - The full suite runs after each code merge into own-backend, by hand,
+# - The full suite runs after each code merge into main, by hand,
 #   and on pull requests that change the LLVM library path, its tests,
 #   its harnesses or these workflows.
 # - Other pull requests get a quick check: the step 21 tests, the default
@@ -19,9 +19,9 @@ name: step21-macos
 
 on:
   pull_request:
-    branches: [own-backend]
+    branches: [main]
   push:
-    branches: [own-backend]
+    branches: [main]
   workflow_dispatch:
 
 permissions:

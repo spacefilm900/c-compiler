@@ -209,7 +209,7 @@ the oracle.
 | Release archives | `release.yml` | A smoke test of each unpacked archive through its bundled library, with no other LLVM installed |
 
 The other Linux jobs use the runner's own LLVM. The two step 21 workflows
-run on `own-backend`; the macOS section describes when they run in full.
+run on `main`; the macOS section describes when they run in full.
 
 ### Large programs
 
@@ -369,7 +369,7 @@ DOOM, zlib and One True AWK through `--backend llvm-library` at `-O0`,
 failures; the six programs are compared with Clang at the same level.
 A further check links for the other Mac architecture with a plain `--link`.
 
-That full suite runs after each code merge into `own-backend` and on pull
+That full suite runs after each code merge into `main` and on pull
 requests that change the library and linking code, its tests, its
 harnesses or the step 21 workflows (`scripts/ci-library-mode.sh`). Other
 code pull requests get a quick check on Apple Silicon: the step 21 tests,
