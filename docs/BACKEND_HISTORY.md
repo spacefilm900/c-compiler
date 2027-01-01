@@ -447,4 +447,3 @@ These notes record each round of work on hcc's own native back-end before versio
   `longjmp` (M43; the crash is shown by `tests/backend/m43_carry.c`).
 - The Csmith runners reported a test program that ran out of CPU time as
   a crash; it is now a timeout.
-
