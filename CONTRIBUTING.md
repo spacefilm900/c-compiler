@@ -46,14 +46,11 @@ Pull-request CI runs most of them.
 2. Work on a branch and open a pull request against `main`.
 3. Every bug fix starts with a test that fails without it: a unit test, a
    program under `tests/` compared with Clang, or both.
-4. Keep `STATUS.md` current when behaviour changes, and add a line to the
-   "Unreleased" section of `CHANGELOG.md` for anything a user would notice.
+4. Keep STATUS.md, the README and CHANGELOG.md up to date as described in [CODING_STANDARDS.md](CODING_STANDARDS.md).
 5. CI must be green and the CodeRabbit review threads resolved before a
    merge. The owner merges.
 
-Commit messages say what changed and why, in plain sentences. Diagnostics
-are lower case, name the construct, and quote source spellings with `'...'`
-(`use of undeclared identifier 'x'`).
+Commit messages say what changed and why, in plain sentences. Diagnostics follow the style in [CODING_STANDARDS.md](CODING_STANDARDS.md).
 
 The [coding standards](CODING_STANDARDS.md) record these rules in one
 place, and the soft guidelines for file and function size (those are not
