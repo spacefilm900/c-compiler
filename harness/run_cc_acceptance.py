@@ -721,6 +721,10 @@ def compare_cjson(
         [
             # cJSON 1.7.18 asks for CMake 3.0, which CMake 4 no longer accepts.
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+            # Use the same flags for hcc and Clang. cJSON's custom flags otherwise
+            # differ by compiler, and Clang rejects long long in C89 pedantic mode
+            # on Windows, where long is 32-bit.
+            "-DENABLE_CUSTOM_COMPILER_FLAGS=OFF",
             "-DENABLE_CJSON_TEST=ON", "-DENABLE_CJSON_UTILS=ON", "-DBUILD_SHARED_LIBS=OFF",
         ],
         hcc, clang, opt, work, cache, jobs, cmake_generator, target,

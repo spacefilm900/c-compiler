@@ -184,6 +184,14 @@ Test project /tmp/build
             m.compare_zlib_cmake(p, p, "2", p, p, 1, "Ninja", "x86_64-w64-windows-gnu")
         self.assertEqual(compare.call_args.args[-1], "x86_64-w64-windows-gnu")
 
+    def test_cjson_disables_custom_compiler_flags_on_every_platform(self) -> None:
+        p = Path("unused")
+        for generator, target in ((None, None), ("Ninja", "x86_64-w64-windows-gnu")):
+            with self.subTest(target=target):
+                with patch.object(m, "compare_cmake_project", return_value=(True, "ok")) as compare:
+                    m.compare_cjson(p, p, "2", p, p, 1, generator, target)
+                self.assertIn("-DENABLE_CUSTOM_COMPILER_FLAGS=OFF", compare.call_args.args[1])
+
     @unittest.skipIf(os.name == "nt", "symbolic links need extra privileges on Windows")
     def test_meson_target_path_with_symlinked_build_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
