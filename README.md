@@ -19,6 +19,8 @@ input at process level.
 [Design](DESIGN.md) · [Coding standards](CODING_STANDARDS.md) ·
 [Licence: MIT](LICENSE)
 
+The technical terms used here are explained in the [user guide's list of terms](docs/USER_GUIDE.md#terms-used-in-this-guide).
+
 ## Quick start
 
 hcc accepts the same style of commands as GCC and Clang, the compilers that the standard `cc` command usually runs, so many projects can be built with it just by running `make CC=hcc`. It doesn't yet support every option or GNU extension that GCC has, and `-g` doesn't yet add debugging information. The [user guide](docs/USER_GUIDE.md) has the details.

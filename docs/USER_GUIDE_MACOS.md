@@ -4,6 +4,8 @@ This guide covers using hcc on a Mac, with Apple Silicon or Intel. On a Mac, hcc
 
 In the commands below, replace `VERSION` with the version you are installing, such as `2.0.0`. Releases up to 1.0.1 don't include the LLVM library, and build programs with Clang instead.
 
+Technical terms are explained in the [user guide's list of terms](USER_GUIDE.md#terms-used-in-this-guide).
+
 ## 1. Install the tools
 
 1. **Xcode Command Line Tools.** These are Apple's free developer tools: a linker, a compiler and the macOS SDK, which holds the C library's header files. Everyone needs them. In Terminal, run:

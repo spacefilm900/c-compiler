@@ -212,7 +212,7 @@ episode 1, level 1 on the middle difficulty: `./tools/mac/play_doom.sh -warp 1 1
 ## What was built with what
 
 - **hcc compiles every C file:** all 80 of DOOM's files (the doomgeneric version of the engine, unchanged) and the window and keyboard code, `harness/doom/dg_sdl.c`, including SDL2's header files.
-- This script has hcc write LLVM IR, a text form of machine instructions. **Apple's Clang** then turns that into Apple Silicon machine code and **links** the game with the SDL2 library and macOS's C library. Clang never sees DOOM's C code. When you run hcc normally, it does this last step itself, using the LLVM library instead of Clang.
+- This script has hcc write LLVM IR, a text form of the program that LLVM turns into machine code. **Apple's Clang** then turns that into Apple Silicon machine code and **links** the game with the SDL2 library and macOS's C library. Clang never sees DOOM's C code. When you run hcc normally, it does this last step itself, using the LLVM library instead of Clang.
 - SDL2 itself is Homebrew's ready-built library, not compiled here.
 
 ## If something goes wrong

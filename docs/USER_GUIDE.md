@@ -4,6 +4,7 @@ hcc, the Haviland C Compiler, was developed as a test of fully agentic software 
 
 This guide explains how to use hcc. hcc turns C source code into programs. It accepts C11, the 2011 version of the C language. By default it uses LLVM to generate the machine code, and on x86-64 Linux it can use its own native back-end instead. The guide covers installing hcc, building programs, the options, the versions of C it accepts, the platforms it builds for, its known limitations, and what to do when something goes wrong. It describes version 2.0.0. To see which version you have, run `hcc --version`.
 
+- [Terms used in this guide](#terms-used-in-this-guide)
 - [1. Install](#1-install)
 - [2. First program](#2-first-program)
 - [3. Compiling and linking](#3-compiling-and-linking)
@@ -15,7 +16,7 @@ This guide explains how to use hcc. hcc turns C source code into programs. It ac
 - [9. Known limitations](#9-known-limitations)
 - [10. Troubleshooting](#10-troubleshooting)
 
-**A few terms used in this guide:**
+## Terms used in this guide
 
 - **Back-end**: the part of a compiler that turns the program into machine code. hcc uses LLVM by default, or its own native back-end.
 - **LLVM IR**: a text form of a program that LLVM turns into machine code. hcc writes it to a `.ll` file when you use `--dump-ir`.
@@ -23,6 +24,20 @@ This guide explains how to use hcc. hcc turns C source code into programs. It ac
 - **Target triple**: the name of the kind of computer and operating system to build for, such as `x86_64-linux-gnu` (x86-64 Linux) or `arm64-apple-macos` (an Apple Silicon Mac).
 - **Data layout**: the size of each type, such as `int` or `long`, and how it is placed in memory on a given platform. hcc writes it at the top of each LLVM IR file, so that LLVM uses the same layout.
 - **ABI** (application binary interface): a platform's rules for how functions pass values to each other and how data is laid out in memory. Following them lets code built by different compilers work together.
+- **LLVM**: a widely used set of open source tools that turn programs into machine code. The Clang compiler is built on it. By default, hcc uses the LLVM library for this step.
+- **Header file**: a file of declarations, ending in `.h`, that a C file pulls in with `#include`, such as `stdio.h`.
+- **Object file**: one compiled piece of a program, in machine code.
+- **Linker**: the program that joins object files and libraries into a finished program.
+- **C library**: the standard functions every C program can use, such as `printf`. On most Linux systems it is glibc; a few use musl instead.
+- **libstdc++**: a library that comes with GCC. hcc's Linux downloads need it when they use the LLVM library, which depends on it. hcc's own native back-end doesn't use LLVM, so it doesn't need libstdc++.
+- **SDK** (software development kit): the header files and libraries for building programs for a system. On a Mac, it comes with Apple's command line tools.
+- **Cross-compiling**: building a program on one kind of computer to run on another.
+- **Build system**: a tool such as a Makefile, configure, CMake or Meson that runs the compiler on every file of a project.
+- **Checksum**: a short code worked out from a file's contents. If your download's checksum matches the one in `SHA256SUMS`, the file arrived intact.
+- **Standard error**: where a program writes its messages, kept separate from its normal output. It usually appears in the terminal.
+- **UTF-8**: the usual way of storing text, including accented letters and other alphabets.
+- **CI** (continuous integration): automatic checks that run on every proposed change.
+- **Adversarial testing**: testing designed to find ways to break hcc, using deliberately tricky programs.
 
 ## 1. Install
 
