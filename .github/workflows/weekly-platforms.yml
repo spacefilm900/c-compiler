@@ -880,7 +880,7 @@ jobs:
     name: CC=hcc acceptance on Intel macOS (all projects -O0/-O1/-O2)
     if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
     runs-on: macos-26-intel
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -897,9 +897,26 @@ jobs:
           set -euo pipefail
           sdk="$(xcrun --sdk macosx --show-sdk-path)"
           echo "SDKROOT=${sdk}" >> "$GITHUB_ENV"
-          brew install --quiet cmake meson ninja coreutils
+          # Homebrew no longer provides prebuilt packages for Intel Macs.
+          # Use conda-forge instead of building these tools from source.
+          curl -fLs https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C /tmp bin/micromamba
+          /tmp/bin/micromamba create -y -p /tmp/llvm-conda -c conda-forge libllvm20 cmake meson ninja coreutils
+          mkdir -p /tmp/intel-tools
+          for tool in cmake meson ninja; do
+            ln -s "/tmp/llvm-conda/bin/$tool" "/tmp/intel-tools/$tool"
+          done
+          # Conda creates the Meson launcher from its Python entry point.
+          # Provide a launcher if this version of micromamba does not.
+          if [ ! -x /tmp/llvm-conda/bin/meson ]; then
+            rm /tmp/intel-tools/meson
+            printf '#!/bin/sh\nexec /tmp/llvm-conda/bin/python -m mesonbuild.mesonmain "$@"\n' > /tmp/intel-tools/meson
+            chmod +x /tmp/intel-tools/meson
+          fi
           # lz4's Meson build runs `ln --symbolic`, which macOS /bin/ln rejects.
-          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          ln -s /tmp/llvm-conda/bin/ln /tmp/intel-tools/ln
+          echo /tmp/intel-tools >> "$GITHUB_PATH"
+          PATH="/tmp/intel-tools:$PATH"
+          /tmp/intel-tools/ln --version
           /usr/bin/clang --version
           cmake --version
           meson --version
@@ -915,8 +932,6 @@ jobs:
           set -euo pipefail
           # Homebrew no longer ships Intel macOS bottles for llvm; fetch a
           # prebuilt x86_64 libLLVM.dylib (LLVM 20) from conda-forge.
-          curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C /tmp bin/micromamba
-          /tmp/bin/micromamba create -y -p /tmp/llvm-conda -c conda-forge libllvm20
           ls -l /tmp/llvm-conda/lib/ | grep -i libllvm || true
           HCC_LLVM="/tmp/llvm-conda/lib/libLLVM-20.dylib"
           test -f "${HCC_LLVM}"
