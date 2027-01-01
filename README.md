@@ -46,7 +46,7 @@ The Linux downloads need glibc 2.35 or later. glibc is the standard C library on
 
 ## What it does
 
-- **C11**, the 2011 version of the C language. hcc supports all of it except the optional complex number types (`_Complex`). That includes the harder parts, such as variable-length arrays, atomic variables and threads.
+- **C11**, the 2011 version of the C language. hcc supports all of it except the optional complex number types (`_Complex`), and it doesn't yet report two rare mistakes in `inline` functions. That includes the harder parts, such as variable-length arrays, atomic variables and threads.
 
   hcc passes 286 of 288 rule-by-rule tests of the C11 standard, compared with Clang. The two it fails come from one known gap in checking `inline` functions, explained in the [C11 test report](docs/C11_CONFORMANCE.md). This is not a formal certification.
 

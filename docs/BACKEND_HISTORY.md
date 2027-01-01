@@ -2,7 +2,7 @@
 
 These notes record each round of work on hcc's own native back-end before version 2.0.0: what changed, and how much faster or smaller the code became, measured against Clang. They were moved here unchanged from the changelog, so they use the project's internal milestone names (M40 to M59) and technical terms. For a plain summary of what changed, see the [changelog](../CHANGELOG.md).
 
-### Changed
+## Changed
 
 - Step 25, seventh pull request: a new test builds real, significant open source projects unchanged with hcc, using their own build systems (a plain Makefile, configure, CMake or Meson). It checks that each project's own tests give the same results as when it is built with Clang. The projects are One True AWK, Lua, QuickJS, libjpeg, zlib, cJSON, Expat and lz4. A short set runs on every pull request, and the full set runs every week on Linux and macOS, with the three CMake projects also on Windows. These builds found gaps in hcc that are now fixed. hcc accepts `-fsigned-char` and `-funsigned-char`, and on macOS `-arch`, `-dynamiclib`, `-install_name`, `-compatibility_version` and `-current_version`. The GNU `__sync` and `__atomic` built-in functions now also work with `-std=c11`, and stack protection now works in shared libraries on Arm Linux.
 - Step 25, sixth pull request: hcc can write dependency files for `make` with `-MD` and `-MMD`, and supports `-M`, `-MM`, `-MF`, `-MT`, `-MQ` and `-MP`, with either back-end.
@@ -22,7 +22,7 @@ These notes record each round of work on hcc's own native back-end before versio
   `hcc`'s default behaviour. Unmodified adversarial kits are driven through
   `tools/hcc_ir_wrapper.sh`.
 
-### Added
+## Added
 
 - Step 21 is complete. The install instructions in the user guides give
   commands for each platform, for the release archives and for builds
@@ -102,7 +102,7 @@ These notes record each round of work on hcc's own native back-end before versio
   and review, and soft guidelines for file and function size (not CI
   gates).
 
-### Changed
+## Changed
 
 - A plain `--link` for a supported cross target (between x86-64 and
   AArch64 Linux, from Linux to Windows x64, and between the two Mac
@@ -428,7 +428,7 @@ These notes record each round of work on hcc's own native back-end before versio
   smaller binary that runs about 5% fewer instructions. `make` and
   `cargo build --release` are unchanged.
 
-### Fixed
+## Fixed
 
 - On AArch64 Linux, `isgreater`, `isgreaterequal`, `isless`,
   `islessequal` and their `__builtin_` forms no longer raise

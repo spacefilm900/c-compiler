@@ -67,7 +67,7 @@ The owner approved this revised order on 2026-11-12, and on 2026-11-13, after th
 
 - Frontend emits textual LLVM IR (or builds it via LLVM libraries).
 - LLVM (`opt` / `llc` / `clang`) performs optimisation and native code generation.
-- LLVM stays the default backend. An experimental backend of our own, with simple optimisations, is step 18 of the forward plan; it lives alongside LLVM, which it does not replace. No custom backend is required to achieve good performance.
+- (Original design. Step 18 has since built hcc's own native back-end.) LLVM stays the default backend. An experimental backend of our own, with simple optimisations, is step 18 of the forward plan; it lives alongside LLVM, which it does not replace. No custom backend is required to achieve good performance.
   The back-end has since gained many more optimisations, including `-O2` (STATUS.md, step 18).
 - Rust standard library only.
 
