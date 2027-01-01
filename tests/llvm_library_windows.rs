@@ -1167,6 +1167,56 @@ void *f(outer8 *o, int i) {
     }
 
     #[test]
+    fn windows_dllimport_rejects_invalid_implicit_extern() {
+        let dir = Dir::new("dll-implicit-extern");
+        for target in [GNU, MSVC] {
+            for (source, message) in [
+                (
+                    "void f(void) { for (__attribute__((dllimport)) int x; 0; ) {} }\n",
+                    "a for-loop declaration cannot have a storage class",
+                ),
+                (
+                    "void f(int n) { __attribute__((dllimport)) int (*p)[n]; (void)p; }\n",
+                    "variably modified type cannot have linkage",
+                ),
+            ] {
+                let src = dir.write("bad.c", source);
+                let out = Command::new(HCC)
+                    .args([
+                        "--dump-ir",
+                        "-target",
+                        target,
+                        "-std=c11",
+                        &src,
+                        "-o",
+                        &dir.name("bad.ll"),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(!out.status.success(), "{target}: {source}");
+                assert!(stderr(&out).contains(message), "{target}: {}", stderr(&out));
+            }
+            let src = dir.write(
+                "good.c",
+                "void f(void) { for (int i = 0; i < 1; i++) {} __attribute__((dllimport)) int *p; (void)p; }\n",
+            );
+            let out = Command::new(HCC)
+                .args([
+                    "--dump-ir",
+                    "-target",
+                    target,
+                    "-std=c11",
+                    &src,
+                    "-o",
+                    &dir.name("good.ll"),
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{target}: {}", stderr(&out));
+        }
+    }
+
+    #[test]
     fn windows_dll_storage_edge_cases() {
         let dir = Dir::new("dll-storage-edges");
         let cases = [

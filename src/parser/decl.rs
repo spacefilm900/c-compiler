@@ -915,7 +915,16 @@ impl Parser<'_> {
                 }
                 items.push(Stmt::FuncDecl(self.finish_block_func(&specs, declarator)?));
             } else {
-                items.push(Stmt::Decl(self.finish_block_object(&specs, declarator)?));
+                let decl = self.finish_block_object(&specs, declarator)?;
+                if in_for && decl.storage == Storage::Extern {
+                    // A Windows dllimport attribute implies extern.
+                    return Err(self.error_at(
+                        decl.line,
+                        decl.column,
+                        "a for-loop declaration cannot have a storage class",
+                    ));
+                }
+                items.push(Stmt::Decl(decl));
             }
             if self.match_kind(TokenKind::Comma) {
                 continue;
@@ -1061,6 +1070,13 @@ impl Parser<'_> {
             if dll.dll_import && init.is_none() && storage == Storage::None {
                 // A block-scope dllimport object is an external declaration.
                 storage = Storage::Extern;
+                self.reject_vm_decl(
+                    &ty,
+                    storage,
+                    specs.thread_local,
+                    declarator.line,
+                    declarator.column,
+                )?;
             }
             if storage == Storage::Extern && (dll.dll_import || dll.dll_export) {
                 let kept = crate::ast::VarAttrs {
