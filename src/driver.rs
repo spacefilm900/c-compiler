@@ -41,9 +41,10 @@ hcc {VERSION}: the Haviland C Compiler, C11 to programs, object files and LLVM I
 {SHORT_USAGE}
 
 hcc compiles C source files and links them into a program, like cc.
-Without -o, the program is called a.out (a.exe on Windows). By default
-hcc uses LLVM 18 or newer to generate machine code. Use --dump-ir to
-get LLVM IR instead.
+Without -o, the program is called a.out (a.exe on Windows). By default,
+hcc uses the LLVM library (version 18 or newer) to generate machine
+code. --dump-ir writes LLVM IR instead, and --backend=hcc uses hcc's own
+native back-end on x86-64 Linux.
 
 Output:
   -o FILE         write the result to FILE (also -oFILE)
@@ -52,10 +53,11 @@ Output:
   --link          build a program (the default; kept for older commands)
   -E              preprocess only (also --dump-pp)
   -dM             with -E, list the defined macros instead
-  --dump-tokens   stop after preprocessing and print the token stream
-  --dump-ast      stop after parsing and print the syntax tree
-  --dump-sema     stop after semantic analysis and print the checked tree
-                  (types, conversions, constants, record layouts)
+  --dump-tokens   stop after splitting the code into tokens (words and
+                  symbols) and print them
+  --dump-ast      stop after reading the code and print its structure
+  --dump-sema     stop after checking the code and print the checked
+                  structure
   --dump-ir       print the LLVM IR (to standard output unless -o is given)
 
 Linking:
@@ -73,7 +75,8 @@ Linking:
   -install_name NAME, -compatibility_version VER, -current_version VER
                   on macOS, set the name and version numbers stored in a
                   shared library
-  -rdynamic       export the program's symbols to libraries it loads
+  -rdynamic       let libraries the program loads use its functions and
+                  variables
   --llvm-driver=library
                   always build the program with the LLVM library; stop
                   with an error if that isn't possible
@@ -101,10 +104,10 @@ Language and debug:
   -std=gnu11      C11 plus GNU extensions (the default; gnu89 to gnu18 treated as gnu11)
   -std=c11        strict ISO C11 (c89 to c18 treated as c11)
   -g              accepted, but adds no debugging information yet
-  -trigraphs      replace trigraphs under -std=gnu11 too (-std=c11 always
-                  does)
-  -fgnu89-inline  GNU89 inline semantics: plain `inline` definitions are
-                  external, `extern inline` ones are only for inlining
+  -trigraphs      replace trigraphs (old codes such as ??= for #) under
+                  -std=gnu11 too; -std=c11 always does
+  -fgnu89-inline  treat inline functions as older versions of GCC did (the
+                  GNU89 rules)
   -fPIC, -fPIE, -pie
                   accepted (hcc always builds code that can be loaded at any address)
   -fvisibility=MODE
@@ -134,14 +137,15 @@ Warnings and messages:
   -Werror         treat hcc's warnings as errors (-Wno-error undoes this)
   -Wall, -W...    accept common GCC warning options and any -Wno-... option
   -fno-caret-diagnostics
-                  do not print the source line and a caret under messages
+                  print messages without the source line and the ^ under the
+                  problem
 
 hcc's own native back-end (x86-64 Linux only):
   --backend=llvm  use LLVM (the default)
-  --backend=hcc   generate machine code without LLVM; cc (or $HCC_CC)
-                  assembles and links
+  --backend=hcc   generate machine code without LLVM; the system's cc (or
+                  $HCC_CC) assembles and links
   -O0             little optimisation (the default); -O1 and -O2 do more;
-                  -O3, -Os and -Oz work like -O2
+                  -O3, -Os and -Oz currently work like -O2
   --own-passes=LIST
                   for testing, run exactly these optimisations; an unknown
                   name lists them all
@@ -151,9 +155,9 @@ hcc's own native back-end (x86-64 Linux only):
 
 Other:
   -Wa,ARGS        pass options to the assembler (only with -c on .s and .S files)
-  --time-phases   print frontend phase times as JSON on stderr (not when
-                  linking); with --backend=hcc also the back-end's phases
-                  and the functions that cost most to compile
+  --time-phases   print how long each stage of compiling took, as JSON on
+                  standard error (not when linking); with --backend=hcc,
+                  also the back-end's stages and the slowest functions
   -v              show hcc's version and settings
   -dumpmachine    print the target
   -dumpversion    print hcc's version
