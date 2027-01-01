@@ -12,7 +12,7 @@ Job tokens have read-only access to the repository contents.
   tests and the arm64 and Intel macOS checks under qemu (25 minutes at
   most), plus one job each for the Windows stand-in under Wine, the
   Writing a C Compiler suite, Csmith, One True AWK, GCC torture,
-  performance, DOOM, Lua, QuickJS, SQLite and zlib. The large-program jobs
+  performance, DOOM, Lua, QuickJS, SQLite and zlib. Another job builds the eight open source projects with their own build systems and checks that their own tests give the same results as when built with Clang. The large-program jobs
   build through the LLVM library, and two jobs test the bundled LLVM on
   Linux x86-64 and arm64.
 - `linux-arm64.yml`: a quick native arm64 job on pull requests, and the

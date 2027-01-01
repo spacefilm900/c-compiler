@@ -1,8 +1,6 @@
 # Weekly real-platform run
 
-`.github/workflows/weekly-platforms.yml` runs the tests that the pull-request
-CI covers only through stand-ins (qemu, Wine, IR retargeting) on the real
-platforms, and runs hcc and the programs it builds under sanitizers. It is
+`.github/workflows/weekly-platforms.yml` runs on the real platforms the tests that the pull-request checks mostly cover through stand-ins (the qemu and Wine emulators, and IR retargeting), and runs hcc and the programs it builds under sanitizers. Pull requests also get a short check on real Macs and Windows computers. It is
 separate from the pull-request CI: it never runs on a pull request or a
 push, and it does not change `ci.yml`, `linux-arm64.yml`, `macos.yml` or
 `windows.yml`.
@@ -13,10 +11,10 @@ push, and it does not change `ci.yml`, `linux-arm64.yml`, `macos.yml` or
 | --- | --- | --- | --- |
 | Linux x86-64 | native (`ubuntu-24.04`): every suite | the same | glibc |
 | Linux arm64 | native (`ubuntu-24.04-arm`) quick job, and the harness under qemu | native nightly (full suites) and weekly | glibc |
-| macOS arm64 | emulated: IR and Mach-O checks with `llc`, and the harness under qemu with Apple's calling convention | native `macos-26` after merges; weekly `macos-15`; `step21-macos.yml` | fallback runtime (`lib/threads.c`) |
+| macOS arm64 | emulated: IR and Mach-O checks with `llc`, and the harness under qemu with Apple's calling convention, and a short check on a real Mac (`step21-macos.yml`) | native `macos-26` after merges; weekly `macos-15`; `step21-macos.yml` | fallback runtime (`lib/threads.c`) |
 | macOS x86-64 | emulated: IR and Mach-O checks, and a Linux stand-in for the harness and random ABI pairs | native `macos-26-intel`, by hand and in the full suite of `step21-macos.yml`; weekly `macos-26-intel` | fallback runtime |
-| Windows x64, MinGW-w64 | emulated: the harness and random ABI pairs under Wine | native `windows-latest` (MSYS2), weekly and by hand; `step21-windows.yml` | fallback runtime |
-| Windows x64, MSVC | emulated: the MSVC type model under Wine, and IR and COFF checks | native `windows-latest` (MSVC and UCRT), weekly and by hand; `step21-windows.yml` | fallback runtime |
+| Windows x64, MinGW-w64 | emulated: the harness and random ABI pairs under Wine, and a short check on a real Windows computer (`step21-windows.yml`) | native `windows-latest` (MSYS2), weekly and by hand; `step21-windows.yml` | fallback runtime |
+| Windows x64, MSVC | emulated: the MSVC type model under Wine, and IR and COFF checks, and a short check on a real Windows computer (`step21-windows.yml`) | native `windows-latest` (MSVC and UCRT), weekly and by hand; `step21-windows.yml` | fallback runtime |
 
 The fallback runtime is hcc's own small `<threads.h>` implementation over
 POSIX threads or the Win32 API. The adversarial kits' thread cases on
@@ -30,7 +28,7 @@ runtime, not with an independent C11 threads library.
 
   ```sh
   gh workflow run weekly-platforms.yml                        # every job, on main
-  gh workflow run weekly-platforms.yml -f jobs=macos          # one job: arm64, macos, windows, sanitizers or coverage
+  gh workflow run weekly-platforms.yml -f jobs=macos          # one group: arm64, macos (Apple Silicon and Intel), windows, sanitizers or coverage
   gh workflow run weekly-platforms.yml --ref BRANCH -f jobs=all
   ```
 
@@ -63,7 +61,7 @@ followed by the per-kit tables. The same files, with each check's full log
 and the JSON results, are uploaded as one artifact per job
 (`weekly-arm64-linux`, `weekly-macos-arm64`, `weekly-windows-x64`,
 `weekly-sanitizers`, `weekly-coverage`, `weekly-macos-x86_64`,
-`weekly-cc-acceptance-macos-x86_64`). INFO rows are another compiler's own results and
+`weekly-cc-acceptance-macos-x86_64`, `weekly-cc-acceptance-linux`, `weekly-cc-acceptance-arm64`, `weekly-cc-acceptance-macos`, `weekly-cc-acceptance-windows`). INFO rows are another compiler's own results and
 never fail the job.
 
 ## How the challenge kits run off Linux
@@ -111,13 +109,11 @@ against the UCRT `<complex.h>`, so `hosted/05_tgmath.c` has no oracle there.
 
 ## Sanitizers: what is and is not covered
 
-- **hcc itself.** hcc has no `unsafe` code and no dependencies, so the
-  memory errors AddressSanitizer or Miri look for cannot happen in safe
-  Rust; Rust's own checks are the useful ones. The job builds hcc with
+- **hcc itself.** Apart from its interface to the LLVM library, hcc has no `unsafe` code and no dependencies, so the memory errors AddressSanitizer or Miri look for cannot happen in the rest of hcc; Rust's own checks are the useful ones. The job builds hcc with
   integer overflow checks and debug assertions and feeds it every suite
   input plus a few tens of thousands of mutated files (a different seed
   each week). Miri is not run: it is very slow on a compiler this size and
-  has no unsafe code to check.
+  cannot check calls into the LLVM library, the only unsafe code.
 - **AddressSanitizer and ThreadSanitizer on hcc's code.** Clang
   instruments a function only when it has the `sanitize_address` or
   `sanitize_thread` attribute (LLVM Language Reference, "Function
@@ -210,6 +206,8 @@ These are estimates from those prices and the times measured in the
 validation runs on pull request 61 (run 45026299529 for macOS and
 Windows, run 45027623169 for the two Linux jobs) and, for coverage, on pull
 request 64 (run 45292071189); the real bill can differ.
+
+These figures are from before the Intel Mac and open source project jobs were added, so a full run now takes longer.
 
 | Job | Measured time | Billed minutes | Estimated cost |
 | --- | ---: | ---: | ---: |
