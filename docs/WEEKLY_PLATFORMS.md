@@ -198,29 +198,32 @@ paying for macOS and Windows again.
 
 ## Cost
 
-GitHub bills private-repository Actions per minute, rounding each job up to
-a whole minute. Published per-minute prices (November 2026): Linux x64
-2-core $0.006, Linux arm64 2-core $0.005, Windows $0.010, macOS $0.062.
-These are estimates from those prices and the times measured in the
-validation runs on pull request 61 (run 45026299529 for macOS and
-Windows, run 45027623169 for the two Linux jobs) and, for coverage, on pull
-request 64 (run 45292071189); the real bill can differ.
+GitHub bills Actions per minute on private repositories, rounding each job up to a whole minute.
+This repository is public, so the real charge is probably nothing, but the figures below show what a
+private repository would pay. They use GitHub's published prices from November 2026: Linux x64
+$0.006, Linux Arm $0.005, Windows $0.010 and macOS $0.062 a minute. We have assumed the Intel Mac
+price is the same as the Apple Silicon one. Times are from the weekly run of 1 January 2027, taking
+the longest of the Intel Mac runs that day.
 
-These figures are from before the Intel Mac and open source project jobs were added, so a full run now takes longer.
-
-| Job | Measured time | Billed minutes | Estimated cost |
+| Job | Time | Billed minutes | Estimated cost |
 | --- | ---: | ---: | ---: |
-| arm64 Linux | 6 min 49 s | 7 | $0.035 |
-| macOS arm64 | 2 min 46 s | 3 | $0.19 |
-| Windows x64 | 12 min 45 s | 13 | $0.13 |
-| Sanitizers | 13 min 9 s | 14 | $0.084 |
-| Coverage | 6 min 36 s | 7 | $0.042 |
-| **One full run** | | **44** | **about $0.48** |
-| **Weekly, per month (4.3 runs)** | | **about 190** | **about $2.10** |
+| Arm Linux | 5 min 51 s | 6 | $0.03 |
+| Arm Linux, open source projects | 16 min 23 s | 17 | $0.09 |
+| x86-64 Linux, open source projects | 13 min 18 s | 14 | $0.08 |
+| Sanitizers | 9 min 21 s | 10 | $0.06 |
+| Coverage | 4 min 55 s | 5 | $0.03 |
+| Apple Silicon Mac | 6 min 20 s | 7 | $0.43 |
+| Apple Silicon Mac, open source projects | 22 min 3 s | 23 | $1.43 |
+| Intel Mac | 13 min 38 s | 14 | $0.87 |
+| Intel Mac, open source projects | 41 min 14 s | 42 | $2.60 |
+| Windows | 7 min 17 s | 8 | $0.08 |
+| Windows, open source projects | 4 min 32 s | 5 | $0.05 |
+| **One full run** | | **151** | **about $5.75** |
+| **Weekly, per month (4.3 runs)** | | **about 650** | **about $25** |
 
-The monthly CI budget is $30. A manual run of one job costs that job's
-row. The macOS job is the dearest per minute, so its cap is 25 minutes;
-at that cap it would cost $1.55.
+The monthly Actions budget is $75. A manual run of one job costs that job's row. Mac minutes are the
+dearest, and the Intel Mac open source project job is the longest, so its limit is 75 minutes. At
+that limit it would cost $4.65.
 
 ## Not covered
 
