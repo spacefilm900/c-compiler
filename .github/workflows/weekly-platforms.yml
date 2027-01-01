@@ -8,12 +8,9 @@
 # or Actions > weekly-platforms > Run workflow. docs/WEEKLY_PLATFORMS.md
 # describes each job, its cost and how to read the results.
 #
-# Estimated cost per full run (private repo; GitHub's published per-minute
-# prices, Nov 2026; billing rounds each job up to whole minutes), from the
-# validation runs' measured times: arm64 Linux 7 min x $0.005, macOS 3 min
-# x $0.062, Windows 13 min x $0.010, sanitizers 14 min x $0.006, coverage
-# 7 min x $0.006: about $0.48 a run, about $2.10 a month at one run a week.
-# These are estimates; docs/WEEKLY_PLATFORMS.md has the details.
+# Estimated cost: about $5.75 a full run and about $25 a month at one run a
+# week (private-repository prices; this repository is public). The Cost
+# section of docs/WEEKLY_PLATFORMS.md has the per-job figures.
 
 name: weekly-platforms
 
