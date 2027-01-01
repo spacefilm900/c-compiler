@@ -48,7 +48,7 @@ The Linux downloads need glibc 2.35 or later. glibc is the standard C library on
 
 ## What it does
 
-- **C11**, the 2011 version of the C language. hcc supports all of it except the optional complex number types (`_Complex`), and it doesn't yet report two rare mistakes in `inline` functions. That includes the harder parts, such as variable-length arrays, atomic variables and threads.
+- **C11**, the 2011 version of the C language. hcc supports all of it except the optional complex number types (`_Complex`), and it doesn't yet report two rare mistakes in `inline` functions. The supported parts include the harder ones, such as variable-length arrays, atomic variables and threads.
 
   hcc passes 286 of 288 rule-by-rule tests of the C11 standard, compared with Clang. The two it fails come from one known gap in checking `inline` functions, explained in the [C11 test report](docs/C11_CONFORMANCE.md). This is not a formal certification.
 
@@ -88,7 +88,7 @@ This records how the work was done. It is not a legal opinion or a certification
 
 ## Platforms
 
-hcc supports six platforms when it uses LLVM. Its own native back-end currently supports one of them, x86-64 Linux. Every proposed change is tested automatically before it is accepted. Those tests run on real x86-64 and Arm Linux computers, and on emulators there, which imitate Macs and Windows computers. Changes to hcc's code are also tested on real Macs and Windows computers: a short check before they are accepted, fuller checks afterwards, and again every week ([weekly platform tests](docs/WEEKLY_PLATFORMS.md)). The table shows which tests run where.
+hcc supports six platforms when it uses LLVM. Its own native back-end currently supports one of them, x86-64 Linux. Every proposed change is tested automatically before it is accepted. Those tests run on real x86-64 and Arm Linux computers, and on emulators there, which imitate Macs and Windows computers. Changes to hcc's code are also tested on real Macs and Windows computers: a short check before they are accepted (except on Intel Macs), fuller checks afterwards, and again every week ([weekly platform tests](docs/WEEKLY_PLATFORMS.md)). The table shows which tests run where.
 
 | Platform | Before a change is accepted – current approach | Also |
 | --- | --- | --- |
@@ -170,7 +170,7 @@ hcc is also tested on eight open source projects, including Lua, QuickJS and zli
 
 ## Automatic checks
 
-Every proposed change is checked automatically before it is accepted. The checks cover code formatting and style, the unit tests, the comparison test, the larger test suites and programs listed above, and the emulated Mac and Windows tests. Longer tests run on real Arm Linux computers every night. On real Macs and Windows computers, changes get a short check before they are accepted, fuller checks afterwards, and more checks every week. The release downloads are built automatically when a new version is released. The [automatic checks page](docs/CI.md) lists each one.
+Every proposed change is checked automatically before it is accepted. The checks cover code formatting and style, the unit tests, the comparison test, the larger test suites and programs listed above, and the emulated Mac and Windows tests. Longer tests run on real Arm Linux computers every night. Changes to hcc's code get a short check on real Apple Silicon Macs and Windows computers before they are accepted, fuller checks afterwards on those and on Intel Macs, and more checks every week. The release downloads are built automatically when a new version is released. The [automatic checks page](docs/CI.md) lists each one.
 
 CodeRabbit, an AI code review service, reviews every proposed change. Dependabot, a GitHub service, suggests updates each week to the outside tools the checks use.
 

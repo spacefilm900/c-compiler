@@ -330,4 +330,3 @@ No hcc miscompile was found. Every candidate failure was triaged:
   for each set of real programs was 1.04 to 1.56 times Clang's `-O0` time
   (DOOM 1.04x, Lua 1.15x, SQLite 1.39x, QuickJS 1.56x). The nightly
   keeps the longer timeouts set before that.
-- **Scheduled runs need the dispatcher on main** (above).

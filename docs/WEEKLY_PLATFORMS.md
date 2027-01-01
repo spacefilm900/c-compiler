@@ -1,7 +1,6 @@
 # Weekly real-platform run
 
-`.github/workflows/weekly-platforms.yml` runs on the real platforms the tests that the pull-request checks mostly cover through stand-ins (the qemu and Wine emulators, and IR retargeting), and runs hcc and the programs it builds under sanitizers. Pull requests also get a short check on real Macs and Windows computers. It is
-separate from the pull-request CI: it never runs on a pull request or a
+On the real platforms, `.github/workflows/weekly-platforms.yml` runs the tests that the pull-request checks mostly cover through stand-ins (the qemu and Wine emulators, and IR retargeting). It also runs hcc and the programs it builds under sanitizers. Pull requests that change hcc's code also get a short check on real Apple Silicon Macs and Windows computers. This weekly workflow is separate from the pull-request checks: it never runs on a pull request or a
 push, and it does not change `ci.yml`, `linux-arm64.yml`, `macos.yml` or
 `windows.yml`.
 
