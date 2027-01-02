@@ -117,6 +117,8 @@ build/hcc --version
 
 `hcc --help` lists every option, and the [user guide](docs/USER_GUIDE.md) explains them. That includes the options that choose the C version (`-std`) and the platform (`-target`), and the numbers hcc returns when it finishes, which tell scripts whether it succeeded.
 
+hcc also has a manual page, the usual short reference for a command on Linux and macOS. It's the file `man/hcc.1`, and you can read it with `man ./man/hcc.1`. Each release download includes it.
+
 Two other guides cover more specialised needs:
 
 - **Fixing a bug in hcc itself**: [Debugging the compiler](docs/DEBUGGING.md) explains how to track a problem down, including the `--dump` options, which print hcc's work at each stage.
@@ -183,6 +185,10 @@ CodeRabbit, an AI code review service, reviews every proposed change. Dependabot
 - `docs/`: the user guide, the language reference and the other guides.
 - `PLAN.md`: the plan, step by step. `STATUS.md`: where the project stands, with test results. `DESIGN.md`: the design decisions.
 - `CHANGELOG.md` and `docs/release-notes/`: what changed in each release.
+
+## Reporting bugs
+
+Please report bugs at [https://github.com/spacefilm900/c-compiler/issues](https://github.com/spacefilm900/c-compiler/issues). Include the command you ran, hcc's full output, the output of `hcc --version` and, if you can, the smallest C file that shows the problem.
 
 ## Contributing
 
