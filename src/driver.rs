@@ -168,7 +168,8 @@ Other:
   -h, --help      show this help
 
 Exit status: 0 success, 1 error in the program, 2 command-line error,
-3 internal compiler error. The user guide is docs/USER_GUIDE.md.
+3 internal compiler error. The manual page is man/hcc.1 (read it with
+man ./man/hcc.1), and the user guide is docs/USER_GUIDE.md.
 hcc is an experiment in agentic software engineering, built in Rust.",
         host = crate::target::Target::host().name(),
     )

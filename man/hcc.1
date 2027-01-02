@@ -1,0 +1,464 @@
+.TH HCC 1 "January 2, 2027" "hcc 1.0.1" "User Commands"
+.nh
+.ad l
+.SH NAME
+hcc \- the Haviland C Compiler, C11 to programs, object files and LLVM IR
+.SH SYNOPSIS
+.B hcc
+[options]
+.IR FILE ...
+.RB [ \-o
+.IR PROGRAM ]
+.br
+.B hcc
+.B \-c
+[options]
+.IR FILE .c...
+.RB [ \-o
+.IR FILE .o]
+.br
+.B hcc
+.B \-S
+[options]
+.IR FILE .c...
+.RB [ \-o
+.IR FILE .s]
+.br
+.B hcc
+.B \-E
+[options]
+.IR FILE .c
+.RB [ \-o
+.IR FILE .i]
+.br
+.B hcc
+.B \-\-dump\-ir
+[options]
+.IR FILE .c
+.RB [ \-o
+.IR FILE .ll]
+.br
+.B hcc
+.BI \-\-dump\- STAGE
+[options]
+.IR FILE .c
+.RB [ \-o
+.IR FILE ]
+.SH DESCRIPTION
+hcc is a C compiler. It turns C source files into programs, object files or LLVM IR (a
+text form of a program that LLVM's tools understand). It accepts most of the same
+options as cc, gcc and clang, so it can usually take their place, for example in a
+makefile with CC=hcc.
+.PP
+By default, hcc compiles the C files you give it and links them, with any object files
+and libraries, into one program called a.out (a.exe on Windows). Use \fB\-o\fR to choose
+another name, \fB\-c\fR to stop at object files, or \fB\-S\fR to stop at assembly code.
+.PP
+hcc follows the C11 standard, with commonly used GNU extensions unless you give
+\fB\-std=c11\fR. By default, it uses the LLVM library, version 18 or newer, to make
+machine code. On x86-64 Linux, \fB\-\-backend=hcc\fR uses hcc's own native back-end
+instead, which doesn't need LLVM. Additional platforms will be added to hcc's own
+back-end in future releases.
+.PP
+hcc is written in Rust, which brings stronger checks on types and safer use of memory.
+It is the result of an experiment to build a credible C compiler through agentic
+software engineering using strong specifications, large scale test suites and
+performance engineering.
+.SH OPTIONS
+.SS "Output"
+.TP
+.BI \-o " FILE"
+write the result to FILE (also \fB\-oFILE\fR)
+.TP
+.B \-c
+write an object file from C or assembly (a.o for a.c, unless \fB\-o\fR is given)
+.TP
+.B \-S
+write assembly (a.s for a.c, unless \fB\-o\fR is given)
+.TP
+.B \-\-link
+build a program (the default; kept for older commands)
+.TP
+.B \-E
+preprocess only (also \fB\-\-dump\-pp\fR)
+.TP
+.B \-dM
+with \fB\-E\fR, list the defined macros instead
+.TP
+.B \-\-dump\-tokens
+stop after splitting the code into tokens (words and symbols) and print them
+.TP
+.B \-\-dump\-ast
+stop after reading the code and print its structure
+.TP
+.B \-\-dump\-sema
+stop after checking the code and print the checked structure
+.TP
+.B \-\-dump\-ir
+print the LLVM IR (to standard output unless \fB\-o\fR is given)
+.SS "Linking"
+By default, hcc compiles your C files and combines them with any other files you give it
+into one program. It normally uses LLVM and your system's linker to do this, and uses
+Clang when it can't. See docs/LLVM_LIBRARY.md for the details.
+.TP
+\fB\-O0\fR, \fB\-O1\fR, \fB\-O2\fR, \fB\-O3\fR, \fB\-Os\fR, \fB\-Oz\fR
+optimisation level for the IR and the program
+.TP
+\fB\-l\fI NAME\fR, \fB\-L\fI DIR\fR, \fB\-Wl,\fIARGS\fR, \fB\-pthread\fR, \fB\-static\fR
+libraries, library directories and linker options
+.TP
+.B \-shared
+link a shared library instead of a program
+.TP
+.B \-dynamiclib
+on macOS, the same as \fB\-shared\fR
+.TP
+\fB\-install_name\fI NAME\fR, \fB\-compatibility_version\fI VER\fR, \fB\-current_version\fI VER\fR
+on macOS, set the name and version numbers stored in a shared library
+.TP
+.B \-rdynamic
+let libraries the program loads use its functions and variables
+.TP
+.B \-\-llvm\-driver=library
+always build the program with the LLVM library; stop with an error if that isn't
+possible
+.TP
+.B \-\-llvm\-driver=clang
+always build the program with Clang
+.SS "Preprocessor and input"
+.TP
+.BI \-I " DIR"
+add DIR to the include search path (CPATH and C_INCLUDE_PATH also work)
+.TP
+\fB\-D\fI NAME\fR[=\fItext\fR]\fR
+define NAME as text, or as 1 if text is omitted
+.TP
+.BI \-U " NAME"
+undefine NAME
+.TP
+.BI \-Wp, ARGS
+pass options to the preprocessor
+.TP
+.BR \-MD ", " \-MMD
+also write a dependency file for make (\fB\-MMD\fR leaves out system headers)
+.TP
+.BR \-M ", " \-MM
+print the dependency list instead of compiling
+.TP
+.BI \-MF " FILE"
+write the dependency list to FILE
+.TP
+\fB\-MT\fR, \fB\-MQ\fI TARGET\fR
+set the name at the start of the list (\fB\-MQ\fR protects characters special to make)
+.TP
+.B \-MP
+list each header on its own line, so make copes when one is deleted
+.TP
+.BI \-x " LANG"
+set the kind of input: c, cpp-output, assembler, assembler-with-cpp or none
+.TP
+.B \-
+read the source from standard input (with \fB\-E\fR or \fB\-x\fR)
+.TP
+.BI @ FILE
+read more options and file names from FILE
+.SS "Language and debug"
+.TP
+.B \-std=gnu11
+C11 plus GNU extensions (the default; gnu89 to gnu18 treated as gnu11)
+.TP
+.B \-std=c11
+strict ISO C11 (c89 to c18 treated as c11)
+.TP
+.B \-g
+accepted, but adds no debugging information yet
+.TP
+.B \-trigraphs
+replace trigraphs (old codes such as ??= for #) under \fB\-std=gnu11\fR too;
+\fB\-std=c11\fR always does
+.TP
+.B \-fgnu89\-inline
+treat inline functions as older versions of GCC did (the GNU89 rules)
+.TP
+.BR \-fPIC ", " \-fPIE ", " \-pie
+accepted (hcc always builds code that can be loaded at any address)
+.TP
+.BI \-fvisibility= MODE
+set whether functions and variables can be seen outside a shared library (default,
+hidden, internal or protected; no effect on Windows)
+.TP
+.BR \-fstack\-protector ", " \-fstack\-protector\-strong ", " \-fstack\-protector\-all
+add checks for writes past the end of local arrays (LLVM only;
+\fB\-fno\-stack\-protector\fR turns them off)
+.TP
+.BR \-fsigned\-char ", " \-funsigned\-char
+make plain char signed (it can hold negative numbers) or unsigned (it can't). By default
+it is unsigned on Arm Linux and signed everywhere else.
+.SS "Target"
+.TP
+.BI \-target " TRIPLE"
+build for TRIPLE (also \fB\-\-target=TRIPLE\fR); hcc \fB\-\-version\fR lists the
+targets. The default is the computer hcc is running on.
+.TP
+.BI \-arch " ARCH"
+on macOS, the processor to build for, which must be arm64 (Apple Silicon) or x86_64
+(Intel). It must name the processor hcc is already building for, which is your Mac's own
+unless you choose another with \fB\-target\fR.
+.TP
+.BI \-isysroot " DIR"
+find the C library headers under DIR/usr/include (DIR/include for the Windows targets)
+.SS "Warnings and messages"
+.TP
+.B \-w
+hide hcc's warnings
+.TP
+.B \-Werror
+treat hcc's warnings as errors (\fB\-Wno\-error\fR undoes this)
+.TP
+.BR \-Wall ", " \-W...
+accept common GCC and Clang warning options and any \fB\-Wno\-...\fR option; these don't
+change hcc's warnings
+.TP
+.B \-fno\-caret\-diagnostics
+print messages without the source line and the \(ha under the problem
+.SS "hcc's own native back-end (x86-64 Linux only)"
+.TP
+.B \-\-backend=llvm
+use LLVM (the default)
+.TP
+.B \-\-backend=hcc
+generate machine code without LLVM; the system's cc (or $HCC_CC) assembles and links
+.TP
+.B \-O0
+little optimisation (the default); \fB\-O1\fR and \fB\-O2\fR do more; \fB\-O3\fR,
+\fB\-Os\fR and \fB\-Oz\fR currently work like \fB\-O2\fR
+.TP
+.BI \-\-own\-passes= LIST
+for testing, run exactly these optimisations; an unknown name lists them all
+.TP
+.B \-\-roundtrip\-ir
+pass the IR through hcc's own native back-end's reader and printer before writing or
+linking it (x86_64-linux-gnu only; a test of the reader)
+.SS "Other"
+.TP
+.BI \-Wa, ARGS
+pass options to the assembler (only with \fB\-c\fR on .s and .S files)
+.TP
+.B \-\-time\-phases
+print how long each stage of compiling took, as JSON on standard error (not when
+linking); with \fB\-\-backend=hcc\fR, also the back-end's stages and the slowest
+functions
+.TP
+.B \-v
+show hcc's version and settings
+.TP
+.B \-dumpmachine
+print the target
+.TP
+.B \-dumpversion
+print hcc's version
+.TP
+.B \-print\-...
+print where hcc looks for tools and libraries
+.TP
+.B \-Wl,\-\-version
+print the linker's version
+.TP
+.B \-\-version
+print the version, the default target and the targets
+.TP
+.BR \-h ", " \-\-help
+show a shorter list of the options
+.PP
+hcc also accepts many other GCC and Clang options, so that existing build scripts work.
+The user guide lists them.
+.SH ENVIRONMENT
+hcc reads these environment variables. All of them are optional.
+.TP
+.BR HCC_LLVM
+the full path of the LLVM library file to use (version 18 or newer). Without it, hcc
+uses the library that comes with the hcc download, then looks in the usual places on
+your system.
+.TP
+.BR HCC_CLANG
+the Clang command to use when hcc links or assembles with Clang (by default,
+\fBclang\fR). Setting it also makes hcc use Clang for those steps instead of the LLVM
+library, unless you give \fB\-\-llvm\-driver=library\fR.
+.TP
+.BR HCC_LD
+the linker to use with the LLVM library. By default, this is \fBld\fR on Linux and
+macOS. On Windows, hcc uses the linker from MinGW-w64 or Visual Studio, or LLVM's own
+linker if it can't find one.
+.TP
+.BR HCC_AS
+the assembler for \fB.s\fR and \fB.S\fR files. By default, this is \fBas\fR, or the
+matching cross assembler when you're building for another kind of computer.
+.TP
+.BR HCC_CC
+with \fB\-\-backend=hcc\fR, the C compiler command that assembles and links the program
+(by default, \fBcc\fR).
+.TP
+.BR CPATH
+more folders to search for header files, after the ones given with \fB\-I\fR. It's a
+list of folders in the same form as PATH.
+.TP
+.BR C_INCLUDE_PATH
+like CPATH, but searched after it, and the headers there count as system headers. For
+example, \fB\-MMD\fR leaves them out.
+.TP
+.BR SDKROOT
+on a Mac, the macOS SDK (Apple's set of system headers and libraries) to use when
+\fB\-isysroot\fR isn't given. Without either, hcc asks Xcode's tools where the SDK is.
+.TP
+.BR INCLUDE " and " LIB
+when building for Windows with Visual Studio's libraries, the folders holding its
+headers and libraries, separated by \fB;\fR. Without them or \fB\-isysroot\fR, hcc looks
+for Visual Studio itself.
+.TP
+.BR SOURCE_DATE_EPOCH
+a fixed time for \fB__DATE__\fR and \fB__TIME__\fR, in seconds since the start of 1970
+(UTC), so that repeated builds give identical results. Without it, hcc uses the current
+time.
+.SH "EXIT STATUS"
+hcc ends with one of these exit statuses:
+.TP
+.BR 0
+success. Warnings alone don't change this.
+.TP
+.BR 1
+a problem with the C code or the files. Examples are an error in the program, a warning
+when \fB\-Werror\fR is given, a file that can't be read or written, or a failed link.
+.TP
+.BR 2
+a problem with the command line, such as an unknown option or a missing value.
+.TP
+.BR 3
+hcc found a fault in itself (an internal compiler error). Please report it (see
+REPORTING BUGS below).
+.TP
+.BR 101
+hcc crashed. Please report it (see REPORTING BUGS below).
+.PP
+A command that only asks the linker for information, such as \fBhcc \-Wl,\-\-version\fR,
+ends with the linker's own exit status.
+.SH DIAGNOSTICS
+hcc writes its error messages and warnings to standard error, which is the terminal
+unless you redirect it. It stops at the first error.
+.PP
+A message about your code starts with the file name, line number and column, then says
+whether it's an error or a warning. By default, the line of code follows, with a
+\fB\(ha\fR under the problem. For example:
+.RS
+.EX
+bad.c:2:12: error: use of undeclared identifier 'totl'
+\&    return totl;
+\&           \(ha
+.EE
+.RE
+.PP
+\fB\-fno\-caret\-diagnostics\fR leaves out the line of code and the \fB\(ha\fR.
+.PP
+A problem with the command line starts with \fBhcc:\fR instead, followed by a hint:
+.RS
+.EX
+hcc: error: unknown option '\-\-unknown'
+Run 'hcc \-\-help' for the options.
+.EE
+.RE
+.PP
+When there's an error, hcc doesn't write the output file. With \fB\-c\fR or \fB\-S\fR
+and several input files, though, the files it compiled before the error are kept.
+.SH FILES
+.TP
+\fBa.out\fR (a.exe on Windows)
+the program hcc builds if you don't give \fB\-o\fR.
+.TP
+.IR NAME .o " and " NAME .s
+with \fB\-c\fR or \fB\-S\fR, one file for each C file, in the current folder and named
+after it. For example, \fBprog.c\fR gives \fBprog.o\fR.
+.TP
+.IR NAME .d
+with \fB\-MD\fR or \fB\-MMD\fR, a list of the files each object file depends on, for
+make to use.
+.TP
+.BR include/
+hcc's own versions of some standard header files, such as \fBstdatomic.h\fR and
+\fBthreads.h\fR, which come in the hcc download.
+.TP
+.BR lib/llvm/
+the LLVM library that comes in the hcc download.
+.TP
+.BR lib/threads.c
+hcc's support code for C11 threads, used on systems whose C library doesn't provide
+them.
+.PP
+hcc keeps temporary files in a private folder inside the system's temporary folder, and
+deletes them when it finishes.
+.SH EXAMPLES
+Build a program from one file, and run it:
+.RS
+.EX
+hcc hello.c \-o hello
+\&./hello
+.EE
+.RE
+.PP
+Build a program from several files, with optimisation and the maths library:
+.RS
+.EX
+hcc \-O2 main.c util.c \-o prog \-lm
+.EE
+.RE
+.PP
+Compile files one at a time, then link them:
+.RS
+.EX
+hcc \-c main.c
+hcc \-c util.c
+hcc main.o util.o \-o prog
+.EE
+.RE
+.PP
+Use strict C11, and treat warnings as errors:
+.RS
+.EX
+hcc \-std=c11 \-Werror prog.c
+.EE
+.RE
+.PP
+See the LLVM IR that hcc makes:
+.RS
+.EX
+hcc \-\-dump\-ir prog.c \-o prog.ll
+.EE
+.RE
+.PP
+Use hcc's own native back-end (x86-64 Linux only for now):
+.RS
+.EX
+hcc \-\-backend=hcc \-O2 prog.c \-o prog
+.EE
+.RE
+.PP
+Build a project that uses make:
+.RS
+.EX
+make CC=hcc
+.EE
+.RE
+.SH "REPORTING BUGS"
+Please report bugs at https://github.com/spacefilm900/c-compiler/issues. Include the
+command you ran, hcc's full output, the output of \fBhcc \-\-version\fR and, if you can,
+the smallest C file that shows the problem.
+.SH "SEE ALSO"
+\fBcc\fR(1), \fBgcc\fR(1), \fBclang\fR(1) and \fBmake\fR(1), the manual pages for the
+tools hcc works alongside.
+.PP
+The hcc user guide, \fBdocs/USER_GUIDE.md\fR in the hcc download, which has more detail
+on every option. Mac users should also read \fBdocs/USER_GUIDE_MACOS.md\fR.
+.PP
+The project's home page, https://github.com/spacefilm900/c-compiler
+.SH AUTHORS
+Keith Haviland.
+For how hcc was made agentically, see the README at
+https://github.com/spacefilm900/c-compiler\&.
