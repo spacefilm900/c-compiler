@@ -28,6 +28,7 @@ bundle="$prefix/lib/llvm"
 
 fail() { echo "release smoke test: $*" >&2; exit 1; }
 
+test -s "$prefix/man/hcc.1" || fail "no man/hcc.1"
 test -s "$bundle/NOTICE.txt" || fail "no lib/llvm/NOTICE.txt"
 test -s "$bundle/licenses/llvm/COPYRIGHT.regex" || fail "no LLVM notices"
 test -s "$bundle/licenses/compiler-rt/CREDITS.TXT" || fail "no compiler-rt credits"
