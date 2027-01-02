@@ -269,7 +269,7 @@ hcc --backend=hcc -c hello.c
 
 ## 4. Options
 
-`hcc --help` lists them all, and so does the manual page (read it with `man ./man/hcc.1`).
+`hcc --help` lists them all, and so does the manual page (read it with `man ./man/hcc.1` from the top folder of the unpacked download or the source code).
 
 **Output and back-end**
 

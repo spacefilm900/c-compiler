@@ -117,7 +117,7 @@ build/hcc --version
 
 `hcc --help` lists every option, and the [user guide](docs/USER_GUIDE.md) explains them. That includes the options that choose the C version (`-std`) and the platform (`-target`), and the numbers hcc returns when it finishes, which tell scripts whether it succeeded.
 
-hcc also has a manual page, the usual short reference for a command on Linux and macOS. It's the file `man/hcc.1`, and you can read it with `man ./man/hcc.1`. Each release download includes it.
+hcc also has a manual page, the usual short reference for a command on Linux and macOS. It's the file `man/hcc.1`, and you can read it with `man ./man/hcc.1` from the top folder of the unpacked download or the source code. Each release download includes it.
 
 Two other guides cover more specialised needs:
 
