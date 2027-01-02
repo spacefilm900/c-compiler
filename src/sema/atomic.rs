@@ -42,6 +42,21 @@ impl Sema<'_> {
         }
         Ok(())
     }
+
+    /// Like a cast, va_arg may name a pointer to an incomplete atomic type.
+    pub(super) fn check_va_arg_atomic(
+        &self,
+        ty: &CType,
+        line: usize,
+        column: usize,
+    ) -> Result<(), Diagnostic> {
+        self.check_atomic_types_allowing(ty, line, column, true)
+            .map_err(|mut diagnostic| {
+                // Temporary text; the final diagnostic has not been approved.
+                diagnostic.message = "TODO-WORDING".to_string();
+                diagnostic
+            })
+    }
 }
 
 fn bad_atomic(ty: &CType, seen: &mut HashSet<u32>, allow_incomplete: bool) -> Option<String> {

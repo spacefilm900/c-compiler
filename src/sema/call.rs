@@ -915,6 +915,10 @@ impl Sema<'_> {
             );
         }
         self.require_passed_aggregate(&type_arg, line, column, false)?;
+        // The type named by va_arg need not appear in a declaration. Check
+        // nested pointers and members too, because subsequent operations can
+        // access the atomic objects they refer to.
+        self.check_va_arg_atomic(&type_arg, line, column)?;
         expr.set_ty(type_arg);
         Ok(())
     }
