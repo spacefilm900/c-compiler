@@ -50,20 +50,37 @@ impl Sema<'_> {
         line: usize,
         column: usize,
     ) -> Result<(), Diagnostic> {
-        self.check_atomic_types_allowing(ty, line, column, true)
-            .map_err(|mut diagnostic| {
-                // Temporary text; the final diagnostic has not been approved.
-                diagnostic.message = "TODO-WORDING".to_string();
-                diagnostic
-            })
+        if !self.uses_atomic {
+            // Keep the consistency check used for files without atomics.
+            return self.check_atomic_types_allowing(ty, line, column, true);
+        }
+        match find_bad_atomic(ty, &mut HashSet::new(), true, Some(ty)) {
+            Some(message) => self.err(line, column, message),
+            None => Ok(()),
+        }
     }
 }
 
 fn bad_atomic(ty: &CType, seen: &mut HashSet<u32>, allow_incomplete: bool) -> Option<String> {
+    find_bad_atomic(ty, seen, allow_incomplete, None)
+}
+
+fn find_bad_atomic(
+    ty: &CType,
+    seen: &mut HashSet<u32>,
+    allow_incomplete: bool,
+    va_type: Option<&CType>,
+) -> Option<String> {
     if ty.is_atomic() {
         match ty.size() {
             Some(size) if CType::is_lock_free_atomic_size(size) => {}
             Some(size) => {
+                if let Some(name) = va_type {
+                    return Some(format!(
+                        "va_arg with type '{}': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is {size} bytes",
+                        name.display()
+                    ));
+                }
                 return Some(format!(
                     "atomic type '{}' ({size} bytes) is not lock-free; this compiler \
                      supports lock-free atomics of 1, 2, 4, 8, or 16 bytes and does \
@@ -80,13 +97,15 @@ fn bad_atomic(ty: &CType, seen: &mut HashSet<u32>, allow_incomplete: bool) -> Op
     // Recurse through pointers and arrays. Record types are memoized so a
     // self-referential struct, and a nest of unions, stays linear.
     match ty.peel() {
-        CType::Pointer(inner) => bad_atomic(inner, seen, allow_incomplete),
-        CType::Array(inner, _) => bad_atomic(inner, seen, allow_incomplete),
-        CType::Func(func) => bad_atomic(&func.ret, seen, allow_incomplete).or_else(|| {
-            func.params
-                .iter()
-                .find_map(|param| bad_atomic(param, seen, allow_incomplete))
-        }),
+        CType::Pointer(inner) => find_bad_atomic(inner, seen, allow_incomplete, va_type),
+        CType::Array(inner, _) => find_bad_atomic(inner, seen, allow_incomplete, va_type),
+        CType::Func(func) => {
+            find_bad_atomic(&func.ret, seen, allow_incomplete, va_type).or_else(|| {
+                func.params
+                    .iter()
+                    .find_map(|param| find_bad_atomic(param, seen, allow_incomplete, va_type))
+            })
+        }
         CType::Struct(handle) => {
             if !seen.insert(handle.id()) {
                 return None;
@@ -94,7 +113,7 @@ fn bad_atomic(ty: &CType, seen: &mut HashSet<u32>, allow_incomplete: bool) -> Op
             handle.fields_ref().and_then(|fields| {
                 fields
                     .iter()
-                    .find_map(|field| bad_atomic(&field.ty, seen, allow_incomplete))
+                    .find_map(|field| find_bad_atomic(&field.ty, seen, allow_incomplete, va_type))
             })
         }
         _ => None,

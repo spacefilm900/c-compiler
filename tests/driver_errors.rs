@@ -259,38 +259,38 @@ struct P { _Atomic struct R *p; };\n\
 void take(struct R);\n\
 void variadic(int, ...);\n";
     let bodies = [
-        "__builtin_va_arg(ap, _Atomic struct R);",
-        "__builtin_va_arg(ap, _Atomic(struct R));",
-        "va_arg(ap, _Atomic union U);",
-        "__builtin_va_arg(ap, AtomicR);",
-        "__builtin_va_arg(ap, _Atomic(struct { char c[32]; }));",
-        "struct R x = __builtin_va_arg(ap, AtomicR); (void)x;",
-        "r = __builtin_va_arg(ap, AtomicR);",
-        "(void)__builtin_va_arg(ap, AtomicR).c[0];",
-        "struct W w = (struct W){ __builtin_va_arg(ap, AtomicR) }; (void)w;",
-        "struct R a[1] = { __builtin_va_arg(ap, AtomicR) }; (void)a;",
-        "take(__builtin_va_arg(ap, AtomicR));",
-        "variadic(0, __builtin_va_arg(ap, AtomicR));",
-        "r = n ? __builtin_va_arg(ap, AtomicR) : r;",
-        "r = (n, __builtin_va_arg(ap, AtomicR));",
-        "(void)sizeof(__builtin_va_arg(ap, AtomicR));",
+        ("__builtin_va_arg(ap, _Atomic struct R);", 5, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("__builtin_va_arg(ap, _Atomic(struct R));", 5, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("va_arg(ap, _Atomic union U);", 5, "va_arg with type '_Atomic union U': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("__builtin_va_arg(ap, AtomicR);", 5, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("__builtin_va_arg(ap, _Atomic(struct { char c[32]; }));", 5, "va_arg with type '_Atomic struct': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 32 bytes"),
+        ("struct R x = __builtin_va_arg(ap, AtomicR); (void)x;", 18, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("r = __builtin_va_arg(ap, AtomicR);", 9, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("(void)__builtin_va_arg(ap, AtomicR).c[0];", 11, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("struct W w = (struct W){ __builtin_va_arg(ap, AtomicR) }; (void)w;", 30, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("struct R a[1] = { __builtin_va_arg(ap, AtomicR) }; (void)a;", 23, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("take(__builtin_va_arg(ap, AtomicR));", 10, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("variadic(0, __builtin_va_arg(ap, AtomicR));", 17, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("r = n ? __builtin_va_arg(ap, AtomicR) : r;", 13, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("r = (n, __builtin_va_arg(ap, AtomicR));", 13, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("(void)sizeof(__builtin_va_arg(ap, AtomicR));", 18, "va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
         // The result can also expose unsupported atomics through members
         // or pointers, even though the result itself is not atomic.
-        "r = *__builtin_va_arg(ap, _Atomic struct R *);",
-        "*__builtin_va_arg(ap, _Atomic struct R *) = r;",
-        "r = __builtin_va_arg(ap, _Atomic struct R *)[1];",
-        "r = (__builtin_va_arg(ap, _Atomic struct R (*)[2]))[0][0];",
-        "r = *__builtin_va_arg(ap, struct P).p;",
-        "r = __builtin_va_arg(ap, struct M).r;",
-        "__builtin_va_arg(ap, _Atomic struct R (*)(void))();",
-        "r = atomic_load(__builtin_va_arg(ap, _Atomic struct R *));",
-        "atomic_init(__builtin_va_arg(ap, _Atomic struct R *), r);",
-        "atomic_store(__builtin_va_arg(ap, _Atomic struct R *), r);",
-        "atomic_exchange(__builtin_va_arg(ap, _Atomic struct R *), r);",
-        "atomic_compare_exchange_strong(__builtin_va_arg(ap, _Atomic struct R *), &r, r);",
+        ("r = *__builtin_va_arg(ap, _Atomic struct R *);", 10, "va_arg with type '_Atomic struct R *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("*__builtin_va_arg(ap, _Atomic struct R *) = r;", 6, "va_arg with type '_Atomic struct R *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("r = __builtin_va_arg(ap, _Atomic struct R *)[1];", 9, "va_arg with type '_Atomic struct R *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("r = (__builtin_va_arg(ap, _Atomic struct R (*)[2]))[0][0];", 10, "va_arg with type '_Atomic struct R (*)[2]': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("r = *__builtin_va_arg(ap, struct P).p;", 10, "va_arg with type 'struct P': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("r = __builtin_va_arg(ap, struct M).r;", 9, "va_arg with type 'struct M': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("__builtin_va_arg(ap, _Atomic struct R (*)(void))();", 5, "va_arg with type '_Atomic struct R (*)(void)': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("r = atomic_load(__builtin_va_arg(ap, _Atomic struct R *));", 21, "va_arg with type '_Atomic struct R *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("atomic_init(__builtin_va_arg(ap, _Atomic struct R *), r);", 17, "va_arg with type '_Atomic struct R *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("atomic_store(__builtin_va_arg(ap, _Atomic struct R *), r);", 18, "va_arg with type '_Atomic struct R *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("atomic_exchange(__builtin_va_arg(ap, _Atomic struct R *), r);", 21, "va_arg with type '_Atomic struct R *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
+        ("atomic_compare_exchange_strong(__builtin_va_arg(ap, _Atomic struct R *), &r, r);", 36, "va_arg with type '_Atomic struct R *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes"),
     ];
     let start = prefix.lines().count() + 5;
-    for body in bodies {
+    for (body, column, message) in bodies {
         let source = format!(
             "{prefix}void f(va_list ap, struct R r, int n) {{\n(void)r;\n(void)n;\n(void)ap;\n    {body}\n}}\n"
         );
@@ -299,33 +299,32 @@ void variadic(int, ...);\n";
             let out = dir.run(&[stage, "-std=gnu11", "a.c"]);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(1), "{body}\n{err}");
-            let line = format!("a.c:{start}:");
-            assert!(
-                err.starts_with(&line) && err.contains("error: TODO-WORDING"),
-                "{body}\nexpected {line}\n{err}"
-            );
+            let errors: Vec<&str> = err.lines().filter(|l| l.contains("error:")).collect();
+            let expected = format!("a.c:{start}:{column}: error: {message}");
+            assert_eq!(errors, [expected.as_str()], "{body}\n{err}");
         }
     }
 
     for (source, expected) in [
         (
             "struct R { char c[3]; };\nstruct R f(__builtin_va_list ap) {\n    return __builtin_va_arg(ap, _Atomic struct R);\n}\n",
-            "a.c:3:12: error: TODO-WORDING",
+            "a.c:3:12: error: va_arg with type '_Atomic struct R': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes",
         ),
         (
             "struct I;\nvoid f(__builtin_va_list ap) {\n    *__builtin_va_arg(ap, _Atomic struct I *);\n}\nstruct I { char c[3]; };\n",
-            "error: TODO-WORDING",
+            "a.c:3:6: error: va_arg with type '_Atomic struct I *': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 3 bytes",
         ),
         (
             "struct Z { char c[0]; };\nvoid f(__builtin_va_list ap) {\n    __builtin_va_arg(ap, _Atomic struct Z);\n}\n",
-            "a.c:3:5: error: TODO-WORDING",
+            "a.c:3:5: error: va_arg with type '_Atomic struct Z': an atomic value in hcc must be 1, 2, 4, 8 or 16 bytes, and this one is 0 bytes",
         ),
     ] {
         fs::write(dir.0.join("a.c"), source).unwrap();
         let out = dir.run(&["--dump-sema", "-std=gnu11", "a.c"]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{source}\n{err}");
-        assert!(err.contains(expected), "{source}\nexpected {expected}\n{err}");
+        let errors: Vec<&str> = err.lines().filter(|l| l.contains("error:")).collect();
+            assert_eq!(errors, [expected], "{source}\n{err}");
     }
 }
 
