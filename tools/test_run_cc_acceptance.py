@@ -287,5 +287,14 @@ Test project /tmp/build
                     m.main(["--command-timeout", value])
                 self.assertEqual(raised.exception.code, 2)
 
+    def test_hosted_meson_tests_excludes_bare_and_qualified_freestanding(self) -> None:
+        for prefix in ("", "lz4:"):
+            with self.subTest(prefix=prefix):
+                output = "\n".join(prefix + name for name in (
+                    "checkFrame", "freestanding", "not-freestanding", "lz4-basic"
+                )) + "\n\n"
+                expected = [prefix + name for name in ("checkFrame", "not-freestanding", "lz4-basic")]
+                self.assertEqual(m.hosted_meson_tests(output), expected)
+
 if __name__ == "__main__":
     unittest.main()
