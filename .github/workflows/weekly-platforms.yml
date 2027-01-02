@@ -1,4 +1,4 @@
-# Weekly real-platform run: native AArch64 Linux, Apple Silicon macOS,
+# Weekly real-platform run: native AArch64 Linux, Apple Silicon and Intel macOS,
 # 64-bit Windows, and sanitizers on x86-64 Linux. Separate from the
 # pull-request CI (ci.yml and friends), which it does not change: it never
 # runs on a pull request or a push, only on the schedule below and by hand:
@@ -8,12 +8,9 @@
 # or Actions > weekly-platforms > Run workflow. docs/WEEKLY_PLATFORMS.md
 # describes each job, its cost and how to read the results.
 #
-# Estimated cost per full run (private repo; GitHub's published per-minute
-# prices, Nov 2026; billing rounds each job up to whole minutes), from the
-# validation runs' measured times: arm64 Linux 7 min x $0.005, macOS 3 min
-# x $0.062, Windows 13 min x $0.010, sanitizers 14 min x $0.006, coverage
-# 7 min x $0.006: about $0.48 a run, about $2.10 a month at one run a week.
-# These are estimates; docs/WEEKLY_PLATFORMS.md has the details.
+# Estimated cost: about $5.75 a full run and about $25 a month at one run a
+# week (private-repository prices; this repository is public). The Cost
+# section of docs/WEEKLY_PLATFORMS.md has the per-job figures.
 
 name: weekly-platforms
 
@@ -316,6 +313,95 @@ jobs:
         with:
           name: weekly-macos-arm64
           path: build/weekly/macos
+          if-no-files-found: warn
+
+  macos-intel:
+    name: macOS x86_64 native (threads, TLS, atomics, ABI pairs vs Apple clang)
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'macos'
+    # Intel Mac, as used by macos.yml and step21-macos.yml.
+    runs-on: macos-26-intel
+    # macOS minutes cost about ten times Linux minutes.
+    timeout-minutes: 25
+    env:
+      RESULTS: ${{ github.workspace }}/build/weekly/macos-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDKROOT=${sdk}" >> "$GITHUB_ENV"
+          echo "CLANG=/usr/bin/clang" >> "$GITHUB_ENV"
+          /usr/bin/clang --version
+          python3 --version
+          mkdir -p "${RESULTS}"
+          printf '# macOS x86_64 native (%s)\n\n| Check | Result | Time | Last line |\n| --- | --- | --- | --- |\n' "$(git rev-parse --short HEAD)" > "${RESULTS}/summary.md"
+
+      - name: Build
+        run: make
+
+      # tests/hosted/08_threads.c with lib/threads.c, tests/posix/darwin
+      # (native Darwin TLS and pthreads), and the tests/xabi pairs linked
+      # both ways with Apple clang's objects.
+      - name: Differential harness with Apple clang
+        env:
+          KNOWN_FAILURES: harness/macos_x86_64_known_failures.txt
+        run: tools/platform/record.sh harness python3 harness/run_tests.py
+
+      - name: Random calling-convention pairs against Apple clang
+        if: success() || failure()
+        run: tools/platform/record.sh abi-pairs python3 tools/abi_fuzz.py --count 100 --seed-start 2001
+
+      # Every case of the three kits, hcc against Apple clang, with
+      # include/threads.h and lib/threads.c (built by hcc; by Apple clang
+      # for the reference), mixed objects both ways, and the stress cases
+      # repeated.
+      - name: Challenge kits v0.7-v0.9 against Apple clang
+        if: success() || failure()
+        run: |
+          # KITS is a fixed list of options; split on spaces.
+          # shellcheck disable=SC2086
+          tools/platform/record.sh challenge python3 tools/platform/challenge_native.py ${KITS} \
+            --opt O0 --opt O2 --stress-repetitions 20 \
+            --known-failures tools/platform/known_failures_macos.txt \
+            --title "Challenge kits on macOS x86_64" --out "${RESULTS}/challenge"
+
+      # ThreadSanitizer on Darwin: hcc's code and lib/threads.c built by
+      # hcc, instrumented by Apple clang, with known-positive controls.
+      - name: ThreadSanitizer on the v0.9 thread cases
+        if: success() || failure()
+        run: |
+          tools/platform/record.sh tsan python3 tools/platform/challenge_native.py \
+            --kit tests/adversarial/hcc-challenge-v0.9 --opt O0 --sanitize thread \
+            --stress-repetitions 5 --known-failures tools/platform/known_failures_macos.txt \
+            --title "ThreadSanitizer on macOS x86_64" --out "${RESULTS}/tsan"
+
+      - name: Summary
+        if: always()
+        run: |
+          cat "${RESULTS}/summary.md" >> "${GITHUB_STEP_SUMMARY}" || :
+          for f in "${RESULTS}"/*/summary.md; do
+            [ -f "${f}" ] && cat "${f}" >> "${GITHUB_STEP_SUMMARY}"
+          done
+          :
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: weekly-macos-x86_64
+          path: build/weekly/macos-intel
           if-no-files-found: warn
 
   windows:
@@ -785,6 +871,83 @@ jobs:
         with:
           name: weekly-cc-acceptance-macos
           path: build/weekly/cc-acceptance-macos.json
+          if-no-files-found: warn
+
+  cc-acceptance-macos-x86_64:
+    name: CC=hcc acceptance on Intel macOS (all projects -O0/-O1/-O2)
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all'
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.85.1"
+
+      - name: Tools (Apple Clang, CMake, Meson, Ninja)
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDKROOT=${sdk}" >> "$GITHUB_ENV"
+          # Homebrew no longer provides prebuilt packages for Intel Macs.
+          # Use conda-forge instead of building these tools from source.
+          curl -fLs https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C /tmp bin/micromamba
+          # Match the Meson version used by the Apple Silicon job.
+          # Meson 1.13 passes -Werror=unknown-warning-option, which hcc rejects.
+          /tmp/bin/micromamba create -y -p /tmp/llvm-conda -c conda-forge libllvm20 cmake meson=1.12.1 ninja coreutils
+          mkdir -p /tmp/intel-tools
+          for tool in cmake meson ninja; do
+            ln -s "/tmp/llvm-conda/bin/$tool" "/tmp/intel-tools/$tool"
+          done
+          # Conda creates the Meson launcher from its Python entry point.
+          # Provide a launcher if this version of micromamba does not.
+          if [ ! -x /tmp/llvm-conda/bin/meson ]; then
+            rm /tmp/intel-tools/meson
+            printf '#!/bin/sh\nexec /tmp/llvm-conda/bin/python -m mesonbuild.mesonmain "$@"\n' > /tmp/intel-tools/meson
+            chmod +x /tmp/intel-tools/meson
+          fi
+          # lz4's Meson build runs `ln --symbolic`, which macOS /bin/ln rejects.
+          ln -s /tmp/llvm-conda/bin/ln /tmp/intel-tools/ln
+          echo /tmp/intel-tools >> "$GITHUB_PATH"
+          PATH="/tmp/intel-tools:$PATH"
+          /tmp/intel-tools/ln --version
+          /usr/bin/clang --version
+          cmake --version
+          meson --version
+
+      - name: Cache the pinned upstream tarballs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/cc-acceptance/cache
+          key: cc-acceptance-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/run_cc_acceptance.py') }}
+
+      - name: Install LLVM library (libLLVM.dylib)
+        run: |
+          set -euo pipefail
+          # Homebrew no longer ships Intel macOS bottles for llvm; fetch a
+          # prebuilt x86_64 libLLVM.dylib (LLVM 20) from conda-forge.
+          ls -l /tmp/llvm-conda/lib/ | grep -i libllvm || true
+          HCC_LLVM="/tmp/llvm-conda/lib/libLLVM-20.dylib"
+          test -f "${HCC_LLVM}"
+          echo "HCC_LLVM=${HCC_LLVM}" >> "$GITHUB_ENV"
+
+      - name: Release build
+        run: make
+
+      - name: Run CC=hcc projects at -O0, -O1, -O2
+        run: python3 harness/run_cc_acceptance.py --compiler build/hcc --clang /usr/bin/clang --command-timeout 900 --projects all --opt 0,1,2 --backend llvm --jobs "$(sysctl -n hw.ncpu)" --json build/weekly/cc-acceptance-macos-x86_64.json
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: weekly-cc-acceptance-macos-x86_64
+          path: build/weekly/cc-acceptance-macos-x86_64.json
           if-no-files-found: warn
 
   cc-acceptance-windows:

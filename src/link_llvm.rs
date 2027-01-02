@@ -297,7 +297,7 @@ pub(crate) fn write_output(options: &Options, input: &str, ir: &str, output: &st
         Ok(()) => 0,
         Err(err) => fail_at(
             if output == "-" { "<stdout>" } else { output },
-            &err.to_string(),
+            &crate::deps::plain_error(&err),
         ),
     }
 }
@@ -409,7 +409,7 @@ impl Builder<'_> {
             .map_err(|message| fail_at(name, &message))?;
         let path = self.scratch.path_with(index, name, "o");
         std::fs::write(&path, bytes)
-            .map_err(|err| fail_at(&path.to_string_lossy(), &err.to_string()))?;
+            .map_err(|err| fail_at(&path.to_string_lossy(), &crate::deps::plain_error(&err)))?;
         Ok(path)
     }
 
@@ -417,7 +417,8 @@ impl Builder<'_> {
         if self.windows && tool("HCC_AS", "").is_empty() {
             // MSVC has no assembler for GNU syntax, so the LLVM library
             // assembles for both Windows toolchains.
-            let text = std::fs::read(source).map_err(|err| fail_at(name, &err.to_string()))?;
+            let text = std::fs::read(source)
+                .map_err(|err| fail_at(name, &crate::deps::plain_error(&err)))?;
             let module = crate::link_coff::assembly_module(&text);
             return self.object(index, name, module.as_bytes());
         }
@@ -552,7 +553,8 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
         };
         match kind {
             Input::Ir => {
-                let ir = std::fs::read(input).map_err(|err| fail_at(input, &err.to_string()))?;
+                let ir = std::fs::read(input)
+                    .map_err(|err| fail_at(input, &crate::deps::plain_error(&err)))?;
                 uses_threads |= std::str::from_utf8(&ir).is_ok_and(declares_c11_threads);
                 user.items.push(builder.object(index, input, &ir)?.into());
             }
@@ -560,8 +562,9 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                 let source = if input == "-" {
                     let text = read_source(input)?;
                     let path = builder.scratch.path_with(index, "stdin", "s");
-                    std::fs::write(&path, text)
-                        .map_err(|err| fail_at(&path.to_string_lossy(), &err.to_string()))?;
+                    std::fs::write(&path, text).map_err(|err| {
+                        fail_at(&path.to_string_lossy(), &crate::deps::plain_error(&err))
+                    })?;
                     path
                 } else {
                     PathBuf::from(literal_path(input))
@@ -586,8 +589,9 @@ fn link_inner(options: &Options, llvm: &Llvm, toolchain: &Toolchain) -> Result<(
                     1
                 })?;
                 let path = builder.scratch.path_with(index, input, "s");
-                std::fs::write(&path, text)
-                    .map_err(|err| fail_at(&path.to_string_lossy(), &err.to_string()))?;
+                std::fs::write(&path, text).map_err(|err| {
+                    fail_at(&path.to_string_lossy(), &crate::deps::plain_error(&err))
+                })?;
                 user.items
                     .push(builder.assemble(index, input, &path)?.into());
                 let status =
@@ -1486,7 +1490,7 @@ pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, ou
         };
         let path = s.path_with(0, if input == "-" { "stdin" } else { input }, "s");
         if let Err(err) = std::fs::write(&path, text) {
-            return fail_at(&path.to_string_lossy(), &err.to_string());
+            return fail_at(&path.to_string_lossy(), &crate::deps::plain_error(&err));
         }
         _scratch = s;
         path
@@ -1522,7 +1526,7 @@ pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, ou
         };
         let text = match std::fs::read(&source_path) {
             Ok(text) => text,
-            Err(err) => return fail_at(input, &err.to_string()),
+            Err(err) => return fail_at(input, &crate::deps::plain_error(&err)),
         };
         let module = crate::link_coff::assembly_module(&text);
         let level = level_of(&options.link_line);
@@ -1538,7 +1542,7 @@ pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, ou
         };
         return match std::fs::write(output, &bytes) {
             Ok(()) => 0,
-            Err(err) => fail_at(output, &err.to_string()),
+            Err(err) => fail_at(output, &crate::deps::plain_error(&err)),
         };
     }
 

@@ -4,7 +4,7 @@ Step 14 of `PLAN.md` (hardening). Most of this does not run in pull-request
 CI. It runs locally, or by hand through the manual-only `fuzz` workflow, so
 it costs nothing unless someone starts it. The exceptions are the fixed Csmith and YARPGen seeds of hcc's own native
 back-end, which run on every pull request into
-`own-backend`, and its nightly fresh seeds; see
+`main`, and its nightly fresh seeds; see
 [BACKEND_TESTING.md](BACKEND_TESTING.md).
 
 All the tools here are used as black boxes. Their source is not read or

@@ -1,11 +1,24 @@
 # Weekly real-platform run
 
-`.github/workflows/weekly-platforms.yml` runs the tests that the pull-request
-CI covers only through stand-ins (qemu, Wine, IR retargeting) on the real
-platforms, and runs hcc and the programs it builds under sanitizers. It is
-separate from the pull-request CI: it never runs on a pull request or a
+On the real platforms, `.github/workflows/weekly-platforms.yml` runs the tests that the pull-request checks mostly cover through stand-ins (the qemu and Wine emulators, and IR retargeting). It also runs hcc and the programs it builds under sanitizers. Pull requests that change hcc's code also get a short check on real Apple Silicon Macs and Windows computers. This weekly workflow is separate from the pull-request checks: it never runs on a pull request or a
 push, and it does not change `ci.yml`, `linux-arm64.yml`, `macos.yml` or
 `windows.yml`.
+
+## Where each platform is tested
+
+| Target | Every pull request | Real platform | `<threads.h>` |
+| --- | --- | --- | --- |
+| Linux x86-64 | native (`ubuntu-24.04`): every suite | the same | glibc |
+| Linux arm64 | native (`ubuntu-24.04-arm`) quick job, and the harness under qemu | native nightly (full suites) and weekly | glibc |
+| macOS arm64 | emulated: IR and Mach-O checks with `llc`, and the harness under qemu with Apple's calling convention, and a short check on a real Mac (`step21-macos.yml`) | native `macos-26` after merges; weekly `macos-15`; `step21-macos.yml` | fallback runtime (`lib/threads.c`) |
+| macOS x86-64 | emulated: IR and Mach-O checks, and a Linux stand-in for the harness and random ABI pairs | native `macos-26-intel`, by hand and in the full suite of `step21-macos.yml`; weekly `macos-26-intel` | fallback runtime |
+| Windows x64, MinGW-w64 | emulated: the harness and random ABI pairs under Wine, and a short check on a real Windows computer (`step21-windows.yml`) | native `windows-latest` (MSYS2), weekly and by hand; `step21-windows.yml` | fallback runtime |
+| Windows x64, MSVC | emulated: the MSVC type model under Wine, and IR and COFF checks, and a short check on a real Windows computer (`step21-windows.yml`) | native `windows-latest` (MSVC and UCRT), weekly and by hand; `step21-windows.yml` | fallback runtime |
+
+The fallback runtime is hcc's own small `<threads.h>` implementation over
+POSIX threads or the Win32 API. The adversarial kits' thread cases on
+those platforms compare hcc's build of it with Clang's build of the same
+runtime, not with an independent C11 threads library.
 
 ## When it runs
 
@@ -14,7 +27,7 @@ push, and it does not change `ci.yml`, `linux-arm64.yml`, `macos.yml` or
 
   ```sh
   gh workflow run weekly-platforms.yml                        # every job, on main
-  gh workflow run weekly-platforms.yml -f jobs=macos          # one job: arm64, macos, windows, sanitizers or coverage
+  gh workflow run weekly-platforms.yml -f jobs=macos          # one group: arm64, macos (Apple Silicon and Intel), windows, sanitizers or coverage
   gh workflow run weekly-platforms.yml --ref BRANCH -f jobs=all
   ```
 
@@ -27,15 +40,18 @@ going waits for it rather than cancelling it. GitHub keeps at most one
 waiting run per branch: a third run replaces the waiting one, which is
 cancelled without starting.
 
-## The five jobs
+## The weekly jobs
 
 | Job | Runner | Time cap | What it runs |
 | --- | --- | ---: | --- |
 | arm64 Linux native | `ubuntu-24.04-arm` | 60 min | Unit tests, the differential harness, stage dumps and 200 random calling-convention pairs. The v0.9 kit with its own runner at `-O0` and `-O2` (mixed objects with Clang and with GCC). Every case of v0.7, v0.8 and v0.9 on glibc's `<threads.h>` through `tools/platform/challenge_native.py`, against Clang at both levels with mixed hcc/Clang objects and the stress cases 100 times (the v0.7 and v0.8 runners accept only x86-64 Linux, so their GCC mixed-object checks do not run here). v0.9 thread stress: the 33 marked cases 1,000 times at each level, and the five weak-memory cases (publication, paired fences, release sequence, SC store buffering, SPSC ring) 10,000 times at `-O2`, ten times the kit protocol's minimum. The v0.9 generated campaign (100 seeds), the cross-target matrix with native execution, and the IR inventory. `lib/threads.c` forced on glibc for every kit case, with the stress cases 100 times. GCC and Clang on the v0.9 kit, for adjudication only. |
 | macOS arm64 native | `macos-15` (Apple Silicon) | 25 min | The differential harness against Apple clang (`tests/hosted/08_threads.c` with `lib/threads.c`, `tests/posix/darwin` with native Darwin TLS, and the `tests/xabi` pairs both ways), 100 random calling-convention pairs, every case of the three kits against Apple clang with `lib/threads.c` (stress cases 20 times), and ThreadSanitizer on the v0.9 kit at `-O0`. |
+| macOS x86_64 native | `macos-26-intel` (Intel) | 25 min | The differential harness against Apple clang (`tests/hosted/08_threads.c` with `lib/threads.c`, `tests/posix/darwin` with native Darwin TLS, and the `tests/xabi` pairs both ways), 100 random calling-convention pairs, every case of the three kits against Apple clang with `lib/threads.c` (stress cases 20 times), and ThreadSanitizer on the v0.9 kit at `-O0`. |
 | Windows x64 native | `windows-latest` | 35 min | For MSVC (real MSVC headers, linker and UCRT) and then MinGW-w64 (MSYS2): the differential harness (including `08_threads.c` with `lib/threads.c` over the Win32 API, and the `tests/xabi` pairs), 50 random calling-convention pairs with `__int128`, and every case of the three kits with `lib/threads.c` (stress cases 10 times). |
 | Sanitizers | `ubuntu-24.04` | 45 min | hcc built with overflow checks and debug assertions, run over the harness, the three kits at both levels and GCC torture, and a crash fuzzer over mutated inputs (any panic fails). Programs built by hcc under AddressSanitizer (with LeakSanitizer), with glibc's `<threads.h>` and again with `lib/threads.c`, and under ThreadSanitizer with `lib/threads.c` (stress cases 20 times), at `-O0` and `-O2`. UBSan and ASan on the Clang-built reference programs. |
 | Coverage | `ubuntu-24.04` | 20 min | Line, function and branch coverage of hcc's own Rust code with `tools/quality/branch_coverage.sh` (a pinned nightly rustc, because branch coverage is unstable; hcc is still built with 1.85.1 everywhere else): the unit tests, then an instrumented hcc under the differential harness, stage dumps, the IR checks for every target, the AArch64, Apple-arm64 and Intel-macOS harness runs, WACC, GCC torture and the three challenge kits. The summary page has the per-module table; the artifact has per-file CSVs, the largest uncovered runs and gzipped lcov files. Informational: it fails only if a suite did not finish. See `reports/hardening/coverage.md`. |
+
+Five more jobs build the eight open source projects on real computers (x86-64 and Arm Linux, Apple Silicon and Intel Macs, and Windows) and check that each project's own tests give the same results as when built with Clang. On Windows, this covers the three projects that use CMake.
 
 Each job runs every check even when an earlier one fails, and fails at the
 end if any check failed. Each check is one row of a table in the run's
@@ -43,7 +59,8 @@ summary page (name, PASS, FAIL or INFO, seconds, last line of output),
 followed by the per-kit tables. The same files, with each check's full log
 and the JSON results, are uploaded as one artifact per job
 (`weekly-arm64-linux`, `weekly-macos-arm64`, `weekly-windows-x64`,
-`weekly-sanitizers`, `weekly-coverage`). INFO rows are another compiler's own results and
+`weekly-sanitizers`, `weekly-coverage`, `weekly-macos-x86_64`,
+`weekly-cc-acceptance-macos-x86_64`, `weekly-cc-acceptance-linux`, `weekly-cc-acceptance-arm64`, `weekly-cc-acceptance-macos`, `weekly-cc-acceptance-windows`). INFO rows are another compiler's own results and
 never fail the job.
 
 ## How the challenge kits run off Linux
@@ -91,13 +108,11 @@ against the UCRT `<complex.h>`, so `hosted/05_tgmath.c` has no oracle there.
 
 ## Sanitizers: what is and is not covered
 
-- **hcc itself.** hcc has no `unsafe` code and no dependencies, so the
-  memory errors AddressSanitizer or Miri look for cannot happen in safe
-  Rust; Rust's own checks are the useful ones. The job builds hcc with
+- **hcc itself.** Apart from its interface to the LLVM library, hcc has no `unsafe` code and no dependencies, so the memory errors AddressSanitizer or Miri look for cannot happen in the rest of hcc; Rust's own checks are the useful ones. The job builds hcc with
   integer overflow checks and debug assertions and feeds it every suite
   input plus a few tens of thousands of mutated files (a different seed
   each week). Miri is not run: it is very slow on a compiler this size and
-  has no unsafe code to check.
+  cannot check calls into the LLVM library, the only unsafe code.
 - **AddressSanitizer and ThreadSanitizer on hcc's code.** Clang
   instruments a function only when it has the `sanitize_address` or
   `sanitize_thread` attribute (LLVM Language Reference, "Function
@@ -183,31 +198,36 @@ paying for macOS and Windows again.
 
 ## Cost
 
-GitHub bills private-repository Actions per minute, rounding each job up to
-a whole minute. Published per-minute prices (November 2026): Linux x64
-2-core $0.006, Linux arm64 2-core $0.005, Windows $0.010, macOS $0.062.
-These are estimates from those prices and the times measured in the
-validation runs on pull request 61 (run 45026299529 for macOS and
-Windows, run 45027623169 for the two Linux jobs) and, for coverage, on pull
-request 64 (run 45292071189); the real bill can differ.
+GitHub bills Actions per minute on private repositories, rounding each job up to a whole minute.
+This repository is public, so the real charge is probably nothing, but the figures below show what a
+private repository would pay. They use GitHub's published prices from November 2026: Linux x64
+$0.006, Linux Arm $0.005, Windows $0.010 and macOS $0.062 a minute. We have assumed the Intel Mac
+price is the same as the Apple Silicon one. Times are from the weekly run of 1 January 2027, taking
+the longest of the Intel Mac runs that day.
 
-| Job | Measured time | Billed minutes | Estimated cost |
+| Job | Time | Billed minutes | Estimated cost |
 | --- | ---: | ---: | ---: |
-| arm64 Linux | 6 min 49 s | 7 | $0.035 |
-| macOS arm64 | 2 min 46 s | 3 | $0.19 |
-| Windows x64 | 12 min 45 s | 13 | $0.13 |
-| Sanitizers | 13 min 9 s | 14 | $0.084 |
-| Coverage | 6 min 36 s | 7 | $0.042 |
-| **One full run** | | **44** | **about $0.48** |
-| **Weekly, per month (4.3 runs)** | | **about 190** | **about $2.10** |
+| Arm Linux | 5 min 51 s | 6 | $0.03 |
+| Arm Linux, open source projects | 16 min 23 s | 17 | $0.09 |
+| x86-64 Linux, open source projects | 13 min 18 s | 14 | $0.08 |
+| Sanitizers | 9 min 21 s | 10 | $0.06 |
+| Coverage | 4 min 55 s | 5 | $0.03 |
+| Apple Silicon Mac | 6 min 20 s | 7 | $0.43 |
+| Apple Silicon Mac, open source projects | 22 min 3 s | 23 | $1.43 |
+| Intel Mac | 13 min 38 s | 14 | $0.87 |
+| Intel Mac, open source projects | 41 min 14 s | 42 | $2.60 |
+| Windows | 7 min 17 s | 8 | $0.08 |
+| Windows, open source projects | 4 min 32 s | 5 | $0.05 |
+| **One full run** | | **151** | **about $5.75** |
+| **Weekly, per month (4.3 runs)** | | **about 650** | **about $25** |
 
-The monthly CI budget is $30. A manual run of one job costs that job's
-row. The macOS job is the dearest per minute, so its cap is 25 minutes;
-at that cap it would cost $1.55.
+The monthly Actions budget is $75. A manual run of one job costs that job's row. Mac minutes are the
+dearest, and the Intel Mac open source project job is the longest, so its limit is 75 minutes. At
+that limit it would cost $4.65.
 
 ## Not covered
 
-- Intel macOS natively (manual Intel job in `macos.yml`), Windows on ARM,
+- Windows on ARM,
   and 32-bit targets.
 - An independent C11 threads library on macOS or Windows (see "shared
   fallback runtime" above).

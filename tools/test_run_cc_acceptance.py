@@ -243,5 +243,49 @@ Test project /tmp/build
                     m.main(["--compiler", exe, "--clang", exe, *extra])
             self.assertEqual(raised.exception.code, 2)
 
+    def test_command_timeout_preserves_defaults_and_scales_project_commands(self) -> None:
+        exe = sys.executable
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            bugs = work / "bugs"
+            bugs.mkdir()
+            (bugs / "test.awk").write_text("", encoding="utf-8")
+            for extra, expected in [
+                ([], [300, 120, 30, 30]),
+                (["--command-timeout", "300"], [300, 120, 30, 30]),
+                (["--command-timeout", "900"], [900, 360, 90, 90]),
+            ]:
+                with self.subTest(extra=extra):
+                    observed: list[int] = []
+
+                    def fake_subprocess(cmd, **kwargs):
+                        observed.append(kwargs["timeout"])
+                        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+                    def fake_one(*args):
+                        m.run_cmd(["default"], cwd=work)
+                        m.run_cmd(["build"], cwd=work, timeout=120)
+                        m.run_cmd(["test"], cwd=work, timeout=30)
+                        m.run_awk_bugs_fixed(work / "awk", bugs)
+                        return m.RunResult("plain-make", "make", "-O0", "llvm", True, "ok", 0.0)
+
+                    with patch.object(m.subprocess, "run", side_effect=fake_subprocess), \
+                         patch.object(m, "run_one", side_effect=fake_one), \
+                         contextlib.redirect_stdout(io.StringIO()):
+                        code = m.main([
+                            "--compiler", exe, "--clang", exe,
+                            "--projects", "plain-make", "--opt", "0",
+                            "--work-dir", str(work / "work"), *extra,
+                        ])
+                    self.assertEqual(code, 0)
+                    self.assertEqual(observed, expected)
+                    self.assertEqual(m.effective_timeout(300), 300)
+
+        for value in ("0", "-1", "abc"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    m.main(["--command-timeout", value])
+                self.assertEqual(raised.exception.code, 2)
+
 if __name__ == "__main__":
     unittest.main()

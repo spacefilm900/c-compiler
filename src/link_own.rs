@@ -50,7 +50,8 @@ fn scratch() -> Result<Scratch, i32> {
     Scratch::new().map_err(|err| {
         let _ = writeln!(
             io::stderr(),
-            "hcc: error: cannot create a temporary directory for the assembly: {err}"
+            "hcc: error: cannot create a temporary directory for the assembly: {err}",
+            err = crate::deps::plain_error(&err)
         );
         1
     })
@@ -109,7 +110,12 @@ pub(crate) fn assemble(asm: &str, input: &str, output: &str, passes: Passes) -> 
     };
     let path = scratch.path_with(0, input, "s");
     if let Err(err) = std::fs::write(&path, asm) {
-        let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+        let _ = writeln!(
+            io::stderr(),
+            "{}: error: {err}",
+            path.display(),
+            err = crate::deps::plain_error(&err)
+        );
         return 1;
     }
     let mut args = assembler_options(passes);
@@ -207,7 +213,12 @@ pub(crate) fn link_own(options: &Options) -> i32 {
                     let path =
                         scratch.path_with(index, if input == "-" { "stdin" } else { input }, "s");
                     if let Err(err) = std::fs::write(&path, text) {
-                        let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+                        let _ = writeln!(
+                            io::stderr(),
+                            "{}: error: {err}",
+                            path.display(),
+                            err = crate::deps::plain_error(&err)
+                        );
                         return 1;
                     }
                     let status = crate::driver::dep_end(
@@ -253,7 +264,12 @@ pub(crate) fn link_own(options: &Options) -> i32 {
         };
         let path = scratch.path_with(index, input, "s");
         if let Err(err) = std::fs::write(&path, asm) {
-            let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+            let _ = writeln!(
+                io::stderr(),
+                "{}: error: {err}",
+                path.display(),
+                err = crate::deps::plain_error(&err)
+            );
             return 1;
         }
         match own_input(path, options.own_passes) {
@@ -282,7 +298,12 @@ pub(crate) fn link_own(options: &Options) -> i32 {
             };
             let path = scratch.path_with(usize::MAX, "threads.c", "s");
             if let Err(err) = std::fs::write(&path, asm) {
-                let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}: error: {err}",
+                    path.display(),
+                    err = crate::deps::plain_error(&err)
+                );
                 return 1;
             }
             match own_input(path, options.own_passes) {
@@ -350,7 +371,12 @@ pub(crate) fn assemble_unit(options: &Options, input: &str, preprocess: bool, ou
         };
         let path = s.path_with(0, if input == "-" { "stdin" } else { input }, "s");
         if let Err(err) = std::fs::write(&path, text) {
-            let _ = writeln!(io::stderr(), "{}: error: {err}", path.display());
+            let _ = writeln!(
+                io::stderr(),
+                "{}: error: {err}",
+                path.display(),
+                err = crate::deps::plain_error(&err)
+            );
             return 1;
         }
         _scratch = s;

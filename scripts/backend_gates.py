@@ -19,7 +19,7 @@ By default the compiler under test is build/hcc, built first with
 `make`; --compiler PATH tests another binary (the cargo gates still
 build and test the source tree). The o0-identity gate compares the -O0
 assembly of the compiler under test with a baseline compiler built from
---identity-base (default origin/own-backend, the branch a milestone
+--identity-base (default origin/main, the branch a milestone
 merges into), or given by --identity-baseline-hcc.
 
 A gate whose inputs are missing (Csmith, the GCC torture tests, Lua,
@@ -395,8 +395,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2, help="parallel jobs inside each gate")
     ap.add_argument("--log-dir", type=Path,
                     help="where logs go (default build/backend-gates/<UTC date and time>)")
-    ap.add_argument("--identity-base", default="origin/own-backend",
-                    help="git revision whose compiler is the o0-identity baseline (default origin/own-backend)")
+    ap.add_argument("--identity-base", default="origin/main",
+                    help="git revision whose compiler is the o0-identity baseline (default origin/main)")
     ap.add_argument("--identity-baseline-hcc", help="use this binary as the o0-identity baseline instead")
     ap.add_argument("--identity-expect-o0-change", action="store_true",
                     help="o0-identity for a milestone that changes -O0 by design: "

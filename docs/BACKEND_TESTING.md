@@ -16,16 +16,16 @@ YARPGen) are fetched at pinned commits and run as black boxes too.
 
 | Layer | Where | When | Typical time |
 | --- | --- | --- | --- |
-| Back-end unit tests, harness, GCC torture, fixed Csmith and YARPGen seeds | `ci.yml`, job "own back end (step 18)" | every pull request into `own-backend` | about 11 minutes |
-| The same harness, GCC torture, fixed Csmith and YARPGen seeds at own `-O2`, plus Lua, SQLite, DOOM, QuickJS with test262, zlib and One True AWK at own `-O2` against Clang `-O2` | `ci.yml`, job "own back end -O2 (step 18)" | every pull request into `own-backend`, in parallel with the job above | 7 minutes 25 seconds on GitHub (commit 5807948); about 6 minutes of test steps locally |
-| Lua, SQLite, DOOM, QuickJS against Clang, fresh Csmith and YARPGen seeds | `.github/workflows/own-backend-nightly.yml` | nightly (through the dispatcher on main, below), by hand, or on a PR that changes it | 15 to 45 minutes, jobs in parallel |
+| Back-end unit tests, harness, GCC torture, fixed Csmith and YARPGen seeds | `ci.yml`, job "own back end (step 18)" | every pull request into `main` | about 11 minutes |
+| The same harness, GCC torture, fixed Csmith and YARPGen seeds at own `-O2`, plus Lua, SQLite, DOOM, QuickJS with test262, zlib and One True AWK at own `-O2` against Clang `-O2` | `ci.yml`, job "own back end -O2 (step 18)" | every pull request into `main`, in parallel with the job above | 7 minutes 25 seconds on GitHub (commit 5807948); about 6 minutes of test steps locally |
+| Lua, SQLite, DOOM, QuickJS against Clang, fresh Csmith and YARPGen seeds | `.github/workflows/own-backend-nightly.yml` | every night at 02:30 UTC, by hand, or on a pull request that changes it | 15 to 45 minutes, jobs in parallel |
 | The 18 local gates | `scripts/backend_gates.py` | before a milestone is offered for review, and after any `src/` change | about 65 minutes with 4 jobs |
 | Long campaigns | `tools/csmith_campaign.py`, `tools/yarpgen_campaign.py` | by hand, for a milestone or a new generator | hours |
 
 ## Every pull request: the own-backend CI job
 
 The `own-backend` job in `.github/workflows/ci.yml` runs on every pull
-request into `own-backend` (a documentation-only change reports success
+request into `main` (a documentation-only change reports success
 without running it). In order:
 
 1. `cargo test --release --lib backend`: the back end's unit tests.
@@ -51,11 +51,11 @@ zlib test hcc's LLVM path. The `-O2` checks of hcc's own native back end
 ran only locally, before each milestone was offered for review.
 
 The `own-backend-o2` job in `.github/workflows/ci.yml` now runs those
-checks on every pull request into `own-backend`, in parallel with the
+checks on every pull request into `main`, in parallel with the
 required "own back end (step 18)" job, whose `-O0` and `-O1` steps are
 unchanged. Like that job, it always reports on pull requests into
-`own-backend`, and a documentation-only change reports success without
-running it. It is not a required status check. In order, after the
+`main`, and a documentation-only change reports success without
+running it. Both jobs must pass before a change to `main` is accepted. In order, after the
 release build:
 
 1. The differential harness (231 programs) and the GCC torture execute
@@ -129,49 +129,7 @@ seeds), `csmith_count` and `yarpgen_count` (1 to 1000, default 1000), and
 `only_if_changed` (skip when the branch has had no commit in the last 25
 hours, as `linux-arm64.yml` does).
 
-**Triggers.** GitHub starts scheduled workflows only from the default
-branch, `main`, and this workflow lives on `own-backend`. It therefore
-runs by hand (`workflow_dispatch`), on any pull request into
-`own-backend` that changes the workflow or `tools/own_nightly.py` (so a
-change to the nightly is proven before it merges), and nightly once the
-dispatcher below is on `main`.
-
-### The dispatcher on main (not yet added)
-
-Adding this one file to `main` makes the nightly run every night at
-03:00 UTC on `own-backend`, and only when `own-backend` changed in the
-last 25 hours. All the logic stays on `own-backend`; the file on `main`
-never needs to change when the nightly does. `GITHUB_TOKEN` may start a
-`workflow_dispatch` run, so no personal token is involved, and the job
-needs only the `actions: write` permission.
-
-```yaml
-# .github/workflows/own-backend-nightly-trigger.yml (on main)
-name: own-backend-nightly-trigger
-
-on:
-  schedule:
-    - cron: '0 3 * * *'
-  workflow_dispatch:
-
-permissions:
-  actions: write
-
-jobs:
-  dispatch:
-    name: start own-backend-nightly on own-backend
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Dispatch
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: gh workflow run own-backend-nightly.yml --repo "$REPO" --ref own-backend -f only_if_changed=true
-```
-
-The nightly's results then appear under the own-backend-nightly
-workflow, as `workflow_dispatch` runs on `own-backend`.
+**Triggers.** The workflow runs every night at 02:30 UTC on `main`, by hand (`workflow_dispatch`), and on any pull request into `main` that changes the workflow or `tools/own_nightly.py`, so a change to the nightly is proven before it merges. A run started by hand can use `only_if_changed`.
 
 ## Before review: the local gates
 
@@ -220,7 +178,7 @@ By default the compiler under test is `build/hcc`, built first with
 cores). `--log-dir` defaults to `build/backend-gates/<UTC time>`. The campaign gates resume from what a reused log directory holds, so they refuse one whose results came from a different compiler binary; the Csmith and YARPGen gates also fail if no program was compared or the generator failed.
 
 `o0-identity` needs a baseline compiler: `--identity-base REV` (default
-`origin/own-backend`, the branch a milestone merges into) builds it in a
+`origin/main`, the branch a milestone merges into) builds it in a
 temporary git worktree and caches the binary under
 `build/backend-gates/baselines/<sha>/`; `--identity-baseline-hcc PATH`
 uses a binary you already have. A milestone the owner has approved to
@@ -229,7 +187,7 @@ change the `-O0` translation (M42 to M45 in PLAN.md) runs the gate with
 then `-O0` differences are counted but do not fail, and every file must
 give identical `-O1` assembly. When such a milestone merges, its `-O0`
 output is the new frozen baseline, because the gate's default baseline is
-built from `origin/own-backend`. A milestone approved to change the IR
+built from `origin/main`. A milestone approved to change the IR
 the front end writes (M44) runs it with
 `--identity-expect-front-end-change` (`tools/own_identity.py
 --expect-front-end-change`) instead: differences at both `-O0` and
@@ -372,4 +330,3 @@ No hcc miscompile was found. Every candidate failure was triaged:
   for each set of real programs was 1.04 to 1.56 times Clang's `-O0` time
   (DOOM 1.04x, Lua 1.15x, SQLite 1.39x, QuickJS 1.56x). The nightly
   keeps the longer timeouts set before that.
-- **Scheduled runs need the dispatcher on main** (above).

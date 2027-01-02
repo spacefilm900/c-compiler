@@ -1102,7 +1102,11 @@ pub(super) fn read_source(path: &Path, at: &PpToken) -> Result<String, Diagnosti
             .map_err(|_| error_at(at, format!("{} is not valid UTF-8", path.display()))),
         Err(err) => Err(error_at(
             at,
-            format!("cannot read {}: {err}", path.display()),
+            format!(
+                "cannot read {}: {err}",
+                path.display(),
+                err = crate::deps::plain_error(&err)
+            ),
         )),
     }
 }

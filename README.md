@@ -1,6 +1,6 @@
 # hcc: the Haviland C Compiler
 
-**hcc** is a clean-room C11 compiler written in Rust. It builds programs for Linux, macOS and Windows, using LLVM by default to generate the machine code. It also has its own native back-end for x86-64 Linux. It builds and runs DOOM, Lua, SQLite, QuickJS, zlib and many other test programs with the same results as Clang.
+**hcc** is a C compiler written in Rust. It turns C source code into programs for Linux, macOS and Windows, using LLVM by default to generate the machine code. It also has its own native back-end, which generates the machine code itself, currently on x86-64 Linux. Programs such as DOOM, Lua, SQLite, QuickJS and zlib built with hcc give the same results as when built with Clang. hcc is a "clean-room" compiler: it was written only from public documents, without looking at any other compiler's source code (see [Clean-room provenance](#clean-room-provenance)).
 
 It was developed agentically by a Grok Bot as an experiment in building
 software of scale using agents, without human intervention at code level.
@@ -19,23 +19,22 @@ input at process level.
 [Design](DESIGN.md) · [Coding standards](CODING_STANDARDS.md) ·
 [Licence: MIT](LICENSE)
 
+The technical terms used here are explained in the [user guide's list of terms](docs/USER_GUIDE.md#terms-used-in-this-guide).
+
 ## Quick start
 
-hcc accepts the usual `cc` commands, so many projects can be built with `make CC=hcc`. It doesn't support every GCC option or GNU extension, and `-g` doesn't add debugging information yet. See the [user guide](docs/USER_GUIDE.md) for the details.
+hcc accepts the same style of commands as GCC and Clang, the compilers that the standard `cc` command usually runs, so many projects can be built with it just by running `make CC=hcc`. It doesn't yet support every option or GNU extension that GCC has, and `-g` doesn't yet add debugging information. The [user guide](docs/USER_GUIDE.md) has the details.
 
 ```sh
-make                                     # builds build/hcc (Rust 1.85+, no dependencies)
-build/hcc hello.c -o hello               # build a program (needs LLVM 18 or newer)
-./hello
+make                                     # builds hcc itself (needs Rust 1.85 or newer)
+build/hcc hello.c -o hello               # compiles hello.c into a program (needs the LLVM library, version 18 or newer)
+./hello                                  # runs it
 
-build/hcc --dump-ir hello.c -o hello.ll  # or just write LLVM IR
-clang -w -O2 hello.ll -o hello
+build/hcc --dump-ir hello.c -o hello.ll  # stops instead at LLVM IR, LLVM's text form of the program
+clang -w -O2 hello.ll -o hello           # then finishes the build with Clang
 ```
 
-Release archives for Linux x86-64, Linux arm64, macOS on Apple Silicon and
-Windows x64 hold a ready-built `bin/hcc` with its headers and, from the
-next release after 1.0.1, the LLVM library it uses to build programs. The
-commands below apply from that release.
+Ready-built downloads (release archives) are available for Linux x86-64, Linux Arm, Apple Silicon Macs and 64-bit Windows. From 2.0.0, each one holds hcc, the header files it needs and the LLVM library, so you don't need to install LLVM yourself. The table below lists what else you need to install, either to use a download or to build hcc from source.
 
 | Platform | With a release archive | To build from source (plus Rust and Git) |
 | --- | --- | --- |
@@ -45,38 +44,19 @@ commands below apply from that release.
 | Windows x64, MSVC | Visual Studio build tools with the C++ workload | the same, and `winget install --id LLVM.LLVM --version 22.1.8` |
 | Windows x64, MinGW-w64 | MSYS2 with `pacman -S --needed mingw-w64-x86_64-gcc` | the same, and `pacman -S --needed mingw-w64-x86_64-llvm-libs` |
 
-The Linux archives need glibc 2.35 or later. The full commands, including
-unpacking the archives, are in the [user guide](docs/USER_GUIDE.md#1-install).
+The Linux downloads need glibc 2.35 or later. glibc is the standard C library on most Linux systems, including Ubuntu 22.04 and Debian 12 or later. hcc doesn't work on Linux systems that use a different C library, such as Alpine Linux. The full commands, including how to unpack the downloads, are in the [user guide](docs/USER_GUIDE.md#1-install).
 
 ## What it does
 
-- **C11** (N1570), except the optional complex number types (`_Complex`).
-  A clause-by-clause audit of clauses 5 to 7 has 288 probes: 54 programs
-  and 234 constraint or syntax violations, compared against
-  `clang -std=c11 -pedantic-errors`. hcc passes 286 of them. The 2 that
-  fail are one known gap: the inline-definition constraints of 6.7.4p3 are
-  not diagnosed ([docs/C11_CONFORMANCE.md](docs/C11_CONFORMANCE.md)).
-  This is not a formal certification. The compiler supports the harder
-  parts: variable-length
-  arrays, `_Atomic` and `<stdatomic.h>`, `<threads.h>`, `_Generic`,
-  `_Alignas`, `_Thread_local`, `_Static_assert`, Unicode literals,
-  universal character names in identifiers, old-style K&R function
-  definitions and `<tgmath.h>`. Use `-std=c11` for strict ISO C11.
-  Its other limitations are listed under
-  [known limitations](docs/USER_GUIDE.md#9-known-limitations).
-- **GNU C** (on by default, or with `-std=gnu11`): statement expressions, `typeof`,
-  attributes, labels as values, `__int128`, case ranges and the builtins
-  that real code and system headers use.
-- **Targets**: x86-64 and arm64 Linux, arm64 and x86-64 macOS, and x64
-  Windows (MSVC and MinGW-w64), each with its platform calling convention
-  (`-target TRIPLE`).
-- **Tested against Clang** as a black-box oracle: hand-written
-  differential tests, the Writing a C Compiler suite, the GCC torture
-  tests, Csmith and YARPGen random programs, independent adversarial test
-  kits, fuzzing, coverage and mutation testing, and big programs with
-  scorecards. [Test evidence](#test-evidence) gives the numbers, with what
-  each one counts.
-- **hcc's own native back-end**: on x86-64 Linux, `--backend=hcc` makes hcc generate and optimise the machine code itself, without LLVM. It builds programs, object files and assembly. LLVM remains the default. See the [user guide](docs/USER_GUIDE.md).
+- **C11**, the 2011 version of the C language. hcc supports all of it except the optional complex number types (`_Complex`), and it doesn't yet report two rare mistakes in `inline` functions. The supported parts include the harder ones, such as variable-length arrays, atomic variables and threads.
+
+  hcc passes 286 of 288 rule-by-rule tests of the C11 standard, compared with Clang. The two it fails come from one known gap in checking `inline` functions, explained in the [C11 test report](docs/C11_CONFORMANCE.md). This is not a formal certification.
+
+  By default hcc also accepts commonly used GNU extensions. Use `-std=c11` to turn them off and accept only standard C11. Other limits are listed under [known limitations](docs/USER_GUIDE.md#9-known-limitations).
+- **GNU extensions**, on by default. These are extra features from the GCC compiler that a lot of real C code uses, such as `typeof`, attributes, 128-bit integers (`__int128`) and ranges of values in `switch` cases. hcc also supports the built-in functions that real programs and system headers rely on.
+- **Platforms.** hcc builds programs for Linux (x86-64 and Arm), macOS (Apple Silicon and Intel) and 64-bit Windows. On Windows it works with either Microsoft's Visual C++ tools (MSVC) or MinGW-w64, a free set of GNU tools for Windows. Code built by hcc can be mixed with code built by each platform's usual compiler. To build for a different platform from the one you are on, use `-target`, for example `-target aarch64-linux-gnu` for Arm Linux.
+- **hcc's own native back-end.** A back-end is the part of a compiler that turns the program into machine code. By default hcc uses LLVM for this. On x86-64 Linux, `--backend=hcc` makes hcc generate and optimise the machine code itself, without LLVM. It can build programs, object files (`-c`) and assembly code (`-S`). Lua, QuickJS and One True AWK built this way give the same results as when built with Clang. Support for Apple Silicon Macs is planned next.
+- **Tested against Clang.** hcc's code was written from scratch. Clang, a widely used C compiler, is used only as a reference: the same programs are built with both compilers, and their output and test results must match. The tests include hand-written tests, published test suites, randomly generated programs, test kits written by another AI model to try to break hcc, and large real programs. [Test evidence](#test-evidence) gives the numbers and says what each one counts.
 
 **Play DOOM on a Mac:** [docs/DOOM_ON_MAC.md](docs/DOOM_ON_MAC.md) is a
 step-by-step guide for an Apple Silicon Mac. One command,
@@ -84,10 +64,7 @@ step-by-step guide for an Apple Silicon Mac. One command,
 
 ## Why Rust
 
-Rust is a deliberate break from the usual practice of implementing C in C
-or C++. It gives memory safety without a garbage collector, and Cargo
-builds a single binary from the standard library alone. There are no
-crates.io dependencies, so a checkout builds without fetching packages.
+Rust is a deliberate break from the usual practice of writing C compilers in C or C++. It prevents many memory errors, such as using memory after it has been freed, without the slowdown that other memory-safe languages usually bring. hcc uses only Rust's own standard library and no outside packages, so it builds without downloading anything. The use of Rust also supported the project's experimental goal of demonstrating that software agents can generate substantive code bases to a high level of quality.
 
 ## Design
 
@@ -96,67 +73,37 @@ design document was created wholly by the Grok Bot.
 
 ## Clean-room provenance
 
-hcc's compiler code was written only from public specifications:
+hcc's compiler code was written only from public documents:
 
-- the C11 standard (the N1570 draft),
-- the LLVM Language Reference,
-- the platform ABI documents: the System V AMD64 ABI, the Arm AAPCS64
-  with Apple's arm64 rules, and the Microsoft x64 calling convention,
+- the C11 standard (its final public draft, known as N1570),
+- the LLVM Language Reference, which describes the code LLVM accepts,
+- each platform's ABI document, which sets out how compiled code passes values between functions and lays out data in memory: the System V AMD64 ABI for x86-64 Linux and Intel Macs, Arm's AAPCS64 with Apple's changes for Arm Linux and Apple Silicon, and Microsoft's x64 calling convention for Windows,
 - the public GCC manual, for what GNU extensions and attributes mean.
 
-Clang and GCC were used only as black boxes, to see what a program
-compiles to and what it prints. No compiler's or C library's source code was
-read, copied or adapted while hcc was written, and none is in this
-repository.
-LLVM turns hcc's IR into programs: on every supported platform hcc calls the LLVM
-library through its documented C API ([docs/LLVM_LIBRARY.md](docs/LLVM_LIBRARY.md)),
-and Clang is the back end when that path is unavailable. hcc does not call Clang's or GCC's
-front end. hcc's own native back-end, which can generate the machine code instead of LLVM on x86-64 Linux, was written from public documentation only. The references are listed in [PLAN.md](PLAN.md). The test programs and suites
-(Csmith, YARPGen, the GCC torture tests, the Writing a C Compiler suite,
-the adversarial kits, and the big programs) are test inputs, and nothing
-from them is in the compiler.
+Clang and GCC were used only from the outside, to see what a program compiles to and what it prints. No compiler's or C library's source code was read, copied or adapted while hcc was written, and none is in this repository.
 
-This records how the work was done. It is not a legal opinion or a
-certification. The code was written by an AI agent, and the model behind
-it was trained on public data that may include compiler source. The rules
-above govern what was consulted during development; they cannot show what
-the model learnt in training. The rules are in `PLAN.md` and
-[CONTRIBUTING.md](CONTRIBUTING.md), and [DESIGN.md](DESIGN.md#clean-room)
-gives the history. Where the standard and the ABI documents leave a
-choice, DESIGN.md's [tie-break rule](DESIGN.md#tie-break) says how it was
-made.
+By default, hcc turns C into an in-between form called LLVM IR, and the LLVM library then turns that into a program. hcc uses LLVM only through its published interface ([how hcc uses LLVM](docs/LLVM_LIBRARY.md)). If the LLVM library isn't available, hcc automatically uses Clang for this last step instead, and `--llvm-driver=clang` makes it use Clang every time. With hcc's own native back-end (`--backend=hcc`, on x86-64 Linux), hcc generates the machine code itself, without LLVM or Clang, and uses the system's `cc` command only to assemble and link the program. hcc never uses Clang or GCC to read C code. hcc's own native back-end was also written only from public documents, listed in [PLAN.md](PLAN.md). The test programs and test suites are used only as inputs for testing, and nothing from them is in the compiler.
+
+This records how the work was done. It is not a legal opinion or a certification. The code was written by an AI agent, and the AI model behind it was trained on public data that may include compiler source code. The rules above control what was looked at during development, but they cannot show what the model learnt in training. The rules are in [PLAN.md](PLAN.md) and [CONTRIBUTING.md](CONTRIBUTING.md), and [DESIGN.md](DESIGN.md#clean-room) gives the history. Where the standard and the ABI documents leave a choice open, DESIGN.md's [tie-break rule](DESIGN.md#tie-break) says how it was made.
 
 ## Platforms
 
-Six targets. The pull-request CI runs on x86-64 Linux and native arm64
-Linux. The other targets are checked there through stand-ins, and on
-their real platforms by the weekly and manual workflows
-([docs/WEEKLY_PLATFORMS.md](docs/WEEKLY_PLATFORMS.md)). On the
-`own-backend` branch the step 21 workflows also check the LLVM library
-path on real Macs and on Windows.
+hcc supports six platforms when it uses LLVM. Its own native back-end currently supports one of them, x86-64 Linux. Every proposed change is tested automatically before it is accepted. Those tests run on real x86-64 and Arm Linux computers, and on emulators there, which imitate Macs and Windows computers. Changes to hcc's code are also tested on real Macs and Windows computers: a short check before they are accepted (except on Intel Macs), fuller checks afterwards, and again every week ([weekly platform tests](docs/WEEKLY_PLATFORMS.md)). The table shows which tests run where.
 
-| Target | Every pull request | Real platform | `<threads.h>` |
-| --- | --- | --- | --- |
-| Linux x86-64 | native (`ubuntu-24.04`): every suite | the same | glibc |
-| Linux arm64 | native (`ubuntu-24.04-arm`) quick job, and the harness under qemu | native nightly (full suites) and weekly | glibc |
-| macOS arm64 | emulated: IR and Mach-O checks with `llc`, and the harness under qemu with Apple's calling convention | native `macos-26` after merges; weekly `macos-15`; `step21-macos.yml` | fallback runtime (`lib/threads.c`) |
-| macOS x86-64 | emulated: IR and Mach-O checks, and a Linux stand-in for the harness and random ABI pairs | native `macos-26-intel`, by hand and in the full suite of `step21-macos.yml` | fallback runtime |
-| Windows x64, MinGW-w64 | emulated: the harness and random ABI pairs under Wine | native `windows-latest` (MSYS2), weekly and by hand; `step21-windows.yml` | fallback runtime |
-| Windows x64, MSVC | emulated: the MSVC type model under Wine, and IR and COFF checks | native `windows-latest` (MSVC and UCRT), weekly and by hand; `step21-windows.yml` | fallback runtime |
-
-The fallback runtime is hcc's own small `<threads.h>` implementation over
-POSIX threads or the Win32 API. The adversarial kits' thread cases on
-those platforms compare hcc's build of it with Clang's build of the same
-runtime, not with an independent C11 threads library.
+| Platform | Before a change is accepted – current approach | Also |
+| --- | --- | --- |
+| Linux x86-64 | real computer: all tests | |
+| Linux Arm | real computer: a short set; emulator: the main tests | real computer: all tests, every night and every week |
+| Mac, Apple Silicon | emulator, and a short check on a real Mac | real Mac: full checks after each change is accepted, and every week |
+| Mac, Intel | emulator | real Mac: full checks after each change is accepted, and every week |
+| Windows, MinGW-w64 | emulator, and a short check on a real Windows computer | real Windows computer: full checks after each change is accepted, and every week |
+| Windows, MSVC | emulator, and a short check on a real Windows computer | real Windows computer: full checks after each change is accepted, and every week |
 
 ## Build and use
 
-`make` writes `build/hcc`: it runs `cargo build --release` and copies
-`target/release/hcc` there. With Cargo alone, use `target/release/hcc`
-in the commands below.
-`rust-toolchain.toml` pins Rust 1.85.1 with `rustfmt` and `clippy`.
-By default, hcc builds a program, using the LLVM library or, if that isn't available, Clang. `-c` writes an object file and `-S` writes assembly, and both need the LLVM library. LLVM and Clang must be version **18 or newer**. On x86-64 Linux, `--backend=hcc` uses hcc's own native back-end instead of LLVM. `--dump-ir` writes LLVM IR and needs neither.
-On x86-64 Linux, `--backend=hcc` needs neither LLVM nor Clang. To build object files and programs, it needs the system's `cc` command.
+`make` builds hcc and puts it at `build/hcc`. It does this by running `cargo build --release`, Rust's standard build command, which leaves hcc at `target/release/hcc`, and then copying it. If you run Cargo yourself, use `target/release/hcc` in the commands below. The project uses Rust 1.85.1, which is set in `rust-toolchain.toml`.
+
+By default, hcc builds a program using the LLVM library, or Clang if the library isn't available. `-c` writes an object file (one compiled piece of a program) and `-S` writes assembly code (the machine instructions as text); both need the LLVM library. The LLVM library and Clang must be version 18 or newer. `--dump-ir` writes LLVM IR and needs neither. On x86-64 Linux, `--backend=hcc` uses hcc's own native back-end, which needs neither LLVM nor Clang. It needs only the system's `cc` command, to build object files and programs.
 
 ```sh
 build/hcc [options] FILE... [-o PROGRAM]
@@ -168,112 +115,74 @@ build/hcc --dump-STAGE [options] FILE.c [-o FILE]
 build/hcc --version
 ```
 
-`hcc --help` lists every option and the [user guide](docs/USER_GUIDE.md)
-explains them: `-c`/`-S`, `--dump-ir`, `-I`/`-D`/`-U`, `-std=c11`/`-std=gnu11`,
-`-target`, `-isysroot`, the debugging dumps
-([docs/DEBUGGING.md](docs/DEBUGGING.md)) and the exit statuses. Exactly
-what hcc accepts and rejects is in [docs/LANGUAGE.md](docs/LANGUAGE.md).
+`hcc --help` lists every option, and the [user guide](docs/USER_GUIDE.md) explains them. That includes the options that choose the C version (`-std`) and the platform (`-target`), and the numbers hcc returns when it finishes, which tell scripts whether it succeeded.
+
+Two other guides cover more specialised needs:
+
+- **Fixing a bug in hcc itself**: [Debugging the compiler](docs/DEBUGGING.md) explains how to track a problem down, including the `--dump` options, which print hcc's work at each stage.
+- **Exactly which parts of C hcc supports**: the [language reference](docs/LANGUAGE.md) lists every supported feature and GNU extension, and the code hcc refuses to build.
 
 ## Test
 
 ```sh
-make test          # cargo test, then harness/run_tests.py against Clang
+make test          # unit tests, then the comparison test
 ```
 
-`harness/run_tests.py` compiles each program in `tests/` with hcc and with
-Clang, runs both, and compares exit status, standard output and standard
-error. The external suites are fetched at pinned versions and run with
-`make wacc`, `make csmith`, `make csmith-campaign`, `make otawk`,
-`make awk-extra`, `make torture`, `make doom`, `make lua`, `make sqlite`
-and `make perf`; QuickJS and zlib with `harness/run_quickjs.py` and
-`harness/run_zlib.py` (see [tests/external/README.md](tests/external/README.md)).
-`harness/run_cross.py` and `harness/windows_x64.py` run the differential
-tests for arm64 under qemu and for Windows under Wine.
+`make test` runs two sets of tests:
+
+1. **Unit tests**, which check small parts of hcc's own code one at a time.
+2. **The comparison test.** Each C program in the `tests/` folder is built twice, once with hcc and once with Clang. Both versions are run, and they must give the same output and finish with the same exit code, the number a program returns to say whether it succeeded.
+
+Larger test suites from outside the project, such as the GCC torture tests, random programs from Csmith, One True AWK, DOOM, Lua and SQLite, are downloaded at fixed versions and run with their own commands, for example `make torture` or `make lua`. The full list is in the [external tests guide](tests/external/README.md). The same tests can also be run for Arm Linux and Windows using emulators.
 
 ### Test evidence
 
-These results are for hcc using LLVM. How hcc's own native back-end is tested, and its results, are in [docs/BACKEND_TESTING.md](docs/BACKEND_TESTING.md).
+These results are for hcc using LLVM. How hcc's own native back-end is tested, and its results, are in the [back-end testing guide](docs/BACKEND_TESTING.md).
 
-The first seven rows come from the release-candidate rerun on commit
-`2e80ec0` ([reports/release-1.0/README.md](reports/release-1.0/README.md)).
-Mutation testing and coverage come from the hardening and quality work on
-earlier commits ([reports/hardening/](reports/hardening/README.md)). Each
-row says what it counts.
+Most of these figures were measured for the 1.0 release ([release 1.0 report](reports/release-1.0/README.md)). The mutation testing and coverage figures come from earlier quality work ([quality reports](reports/hardening/README.md)). Each row says what it counts.
 
-| Check | Scope | Result |
+| Check | What it covers | Result |
 | --- | --- | --- |
-| C11 conformance probes | N1570 clauses 5 to 7: 54 programs and 234 constraint or syntax violations, x86-64 Linux; 20 more cases the standard leaves undefined are counted apart | 286 of 288 pass, 2 known gaps; all 20 others diagnosed |
-| Differential harness | the programs in `tests/`, x86-64 Linux | 230 of 230 |
-| Writing a C Compiler suite | chapters 1 to 18 (19 and 20 inspect the book's own assembly) | 1,384 of 1,384 run, 233 skipped |
-| GCC torture tests (`execute`) | 1,746 executed | 1,412 passed, 334 listed known failures, 0 unexpected |
-| Csmith | 3,000 generated programs (seeds 200001 to 203000); a program counts once GCC and Clang agree on it | 2,775 compared at `-O0` and 2,774 at `-O2`, 0 mismatches |
-| YARPGen 2 | 2,000 generated programs (seeds 1 to 2000), about 8,000 lines each; a program counts once Clang's reference run completes | 1,651 compared, 0 mismatches (2 timeouts under load matched when re-run) |
-| Adversarial kits | v0.6 (724 cases), v0.7 (65), v0.8 (80), v0.9 (100), each at `-O0` and `-O2` | all 969 pass at both levels |
-| Mutation testing | 7 selected files (constant folding, static images, record layout, IR for expressions) | 92.9% of 1,429 viable mutants caught: 96 missed, 5 timeouts |
-| Coverage | hcc's Rust code, over the unit tests and every in-repo suite | 92.7% of lines, 83.4% of branches |
+| C11 standard tests | 288 tests of the C11 rules on x86-64 Linux: 54 correct programs, and 234 with mistakes hcc must report. 20 more cases, where the standard doesn't say what must happen, are counted separately | 286 of 288 pass, with 2 known gaps; all 20 others reported |
+| Comparison test | the programs in `tests/`, on x86-64 Linux | 230 of 230 pass |
+| Writing a C Compiler suite | test programs from the book of that name, chapters 1 to 18 (chapters 19 and 20 check the book's own machine code, so don't apply) | 1,384 of 1,384 pass, 233 skipped |
+| GCC torture tests | 1,746 small programs from GCC's own tests that stress unusual corners of C | 1,412 pass, 334 are listed known failures, none unexpected |
+| Csmith | 3,000 randomly generated programs; a program counts once GCC and Clang agree on its result | 2,775 compared at `-O0` and 2,774 at `-O2`, no differences |
+| YARPGen 2 | 2,000 randomly generated programs of about 8,000 lines each; a program counts once Clang's run of it finishes | 1,651 compared, no differences (2 that ran out of time on a busy machine matched when rerun) |
+| Adversarial kits | 969 tests written by another AI model to try to break hcc, in four sets | all 969 pass at both `-O0` and `-O2` |
+| Mutation testing | small deliberate bugs put into 7 of hcc's source files, to check the tests notice them | 92.9% of 1,429 caught: 96 missed, 5 ran out of time |
+| Coverage | how much of hcc's Rust code the tests exercise | 92.7% of lines and 83.4% of decision points |
+
+`-O0` means building without optimisation, and `-O2` with a high level of optimisation.
 
 ### Big programs
 
 Each is built twice, with hcc and with Clang, at `-O0` and `-O2`, and the
 two builds must behave identically:
 
-- **DOOM** (doomgeneric and Freedoom): all eight demos, 39,209 frames,
-  match frame for frame, also natively on macOS ([reports/doom/](reports/doom/)).
-- **Lua 5.4.7**: the official test suite in three modes, nine workloads
-  and `luac` bytecode match ([reports/lua/](reports/lua/)).
-- **SQLite 3.54.1**: ten SQL workloads match byte for byte, database
-  files included ([reports/sqlite/](reports/sqlite/)).
-- **QuickJS 2026-06-04**: `qjsc` output, the Makefile tests and test262
-  (83,558 runs) match ([reports/hardening/quickjs.md](reports/hardening/quickjs.md)).
-- **zlib 1.3.1**: `example`, `minigzip` and a 60-case compression round
-  trip; both builds write identical gzip streams
-  ([reports/hardening/zlib.md](reports/hardening/zlib.md)).
+- **DOOM**, the 1993 game (the doomgeneric version, with the free Freedoom game files): all eight recorded demo games, 39,209 frames, match frame for frame, on Linux and also on macOS. ([reports/doom/](reports/doom/))
+- **Lua 5.4.7**, a scripting language: its official tests in three modes, nine sample workloads, and the compiled files Lua's own compiler writes all match. ([reports/lua/](reports/lua/))
+- **SQLite 3.54.1**, a database: ten sets of database commands give byte-for-byte identical results, including the database files. ([reports/sqlite/](reports/sqlite/))
+- **QuickJS 2026-06-04**, a JavaScript engine: its own tests, the output of its compiler, and test262, the official JavaScript test suite (83,558 runs), all match. ([reports/hardening/quickjs.md](reports/hardening/quickjs.md))
+- **zlib 1.3.1**, a compression library: its example programs and 60 compress-and-decompress tests match, and both builds write identical compressed files. ([reports/hardening/zlib.md](reports/hardening/zlib.md))
 
-## CI and CodeRabbit
+hcc is also tested on eight open source projects, including Lua, QuickJS and zlib, built unchanged with their own build scripts; [STATUS](STATUS.md) lists them.
 
-Every action is pinned to a commit: `actions/checkout` v7.0.1,
-`dtolnay/rust-toolchain` v1 (Rust 1.85.1), `actions/cache` v6.1.0,
-`actions/upload-artifact` v7.0.2 and `actions/download-artifact` v8.0.2.
-Job tokens have read-only access to the repository contents.
+## Automatic checks
 
-- `ci.yml`, on pull requests and pushes to `main` (not for documentation
-  only): formatting, clippy, unit tests, the differential harness, dump
-  tests and the arm64 and Intel macOS checks under qemu (25 minutes at
-  most), plus one job each for the Windows stand-in under Wine, the
-  Writing a C Compiler suite, Csmith, One True AWK, GCC torture,
-  performance, DOOM, Lua, QuickJS, SQLite and zlib. The large-program jobs
-  build through the LLVM library, and two jobs test the bundled LLVM on
-  Linux x86-64 and arm64.
-- `linux-arm64.yml`: a quick native arm64 job on pull requests, and the
-  full suites nightly after `main` changes.
-- `macos.yml` after merges to `main` and by hand; `windows.yml` by hand;
-  `weekly-platforms.yml` every week ([docs/WEEKLY_PLATFORMS.md](docs/WEEKLY_PLATFORMS.md));
-  `fuzz.yml` by hand ([docs/FUZZING.md](docs/FUZZING.md)).
-- `step21-macos.yml` and `step21-windows.yml` check the LLVM library path
-  on `own-backend`: a quick check on most pull requests, the full suite
-  after merges and for changes to that path.
-- On `own-backend`, `ci.yml` also tests hcc's own native back-end at `-O0`, `-O1` and `-O2`, and `own-backend-nightly.yml` runs longer tests at `-O0` and `-O1`.
-- `release.yml` builds the release archives on a version tag
-  ([docs/RELEASING.md](docs/RELEASING.md)).
+Every proposed change is checked automatically before it is accepted. The checks cover code formatting and style, the unit tests, the comparison test, the larger test suites and programs listed above, and the emulated Mac and Windows tests. Longer tests run on real Arm Linux computers every night. Changes to hcc's code get a short check on real Apple Silicon Macs and Windows computers before they are accepted, fuller checks afterwards on those and on Intel Macs, and more checks every week. The release downloads are built automatically when a new version is released. The [automatic checks page](docs/CI.md) lists each one.
 
-CodeRabbit reviews every pull request, configured by `.coderabbit.yaml`.
-Dependabot (`.github/dependabot.yml`) proposes weekly updates to the
-pinned actions and the Cargo dependencies.
+CodeRabbit, an AI code review service, reviews every proposed change. Dependabot, a GitHub service, suggests updates each week to the outside tools the checks use.
 
 ## Key files
 
-- `src/`: hcc itself: `pp` (preprocessor), `lexer`, `parser`, `ast`,
-  `sema`, `irgen`, `abi`, `target`, `aapcs64`, `win64`, `link`, `backend` and `driver`
-- `include/`: the headers hcc supplies (`stddef.h`, `stdarg.h`,
-  `stdatomic.h`, `threads.h`, `tgmath.h`, ...); `lib/threads.c`: the C11
-  threads runtime for C libraries without one
-- `tests/`: the differential test programs; `harness/`: the test runners,
-  including `harness/run_quickjs.py` and `harness/run_zlib.py`
-- `reports/`: scorecards and campaign reports, including `reports/hardening/`
-- `docs/`: the user guide, the language reference and the other guides
-- `PLAN.md`: the staged plan; `STATUS.md`: detailed project status and
-  test results; `DESIGN.md`: design decisions
-- `CHANGELOG.md`, `docs/release-notes/`: release history and notes
+- `src/`: hcc's own code. The main parts are the preprocessor (`pp`, which handles lines like `#include` and `#define`), the lexer and parser (which read the C code), `sema` (which checks the code follows C's rules), `irgen` (which writes LLVM IR), the rules for each platform (`abi`, `target`, `aapcs64`, `win64`), hcc's own native back-end (`backend`), linking (`link`), and the command-line handling (`driver`).
+- `include/`: header files hcc supplies itself, such as `stddef.h` and `stdatomic.h`. `lib/threads.c` is hcc's own version of the C11 threads library, for platforms whose C library lacks one.
+- `tests/`: the programs for the comparison test. `harness/`: the scripts that run the tests.
+- `reports/`: detailed test results.
+- `docs/`: the user guide, the language reference and the other guides.
+- `PLAN.md`: the plan, step by step. `STATUS.md`: where the project stands, with test results. `DESIGN.md`: the design decisions.
+- `CHANGELOG.md` and `docs/release-notes/`: what changed in each release.
 
 ## Contributing
 
@@ -283,15 +192,8 @@ but are reviewed slowly.
 
 ## Licence
 
-hcc is MIT (see [LICENSE](LICENSE)). The programs it is tested on are
-third-party, downloaded at pinned versions and not stored in this
-repository: the Writing a C Compiler test suite (MIT, Copyright (c) 2023
-Nora Sandler; see [tests/external/README.md](tests/external/README.md)),
-doomgeneric (GPL-2.0), the Freedoom game data (BSD), Lua 5.4.7 and its
-test suite (MIT), the SQLite 3.54.1 amalgamation (public domain), QuickJS
-2026-06-04 (MIT) and zlib 1.3.1 (zlib licence). They are test inputs
-only.
+hcc is released under the MIT licence (see [LICENSE](LICENSE)). The programs it is tested on belong to other people and keep their own licences. They are downloaded at fixed versions when the tests run and are not stored in this repository. They are used only to test hcc, and none of their code is in it. The [external tests guide](tests/external/README.md) lists each one with its licence.
 
 ---
 
-*This README.md was created by the Grok Bot with limited human review.*
+*This README was written by the Grok Bot. Keith Haviland reviewed and approved its wording.*

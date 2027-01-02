@@ -15,9 +15,9 @@
 # C file and the window code with this compiler, links them with SDL2, and
 # starts the game.
 #
-# Every C file is compiled by build/hcc into LLVM IR text; Apple's
-# clang then turns that IR into machine code and links the program, the
-# way the rest of this project uses it (clang never sees the C source).
+# This script runs build/hcc --dump-ir to compile every C file into LLVM IR
+# text. Apple's clang then turns that IR into machine code and links the
+# program (clang never sees the C source).
 #
 # Settings for other systems and for CI: CLANG (the IR assembler and
 # linker), SDL_CFLAGS and SDL_LIBS (instead of sdl2-config), DOOM_OPT

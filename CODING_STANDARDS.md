@@ -44,14 +44,13 @@ fails without the fix (a regression test): a unit test, a program under
 Csmith is reduced first, and that reduced program becomes the failing
 test ([docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md)).
 
-**STATUS and changelog.** Keep [STATUS.md](STATUS.md) current when
-behaviour changes, and add a line to the "Unreleased" section of
-[CHANGELOG.md](CHANGELOG.md) for anything a user would notice
-([CONTRIBUTING.md](CONTRIBUTING.md)).
+**STATUS, README and changelog.** When hcc gains or changes a feature, update [STATUS.md](STATUS.md), including its "In short" summary at the top, and the README if it describes that area. Add a line to the "Unreleased" section of [CHANGELOG.md](CHANGELOG.md), under New, Changed or Fixed, for anything a user would notice. Write it in plain words, without step or milestone names. Detailed measurements belong in the milestone's own report. As hcc's own native back-end gains platforms and options, give it more prominence in the README, STATUS and release notes.
+
+**Text for users.** Help text, error and warning messages, the README, the guides, the changelog and release notes are written in plain words for an intelligent newcomer. Explain technical terms, and give examples where they help. Being correct and passing the checks is only the minimum. Keith Haviland reviews and approves all new wording for users before it is merged.
 
 **Diagnostic style.** Diagnostics are lower case, name the construct,
 and quote source spellings with `'...'` (`use of undeclared identifier
-'x'`), as in [CONTRIBUTING.md](CONTRIBUTING.md).
+'x'`). When a value is wrong, say what it must be, as in `-std=c23: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17 (other common names for these, such as c18 and c90, also work)`.
 
 **Documentation claims.** [`tools/check_docs.py`](tools/check_docs.py)
 compiles the language claims in the user-facing docs and checks that the

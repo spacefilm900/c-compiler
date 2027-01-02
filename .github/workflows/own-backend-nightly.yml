@@ -12,17 +12,14 @@
 #   date alone. A failing seed is uploaded as an artifact with its sources
 #   and the command that reproduces it.
 #
-# Triggers. GitHub runs scheduled workflows only from the default branch
-# (main), and this workflow lives on own-backend, so:
+# Triggers.
+# - schedule: every night at 02:30 UTC, on the default branch (main).
 # - workflow_dispatch: run it by hand on any branch (Actions > Run
 #   workflow, or gh workflow run own-backend-nightly.yml --ref BRANCH).
 #   With only_if_changed=true it skips the checks when the branch has had
 #   no commit in the last 25 hours, as the linux-arm64 nightly does.
-# - pull_request into own-backend that changes this workflow or its helper:
+# - pull_request into main that changes this workflow or its helper:
 #   the whole run, so a change to the nightly is proven before it merges.
-# - The nightly schedule needs a small dispatcher workflow on main that
-#   runs this one on own-backend with only_if_changed=true; it is described
-#   in docs/BACKEND_TESTING.md and is not part of this branch.
 # Runs on the public ubuntu-24.04 runner (4 cores). The jobs run in
 # parallel and take 1 to 41 minutes (QuickJS with test262 and own -O0
 # Csmith are the longest), so those two kinds get 90 minutes.
@@ -30,6 +27,8 @@
 name: own-backend-nightly
 
 on:
+  schedule:
+    - cron: '30 2 * * *'
   workflow_dispatch:
     inputs:
       date:
@@ -50,7 +49,7 @@ on:
         required: false
         default: false
   pull_request:
-    branches: [own-backend]
+    branches: [main]
     paths:
       - '.github/workflows/own-backend-nightly.yml'
       - 'tools/own_nightly.py'

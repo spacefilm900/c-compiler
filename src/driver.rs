@@ -41,9 +41,10 @@ hcc {VERSION}: the Haviland C Compiler, C11 to programs, object files and LLVM I
 {SHORT_USAGE}
 
 hcc compiles C source files and links them into a program, like cc.
-Without -o, the program is called a.out (a.exe on Windows). By default
-hcc uses LLVM 18 or newer to generate machine code. Use --dump-ir to
-get LLVM IR instead.
+Without -o, the program is called a.out (a.exe on Windows). By default,
+hcc uses the LLVM library (version 18 or newer) to generate machine
+code. --dump-ir writes LLVM IR instead, and --backend=hcc uses hcc's own
+native back-end on x86-64 Linux.
 
 Output:
   -o FILE         write the result to FILE (also -oFILE)
@@ -52,10 +53,11 @@ Output:
   --link          build a program (the default; kept for older commands)
   -E              preprocess only (also --dump-pp)
   -dM             with -E, list the defined macros instead
-  --dump-tokens   stop after preprocessing and print the token stream
-  --dump-ast      stop after parsing and print the syntax tree
-  --dump-sema     stop after semantic analysis and print the checked tree
-                  (types, conversions, constants, record layouts)
+  --dump-tokens   stop after splitting the code into tokens (words and
+                  symbols) and print them
+  --dump-ast      stop after reading the code and print its structure
+  --dump-sema     stop after checking the code and print the checked
+                  structure
   --dump-ir       print the LLVM IR (to standard output unless -o is given)
 
 Linking:
@@ -73,7 +75,8 @@ Linking:
   -install_name NAME, -compatibility_version VER, -current_version VER
                   on macOS, set the name and version numbers stored in a
                   shared library
-  -rdynamic       export the program's symbols to libraries it loads
+  -rdynamic       let libraries the program loads use its functions and
+                  variables
   --llvm-driver=library
                   always build the program with the LLVM library; stop
                   with an error if that isn't possible
@@ -101,10 +104,10 @@ Language and debug:
   -std=gnu11      C11 plus GNU extensions (the default; gnu89 to gnu18 treated as gnu11)
   -std=c11        strict ISO C11 (c89 to c18 treated as c11)
   -g              accepted, but adds no debugging information yet
-  -trigraphs      replace trigraphs under -std=gnu11 too (-std=c11 always
-                  does)
-  -fgnu89-inline  GNU89 inline semantics: plain `inline` definitions are
-                  external, `extern inline` ones are only for inlining
+  -trigraphs      replace trigraphs (old codes such as ??= for #) under
+                  -std=gnu11 too; -std=c11 always does
+  -fgnu89-inline  treat inline functions as older versions of GCC did (the
+                  GNU89 rules)
   -fPIC, -fPIE, -pie
                   accepted (hcc always builds code that can be loaded at any address)
   -fvisibility=MODE
@@ -120,8 +123,8 @@ Language and debug:
                   Linux and signed everywhere else.
 
 Target:
-  -target TRIPLE  compile for TRIPLE (also --target=TRIPLE): {targets};
-                  the default is the host ({host})
+  -target TRIPLE  build for TRIPLE (also --target=TRIPLE); hcc --version lists the targets.
+                  The default is this computer's own target ({host}).
   -arch ARCH      on macOS, the processor to build for, which must be arm64
                   (Apple Silicon) or x86_64 (Intel). It must name the
                   processor hcc is already building for, which is your Mac's
@@ -134,14 +137,15 @@ Warnings and messages:
   -Werror         treat hcc's warnings as errors (-Wno-error undoes this)
   -Wall, -W...    accept common GCC warning options and any -Wno-... option
   -fno-caret-diagnostics
-                  do not print the source line and a caret under messages
+                  print messages without the source line and the ^ under the
+                  problem
 
 hcc's own native back-end (x86-64 Linux only):
   --backend=llvm  use LLVM (the default)
-  --backend=hcc   generate machine code without LLVM; cc (or $HCC_CC)
-                  assembles and links
+  --backend=hcc   generate machine code without LLVM; the system's cc (or
+                  $HCC_CC) assembles and links
   -O0             little optimisation (the default); -O1 and -O2 do more;
-                  -O3, -Os and -Oz work like -O2
+                  -O3, -Os and -Oz currently work like -O2
   --own-passes=LIST
                   for testing, run exactly these optimisations; an unknown
                   name lists them all
@@ -151,9 +155,9 @@ hcc's own native back-end (x86-64 Linux only):
 
 Other:
   -Wa,ARGS        pass options to the assembler (only with -c on .s and .S files)
-  --time-phases   print frontend phase times as JSON on stderr (not when
-                  linking); with --backend=hcc also the back-end's phases
-                  and the functions that cost most to compile
+  --time-phases   print how long each stage of compiling took, as JSON on
+                  standard error (not when linking); with --backend=hcc,
+                  also the back-end's stages and the slowest functions
   -v              show hcc's version and settings
   -dumpmachine    print the target
   -dumpversion    print hcc's version
@@ -165,14 +169,9 @@ Other:
 Exit status: 0 success, 1 error in the program, 2 command-line error,
 3 internal compiler error. The user guide is docs/USER_GUIDE.md.
 hcc is an experiment in agentic software engineering, built in Rust.",
-        targets = TARGET_LIST,
         host = crate::target::Target::host().name(),
     )
 }
-
-/// Every target `-target` accepts, by its canonical name.
-const TARGET_LIST: &str = "x86_64-linux-gnu, aarch64-linux-gnu, arm64-apple-macos[VERSION], \
-x86_64-apple-macos[VERSION], x86_64-w64-windows-gnu (MinGW-w64), x86_64-pc-windows-msvc";
 
 fn version_text() -> String {
     let commit = option_env!("HCC_COMMIT")
@@ -183,10 +182,10 @@ fn version_text() -> String {
         "hcc {VERSION}{commit}\n\
          Haviland C Compiler: C11 (with GNU extensions) to programs, object files and LLVM IR\n\
          default target: {}\n\
-         targets: {TARGET_LIST}\n\
-         backend: LLVM 18 or newer (opaque pointers); programs are built with libLLVM or clang\n\
-         native backend: x86-64 Linux, with --backend=hcc\n\
-         license: MIT",
+         targets: x86_64-linux-gnu, aarch64-linux-gnu, arm64-apple-macos, x86_64-apple-macos, x86_64-w64-windows-gnu (Windows with MinGW-w64), x86_64-pc-windows-msvc (Windows with Visual Studio); a Mac target can end in a macOS version, such as arm64-apple-macos14\n\
+         back-end: LLVM 18 or newer, through the LLVM library, or Clang if the library isn't available\n\
+         hcc's own native back-end: x86-64 Linux, with --backend=hcc\n\
+         licence: MIT",
         crate::target::Target::host().name()
     )
 }
@@ -263,7 +262,7 @@ impl InputLang {
             "assembler" => Ok(Some(Self::Assembler)),
             "assembler-with-cpp" => Ok(Some(Self::AssemblerWithCpp)),
             "none" => Ok(None),
-            _ => Err(format!("unsupported language '{name}' for '-x'")),
+            _ => Err(format!("-x {name}: the language must be c, cpp-output, assembler, assembler-with-cpp or none")),
         }
     }
 }
@@ -772,7 +771,11 @@ pub(crate) fn read_source(path: &str) -> Result<String, i32> {
                 1
             }),
             Err(err) => {
-                let _ = writeln!(io::stderr(), "<stdin>: error: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "<stdin>: error: {err}",
+                    err = crate::deps::plain_error(&err)
+                );
                 Err(1)
             }
         };
@@ -793,7 +796,11 @@ pub(crate) fn read_source(path: &str) -> Result<String, i32> {
             }
         },
         Err(err) => {
-            let _ = writeln!(io::stderr(), "{path}: error: {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "{path}: error: {err}",
+                err = crate::deps::plain_error(&err)
+            );
             Err(1)
         }
     }
@@ -1093,7 +1100,11 @@ fn write_to(output: Option<&str>, text: &str) -> i32 {
         match fs::write(output, text) {
             Ok(()) => 0,
             Err(err) => {
-                let _ = writeln!(io::stderr(), "{output}: error: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "{output}: error: {err}",
+                    err = crate::deps::plain_error(&err)
+                );
                 1
             }
         }
@@ -1105,7 +1116,11 @@ fn write_to(output: Option<&str>, text: &str) -> i32 {
         {
             Ok(()) => 0,
             Err(err) => {
-                let _ = writeln!(io::stderr(), "<stdout>: error: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "<stdout>: error: {err}",
+                    err = crate::deps::plain_error(&err)
+                );
                 1
             }
         }
@@ -1408,7 +1423,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                     probe = Some(Probe::PrintFileName(name.to_string()));
                 } else if let Some(name) = arg.strip_prefix("-std=") {
                     dialect = Dialect::from_std(name)
-                        .ok_or_else(|| format!("unsupported -std value '{name}'"))?;
+                        .ok_or_else(|| format!("-std={name}: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17 (other common names for these, such as c18 and c90, also work)"))?;
                 } else if let Some(dir) = arg.strip_prefix("-isysroot=") {
                     if dir.is_empty() {
                         return Err("missing argument to '-isysroot'".to_string());
@@ -1465,10 +1480,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                             pp.include_dirs.push(PathBuf::from(dir));
                         } else if let Some(name) = part.strip_prefix("-std=") {
                             dialect = Dialect::from_std(name)
-                                .ok_or_else(|| format!("unsupported -std value '{name}'"))?;
+                                .ok_or_else(|| format!("-std={name}: the value must be c89, c99, c11, c17, gnu89, gnu99, gnu11 or gnu17 (other common names for these, such as c18 and c90, also work)"))?;
                         } else {
                             return Err(format!(
-                                "unsupported preprocessor option '{part}' in '{arg}'"
+                                "-Wp,{part}: after -Wp, the options must be -D, -U, -I, -std=, -P, -dM or -trigraphs"
                             ));
                         }
                         pi += 1;
@@ -1558,7 +1573,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             _ => None,
         };
         match expected {
-            None => return Err("'-arch' isn't supported".to_string()),
+            None => return Err("-arch works only when building for a Mac".to_string()),
             Some(expected) => {
                 for arch in &archs {
                     if arch != expected {
@@ -1582,7 +1597,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
                             | "-compatibility_version"
                             | "-current_version"
                     ) {
-                        return Err(format!("'{flag}' isn't supported"));
+                        return Err(format!("{flag} works only when building for a Mac"));
                     }
                 }
             }
@@ -1963,7 +1978,7 @@ fn dump_flag(arg: &str) -> Option<crate::Stage> {
 
 fn parse_target(triple: &str) -> Result<crate::target::Target, String> {
     crate::target::Target::parse(triple)
-        .ok_or_else(|| format!("unsupported target '{triple}'; use one of: {TARGET_LIST}"))
+        .ok_or_else(|| format!("--target={triple}: the target must be x86_64-linux-gnu, aarch64-linux-gnu, arm64-apple-macos, x86_64-apple-macos, x86_64-w64-windows-gnu (Windows with MinGW-w64) or x86_64-pc-windows-msvc (Windows with Visual Studio). A Mac target can end in a macOS version, such as arm64-apple-macos14."))
 }
 
 /// `-I dir` and `-Idir` are both accepted. The returned string is the payload
@@ -2606,6 +2621,10 @@ mod tests {
         assert!(version_text().starts_with(&format!("hcc {VERSION}")));
         assert!(version_text().contains(crate::target::Target::host().name()));
         let help = help_text();
+        assert!(help.contains(&format!(
+            "  -target TRIPLE  build for TRIPLE (also --target=TRIPLE); hcc --version lists the targets.\n                  The default is this computer's own target ({}).\n",
+            crate::target::Target::host().name()
+        )));
         for flag in [
             "--link",
             "-fno-caret-diagnostics",
@@ -2728,8 +2747,26 @@ mod tests {
 
         let ver = version_text();
         assert!(ver.contains("C11 (with GNU extensions) to programs, object files and LLVM IR"));
-        assert!(ver.contains("programs are built with libLLVM or clang"));
-        assert!(ver.contains("native backend: x86-64 Linux, with --backend=hcc"));
+        let version_lines: Vec<&str> = ver.lines().collect();
+        assert_eq!(version_lines.len(), 7);
+        assert!(version_lines[0].starts_with(&format!("hcc {VERSION}")));
+        assert_eq!(
+            version_lines[1],
+            "Haviland C Compiler: C11 (with GNU extensions) to programs, object files and LLVM IR"
+        );
+        assert_eq!(
+            version_lines[2],
+            format!("default target: {}", crate::target::Target::host().name())
+        );
+        assert_eq!(
+            &version_lines[3..],
+            &[
+                "targets: x86_64-linux-gnu, aarch64-linux-gnu, arm64-apple-macos, x86_64-apple-macos, x86_64-w64-windows-gnu (Windows with MinGW-w64), x86_64-pc-windows-msvc (Windows with Visual Studio); a Mac target can end in a macOS version, such as arm64-apple-macos14",
+                "back-end: LLVM 18 or newer, through the LLVM library, or Clang if the library isn't available",
+                "hcc's own native back-end: x86-64 Linux, with --backend=hcc",
+                "licence: MIT",
+            ]
+        );
 
         let help = help_text();
         assert!(
@@ -3678,7 +3715,10 @@ int main(void) { void *v = 0; return v == f; }
             ],
         ] {
             let err = parse(&bad).err().expect("should fail on Linux");
-            assert!(err.contains("isn't supported"), "{bad:?}: {err}");
+            assert!(
+                err.ends_with("works only when building for a Mac"),
+                "{bad:?}: {err}"
+            );
         }
     }
 }

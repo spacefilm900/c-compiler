@@ -3,7 +3,7 @@
 # it by hand (Actions > ci > Run workflow, or `gh workflow run ci.yml --ref <branch>`).
 # Documentation-only changes (Markdown files, docs/, LICENSE) still start the
 # workflow. Heavy jobs are skipped; the required own-backend check completes
-# quickly so a docs-only pull request into own-backend is not left BLOCKED.
+# quickly so a docs-only pull request into main is not left BLOCKED.
 # workflow_dispatch always runs the full suite, including the own-backend job.
 
 name: ci
@@ -148,7 +148,7 @@ jobs:
       # macOS runner): IR signatures against Clang and llc acceptance
       # (Mach-O objects for arm64-apple-macos and x86_64-apple-macos), then the differential harness under qemu-aarch64
       # for AArch64 Linux and for the Apple calling-convention proxy. See
-      # docs/USER_GUIDE_MACOS.md for what this does not cover.
+      # docs/WEEKLY_PLATFORMS.md for the tests that run on real Macs.
       - name: Install the AArch64 cross toolchain and qemu
         run: |
           set -euo pipefail
@@ -466,7 +466,7 @@ jobs:
 
   own-backend:
     # Step 18 (docs/BACKEND_DESIGN.md). This job's name is a required check on
-    # own-backend, so it must always report on pull requests into that branch:
+    # main, so it must always report on pull requests into that branch:
     # a skipped job leaves the pull request BLOCKED. Documentation-only
     # changes take the short path below and succeed in seconds. The full suite
     # still runs for code changes, and for every workflow_dispatch (which has
@@ -476,7 +476,7 @@ jobs:
     needs: changes
     # always() so a failed change-detection job still reports this required
     # check (as a failure) instead of skipping it.
-    if: always() && (needs.changes.result != 'success' || github.base_ref == 'own-backend' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only == 'true')
+    if: always() && (needs.changes.result != 'success' || github.base_ref == 'main' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -599,13 +599,13 @@ jobs:
 
   own-backend-o2:
     # hcc's own native back end at -O2, on every pull request into
-    # own-backend. A separate job so it runs in parallel with the required
+    # main. A separate job so it runs in parallel with the required
     # "own back end (step 18)" job, which keeps testing -O0 and -O1
     # unchanged. Like that job, it always reports on pull requests into
-    # own-backend, and a documentation-only change takes the short path.
+    # main, and a documentation-only change takes the short path.
     name: own back end -O2 (step 18)
     needs: changes
-    if: always() && (needs.changes.result != 'success' || github.base_ref == 'own-backend' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only == 'true')
+    if: always() && (needs.changes.result != 'success' || github.base_ref == 'main' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:

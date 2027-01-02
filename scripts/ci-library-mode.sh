@@ -4,7 +4,7 @@
 #   ci-library-mode.sh EVENT BASE
 #
 # Prints "skip" for a documentation-only change, "full" after a merge into
-# own-backend, for a manual start and for a pull request that changes the
+# main, for a manual start and for a pull request that changes the
 # LLVM library path, its tests, its harnesses or these workflows, and
 # "quick" for any other pull request.
 set -euo pipefail

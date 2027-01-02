@@ -1,21 +1,10 @@
 # hcc user guide
 
-hcc, the Haviland C Compiler, was developed as a test of fully agentic
-development using a strong specification, readily available test suites and
-test data, and embedded software engineering practices such as configuration
-management, CI, agentic code review, structured testing including
-adversarial testing using an independent AI platform. It is written in Rust
-and was developed by a Grok Bot, that created the code, its own test suites
-and the majority of documentation without human involvement. There was human
-review at process level.
+hcc, the Haviland C Compiler, was developed as a test of fully agentic software development. The approach combined a strong specification, readily available test suites and test data, and established software engineering practices: configuration management, automatic checks on every change, code review by AI, and structured testing, including adversarial testing by an independent AI platform. hcc is written in Rust. A Grok Bot wrote the code, its test suites and most of the documentation without human involvement, with human review at process level.
 
-hcc, the Haviland C Compiler, compiles C11 into programs. By default it uses LLVM to generate the machine code, and on x86-64 Linux it can use its own native back-end instead. This guide covers installing hcc,
-compiling and linking programs, the options, the language dialects, the
-targets, the known limitations, and what to do when something goes wrong.
-It describes version 1.0.1, except that the install instructions and the
-LLVM library path apply from the next release after 1.0.1;
-`hcc --version` prints the version you have.
+This guide explains how to use hcc. hcc turns C source code into programs. It accepts C11, the 2011 version of the C language. By default it uses LLVM to generate the machine code, and on x86-64 Linux it can use its own native back-end instead. The guide covers installing hcc, building programs, the options, the versions of C it accepts, the platforms it builds for, its known limitations, and what to do when something goes wrong. It describes version 2.0.0. To see which version you have, run `hcc --version`.
 
+- [Terms used in this guide](#terms-used-in-this-guide)
 - [1. Install](#1-install)
 - [2. First program](#2-first-program)
 - [3. Compiling and linking](#3-compiling-and-linking)
@@ -27,40 +16,42 @@ LLVM library path apply from the next release after 1.0.1;
 - [9. Known limitations](#9-known-limitations)
 - [10. Troubleshooting](#10-troubleshooting)
 
-**A few terms used in this guide:**
+## Terms used in this guide
 
-- **LLVM IR**: LLVM's intermediate representation, a portable,
-  human-readable text form of a program (`.ll` files) that LLVM turns into
-  machine code.
-- **Translation unit**: one `.c` file together with everything it
-  `#include`s; hcc compiles one at a time.
-- **Target triple**: the name of the machine and system to compile for,
-  such as `x86_64-linux-gnu` or `arm64-apple-macos`.
-- **Data layout**: the sizes and alignments of types on a target, written
-  at the top of each IR file so LLVM lays out memory the same way.
-- **ABI** (application binary interface): a platform's rules for how
-  functions pass arguments and return values and how data is laid out, so
-  code from different compilers can call each other.
+- **Back-end**: the part of a compiler that turns the program into machine code. hcc uses LLVM by default, or its own native back-end.
+- **LLVM IR**: a text form of a program that LLVM turns into machine code. hcc writes it to a `.ll` file when you use `--dump-ir`.
+- **Translation unit**: one `.c` file together with all the files it pulls in with `#include`. hcc compiles one at a time.
+- **Target triple**: the name of the kind of computer and operating system to build for, such as `x86_64-linux-gnu` (x86-64 Linux) or `arm64-apple-macos` (an Apple Silicon Mac).
+- **Data layout**: the size of each type, such as `int` or `long`, and how it is placed in memory on a given platform. hcc writes it at the top of each LLVM IR file, so that LLVM uses the same layout.
+- **ABI** (application binary interface): a platform's rules for how functions pass values to each other and how data is laid out in memory. Following them lets code built by different compilers work together.
+- **LLVM**: a widely used set of open source tools that turn programs into machine code. The Clang compiler is built on it. By default, hcc uses the LLVM library for this step.
+- **Header file**: a file of declarations, ending in `.h`, that a C file pulls in with `#include`, such as `stdio.h`.
+- **Object file**: one compiled piece of a program, in machine code.
+- **Linker**: the program that joins object files and libraries into a finished program.
+- **C library**: the standard functions every C program can use, such as `printf`. On most Linux systems it is glibc; a few use musl instead.
+- **libstdc++**: a library that comes with GCC. hcc's Linux downloads need it when they use the LLVM library, which depends on it. hcc's own native back-end doesn't use LLVM, so it doesn't need libstdc++.
+- **SDK** (software development kit): the header files and libraries for building programs for a system. On a Mac, it comes with Apple's command line tools.
+- **Cross-compiling**: building a program on one kind of computer to run on another.
+- **Build system**: a tool such as a Makefile, configure, CMake or Meson that runs the compiler on every file of a project.
+- **Checksum**: a short code worked out from a file's contents. If your download's checksum matches the one in `SHA256SUMS`, the file arrived intact.
+- **Standard error**: where a program writes its messages, kept separate from its normal output. It usually appears in the terminal.
+- **UTF-8**: the usual way of storing text, including accented letters and other alphabets.
+- **CI** (continuous integration): automatic checks that run on every proposed change.
+- **Adversarial testing**: testing designed to find ways to break hcc, using deliberately tricky programs.
 
 ## 1. Install
 
-**These instructions apply from the next release after 1.0.1.** In the
-commands below, replace `VERSION` with the number of that release.
+In the commands below, replace `VERSION` with the version you are installing, such as `2.0.0`.
 
-hcc turns its IR into programs through the LLVM library and links them
-with the platform's own linker ([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). A
-release archive brings the library with it. A build from source needs one
-installed. Either way you need the platform's developer tools for the
-linker, the C library and its headers. Emitting IR alone needs nothing
-else. Clang 18 or newer is optional: hcc uses it to build programs when the library path cannot be used, and the examples that link `.ll` files by hand use it.
+By default, hcc builds programs using the LLVM library, then links them (joins the pieces into one program) with the platform's own linker ([how hcc uses LLVM](LLVM_LIBRARY.md)). A downloaded release includes the LLVM library. If you build hcc from source, you need to install the library yourself. Either way, you need the platform's developer tools, which provide the linker, the C library and its header files. Writing LLVM IR alone (`--dump-ir`) needs nothing else.
 
-On x86-64 Linux, hcc's own native back-end (`--backend=hcc`) doesn't need LLVM. To build object files and programs it needs the system's `cc` command, usually GCC, which assembles and links them. Writing assembly with `-S` needs nothing else.
+Clang 18 or newer is optional. hcc uses it to build programs if the LLVM library can't be used, and some examples in this guide use it to build `.ll` files by hand.
+
+On x86-64 Linux, hcc's own native back-end (`--backend=hcc`) doesn't need LLVM. To build object files and programs, it needs the system's `cc` command, usually GCC, which assembles and links them. Writing assembly code with `-S` needs nothing else.
 
 ### From a release archive
 
-Each release has one archive per platform and a `SHA256SUMS` list of
-their checksums. The archives hold a ready-built hcc, its headers and
-LLVM 22.1.8, so you need neither Rust nor a separate LLVM or Clang.
+Each release has one download (an archive) for each platform except Intel Macs, and a file called `SHA256SUMS`. That file holds a checksum for each archive, a code that lets you check the download arrived complete and unchanged. Each archive holds a ready-built hcc, its header files and LLVM 22.1.8, so you don't need Rust, LLVM or Clang.
 
 | Archive | Runs on | You also need |
 | --- | --- | --- |
@@ -71,10 +62,7 @@ LLVM 22.1.8, so you need neither Rust nor a separate LLVM or Clang.
 
 There is no archive for Intel Macs; build from source there.
 
-Download the archive and `SHA256SUMS` into one directory and run the
-commands for your platform there. On Linux and macOS the commands stop if
-the archive's checksum is missing or wrong. The `PATH` setting lasts for
-the current session.
+Download the archive and `SHA256SUMS` into one folder, and run the commands for your platform there. On Linux and macOS, the commands stop if the archive's checksum is missing or wrong. The `PATH` setting, which lets you run hcc just by typing `hcc`, lasts only until you close the terminal window.
 
 **Linux.** The Linux binaries need glibc 2.35 or later and `libstdc++`
 from GCC 12 or later. They do not run on musl distributions such as
@@ -101,9 +89,7 @@ export PATH="$PWD/hcc-$V-macos-arm64/bin:$PATH" && \
 hcc --version
 ```
 
-A browser download is quarantined. If macOS refuses to open `hcc`, clear
-the flag once, from the directory you unpacked it in:
-`xattr -dr com.apple.quarantine hcc-$V-macos-arm64`.
+macOS marks files downloaded with a web browser as "quarantined", and may refuse to run them. If it refuses to run `hcc`, remove the mark once, by running this command in the folder where you unpacked the archive: `xattr -dr com.apple.quarantine hcc-$V-macos-arm64`
 
 **Windows**, in PowerShell. Compare the hash that `Get-FileHash` prints
 with the archive's line in `SHA256SUMS`.
@@ -137,22 +123,13 @@ Then install one of the two toolchains:
   hcc -target x86_64-w64-windows-gnu hello.c -o hello.exe
   ```
 
-**On every platform**, keep the directory layout: hcc finds its own
-headers in `include/`, the threads runtime in `lib/` and the bundled LLVM
-library in `lib/llvm/` next to its `bin/` directory. The bundled
-components keep their own licences, listed in `lib/llvm/NOTICE.txt`. To
-check that the library path works, and to see why if it does not, run
-`hcc --llvm-driver=library hello.c -o hello` (`hello.exe` on
-Windows).
+**On every platform**, keep the folders inside the archive as they are. hcc looks for its own header files in `include/`, its threads library in `lib/` and the LLVM library in `lib/llvm/`, all next to its `bin/` folder. The included LLVM files keep their own licences, which are listed in `lib/llvm/NOTICE.txt`. To check that hcc can use the LLVM library, and to see why not if it can't, run `hcc --llvm-driver=library hello.c -o hello` (`hello.exe` on Windows).
 
-The 1.0.1 archives carry no LLVM library and need Clang 18 or newer. Their
-Linux binaries are static and run on any distribution.
+Releases up to 1.0.1 don't include the LLVM library, and need Clang 18 or newer instead. Their Linux versions run on any Linux system.
 
 ### From source
 
-hcc is Rust with no dependencies beyond the standard library. Install
-Rust 1.85 or newer (<https://rustup.rs>) and Git, then the tools for your
-platform.
+hcc is written in Rust and uses nothing beyond Rust's own standard library. Install Rust 1.85 or newer (<https://rustup.rs>) and Git, then the tools for your platform below.
 
 **Linux** (Debian 13, Ubuntu 24.04 or later). `build-essential` brings
 `make`, the linker, the C library's development files and GCC's runtime:
@@ -183,10 +160,7 @@ curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME
 export HCC_LLVM="$HOME/hcc-llvm/lib/libLLVM-20.dylib"
 ```
 
-Add the `export` line to your shell's start-up file to keep it. While
-`HCC_LLVM` is set, hcc uses that library for Mac targets or reports an
-error, unless `HCC_CLANG` is also set, which sends linking to Clang.
-`unset HCC_LLVM` lets hcc search for another library.
+To keep this setting, add the `export` line to your shell's start-up file (usually `~/.zshrc` on a Mac). While `HCC_LLVM` is set, hcc uses only that LLVM library when building for a Mac, and reports an error if it can't. The exception is when `HCC_CLANG` is also set: then hcc uses Clang to build the program instead. To let hcc look for another LLVM library, run `unset HCC_LLVM`.
 
 **Windows.** Install one of the toolchains above, then LLVM. The official
 installer puts `LLVM-C.dll` where hcc looks for it:
@@ -207,8 +181,7 @@ make            # or: cargo build --release, then copy target/release/hcc
 build/hcc --version
 ```
 
-`make` writes `build/hcc`. Run it from there, or copy `build/hcc` together
-with `include/` and `lib/` (as `bin/hcc`, `include/`, `lib/`) to install it.
+`make` puts hcc at `build/hcc`, and you can run it from there. To install it somewhere else, make a folder containing `bin/hcc` (a copy of `build/hcc`), with copies of the `include/` and `lib/` folders next to `bin/`.
 
 On Windows, where `make` is usually absent, build with Cargo and run
 `target\release\hcc.exe` from the checkout:
@@ -220,8 +193,7 @@ cargo build --release
 .\target\release\hcc.exe --version
 ```
 
-Rust's default Windows toolchain needs the Visual Studio build tools to
-build hcc, even if you then use hcc with MinGW-w64.
+To build hcc on Windows, Rust needs the Visual Studio build tools, even if you then use hcc with MinGW-w64.
 
 ## 2. First program
 
@@ -240,7 +212,7 @@ hcc hello.c -o hello             # compile and link in one step
 ./hello
 ```
 
-or in two steps, keeping the IR:
+Or build it in two steps, keeping the LLVM IR file in between:
 
 ```sh
 hcc --dump-ir hello.c -o hello.ll  # C to LLVM IR
@@ -257,48 +229,41 @@ On Windows the program is `hello.exe`.
 hcc -O2 main.c util.c -lm -o prog
 ```
 
-Every `.c` input, and every `.i` file written by `hcc -E`, is
-compiled by hcc. (Output from another preprocessor starts with line
-markers such as `# 1 "main.c"`, which hcc does not accept.) Every other input (`.ll`, `.o`, `.a`, `.so`, `.obj`, `.lib`) is passed on unchanged, so a program can mix hcc's code with objects from another compiler. Sources in
-other languages that Clang would compile itself (C++ such as `.cpp`,
-Objective-C, headers) are refused. hcc checks and compiles only the C
-sources; IR, objects and libraries go to the back end unchecked. If you name the program with `-o` ending in `.ll` or `.bc`, hcc stops and suggests `--dump-ir` instead.
+hcc treats each file you give it according to its kind:
 
-**Writing LLVM IR.** `hcc --dump-ir FILE.c -o FILE.ll` turns one C file into LLVM IR for the target, which `clang`, `llc` and `opt` accept. Without `-o`, or with `-o -`, `--dump-ir` and `-E` print to standard output.
+- **C files** (`.c`): hcc compiles them.
+- **Preprocessed C files** (`.i`) written by `hcc -E`: hcc compiles them too. It can't read `.i` files written by other compilers.
+- **Assembly files** (`.s`, and `.S`, which is preprocessed first): hcc has them assembled and adds them to the program.
+- **Already-built code**: object files (`.o`, or `.obj` on Windows), libraries (`.a` and `.so`, or `.lib` on Windows) and LLVM IR files (`.ll`). hcc passes these on unchanged and adds them to the program, so you can mix code built by hcc with code built by another compiler.
+- **Files in other languages**, such as C++ (`.cpp`) and Objective-C (`.m`), and header files (`.h`): hcc refuses them.
 
-On x86-64 and AArch64 Linux, and on macOS (Apple Silicon and Intel), hcc
-compiles the IR with the LLVM library (`libLLVM` 18 or newer) and links with
-the system linker `ld`, without Clang
-([LLVM_LIBRARY.md](LLVM_LIBRARY.md)). There, `hcc -c FILE.c` writes an object file (`FILE.o`) and `hcc -S FILE.c` writes assembly (`FILE.s`); both require libLLVM. Windows x64 has the same path, with MinGW-w64's `ld` or
-Microsoft's `link.exe`. The library path also builds for a supported
-target other than the host's. For a target it does not support, when
-libLLVM is missing, or with
-`--llvm-driver=clang`, hcc runs
-`$HCC_CLANG` if it is set, else `clang` from `PATH`, with the target's LLVM
-triple. Clang never sees the C sources.
+If you give `-o` a name ending in `.ll` or `.bc`, hcc stops and suggests using `--dump-ir` instead.
+
+**Writing LLVM IR.** `hcc --dump-ir FILE.c -o FILE.ll` turns one C file into LLVM IR, which LLVM's own tools (`clang`, `llc` and `opt`) accept. Without `-o`, or with `-o -`, `--dump-ir` and `-E` print to the screen (standard output) instead.
+
+**How hcc builds a program with LLVM.** hcc uses the LLVM library (version 18 or newer) to turn its LLVM IR into machine code, then runs the system's linker to make the program: `ld` on Linux and macOS, and MinGW-w64's `ld` or Microsoft's `link.exe` on Windows ([how hcc uses LLVM](LLVM_LIBRARY.md)). Clang isn't needed. `hcc -c FILE.c` writes an object file (`FILE.o`) and `hcc -S FILE.c` writes assembly code (`FILE.s`); both need the LLVM library. This also works when building for a different platform from the one you're on.
+
+hcc uses Clang instead when the LLVM library is missing, when the library can't build for the platform you chose, or when you use `--llvm-driver=clang`. It runs the Clang named in `HCC_CLANG` if that is set, and otherwise the `clang` command. Clang is only given hcc's LLVM IR, never your C code.
 
 These details apply when hcc uses LLVM; for `--backend=hcc`, see [hcc's own native back-end](#hccs-own-native-back-end).
 
-**Optimisation.** hcc's IR is unoptimised; LLVM optimises it. Pass `-O2`
-(or `-O1`, `-O3`, `-Os`, `-Oz`) to hcc, or to `clang` when you link the
-`.ll` yourself.
+**Optimisation.** Optimisation makes a program faster or smaller. With LLVM, hcc leaves the optimising to LLVM. Use `-O1`, `-O2` or `-O3` for increasingly fast code, or `-Os` or `-Oz` for smaller code. The default, `-O0`, does no optimisation. If you build an `.ll` file yourself with Clang, give the option to Clang instead. hcc's own native back-end does its own optimising, as [its section](#hccs-own-native-back-end) below explains.
 
-**Preprocessing only.** `hcc -E FILE.c` writes the preprocessed text to
-standard output (or `-o FILE.i`).
+**Preprocessing only.** `hcc -E FILE.c` runs only the preprocessor, which handles lines such as `#include` and `#define`, and prints the result, or writes it to a file with `-o FILE.i`.
 
 ### hcc's own native back-end
 
-By default, hcc uses LLVM to generate machine code. On x86-64 Linux, `--backend=hcc` uses hcc's own native back-end instead, which generates and optimises the code itself.
+By default, hcc uses LLVM to generate machine code. On x86-64 Linux, `--backend=hcc` makes hcc generate and optimise the machine code itself, without LLVM or Clang. Lua, QuickJS and One True AWK built this way give the same results as when built with Clang; [how the back-end is tested](BACKEND_TESTING.md) has the details. Support for Apple Silicon Macs is planned next.
 
 ```sh
 hcc --backend=hcc -O2 hello.c -o hello
 hcc --backend=hcc -c hello.c
 ```
 
-- It takes the same commands as the LLVM route, including `-c`, `-S`, `-shared` and several input files.
-- `-O0`, the default, does little optimisation. `-O1` and `-O2` do more. `-O3`, `-Os` and `-Oz` work like `-O2`.
-- It accepts C source, assembly, object files and libraries, but not `.ll` files.
-- The system's `cc` command assembles and links its output. Set `HCC_CC` to use a different one.
+- It takes the same commands as with LLVM, including `-c`, `-S`, `-shared` (build a shared library) and several input files at once.
+- `-O0`, the default, does little optimisation. `-O1` and `-O2` do more. `-O3`, `-Os` and `-Oz` currently work like `-O2`.
+- It accepts C files, assembly files, object files and libraries, but not LLVM IR (`.ll`) files.
+- It uses the system's `cc` command to assemble and link its output. To use a different command, set `HCC_CC`, for example `HCC_CC=gcc`.
 - It can't be combined with `--llvm-driver`.
 - It doesn't support stack protection (`-fstack-protector`).
 
@@ -317,7 +282,7 @@ hcc --backend=hcc -c hello.c
 | `--backend=hcc` (or `--backend hcc`) | Use hcc's own native back-end instead of LLVM (x86-64 Linux only; section 3) |
 | `--llvm-driver=library`, `--llvm-driver=clang` (or with a space instead of `=`) | Choose whether the LLVM library or Clang builds the program (section 3). `library` stops with an error if the LLVM library can't be used. Can't be combined with `--backend=hcc` |
 | `-E`, `--dump-pp` | Preprocess only. Add `-dM` to list the defined macros instead. `-P` is accepted but changes nothing |
-| `--dump-tokens`, `--dump-ast`, `--dump-sema` | Stop after that stage and print it (see [DEBUGGING.md](DEBUGGING.md)) |
+| `--dump-tokens`, `--dump-ast`, `--dump-sema` | Stop after that stage of compiling and print what hcc has so far, to help track down bugs in hcc (see [Debugging the compiler](DEBUGGING.md)). |
 
 **Preprocessor and input**
 
@@ -344,8 +309,8 @@ For example, if `d.c` includes `inc/a.h`, which includes `inc/b.h`, then `hcc -M
 | --- | --- |
 | `-std=gnu11` | C11 with the GNU extensions hcc supports. This is the default (section 5). Other GNU settings, such as `gnu99` and `gnu17`, are treated as `gnu11` |
 | `-std=c11` | Strict ISO C11. Other settings, such as `c89`, `c99` and `c17`, are treated as `c11` |
-| `-trigraphs` | Replace trigraphs under `-std=gnu11` too (`-std=c11` always does) |
-| `-fgnu89-inline` | GNU89 `inline` semantics |
+| `-trigraphs` | Replace trigraphs, old three-character codes such as `??=` for `#`, under `-std=gnu11` too (`-std=c11` always replaces them). |
+| `-fgnu89-inline` | Treat `inline` functions the way older versions of GCC did (the GNU89 rules), which some older code expects. |
 | `-fPIC`, `-fpic`, `-fPIE`, `-fpie`, `-pie` | Accepted. hcc always builds code that can be loaded at any memory address, which is what these options ask for. `-fno-PIC`, `-fno-pic`, `-fno-PIE`, `-fno-pie` and `-no-pie` are refused. |
 | `-fvisibility=MODE` | Set whether functions and variables can be seen from outside the shared library they are built into. MODE is `default`, `hidden`, `internal` or `protected`. A `visibility` attribute on a function or variable overrides it. No effect on Windows. |
 | `-fstack-protector`, `-fstack-protector-strong`, `-fstack-protector-all` | Add checks that stop the program if a function writes past the end of its local arrays. Only works with LLVM, so these are refused with `--backend=hcc`. `-fno-stack-protector` turns the checks off. |
@@ -355,7 +320,7 @@ For example, if `d.c` includes `inc/a.h`, which includes `inc/b.h`, then `hcc -M
 | `-Werror` | Treat hcc's warnings as errors. `-Wno-error` undoes this |
 | `-Wall`, `-W...` | Common GCC warning options and any `-Wno-...` option are accepted, but don't change which warnings hcc gives |
 | `-g` | Accepted, but adds no debugging information yet. Forms such as `-g3` and `-ggdb` are accepted too |
-| `-fno-caret-diagnostics` | Print messages without the source line and caret |
+| `-fno-caret-diagnostics` | Print error and warning messages without the copy of the source line and the `^` mark under the problem. |
 
 **Target and information**
 
@@ -369,7 +334,7 @@ For example, if `d.c` includes `inc/a.h`, which includes `inc/b.h`, then `hcc -M
 | `-dumpmachine`, `-dumpversion` | Print the target or hcc's version |
 | `-print-...` | Print where hcc looks for tools and libraries, for example `-print-search-dirs` |
 | `-Wl,--version` | Print the linker's version |
-| `--time-phases` | Print the front end's phase times as JSON on standard error (not when linking). With `--backend=hcc`, it also shows the back-end's phases. |
+| `--time-phases` | Print how long each stage of compiling took, as JSON (a structured text format), on standard error. Not when linking. With `--backend=hcc`, it also shows the back-end's stages. |
 | `--version` | Version, commit, default target and supported targets |
 | `-h`, `--help` | Help |
 
@@ -382,89 +347,49 @@ These options are for linking:
 - `-pthread` links the threads library. It also defines `_REENTRANT` when compiling.
 - `-static` puts the libraries inside the program (not available on macOS).
 - `-shared` builds a shared library instead of a program.
-- `-dynamiclib` On macOS, the same as `-shared`
-- `-install_name NAME`, `-compatibility_version VER`, `-current_version VER` On macOS, set the name and version numbers stored in a shared library
-- `-rdynamic` lets libraries the program loads see its symbols.
+- `-dynamiclib`, on macOS, is the same as `-shared`.
+- `-install_name NAME`, `-compatibility_version VER` and `-current_version VER`, on macOS, set the name and version numbers stored in a shared library.
+- `-rdynamic` lets libraries that the program loads while it runs use the program's own functions and variables.
 
 `-c` and `-S` ignore linking options such as `-l`, `-L` and `-Wl,`. Files and options reach the linker in the order you give them.
 
-hcc defines the usual predefined macros for the target: `__STDC__`,
-`__STDC_VERSION__` (`201112L`), `__STDC_HOSTED__`, and the target's own,
-such as `__linux__`, `__APPLE__`, `_WIN32`, `__x86_64__` and `__aarch64__`.
-The C11 feature macros are described in section 9.
+hcc predefines the usual macros that tell code which version of C and which platform it is being built for: `__STDC__`, `__STDC_VERSION__` (`201112L`), `__STDC_HOSTED__`, and the platform's own, such as `__linux__`, `__APPLE__`, `_WIN32`, `__x86_64__` and `__aarch64__`. The macros that say which optional C11 features are missing are described in section 5.
 
 ## 5. Dialects: -std=c11 and -std=gnu11
 
-**`-std=gnu11`** is the default. It's C11 plus the GNU extensions listed below. **`-std=c11`** is strict ISO C11 (N1570), where code that breaks a C11 rule is an error. Even in strict mode, GNU extensions in system headers are allowed. [C11_CONFORMANCE.md](C11_CONFORMANCE.md) is a
-clause-by-clause audit of clauses 5 to 7 and lists the one known gap.
+**`-std=gnu11`** is the default. It's C11 plus the GNU extensions listed below. **`-std=c11`** is strict C11: code that breaks a C11 rule is an error. Even in strict mode, GNU extensions inside system header files are allowed, because those files rely on them. The [C11 test report](C11_CONFORMANCE.md) checks hcc against the C11 standard rule by rule and describes the one known gap.
 
-A **multi-character character constant** such as `'ab'` is accepted with a
-warning. Its value is implementation-defined (6.4.4.4p10); hcc gives the
-value GCC and Clang give: each byte is shifted in from the right and the
-last four are kept, so `'ab'` is `0x6162`. `L'ab'`, `u'ab'` and `U'ab'`
-are errors, as in Clang.
+A **multi-character constant** such as `'ab'` is accepted with a warning. The C standard lets each compiler choose its value. hcc gives the same value as GCC and Clang, so `'ab'` is `0x6162`: each character's byte is added on the right, and only the last four are kept. `L'ab'`, `u'ab'` and `U'ab'` are errors, as in Clang.
 
-C11 makes some features optional. hcc supports all of them except complex
-numbers: variable-length arrays, `_Atomic` with `<stdatomic.h>`, and
-`<threads.h>` all work, so `__STDC_NO_VLA__`, `__STDC_NO_ATOMICS__` and
-`__STDC_NO_THREADS__` are not defined.
+C11 makes some features optional. hcc supports all of them except complex numbers: variable-length arrays, atomic variables (`_Atomic` with `<stdatomic.h>`) and threads (`<threads.h>`) all work. So the macros that would say they are missing (`__STDC_NO_VLA__`, `__STDC_NO_ATOMICS__` and `__STDC_NO_THREADS__`) are not defined.
 
-**Identifiers** may contain universal character names (`\u00e9`,
-`\U0001F600`) and, as in GCC and Clang, the same characters written
-directly in UTF-8: `caf\u00e9` and `café` are one identifier, macro and
-symbol. The characters allowed are those of C11 Annex D, and a combining
-mark (Annex D.2) cannot start an identifier. A UCN for a basic character
-(`\u0041`), a control character, a surrogate (`\uD800`) or a value above
-U+10FFFF is an error (6.4.3). The symbol in the object file is the UTF-8
-name, as Clang and GCC write it, so such functions and variables link with
-code from those compilers. `hcc -E` writes extended identifiers in UTF-8,
-whichever way they were spelt.
+**Names** (identifiers) can contain letters from other alphabets, such as `café`. You can type them directly in UTF-8, as in GCC and Clang, or write them as universal character names, such as `caf\u00e9`; both spellings give the same name. The letters allowed are those listed in the C11 standard (Annex D), and a name can't start with a combining mark, such as an accent on its own. It is an error to write a universal character name for a character from the basic set, such as `\u0041` for `A`, for a control character, or for a code that isn't a real character, such as `\uD800` or anything above `\U0010FFFF`. Object files store these names in UTF-8, as GCC and Clang do, so such functions and variables work with code from those compilers. `hcc -E` always writes these names in UTF-8.
 
-**`-std=gnu11`** adds the GNU extensions that real programs (DOOM, Lua,
-SQLite, QuickJS, zlib, the Linux and macOS system headers) use, as GCC and
-Clang accept them in their GNU modes. Among them:
+**`-std=gnu11`** adds the GNU extensions that real programs use, such as DOOM, Lua, SQLite, QuickJS, zlib and the Linux and macOS system header files. They work as they do in GCC and Clang, and include:
 
-- `typeof` / `__typeof__`, statement expressions `({ ... })`, `?:` with no
-  middle operand, case ranges `case 1 ... 5:`, range designators
-  `[0 ... 3] = x`, zero-length arrays, labels as values (`&&label`,
-  `goto *p`), `__int128`, enum values outside `int`, forward-declared
-  enums, and casting a struct to its own type;
-- `__attribute__((...))`: `aligned`, `packed`, `noreturn`, `noinline`,
-  `always_inline`, `section`, `weak`, `deprecated`, `constructor`,
-  `destructor` and `mode` have their GCC meaning; hints such as `format`
-  and `nonnull` are accepted and ignored; an unknown attribute is a
-  warning;
-- builtins such as `__builtin_expect`, `__builtin_unreachable`,
-  `__builtin_clz` and friends, `__builtin_add_overflow` and friends,
-  `__builtin_constant_p`, `__builtin_offsetof`, `__builtin_va_*`;
-- a few C11 constraint violations become warnings, as in GCC and Clang
-  (comparing `void *` with a function pointer, pointer conversions that
-  differ only in signedness or drop a qualifier).
+- extra language features: `typeof` (the type of an expression), statement expressions `({ ... })`, `a ?: b` (use `a` unless it is zero), ranges in `case 1 ... 5:` and in array initialisers `[0 ... 3] = x`, zero-length arrays, labels as values (`&&label` and `goto *p`, used for jump tables), 128-bit integers (`__int128`), enum values too big for `int`, enums used before they are defined, and casting a struct to its own type;
+- attributes, written `__attribute__((...))`: `aligned`, `packed`, `noreturn`, `noinline`, `always_inline`, `section`, `weak`, `deprecated`, `constructor`, `destructor` and `mode` work as in GCC; hints such as `format` and `nonnull` are accepted but have no effect; an unknown attribute gives a warning;
+- built-in functions such as `__builtin_expect`, `__builtin_unreachable`, `__builtin_clz` and similar, `__builtin_add_overflow` and similar, `__builtin_constant_p`, `__builtin_offsetof` and `__builtin_va_*`;
+- a few breaches of C11's rules give only a warning, as in GCC and Clang: comparing a `void *` pointer with a function pointer, and pointer conversions that differ only in whether a type is signed, or that drop a qualifier such as `const`.
 
-The full list, with the exact rules, is in
-[LANGUAGE.md](LANGUAGE.md#gnu-extensions).
+The full list, with the exact rules, is in the [language reference](LANGUAGE.md#gnu-extensions).
 
-**Trigraphs** (`??=` for `#`, `??/` for `\`, and the other seven, C11
-5.2.1.1) are replaced under `-std=c11`. Under `-std=gnu11` they are left
-as written, as GCC does, unless you also pass `-trigraphs`.
+**Trigraphs** are old three-character codes for characters that some keyboards once lacked, such as `??=` for `#` and `??/` for `\`. There are nine in all. hcc replaces them under `-std=c11`. Under `-std=gnu11` it leaves them as written, as GCC does, unless you also use `-trigraphs`.
 
-**`__DATE__` and `__TIME__`** give the time of compilation in UTC. For
-reproducible builds, set `SOURCE_DATE_EPOCH` to a number of seconds since
-1970-01-01 00:00:00 UTC; hcc then uses that time instead. A value that is
-not a plain decimal number (at most 253402300799) is an error.
+**`__DATE__` and `__TIME__`** give the date and time when the code was compiled, in UTC. To make builds repeatable, so that building the same code twice gives identical files, set `SOURCE_DATE_EPOCH` to a time given as a number of seconds since the start of 1970 (UTC). hcc then uses that time instead. The value must be a whole number no larger than 253402300799, the last second of the year 9999.
 
 ## 6. Targets
 
-By default, hcc builds for the kind of computer it's running on. `-target` chooses another. Building a program for that target needs its C library. hcc's own native back-end supports only x86-64 Linux.
+By default, hcc builds for the kind of computer it is running on. To build for another, use `-target` with one of the names below. hcc follows each platform's ABI, so its code works with code from that platform's usual compiler. Building a whole program for another platform also needs that platform's C library and header files. hcc's own native back-end currently supports only x86-64 Linux.
 
-| Target | `-target` | Notes |
+| Platform | `-target` | Notes |
 | --- | --- | --- |
-| Linux x86-64 | `x86_64-linux-gnu` | System V AMD64 ABI, glibc headers |
-| Linux arm64 | `aarch64-linux-gnu` | AAPCS64, glibc headers; from x86-64, the Debian/Ubuntu cross headers |
-| macOS arm64 | `arm64-apple-macos` (or `arm64-apple-macos14`) | Apple's arm64 ABI; minimum macOS 11 unless a version is given; headers from the SDK (`xcrun`, `$SDKROOT` or `-isysroot`) |
-| macOS x86-64 | `x86_64-apple-macos` (or `x86_64-apple-macos13`) | minimum macOS 10.15 |
-| Windows x64, MinGW-w64 | `x86_64-w64-windows-gnu` | Win64 ABI, MinGW-w64 headers (`/usr/x86_64-w64-mingw32` or `-isysroot`) |
-| Windows x64, MSVC | `x86_64-pc-windows-msvc` | Win64 ABI, MSVC and Windows SDK headers from `INCLUDE` (a Visual Studio developer prompt) or `-isysroot` |
+| Linux x86-64 | `x86_64-linux-gnu` | uses the glibc header files |
+| Linux Arm | `aarch64-linux-gnu` | uses the glibc header files; on an x86-64 computer, install the Debian or Ubuntu cross-compiling headers |
+| Mac, Apple Silicon | `arm64-apple-macos` (or, for example, `arm64-apple-macos14`) | programs run on macOS 11 or later unless you add a version; header files come from Apple's SDK, found with `xcrun`, `$SDKROOT` or `-isysroot` |
+| Mac, Intel | `x86_64-apple-macos` (or, for example, `x86_64-apple-macos13`) | programs run on macOS 10.15 or later unless you add a version |
+| Windows, MinGW-w64 | `x86_64-w64-windows-gnu` | uses the MinGW-w64 header files, in `/usr/x86_64-w64-mingw32` or set with `-isysroot` |
+| Windows, MSVC | `x86_64-pc-windows-msvc` | uses the Microsoft Visual C++ and Windows SDK header files. On Windows, hcc finds them itself. You can also name them with the `INCLUDE` setting, which a Visual Studio developer prompt sets, or with `-isysroot`. |
 
 Type sizes in bytes, as hcc lays them out for each target (`char` is 1 and
 `long long`, pointers and `size_t` are 8 everywhere):
@@ -481,25 +406,16 @@ Type sizes in bytes, as hcc lays them out for each target (`char` is 1 and
 So `long` is 4 bytes on the Windows targets and 8 elsewhere; use
 `long long` or `<stdint.h>` types for a 64-bit integer everywhere.
 
-Other spellings of the same triples are accepted (`x86_64-pc-linux-gnu`,
-`aarch64-apple-darwin`, `x86_64-w64-mingw32`, ...). On Windows, run hcc
-from a "x64 Native Tools Command Prompt for VS" (or after `vcvars64.bat`)
-so the MSVC headers and linker are found. A Mac-specific walkthrough is in
-[USER_GUIDE_MACOS.md](USER_GUIDE_MACOS.md).
+hcc also accepts other common spellings of these target names, such as `x86_64-pc-linux-gnu`, `aarch64-apple-darwin` and `x86_64-w64-mingw32`. There is a separate [guide for Macs](USER_GUIDE_MACOS.md).
 
 ## 7. Threads
 
-C11 `<threads.h>` (`thrd_create`, `mtx_lock`, `cnd_wait`, `tss_get`,
-`call_once`, ...) works on every target:
+C11's threads library, `<threads.h>`, with functions such as `thrd_create`, `mtx_lock` and `cnd_wait`, works on every platform:
 
-- On Linux with glibc 2.28 or later, the C library provides it. Link with
-  `-pthread`.
-- On macOS, on Windows, and on a Linux whose C library has no
-  `<threads.h>`, hcc's own header declares it and `lib/threads.c` (a small
-  runtime over POSIX threads or the Win32 thread API) implements it. Compile
-  `lib/threads.c` with hcc and link it with the program.
+- On Linux with glibc 2.28 or later, the C library provides it.
+- On macOS and Windows, and on Linux systems whose C library lacks it, hcc provides it itself: its own header file, plus `lib/threads.c`, a small library built on each system's own threads.
 
-hcc does this automatically when it compiles and links the program in one command. If you compile files separately, add `-pthread` when linking on Linux and macOS. Where `lib/threads.c` is needed, compile and link it too:
+hcc sets all this up automatically when it compiles and links a program in one command. If you compile files separately, add `-pthread` when linking on Linux and macOS. Where `lib/threads.c` is needed, compile it and link it in too:
 
 ```sh
 hcc -c prog.c
@@ -507,12 +423,11 @@ hcc -c /path/to/hcc/lib/threads.c -o threads.o   # only where needed
 hcc prog.o threads.o -pthread -o prog            # leave out -pthread on Windows
 ```
 
-`<stdatomic.h>` and `_Atomic` need nothing extra.
+Atomic variables (`<stdatomic.h>` and `_Atomic`) need nothing extra.
 
 ## 8. Diagnostics and exit status
 
-hcc reports the first error and stops, in the usual form, with the line
-and a caret:
+When hcc finds an error, it reports the first one and stops. The message gives the file, line and column, and shows the line with a `^` under the problem:
 
 ```text
 prog.c:4:12: error: use of undeclared identifier 'cuont'
@@ -520,62 +435,49 @@ prog.c:4:12: error: use of undeclared identifier 'cuont'
            ^
 ```
 
-A message in an included header names that header. Warnings do not stop
-compilation. Most come from GNU extensions; strict C11 warns only for a
-multi-character constant and for a file-scope `int a[];` that is never
-given a size (it becomes one element, 6.9.2). On an error the output
-file is not created.
+If the problem is in a header file, the message names that file. Warnings don't stop compiling. Most come from GNU extensions. Under `-std=c11`, hcc warns about a few things that are valid C but may be mistakes. Examples are multi-character constants such as `'ab'`, calls to functions marked as deprecated, and an array declared outside any function as `int a[];` that is never given a size (hcc then gives it one element). With `-Werror`, these warnings become errors and stop the build. When there is an error, hcc doesn't create the output file.
+
+hcc's exit status, the number it returns when it finishes, tells scripts what happened:
 
 | Exit status | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | An error in the program (or a file could not be read or written, or the link failed) |
-| 2 | A command-line error |
-| 3 | An internal compiler error: a bug in hcc, please report it |
+| 1 | An error in the C code, a file that couldn't be read or written, or a failed link |
+| 2 | A mistake in the command, such as an unknown option |
+| 3 | An internal error, which is a bug in hcc. Please report it |
 
 ## 9. Known limitations
 
-- **Complex numbers.** `_Complex` and `<complex.h>` are not supported
-  (C11 makes them optional; hcc defines `__STDC_NO_COMPLEX__`).
+- **Complex numbers.** `_Complex` and `<complex.h>` aren't supported. C11 makes them optional, and hcc says so by defining `__STDC_NO_COMPLEX__`.
 - **No debug information.** hcc accepts `-g` but doesn't add debugging information yet.
 - **Limited `cc` compatibility.** hcc accepts the common GCC options but not all of them. It accepts warning options such as `-Wall`, though it produces only a few warnings of its own. Older `-std=` settings, such as `c99`, are treated as C11.
-- **Inline assembly.** Only `asm` statements with no operands are accepted
-  (in GNU mode); `__asm__("name")` sets a symbol's linker name.
-- **GNU attributes that change behaviour** are errors rather than ignored:
-  `vector_size`, `cleanup`, `alias`, `ifunc`, `naked`, `weakref`. Nested
-  functions are not supported.
-- **Source files are UTF-8.** Outside comments, literals and identifiers
-  (section 5), a non-ASCII character is an error; Clang's treatment of
-  Unicode spaces such as U+00A0 as white space is not copied.
-- **Label addresses.** `&&a - &&b` is not supported.
-- **Inline definitions.** An inline definition of an external function
-  that defines a modifiable `static` object, or uses an identifier with
-  internal linkage, is not diagnosed (C11 6.7.4p3 requires a diagnostic).
-- **Platforms.** The targets in section 6 only. A pointer is 64 bits on all
-  of them.
-- **hcc's own native back-end** works only on x86-64 Linux and doesn't accept `.ll` files. Use LLVM for other systems.
-- **A GNU forward-declared enum completed inside a function body** counts as
-  complete for that whole function (a use before the definition in the
-  same function is not diagnosed).
+- **Inline assembly.** hcc accepts only `asm` statements with no operands, meaning assembly code that doesn't use C variables, and only under `-std=gnu11`. `__asm__("name")` after a declaration sets the name the linker sees. Full inline assembly is planned.
+- **Some GNU attributes aren't supported.** Attributes that would change how a program behaves are errors rather than being ignored: `vector_size`, `cleanup`, `alias`, `ifunc`, `naked` and `weakref`. Nested functions (functions defined inside other functions) aren't supported either.
+- **Source files must be UTF-8.** Outside comments, strings, character constants and names (section 5), a non-ASCII character is an error. Unlike Clang, hcc doesn't treat Unicode spaces, such as the non-breaking space U+00A0, as white space.
+- **Label addresses.** Subtracting one label address from another (`&&a - &&b`) isn't supported.
+- **Inline functions.** hcc doesn't report two mistakes that C11 says a compiler must report: an `inline` function visible to other files that defines a changeable `static` variable, or that uses a name visible only in its own file. This is the known gap mentioned in section 5.
+- **Platforms.** Only the platforms in section 6 are supported. All of them use 64-bit pointers.
+- **hcc's own native back-end** works only on x86-64 Linux, and doesn't accept `.ll` files. Use LLVM for other platforms.
+- **Enums used before they are defined.** With this GNU extension, if the enum's definition is inside a function, hcc treats the enum as defined for the whole function, so it doesn't report a use that comes before the definition.
 
 ## 10. Troubleshooting
 
 | Problem | What to do |
 | --- | --- |
-| `'stdio.h' file not found` | hcc uses the target's C library headers. Linux: install `libc6-dev` (`build-essential`). macOS: `xcode-select --install`, or pass `-isysroot "$(xcrun --show-sdk-path)"`. Windows: install the Visual Studio C++ tools (MSVC) or MinGW-w64. Cross targets: install that target's headers or pass `-isysroot`. |
+| `'stdio.h' file not found` | hcc needs the C library's header files for the platform you are building for. Linux: install `libc6-dev` (part of `build-essential`). macOS: run `xcode-select --install`, or add `-isysroot "$(xcrun --show-sdk-path)"`. Windows: install the Visual Studio C++ tools (MSVC) or MinGW-w64. Building for another platform: install that platform's header files, or name them with `-isysroot`. |
 | `cannot find libLLVM 18 or newer` (Windows: `cannot find the LLVM library 18 or newer`) | Install the LLVM library for your platform as in [section 1](#from-source), or set `HCC_LLVM` to its path. With a release archive, keep `bin/` and `lib/` side by side. |
 | `cannot use the bundled libLLVM` | The archive's library could not be loaded. Unpack the archive again, and on Linux check that the system meets the requirements in section 1. |
 | `cannot run 'clang' to link` | Install Clang 18 or newer, or set `HCC_CLANG` to its full path. |
 | `cannot run 'cc' to assemble` or `to link` | Install GCC (`sudo apt install build-essential` on Debian or Ubuntu), or set `HCC_CC` to the path of another C compiler. |
 | `--backend=hcc supports only the x86_64-linux-gnu target` | Leave out `--backend=hcc` to build with LLVM. |
 | `--backend=hcc takes C sources (.c, .i), assembly (.s), objects and libraries` | hcc's own native back-end doesn't accept `.ll` files. Give it the C source, or leave out `--backend=hcc`. |
-| Clang rejects the `.ll` file (`ptr` or data layout errors) | Clang is older than 18. Check `clang --version`. |
+| Clang rejects the `.ll` file (`ptr` or data layout errors) | Your Clang is older than version 18, which hcc needs. Check with `clang --version`. |
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
 | A GNU extension is rejected in strict mode | Remove `-std=c11` or another strict setting such as `-std=c99`. |
 | Linking fails with missing `thrd_` or `mtx_` functions | Build the program in one command, such as `hcc prog.c`. If you compile files separately, see section 7. |
-| `internal compiler error` (exit status 3) | A bug in hcc. Please report it (see [CONTRIBUTING.md](../CONTRIBUTING.md)) with the source, the command line and `hcc --version`. `tools/reduce/reduce.py` in the source tree can shrink the source first. |
-| A program behaves differently from a Clang build | Build it with `clang -std=c11` (or `-std=gnu11`) too and compare; if hcc is wrong, that is a bug worth reporting with the smallest program that shows it. |
+| `internal compiler error` (exit status 3) | This is a bug in hcc. Please report it (see [how to contribute](../CONTRIBUTING.md)) with the source code, the command you ran and the output of `hcc --version`. To make the example smaller first, you can use `tools/reduce/reduce.py` from hcc's source code. |
+| A program behaves differently from a Clang build | Build it with Clang too (`clang -std=gnu11`, or `-std=c11`) and compare. If hcc is wrong, that's a bug worth reporting, with the smallest program that shows it. |
 
 ---
 
-*This user guide was created by the Grok Bot with limited human review.*
+*This user guide was written by the Grok Bot. Keith Haviland reviewed and approved its wording.*

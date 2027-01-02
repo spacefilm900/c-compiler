@@ -444,7 +444,10 @@ fn expand_into(args: &[String], depth: usize, out: &mut Vec<String>) -> Result<(
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => {
-                        return Err(format!("cannot read response file '{path}': {err}"));
+                        return Err(format!(
+                            "cannot read response file '{path}': {err}",
+                            err = crate::deps::plain_error(&err)
+                        ));
                     }
                 }
             }
