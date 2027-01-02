@@ -135,7 +135,8 @@ Target:
 Warnings and messages:
   -w              hide hcc's warnings
   -Werror         treat hcc's warnings as errors (-Wno-error undoes this)
-  -Wall, -W...    accept common GCC warning options and any -Wno-... option
+  -Wall, -W...    accept common GCC and Clang warning options and any
+                  -Wno-... option; these don't change hcc's warnings
   -fno-caret-diagnostics
                   print messages without the source line and the ^ under the
                   problem
