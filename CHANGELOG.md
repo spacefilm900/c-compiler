@@ -33,6 +33,7 @@ for each target.
 
 ### Fixed
 
+- hcc no longer crashes when `va_arg` reads an atomic value of a size hcc doesn't support, such as a 3-byte structure. It prints an error instead. This bug was also in 1.0.0 and 1.0.1.
 - hcc now accepts the warning options `-Werror=unknown-warning-option` and `-Werror=unused-command-line-argument`, which Meson 1.13 passes when it checks the compiler. Before, hcc stopped with an error, so Meson projects couldn't be set up with it. Neither option changes what hcc does.
 - On Arm Linux, `isgreater`, `isgreaterequal`, `isless`, `islessequal` and their `__builtin_` forms no longer set the floating-point "invalid" flag when a `long double` value is a quiet NaN (a special "not a number" value).
 - hcc now writes the same LLVM IR on every run for programs with several variable-length arrays.
