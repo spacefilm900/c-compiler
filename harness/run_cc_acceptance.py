@@ -798,6 +798,16 @@ def parse_meson_test_results(output: str) -> dict[str, str]:
     return results
 
 
+def hosted_meson_tests(output: str) -> list[str]:
+    # Older Meson lists bare test names; newer versions prefix the project name.
+    tests = []
+    for line in output.splitlines():
+        name = line.strip()
+        if name and name.rsplit(":", 1)[-1] != "freestanding":
+            tests.append(name)
+    return tests
+
+
 def build_and_test_lz4(
     cc: Path,
     opt: str,
@@ -835,7 +845,7 @@ def build_and_test_lz4(
     tlist = run_cmd(["meson", "test", "-C", str(bld), "--list"], cwd=work, timeout=60)
     if tlist.returncode != 0:
         return False, {}, f"meson test --list failed:\n{tail_output(tlist)}"
-    tests = [ln.strip() for ln in tlist.stdout.splitlines() if ln.strip() and ln.strip() != "freestanding"]
+    tests = hosted_meson_tests(tlist.stdout)
 
     intro = run_cmd(["meson", "introspect", "--targets", str(bld)], cwd=work, timeout=60)
     if intro.returncode != 0:

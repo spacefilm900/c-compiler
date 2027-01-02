@@ -897,9 +897,7 @@ jobs:
           # Homebrew no longer provides prebuilt packages for Intel Macs.
           # Use conda-forge instead of building these tools from source.
           curl -fLs https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C /tmp bin/micromamba
-          # Match the Meson version used by the Apple Silicon job.
-          # Meson 1.13 passes -Werror=unknown-warning-option, which hcc rejects.
-          /tmp/bin/micromamba create -y -p /tmp/llvm-conda -c conda-forge libllvm20 cmake meson=1.12.1 ninja coreutils
+          /tmp/bin/micromamba create -y -p /tmp/llvm-conda -c conda-forge libllvm20 cmake meson ninja coreutils
           mkdir -p /tmp/intel-tools
           for tool in cmake meson ninja; do
             ln -s "/tmp/llvm-conda/bin/$tool" "/tmp/intel-tools/$tool"

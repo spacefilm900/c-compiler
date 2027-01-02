@@ -318,7 +318,7 @@ For example, if `d.c` includes `inc/a.h`, which includes `inc/b.h`, then `hcc -M
 | `-fwrapv`, `-fno-wrapv`, `-fno-strict-aliasing`, `-fstrict-aliasing`, `-fno-strict-overflow`, `-fdiagnostics-color`, `-fno-rtti`, `-fno-exceptions` | Accepted so that existing build scripts work. Each one either asks for what hcc already does or makes no difference. |
 | `-w` | Hide hcc's warnings |
 | `-Werror` | Treat hcc's warnings as errors. `-Wno-error` undoes this |
-| `-Wall`, `-W...` | Common GCC warning options and any `-Wno-...` option are accepted, but don't change which warnings hcc gives |
+| `-Wall`, `-W...` | Common GCC and Clang warning options and any `-Wno-...` option are accepted, but don't change which warnings hcc gives |
 | `-g` | Accepted, but adds no debugging information yet. Forms such as `-g3` and `-ggdb` are accepted too |
 | `-fno-caret-diagnostics` | Print error and warning messages without the copy of the source line and the `^` mark under the problem. |
 

@@ -183,3 +183,65 @@ fn permission_errors_omit_the_error_number() {
     }
     fs::set_permissions(&output, fs::Permissions::from_mode(0o644)).unwrap();
 }
+
+fn check_compatibility_warning_forms(name: &str) {
+    let dir = TempDir::new();
+    for prefix in ["-W", "-Wno-", "-Werror=", "-Wno-error="] {
+        let option = format!("{prefix}{name}");
+        let out = dir.run(&[&option, "--dump-ir", "a.c", "-o", "a.ll"]);
+        assert!(
+            out.status.success(),
+            "{option}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "{option}: {:?}", out.stderr);
+    }
+}
+
+#[test]
+fn accepts_unknown_warning_option_flags() {
+    check_compatibility_warning_forms("unknown-warning-option");
+}
+
+#[test]
+fn accepts_unused_command_line_argument_flags() {
+    check_compatibility_warning_forms("unused-command-line-argument");
+}
+
+#[test]
+fn rejects_unrecognized_warning_names_alongside_recognized_ones() {
+    let dir = TempDir::new();
+    for option in [
+        "-Wnot-a-real-warning",
+        "-Werror=not-a-real-warning",
+        "-Wunknown-warning-option-extra",
+        "-Werror=unused-command-line-argument-extra",
+    ] {
+        dir.option_error(
+            &[
+                "-Werror=unknown-warning-option",
+                "-Werror=unused-command-line-argument",
+                option,
+                "--dump-ir",
+                "a.c",
+                "-o",
+                "a.ll",
+            ],
+            &format!("unknown warning option '{option}'"),
+        );
+    }
+    // As before, disabling an unrecognized warning is accepted.
+    let out = dir.run(&[
+        "-Wno-not-a-real-warning",
+        "-Wno-error=not-a-real-warning",
+        "--dump-ir",
+        "a.c",
+        "-o",
+        "a.ll",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
