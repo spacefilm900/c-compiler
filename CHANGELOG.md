@@ -19,6 +19,7 @@ for each target.
 - `#pragma pack`, which the macOS system headers need.
 - The GNU `__sync` and `__atomic` built-in functions also work with `-std=c11`.
 - A new test builds eight open source projects with their own build systems and checks that their own tests give the same results as when built with Clang.
+- A manual page, `man/hcc.1`, included in each download. Read it with `man ./man/hcc.1`. The README and user guide now also say where to report bugs.
 
 ### Changed
 

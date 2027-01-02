@@ -51,7 +51,7 @@ On x86-64 Linux, hcc's own native back-end (`--backend=hcc`) doesn't need LLVM. 
 
 ### From a release archive
 
-Each release has one download (an archive) for each platform except Intel Macs, and a file called `SHA256SUMS`. That file holds a checksum for each archive, a code that lets you check the download arrived complete and unchanged. Each archive holds a ready-built hcc, its header files and LLVM 22.1.8, so you don't need Rust, LLVM or Clang.
+Each release has one download (an archive) for each platform except Intel Macs, and a file called `SHA256SUMS`. That file holds a checksum for each archive, a code that lets you check the download arrived complete and unchanged. Each archive holds a ready-built hcc, its header files, its manual page and LLVM 22.1.8, so you don't need Rust, LLVM or Clang.
 
 | Archive | Runs on | You also need |
 | --- | --- | --- |
@@ -269,7 +269,7 @@ hcc --backend=hcc -c hello.c
 
 ## 4. Options
 
-`hcc --help` lists them all.
+`hcc --help` lists them all, and so does the manual page (read it with `man ./man/hcc.1` from the top folder of the unpacked download or the source code).
 
 **Output and back-end**
 
@@ -444,7 +444,7 @@ hcc's exit status, the number it returns when it finishes, tells scripts what ha
 | 0 | Success |
 | 1 | An error in the C code, a file that couldn't be read or written, or a failed link |
 | 2 | A mistake in the command, such as an unknown option |
-| 3 | An internal error, which is a bug in hcc. Please report it |
+| 3 | An internal error, which is a bug in hcc. Please report it on the [issues page](https://github.com/spacefilm900/c-compiler/issues). |
 
 ## 9. Known limitations
 
@@ -475,7 +475,7 @@ hcc's exit status, the number it returns when it finishes, tells scripts what ha
 | `lib/threads.c was not found next to hcc` | Keep the archive's layout (`bin/`, `include/`, `lib/` side by side), or build from a full checkout. |
 | A GNU extension is rejected in strict mode | Remove `-std=c11` or another strict setting such as `-std=c99`. |
 | Linking fails with missing `thrd_` or `mtx_` functions | Build the program in one command, such as `hcc prog.c`. If you compile files separately, see section 7. |
-| `internal compiler error` (exit status 3) | This is a bug in hcc. Please report it (see [how to contribute](../CONTRIBUTING.md)) with the source code, the command you ran and the output of `hcc --version`. To make the example smaller first, you can use `tools/reduce/reduce.py` from hcc's source code. |
+| `internal compiler error` (exit status 3) | This is a bug in hcc. Please report it on the [issues page](https://github.com/spacefilm900/c-compiler/issues) with the source code, the command you ran and the output of `hcc --version`. To make the example smaller first, you can use `tools/reduce/reduce.py` from hcc's source code. |
 | A program behaves differently from a Clang build | Build it with Clang too (`clang -std=gnu11`, or `-std=c11`) and compare. If hcc is wrong, that's a bug worth reporting, with the smallest program that shows it. |
 
 ---
